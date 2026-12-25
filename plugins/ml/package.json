@@ -1,0 +1,67 @@
+{
+  "name": "@aisaaskit/plugin-ml",
+  "version": "0.2.4",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./sync-spec": {
+      "types": "./dist/sync-spec.d.ts",
+      "default": "./dist/sync-spec.js"
+    },
+    "./dataset": {
+      "types": "./dist/dataset.d.ts",
+      "default": "./dist/dataset.js"
+    },
+    "./eval": {
+      "types": "./dist/eval.d.ts",
+      "default": "./dist/eval.js"
+    },
+    "./train": {
+      "types": "./dist/train.d.ts",
+      "default": "./dist/train.js"
+    },
+    "./route": {
+      "types": "./dist/route.d.ts",
+      "default": "./dist/route.js"
+    },
+    "./providers": {
+      "types": "./dist/providers.d.ts",
+      "default": "./dist/providers.js"
+    },
+    "./cloud-lock": {
+      "types": "./dist/cloud-lock.d.ts",
+      "default": "./dist/cloud-lock.js"
+    },
+    "./plugin.json": "./plugin.json",
+    "./commands.json": "./commands.json"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@aisaaskit/core": "workspace:*",
+    "@aisaaskit/kit": "workspace:*",
+    "zod": "^3.24.2"
+  },
+  "files": [
+    "dist",
+    "plugin.json",
+    "commands.json",
+    "modal_worker.py"
+  ],
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "homepage": "https://github.com/aisaaskit/kit",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/aisaaskit/kit.git",
+    "directory": "plugins/ml"
+  }
+}

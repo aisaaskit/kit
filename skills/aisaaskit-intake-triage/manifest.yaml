@@ -1,0 +1,24 @@
+id: aisaaskit-intake-triage
+version: 1.0.1
+layer: L1
+kind: workflow
+summary: Unified Front-Desk Analysis Agent protocol across Feishu, Console SmartIntakePanel, and CLI (ops cluster intake) with 3-mode routing (answer_data, clarify, dispatch)
+triggers:
+  categories: [ops, intake, triage, routing, frontdesk]
+  symptoms: [user_request, feishu_message, console_intake, ambiguous_request, data_query]
+requires:
+  commands:
+    - ops.cluster.intake
+    - ops.cluster.status
+    - ops.cluster.category.list
+    - ops.cluster.dispatch
+    - ops.ticket.list
+    - ops.ticket.create
+    - ops.memory.search
+    - project.list
+    - growth.diagnose
+    - growth.funnel
+    - growth.seo
+    - growth.cred.exec
+  permissions: [dashboard.read, ops.write]
+outputs: [intake_decision, direct_answer, clarifying_questions, dispatched_ticket]

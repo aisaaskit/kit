@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "channel": "y8",
+  "display_name": "Y8 Games HTML5 Portal",
+  "version": "1.0.0",
+  "updated_at": "2026-12-25T00:00:00Z",
+  "source_url": "https://docs.y8.com/",
+  "qualifications": {
+    "supported_entities": ["personal", "enterprise"],
+    "iaa_requires_isbn_license": false,
+    "iap_requires_isbn_license": false,
+    "requires_software_copyright": false,
+    "requires_icp_filing": false,
+    "supported_age_ratings": ["All Ages", "Teen"],
+    "requires_privacy_popup": false,
+    "requires_anti_addiction_for_iap": false
+  },
+  "package_limits": {
+    "max_main_bytes": 52428800,
+    "max_total_bytes": 104857600
+  },
+  "a4_required_actions": [
+    "minigame_qualification_or_official_submit"
+  ],
+  "rules": [
+    {
+      "id": "y8.no_outbound_or_cross_promo",
+      "category": "runtime_compliance",
+      "severity": "error",
+      "title": "Zero outbound links and cross-promotion in Y8 ZIP bundle",
+      "description": "Y8 portal uploads must be self-contained HTML5 ZIP bundles without outbound site links or cross-promo.",
+      "check_key": "noOutboundOrCrossPromo",
+      "expected": true,
+      "a4_human_only": false
+    },
+    {
+      "id": "y8.blur_pause_mute",
+      "category": "runtime_compliance",
+      "severity": "error",
+      "title": "Auto-pause & audio mute on tab blur",
+      "description": "Game must pause and mute audio when losing browser tab focus.",
+      "check_key": "hasBlurPauseAndResume",
+      "expected": true,
+      "a4_human_only": false
+    },
+    {
+      "id": "y8.package_budget",
+      "category": "package_budget",
+      "severity": "error",
+      "title": "Bundle size <= 50 MB",
+      "description": "Y8 HTML5 ZIP uploads must stay within 50 MB.",
+      "check_key": "mainPackageBytesMax",
+      "expected": 52428800,
+      "a4_human_only": false
+    }
+  ]
+}

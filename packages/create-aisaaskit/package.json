@@ -1,0 +1,34 @@
+{
+  "name": "create-aisaaskit",
+  "version": "0.3.33",
+  "description": "Create a new Edge-first AI SaaS app with AISaaS Kit (npm create aisaaskit@latest)",
+  "type": "module",
+  "bin": {
+    "create-aisaaskit": "./bin.js"
+  },
+  "files": [
+    "bin.js",
+    "README.md"
+  ],
+  "license": "MIT",
+  "homepage": "https://aisaaskit.app",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/aisaaskit/kit.git",
+    "directory": "packages/create-aisaaskit"
+  },
+  "keywords": [
+    "create-aisaaskit",
+    "aisaaskit",
+    "ai-saas",
+    "cloudflare-workers",
+    "starter",
+    "cli"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "@aisaaskit/cli": "workspace:*"
+  }
+}

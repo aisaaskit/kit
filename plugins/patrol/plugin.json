@@ -1,0 +1,14 @@
+{
+  "plugin_id": "patrol-loop",
+  "version": "2.1.0",
+  "service": "patrol",
+  "cli_api": "^2.0.0",
+  "commands": "./plugins/patrol/commands.json",
+  "entry": "./plugins/patrol/entry.mjs",
+  "requires": [
+    "qa.walkthrough",
+    "ops.ticket.close",
+    "skill.resolve",
+    "project.verify"
+  ]
+}

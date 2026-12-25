@@ -1,0 +1,24 @@
+id: aisaaskit-game-release
+version: 2.0.0
+layer: L2
+kind: workflow
+summary: HTML5 portal and CN mini-game (WeChat, Douyin, XHS) build, 4MB package budget, gameplay walkthrough, ad hygiene audit, policy-gated release, and distribution tracking workflow
+triggers:
+  categories: [game, minigame, portal, ads, compliance]
+  symptoms: [game_release, bundle_over_budget, ad_rpm_drop, channel_policy_check, canvas_regression]
+requires:
+  commands:
+    - base.whoami
+    - base.login
+    - game.add
+    - game.build
+    - game.pack
+    - game.walkthrough
+    - game.ads.audit
+    - game.policy.sync
+    - game.policy.check
+    - game.publish
+    - growth.breakdown
+    - growth.distribution.add
+  permissions: [workspace.write, workspace.read, policy.read, channel.publish]
+outputs: [game_build_report, channel_package, walkthrough_report, ads_audit_report, policy_preflight_report]

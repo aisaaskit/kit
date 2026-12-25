@@ -1,0 +1,117 @@
+{
+  "schema_version": 1,
+  "channel": "wx",
+  "display_name": "WeChat Mini Game (微信小游戏)",
+  "version": "1.0.0",
+  "updated_at": "2026-12-19T00:00:00Z",
+  "source_url": "https://developers.weixin.qq.com/minigame/product/material/",
+  "qualifications": {
+    "supported_entities": ["personal", "enterprise"],
+    "iaa_requires_isbn_license": false,
+    "iap_requires_isbn_license": true,
+    "requires_software_copyright": true,
+    "requires_icp_filing": true,
+    "supported_age_ratings": ["8+", "12+", "16+"],
+    "requires_privacy_popup": true,
+    "requires_anti_addiction_for_iap": true
+  },
+  "package_limits": {
+    "max_main_bytes": 4194304,
+    "max_total_bytes": 31457280
+  },
+  "a4_required_actions": [
+    "minigame_qualification_or_official_submit"
+  ],
+  "rules": [
+    {
+      "id": "wx.entity_qualification",
+      "category": "qualification",
+      "severity": "error",
+      "title": "Valid WeChat Mini Game entity qualification",
+      "description": "Developer must hold an approved personal or enterprise WeChat MP account (A4 human submission).",
+      "check_key": "entityType",
+      "expected": ["personal", "enterprise"],
+      "a4_human_only": true
+    },
+    {
+      "id": "wx.iap_isbn_boundary",
+      "category": "license",
+      "severity": "error",
+      "title": "IAP requires ISBN / 版号 (IAA pure ad exempt)",
+      "description": "In-app purchase (IAP) strictly requires a valid Chinese game publication license (版号); pure IAA ad-only games do not require 版号.",
+      "check_key": "iapRequiresIsbn",
+      "expected": true,
+      "a4_human_only": true
+    },
+    {
+      "id": "wx.software_copyright",
+      "category": "copyright",
+      "severity": "error",
+      "title": "Software Copyright (软著) or self-declaration proof",
+      "description": "Game must provide valid software copyright (软著) or platform-accepted originality authorization before official review.",
+      "check_key": "hasSoftwareCopyright",
+      "expected": true,
+      "a4_human_only": true
+    },
+    {
+      "id": "wx.icp_filing",
+      "category": "icp",
+      "severity": "error",
+      "title": "Mini-Game ICP Filing (小游戏备案)",
+      "description": "All domestic WeChat Mini Games must complete MIIT mini-game ICP filing before official launch.",
+      "check_key": "hasIcpFiling",
+      "expected": true,
+      "a4_human_only": true
+    },
+    {
+      "id": "wx.age_rating",
+      "category": "age_rating",
+      "severity": "error",
+      "title": "CADPA Age Rating Badge (8+ / 12+ / 16+)",
+      "description": "Start screen must display the appropriate age rating badge (8+, 12+, or 16+).",
+      "check_key": "ageRating",
+      "expected": ["8+", "12+", "16+"],
+      "a4_human_only": false
+    },
+    {
+      "id": "wx.privacy_popup",
+      "category": "privacy",
+      "severity": "error",
+      "title": "WeChat Privacy Authorization Popup",
+      "description": "Game must declare privacy APIs and prompt user consent via WeChat privacy authorization flow.",
+      "check_key": "hasPrivacyPopup",
+      "expected": true,
+      "a4_human_only": false
+    },
+    {
+      "id": "wx.anti_addiction",
+      "category": "anti_addiction",
+      "severity": "error",
+      "title": "Anti-Addiction Compliance (防沉迷)",
+      "description": "Must integrate platform real-name verification & minor playtime limits when required (mandatory for IAP or enterprise regulated titles).",
+      "check_key": "antiAddictionCompliant",
+      "expected": true,
+      "a4_human_only": false
+    },
+    {
+      "id": "wx.main_package_4mb",
+      "category": "package_budget",
+      "severity": "error",
+      "title": "Primary Package <= 4.00 MB",
+      "description": "WeChat Mini Game main package must not exceed 4.00 MB (4,194,304 bytes).",
+      "check_key": "mainPackageBytesMax",
+      "expected": 4194304,
+      "a4_human_only": false
+    },
+    {
+      "id": "wx.no_incentivized_share",
+      "category": "content_redline",
+      "severity": "error",
+      "title": "No forced or incentivized sharing",
+      "description": "Passive share menu is allowed, but gating core gameplay or rewards behind forced share callbacks is forbidden.",
+      "check_key": "noIncentivizedShare",
+      "expected": true,
+      "a4_human_only": false
+    }
+  ]
+}

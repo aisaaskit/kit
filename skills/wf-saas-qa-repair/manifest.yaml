@@ -1,0 +1,20 @@
+id: wf-saas-qa-repair
+version: 1.0.1
+layer: L1
+kind: workflow
+summary: L1 Closed-Loop 1 (L1_saas_qa_repair) orchestrator for single-site functional walkthrough, defect triage, isolated worktree repair, independent Sandbox verification, and A1-A4 governed release
+triggers:
+  categories: [bug, qa, repair, walkthrough]
+  symptoms: [walkthrough_failed, functional_defect, regression, billing_bug, oauth_failed]
+requires:
+  commands:
+    - project.graph.diff
+    - project.verify
+    - qa.walkthrough
+    - ops.ticket.list
+    - skill.resolve
+    - deploy.plan
+    - deploy.push
+    - growth.cred.exec
+  permissions: [workspace.write, qa.run, deploy.plan]
+outputs: [walkthrough_report, regression_test, repair_patch, deploy_plan, loop_log]

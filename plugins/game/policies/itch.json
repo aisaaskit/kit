@@ -1,0 +1,67 @@
+{
+  "schema_version": 1,
+  "channel": "itch",
+  "display_name": "itch.io HTML5 Game Distribution",
+  "version": "1.0.0",
+  "updated_at": "2026-12-19T00:00:00Z",
+  "source_url": "https://itch.io/docs/creators/quality-guidelines",
+  "qualifications": {
+    "supported_entities": ["personal", "enterprise"],
+    "iaa_requires_isbn_license": false,
+    "iap_requires_isbn_license": false,
+    "requires_software_copyright": false,
+    "requires_icp_filing": false,
+    "supported_age_ratings": ["All Ages", "Teen"],
+    "requires_privacy_popup": false,
+    "requires_anti_addiction_for_iap": false
+  },
+  "package_limits": {
+    "max_main_bytes": 52428800,
+    "max_total_bytes": 524288000
+  },
+  "a4_required_actions": [
+    "minigame_qualification_or_official_submit"
+  ],
+  "rules": [
+    {
+      "id": "itch.ai_disclosure_required",
+      "category": "content_redline",
+      "severity": "error",
+      "title": "Mandatory AI content disclosure",
+      "description": "itch.io requires explicit disclosure whenever generative AI is used for code, art, or audio.",
+      "check_key": "aiContentCompliant",
+      "expected": "disclose_or_none",
+      "a4_human_only": false
+    },
+    {
+      "id": "itch.new_account_no_payments",
+      "category": "monetization",
+      "severity": "warning",
+      "title": "New accounts should select 'No payments' for indexing",
+      "description": "New itch.io creator accounts selecting 'No payments' pass indexing faster and avoid payment-review holds.",
+      "check_key": "itchNewAccountNoPayments",
+      "expected": true,
+      "a4_human_only": false
+    },
+    {
+      "id": "itch.first_submission_throttle",
+      "category": "submission_throttle",
+      "severity": "error",
+      "title": "First-submission flagship throttle (1-2 games)",
+      "description": "Publish 1-2 polished flagship games first to establish account trust before scaling.",
+      "check_key": "firstSubmissionBatchMax",
+      "expected": 2,
+      "a4_human_only": false
+    },
+    {
+      "id": "itch.social_account_isolation",
+      "category": "account_isolation",
+      "severity": "error",
+      "title": "Project-isolated social & creator accounts",
+      "description": "Isolate game portal creator and social accounts per project to prevent cross-site suspension.",
+      "check_key": "socialAccountIsolated",
+      "expected": true,
+      "a4_human_only": false
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+id: aisaaskit-ui-craft
+version: 1.0.1
+layer: L2
+kind: specialist
+summary: Enforces architectural spaciousness, pre-UI layout archetype selection, anti-AI-slop rules, first-class multi-runtime AI image generation (AGY image-generator / Codex imagegen + sharp), and multimodal visual critique gates
+triggers:
+  categories: [ui, design, frontend, ux, visual_qa, branding]
+  symptoms: [header_overlap, ai_slop, demo_smell, placeholder_og, missing_visual_assets, layout_clipping, poor_hierarchy, visual_regression]
+requires:
+  commands:
+    - qa.walkthrough
+    - qa.smoke
+    - qa.seo
+    - project.verify
+  permissions: [workspace.read, workspace.write, qa.run]
+outputs: [design_spec, brand_visual_assets, visual_critique_report, ui_craft_patch]

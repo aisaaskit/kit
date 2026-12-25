@@ -1,0 +1,1474 @@
+[
+  {
+    "id": "ml.dataset.export",
+    "path": [
+      "ml",
+      "dataset",
+      "export"
+    ],
+    "summary": "Export production flywheel traces (low-confidence escalations, L2 distillations, guardrail DPO pairs) through privacy compliance gate and PII redaction.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "from": {
+          "type": "string",
+          "enum": [
+            "prod-traces"
+          ]
+        },
+        "since": {
+          "type": "string",
+          "description": "Lookback window, e.g. 30d"
+        },
+        "redact-pii": {
+          "type": "boolean",
+          "default": true
+        },
+        "app": {
+          "type": "string",
+          "description": "Target app ID (resolved via ~/.config/aisaas/apps.json or cwd)"
+        },
+        "project": {
+          "type": "string",
+          "description": "Project ID (alias for --app)"
+        },
+        "dir": {
+          "type": "string",
+          "description": "Working project directory"
+        },
+        "out": {
+          "type": "string",
+          "description": "Write full exported dataset JSON to this path and return concise summary to stdout"
+        },
+        "traces": {
+          "type": "string",
+          "description": "Path to production traces JSON array or { traces, policy } object (required)"
+        },
+        "policy": {
+          "type": "string",
+          "description": "Path to site privacy policy JSON (required unless embedded in --traces or --app is provided)"
+        },
+        "confidence-threshold": {
+          "type": "number"
+        },
+        "training-opt-in": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "from",
+        "traces"
+      ]
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "kept": {
+          "type": "integer"
+        },
+        "exportedCount": {
+          "type": "integer"
+        },
+        "dpoPairs": {
+          "type": "integer"
+        },
+        "dpoPairCount": {
+          "type": "integer"
+        },
+        "droppedByReason": {
+          "type": "object"
+        },
+        "droppedCounts": {
+          "type": "object"
+        },
+        "totalPiiRedactions": {
+          "type": "integer"
+        },
+        "redactionCount": {
+          "type": "integer"
+        },
+        "outputPath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "datasetDigest": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kept",
+        "dpoPairs",
+        "droppedByReason",
+        "totalPiiRedactions"
+      ]
+    },
+    "effects": {
+      "local": "write",
+      "remote": "read"
+    },
+    "risk": "medium",
+    "permissions": [
+      "traces.read",
+      "workspace.write"
+    ],
+    "confirmation": "none",
+    "mayIncurCost": false,
+    "supports": {
+      "dryRun": true,
+      "async": true,
+      "resume": true
+    },
+    "outputMode": "json",
+    "useWhen": [
+      "Collecting production long-tail samples for 3-5B SFT/DPO/GRPO training",
+      "Harvesting guardrail reflexion rejections as DPO preference pairs"
+    ],
+    "avoidWhen": [
+      "Site privacyConsent.trainingOptIn is false",
+      "Exporting unredacted PII or children's pages"
+    ],
+    "examples": [
+      "aisaas ml dataset export --from prod-traces --traces data/traces.json --policy data/policy.json --since 30d --redact-pii --out data/exported.json --json",
+      "aisaas ml dataset export --from prod-traces --traces data/traces.json --app my-app --training-opt-in --redact-pii --out data/exported.json --json"
+    ]
+  },
+  {
+    "id": "ml.dataset.synth",
+    "path": [
+      "ml",
+      "dataset",
+      "synth"
+    ],
+    "summary": "Generate synthetic domain training samples with deterministic ground-truth labels and normalized [0..1000] bbox_norm.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "generator": {
+          "type": "string"
+        },
+        "app": {
+          "type": "string",
+          "description": "Target app ID (resolved via ~/.config/aisaas/apps.json or cwd)"
+        },
+        "project": {
+          "type": "string",
+          "description": "Project ID (alias for --app)"
+        },
+        "dir": {
+          "type": "string",
+          "description": "Working project directory"
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "seed": {
+          "type": "integer"
+        },
+        "spec": {
+          "type": "string",
+          "description": "Path to domain-rules spec (.yaml or .json) for rules, surfaces, and citations"
+        },
+        "out": {
+          "type": "string",
+          "description": "Write full generated dataset JSON/JSONL to this path and return concise summary to stdout"
+        }
+      },
+      "required": [
+        "generator",
+        "count"
+      ]
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "generated": {
+          "type": "integer"
+        },
+        "outputPath": {
+          "type": "string"
+        },
+        "datasetDigest": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "generated",
+        "datasetDigest"
+      ]
+    },
+    "effects": {
+      "local": "write",
+      "remote": "none"
+    },
+    "risk": "low",
+    "permissions": [
+      "workspace.write"
+    ],
+    "confirmation": "none",
+    "mayIncurCost": true,
+    "supports": {
+      "dryRun": true,
+      "async": true,
+      "resume": true
+    },
+    "outputMode": "json",
+    "useWhen": [
+      "Synthesizing packaging artwork or compliance label samples with exact bbox_norm"
+    ],
+    "avoidWhen": [
+      "Replacing real production long-tail traces entirely without golden validation"
+    ],
+    "examples": [
+      "aisaas ml dataset synth --generator scripts/synth-labels.py --count 5000 --json"
+    ]
+  },
+  {
+    "id": "ml.dataset.curate",
+    "path": [
+      "ml",
+      "dataset",
+      "curate"
+    ],
+    "summary": "Deduplicate samples by content hash, verify labels against unified domain spec, audit class balance, and split train/val/frozen_golden with zero overlap leakage.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "dedup": {
+          "type": "boolean",
+          "default": true
+        },
+        "app": {
+          "type": "string",
+          "description": "Target app ID (resolved via ~/.config/aisaas/apps.json or cwd)"
+        },
+        "project": {
+          "type": "string",
+          "description": "Project ID (alias for --app)"
+        },
+        "dir": {
+          "type": "string",
+          "description": "Working project directory"
+        },
+        "verify-spec": {
+          "type": "boolean",
+          "default": true
+        },
+        "split": {
+          "type": "string",
+          "enum": [
+            "golden",
+            "all"
+          ],
+          "default": "golden"
+        },
+        "spec": {
+          "type": "string",
+          "description": "Path to domain-rules spec (.yaml or .json) (required)"
+        },
+        "input": {
+          "type": "string",
+          "description": "Path to records JSON/JSONL from synth or export (required unless --in is provided)"
+        },
+        "in": {
+          "type": "string",
+          "description": "Alias for --input (path to records JSON/JSONL from synth or export)"
+        },
+        "out": {
+          "type": "string",
+          "description": "Write full curated splits JSON to this path and return concise summary to stdout"
+        },
+        "train-ratio": {
+          "type": "number"
+        },
+        "val-ratio": {
+          "type": "number"
+        },
+        "golden-ratio": {
+          "type": "number"
+        },
+        "max-imbalance-ratio": {
+          "type": "number"
+        },
+        "reject-forbidden-in-outputs": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "spec"
+      ]
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "trainCount": {
+          "type": "integer"
+        },
+        "valCount": {
+          "type": "integer"
+        },
+        "goldenCount": {
+          "type": "integer"
+        },
+        "duplicatesRemoved": {
+          "type": "integer"
+        },
+        "leakageCheckPassed": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "trainCount",
+        "valCount",
+        "goldenCount",
+        "leakageCheckPassed"
+      ]
+    },
+    "effects": {
+      "local": "write",
+      "remote": "none"
+    },
+    "risk": "low",
+    "permissions": [
+      "workspace.write"
+    ],
+    "confirmation": "none",
+    "mayIncurCost": false,
+    "supports": {
+      "dryRun": true,
+      "async": false,
+      "resume": false
+    },
+    "outputMode": "json",
+    "useWhen": [
+      "Preparing clean deduplicated train/val/frozen_golden splits before model training"
+    ],
+    "avoidWhen": [
+      "Modifying an already-frozen golden evaluation set without versioning"
+    ],
+    "examples": [
+      "aisaas ml dataset curate --input data/exported.json --spec spec/domain-rules.yaml --dedup --verify-spec --split golden --out data/curated.json --json",
+      "aisaas ml dataset curate --in data/synth.jsonl --spec spec/domain-rules.yaml --out data/curated.json --json"
+    ]
+  },
+  {
+    "id": "ml.dataset.audit",
+    "path": [
+      "ml",
+      "dataset",
+      "audit"
+    ],
+    "summary": "Audit a curated split dataset or raw exported dataset for train/val/golden leakage, residual PII, unknown citation codes, empty outputs, and class imbalance.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "dataset": {
+          "type": "string",
+          "description": "Path to curated split dataset JSON ({ train, val, frozen_golden }) or raw exported dataset JSON/JSONL ({ records: [...] } or array) (required)"
+        },
+        "app": {
+          "type": "string",
+          "description": "Target app ID (resolved via ~/.config/aisaas/apps.json or cwd)"
+        },
+        "project": {
+          "type": "string",
+          "description": "Project ID (alias for --app)"
+        },
+        "dir": {
+          "type": "string",
+          "description": "Working project directory"
+        },
+        "spec": {
+          "type": "string",
+          "description": "Path to domain-rules spec (.yaml or .json) (required)"
+        }
+      },
+      "required": [
+        "dataset",
+        "spec"
+      ]
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "passed": {
+          "type": "boolean"
+        },
+        "datasetFormat": {
+          "type": "string",
+          "enum": [
+            "curated",
+            "raw"
+          ]
+        },
+        "splitLeakageChecked": {
+          "type": "boolean"
+        },
+        "recordCount": {
+          "type": "integer"
+        },
+        "leakageViolations": {
+          "type": "integer"
+        },
+        "residualPiiCount": {
+          "type": "integer"
+        },
+        "invalidCitationCount": {
+          "type": "integer"
+        },
+        "emptyOutputCount": {
+          "type": "integer"
+        },
+        "imbalanceWarnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "passed",
+        "leakageViolations",
+        "residualPiiCount"
+      ]
+    },
+    "effects": {
+      "local": "read",
+      "remote": "none"
+    },
+    "risk": "low",
+    "permissions": [
+      "workspace.read"
+    ],
+    "confirmation": "none",
+    "mayIncurCost": false,
+    "supports": {
+      "dryRun": false,
+      "async": false,
+      "resume": false
+    },
+    "outputMode": "json",
+    "useWhen": [
+      "Verifying privacy compliance and split isolation before launching GPU training"
+    ],
+    "avoidWhen": [],
+    "examples": [
+      "aisaas ml dataset audit --dataset data/curated.json --spec spec/domain-rules.yaml --json",
+      "aisaas ml dataset audit --dataset data/exported.json --spec spec/domain-rules.yaml --json"
+    ]
+  },
+  {
+    "id": "ml.model.sync-spec",
+    "path": [
+      "ml",
+      "model",
+      "sync-spec"
+    ],
+    "summary": "Compile language-agnostic domain-rules spec into deterministic TypeScript runtime and Python verifier rule bundles and verify cross-language parity.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "spec": {
+          "type": "string",
+          "description": "Path to spec/domain-rules.yaml or .json"
+        },
+        "app": {
+          "type": "string",
+          "description": "Target app ID (resolved via ~/.config/aisaas/apps.json or cwd)"
+        },
+        "project": {
+          "type": "string",
+          "description": "Project ID (alias for --app)"
+        },
+        "dir": {
+          "type": "string",
+          "description": "Working project directory"
+        },
+        "out-dir": {
+          "type": "string",
+          "default": "generated"
+        },
+        "verify-parity": {
+          "type": "boolean",
+          "default": true
+        },
+        "parity-cases": {
+          "type": "string",
+          "description": "Path to custom JSON array of ParityTestCase inputs for TS <-> Python parity verification"
+        }
+      },
+      "required": [
+        "spec"
+      ]
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "specDigest": {
+          "type": "string"
+        },
+        "tsPath": {
+          "type": "string"
+        },
+        "pyPath": {
+          "type": "string"
+        },
+        "parityPassed": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "specDigest",
+        "tsPath",
+        "pyPath"
+      ]
+    },
+    "effects": {
+      "local": "write",
+      "remote": "none"
+    },
+    "risk": "low",
+    "permissions": [
+      "workspace.write"
+    ],
+    "confirmation": "none",
+    "mayIncurCost": false,
+    "supports": {
+      "dryRun": true,
+      "async": false,
+      "resume": false
+    },
+    "outputMode": "json",
+    "useWhen": [
+      "After updating domain rules, citations, exemptions, or output schema",
+      "In CI to detect TS <-> Python rule engine drift"
+    ],
+    "avoidWhen": [
+      "Hand-editing generated/rules.ts or generated/rules.py directly"
+    ],
+    "examples": [
+      "aisaas ml model sync-spec --spec spec/domain-rules.yaml --json"
+    ]
+  },
+  {
+    "id": "ml.model.train",
+    "path": [
+      "ml",
+      "model",
+      "train"
+    ],
+    "summary": "Plan and submit SFT/DPO/GRPO training job for a 3-5B vertical LoRA model with A4 human approval enforcement when estimated GPU cost exceeds budget.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "stage": {
+          "type": "string",
+          "enum": [
+            "sft",
+            "dpo",
+            "grpo"
+          ]
+        },
+        "base": {
+          "type": "string"
+        },
+        "base-model": {
+          "type": "string",
+          "description": "Alias for --base"
+        },
+        "config": {
+          "type": "string",
+          "description": "Path to training config JSON/YAML (may include estimatedGpuHours, gpuHourlyRateUsd, budgetCapUsd)"
+        },
+        "provider": {
+          "type": "string",
+          "enum": [
+            "local",
+            "together",
+            "modal"
+          ],
+          "default": "local"
+        },
+        "submit": {
+          "type": "boolean",
+          "default": false
+        },
+        "training-file": {
+          "type": "string"
+        },
+        "validation-file": {
+          "type": "string",
+          "description": "Optional remote provider validation file ID"
+        },
+        "dataset": {
+          "type": "string"
+        },
+        "dataset-digest": {
+          "type": "string",
+          "description": "Explicit SHA-256 dataset digest override"
+        },
+        "spec": {
+          "type": "string"
+        },
+        "lora": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable LoRA fine-tuning on remote provider"
+        },
+        "n-epochs": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Number of training epochs"
+        },
+        "learning-rate": {
+          "type": "number",
+          "description": "Optimizer learning rate"
+        },
+        "suffix": {
+          "type": "string",
+          "description": "Optional model checkpoint suffix"
+        },
+        "autonomy-level": {
+          "type": "string",
+          "enum": [
+            "A1",
+            "A2",
+            "A3",
+            "A4"
+          ],
+          "description": "Project autonomy level (A4 human approval still required when over budget)"
+        },
+        "human-approval": {
+          "type": "string",
+          "description": "Path to signed A4 human approval JSON for over-budget GPU training"
+        },
+        "env": {
+          "type": "string",
+          "enum": [
+            "local",
+            "sandbox",
+            "production"
+          ],
+          "description": "Target environment (required for remote write command)"
+        },
+        "estimated-gpu-hours": {
+          "type": "number",
+          "description": "Estimated GPU hours (required for local planning unless set in --config)"
+        },
+        "gpu-hourly-rate-usd": {
+          "type": "number",
+          "description": "GPU hourly rate in USD (required for local planning unless set in --config)"
+        },
+        "budget-cap-usd": {
+          "type": "number",
+          "description": "Maximum GPU budget cap in USD before triggering A4 human approval (required for local planning unless set in --config)"
+        },
+        "ticket-id": {
+          "type": "string"
+        },
+        "app": {
+          "type": "string",
+          "description": "Target app ID (resolved via ~/.config/aisaas/apps.json or cwd)"
+        },
+        "dir": {
+          "type": "string",
+          "description": "Working project directory"
+        }
+      },
+      "required": [
+        "stage",
+        "base",
+        "config",
+        "env"
+      ]
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "jobId": {
+          "type": "string"
+        },
+        "estimatedCostUsd": {
+          "type": "number"
+        },
+        "requiresHumanApproval": {
+          "type": "boolean"
+        },
+        "a4Action": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "estimatedCostUsd",
+        "requiresHumanApproval"
+      ]
+    },
+    "effects": {
+      "local": "read",
+      "remote": "write"
+    },
+    "risk": "high",
+    "permissions": [
+      "ml.train",
+      "costs.write"
+    ],
+    "confirmation": "required",
+    "mayIncurCost": true,
+    "supports": {
+      "dryRun": true,
+      "async": true,
+      "resume": true
+    },
+    "outputMode": "json",
+    "useWhen": [
+      "Training or post-training a 3-5B vertical model on curated dataset splits"
+    ],
+    "avoidWhen": [
+      "Estimated GPU cost exceeds budget without A4 human approval"
+    ],
+    "examples": [
+      "aisaas ml model train --stage sft --base qwen3.5-4b --config train_configs/sft.json --env sandbox --estimated-gpu-hours 2 --gpu-hourly-rate-usd 1.5 --budget-cap-usd 10 --json"
+    ]
+  },
+  {
+    "id": "ml.model.eval",
+    "path": [
+      "ml",
+      "model",
+      "eval"
+    ],
+    "summary": "Evaluate candidate checkpoint on frozen golden suite using deterministic multi-dimensional verifier (format, claim F1, bbox IoU, citation accuracy, forbidden-term penalty) plus latency and cost vs baseline.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "candidate": {
+          "type": "string",
+          "description": "Candidate checkpoint identifier (required)"
+        },
+        "suite": {
+          "type": "string",
+          "default": "golden",
+          "description": "Evaluation suite name (required)"
+        },
+        "spec": {
+          "type": "string",
+          "description": "Path to domain-rules spec (.yaml or .json) used by deterministic verifier (required)"
+        },
+        "baseline": {
+          "type": "string"
+        },
+        "predictions": {
+          "type": "string",
+          "description": "Path to predictions JSON array or { predictions, baseline, thresholds } object (required)"
+        },
+        "thresholds": {
+          "type": "string"
+        },
+        "report": {
+          "type": "boolean",
+          "description": "Report eval + ML snapshot to Dashboard (needs --app and --url/--token or AISAAS_CONTROL_URL/AISAAS_API_TOKEN)"
+        },
+        "url": {
+          "type": "string",
+          "description": "Control Plane / Dashboard base URL override"
+        },
+        "token": {
+          "type": "string",
+          "description": "Control Plane API bearer token override"
+        },
+        "app": {
+          "type": "string",
+          "description": "Target app ID (resolved via ~/.config/aisaas/apps.json or cwd)"
+        },
+        "project": {
+          "type": "string",
+          "description": "Project ID (alias for --app)"
+        },
+        "dir": {
+          "type": "string",
+          "description": "Working project directory"
+        },
+        "env": {
+          "type": "string"
+        },
+        "run-id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "candidate",
+        "suite",
+        "spec",
+        "predictions"
+      ]
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "verdict": {
+          "type": "string",
+          "enum": [
+            "passed",
+            "failed",
+            "inconclusive"
+          ]
+        },
+        "meanScore": {
+          "type": "number"
+        },
+        "formatValidityRate": {
+          "type": "number"
+        },
+        "meanClaimF1": {
+          "type": "number"
+        },
+        "meanBboxIoU": {
+          "type": "number"
+        },
+        "meanCitationAccuracy": {
+          "type": "number"
+        },
+        "regressionReasons": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "verdict",
+        "meanScore"
+      ]
+    },
+    "effects": {
+      "local": "read",
+      "remote": "read"
+    },
+    "risk": "low",
+    "permissions": [
+      "ml.eval"
+    ],
+    "confirmation": "none",
+    "mayIncurCost": true,
+    "supports": {
+      "dryRun": true,
+      "async": true,
+      "resume": true
+    },
+    "outputMode": "json",
+    "useWhen": [
+      "Validating a trained or quantized checkpoint before canary deployment"
+    ],
+    "avoidWhen": [
+      "Evaluating on training split instead of frozen golden suite"
+    ],
+    "examples": [
+      "aisaas ml model eval --candidate ckpt-042 --suite golden --spec spec/domain-rules.yaml --predictions data/predictions.json --json"
+    ]
+  },
+  {
+    "id": "ml.model.quantize",
+    "path": [
+      "ml",
+      "model",
+      "quantize"
+    ],
+    "summary": "Quantize a vetted 3-5B LoRA checkpoint (FP8/AWQ/GGUF-Q4/INT8) for low-latency serving.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "candidate": {
+          "type": "string"
+        },
+        "base-model": {
+          "type": "string",
+          "description": "Optional base model identifier for edge/LoRA serving"
+        },
+        "baseline-model-id": {
+          "type": "string",
+          "description": "Baseline model ID used for rollback or L2 teacher simulation"
+        },
+        "vlm-model": {
+          "type": "string",
+          "description": "L1.5 VLM model identifier for 4-tier routing simulation"
+        },
+        "eval-verdict": {
+          "type": "string",
+          "enum": [
+            "passed",
+            "failed",
+            "inconclusive",
+            "not_applicable"
+          ],
+          "description": "Golden evaluation verdict required for full 100% promotion"
+        },
+        "eval-report": {
+          "type": "string",
+          "description": "Path to golden evaluation report JSON containing a verdict field"
+        },
+        "autonomy-level": {
+          "type": "string",
+          "enum": [
+            "A1",
+            "A2",
+            "A3",
+            "A4"
+          ],
+          "description": "Project autonomy level (A4 human approval still required for 100% promote)"
+        },
+        "human-approval": {
+          "type": "string",
+          "description": "Path to signed A4 human approval JSON for 100% production promotion"
+        },
+        "active-canary-lease-id": {
+          "type": "string",
+          "description": "Active canary_mutex lease ID to release upon promote or rollback"
+        },
+        "format": {
+          "type": "string",
+          "enum": [
+            "fp8",
+            "awq",
+            "gguf-q4",
+            "int8"
+          ]
+        },
+        "app": {
+          "type": "string",
+          "description": "Target app ID (resolved via ~/.config/aisaas/apps.json or cwd)"
+        },
+        "project": {
+          "type": "string",
+          "description": "Project ID (alias for --app)"
+        },
+        "dir": {
+          "type": "string",
+          "description": "Working project directory"
+        },
+        "target-runtime": {
+          "type": "string",
+          "enum": [
+            "modal-vllm",
+            "sglang",
+            "ollama"
+          ]
+        },
+        "base-param-billions": {
+          "type": "number",
+          "description": "Base model parameter count in billions for VRAM estimation (default 4)"
+        },
+        "provider": {
+          "type": "string",
+          "enum": [
+            "local",
+            "modal"
+          ],
+          "default": "local"
+        },
+        "submit": {
+          "type": "boolean",
+          "default": false
+        },
+        "env": {
+          "type": "string",
+          "enum": [
+            "local",
+            "sandbox",
+            "production"
+          ]
+        }
+      },
+      "required": [
+        "candidate",
+        "format"
+      ]
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "artifactTag": {
+          "type": "string"
+        },
+        "estimatedVramGb": {
+          "type": "number"
+        },
+        "compressionRatio": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "artifactTag",
+        "estimatedVramGb"
+      ]
+    },
+    "effects": {
+      "local": "write",
+      "remote": "write"
+    },
+    "risk": "medium",
+    "permissions": [
+      "ml.quantize"
+    ],
+    "confirmation": "none",
+    "mayIncurCost": true,
+    "supports": {
+      "dryRun": true,
+      "async": true,
+      "resume": true
+    },
+    "outputMode": "json",
+    "useWhen": [
+      "Compressing a passing checkpoint to FP8 for Modal L4 Multi-LoRA serving"
+    ],
+    "avoidWhen": [
+      "Quantizing a checkpoint that failed golden evaluation"
+    ],
+    "examples": [
+      "aisaas ml model quantize --candidate ckpt-042 --format fp8 --json"
+    ]
+  },
+  {
+    "id": "ml.model.deploy",
+    "path": [
+      "ml",
+      "model",
+      "deploy"
+    ],
+    "summary": "Deploy a quantized candidate checkpoint to canary traffic while acquiring the global single-canary-per-site mutex lock.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "candidate": {
+          "type": "string"
+        },
+        "base-model": {
+          "type": "string",
+          "description": "Optional base model identifier for edge/LoRA serving"
+        },
+        "baseline-model-id": {
+          "type": "string",
+          "description": "Baseline model ID used for rollback or L2 teacher simulation"
+        },
+        "vlm-model": {
+          "type": "string",
+          "description": "L1.5 VLM model identifier for 4-tier routing simulation"
+        },
+        "eval-verdict": {
+          "type": "string",
+          "enum": [
+            "passed",
+            "failed",
+            "inconclusive",
+            "not_applicable"
+          ],
+          "description": "Golden evaluation verdict required for full 100% promotion"
+        },
+        "eval-report": {
+          "type": "string",
+          "description": "Path to golden evaluation report JSON containing a verdict field"
+        },
+        "autonomy-level": {
+          "type": "string",
+          "enum": [
+            "A1",
+            "A2",
+            "A3",
+            "A4"
+          ],
+          "description": "Project autonomy level (A4 human approval still required for 100% promote)"
+        },
+        "human-approval": {
+          "type": "string",
+          "description": "Path to signed A4 human approval JSON for 100% production promotion"
+        },
+        "active-canary-lease-id": {
+          "type": "string",
+          "description": "Active canary_mutex lease ID to release upon promote or rollback"
+        },
+        "target": {
+          "type": "string",
+          "enum": [
+            "modal-vllm",
+            "together",
+            "sglang",
+            "cf-workers-ai"
+          ]
+        },
+        "provider": {
+          "type": "string",
+          "enum": [
+            "local",
+            "modal",
+            "together",
+            "cf-workers-ai"
+          ]
+        },
+        "submit": {
+          "type": "boolean",
+          "default": false
+        },
+        "url": {
+          "type": "string",
+          "description": "Control Plane / Dashboard base URL override"
+        },
+        "token": {
+          "type": "string",
+          "description": "Control Plane API bearer token override"
+        },
+        "use-cloud-lock": {
+          "type": "boolean"
+        },
+        "canary": {
+          "type": "number",
+          "minimum": 1,
+          "maximum": 50
+        },
+        "holder-runner-id": {
+          "type": "string",
+          "description": "Runner identifier acquiring the canary_mutex lock"
+        },
+        "holder-agent-id": {
+          "type": "string",
+          "description": "Agent identifier acquiring the canary_mutex lock"
+        },
+        "ticket-id": {
+          "type": "string",
+          "description": "Optional work-order ticket ID bound to the canary lock"
+        },
+        "ttl-seconds": {
+          "type": "integer",
+          "minimum": 30,
+          "description": "TTL in seconds for the canary_mutex lock lease"
+        },
+        "app": {
+          "type": "string",
+          "description": "Target app ID (resolved via ~/.config/aisaas/apps.json or cwd)"
+        },
+        "project": {
+          "type": "string",
+          "description": "Project ID (alias for --app)"
+        },
+        "dir": {
+          "type": "string",
+          "description": "Working project directory"
+        },
+        "env": {
+          "type": "string",
+          "enum": [
+            "local",
+            "sandbox",
+            "production"
+          ]
+        }
+      },
+      "required": [
+        "candidate",
+        "target",
+        "canary"
+      ]
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "deploymentId": {
+          "type": "string"
+        },
+        "canaryPct": {
+          "type": "number"
+        },
+        "lockLeaseId": {
+          "type": "string"
+        },
+        "fencingToken": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "canaryPct"
+      ]
+    },
+    "effects": {
+      "local": "none",
+      "remote": "write"
+    },
+    "risk": "high",
+    "permissions": [
+      "ml.deploy",
+      "locks.acquire"
+    ],
+    "confirmation": "production",
+    "mayIncurCost": true,
+    "supports": {
+      "dryRun": true,
+      "async": true,
+      "resume": true
+    },
+    "outputMode": "json",
+    "useWhen": [
+      "Starting a controlled canary rollout after passing golden evaluation"
+    ],
+    "avoidWhen": [
+      "Another canary (SDK, growth experiment, skill, or ML) holds canary_mutex for the site"
+    ],
+    "examples": [
+      "aisaas ml model deploy --candidate ckpt-042-fp8 --target modal-vllm --canary 10 --json"
+    ]
+  },
+  {
+    "id": "ml.model.route",
+    "path": [
+      "ml",
+      "model",
+      "route"
+    ],
+    "summary": "Inspect 4-tier routing status, promote a canary candidate to 100% production traffic (A4 human approval required), or rollback to baseline.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "status",
+            "promote",
+            "rollback"
+          ]
+        },
+        "app": {
+          "type": "string",
+          "description": "Target app ID (resolved via ~/.config/aisaas/apps.json or cwd)"
+        },
+        "project": {
+          "type": "string",
+          "description": "Project ID (alias for --app)"
+        },
+        "dir": {
+          "type": "string",
+          "description": "Working project directory"
+        },
+        "env": {
+          "type": "string",
+          "enum": [
+            "local",
+            "sandbox",
+            "production"
+          ]
+        },
+        "candidate": {
+          "type": "string"
+        },
+        "base-model": {
+          "type": "string",
+          "description": "Optional base model identifier for edge/LoRA serving"
+        },
+        "baseline-model-id": {
+          "type": "string",
+          "description": "Baseline model ID used for rollback or L2 teacher simulation"
+        },
+        "vlm-model": {
+          "type": "string",
+          "description": "L1.5 VLM model identifier for 4-tier routing simulation"
+        },
+        "eval-verdict": {
+          "type": "string",
+          "enum": [
+            "passed",
+            "failed",
+            "inconclusive",
+            "not_applicable"
+          ],
+          "description": "Golden evaluation verdict required for full 100% promotion"
+        },
+        "eval-report": {
+          "type": "string",
+          "description": "Path to golden evaluation report JSON containing a verdict field"
+        },
+        "autonomy-level": {
+          "type": "string",
+          "enum": [
+            "A1",
+            "A2",
+            "A3",
+            "A4"
+          ],
+          "description": "Project autonomy level (A4 human approval still required for 100% promote)"
+        },
+        "human-approval": {
+          "type": "string",
+          "description": "Path to signed A4 human approval JSON for 100% production promotion"
+        },
+        "active-canary-lease-id": {
+          "type": "string",
+          "description": "Active canary_mutex lease ID to release upon promote or rollback"
+        },
+        "provider": {
+          "type": "string",
+          "enum": [
+            "local",
+            "modal",
+            "together",
+            "cf-workers-ai"
+          ]
+        },
+        "target": {
+          "type": "string",
+          "enum": [
+            "modal-vllm",
+            "together",
+            "sglang",
+            "cf-workers-ai"
+          ]
+        },
+        "submit": {
+          "type": "boolean",
+          "default": false
+        },
+        "live": {
+          "type": "boolean",
+          "default": false
+        },
+        "spec": {
+          "type": "string"
+        },
+        "requests": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string",
+          "description": "Control Plane / Dashboard base URL override"
+        },
+        "token": {
+          "type": "string",
+          "description": "Control Plane API bearer token override"
+        },
+        "use-cloud-lock": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "action",
+        "env"
+      ]
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string"
+        },
+        "activeCandidate": {
+          "type": "string"
+        },
+        "trafficPct": {
+          "type": "number"
+        },
+        "requiresHumanApproval": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "action",
+        "trafficPct"
+      ]
+    },
+    "effects": {
+      "local": "none",
+      "remote": "write"
+    },
+    "risk": "high",
+    "permissions": [
+      "ml.route",
+      "locks.release"
+    ],
+    "confirmation": "production",
+    "mayIncurCost": false,
+    "supports": {
+      "dryRun": true,
+      "async": false,
+      "resume": false
+    },
+    "outputMode": "json",
+    "useWhen": [
+      "Checking active 4-tier routing weights and cost savings",
+      "Promoting a verified canary to 100% traffic with A4 human approval",
+      "Rolling back a regressing canary immediately"
+    ],
+    "avoidWhen": [
+      "Promoting to 100% production traffic without A4 human approval"
+    ],
+    "examples": [
+      "aisaas ml model route --action status --env production --json",
+      "aisaas ml model route --action promote --env production --candidate ckpt-042-fp8 --json",
+      "aisaas ml model route --action rollback --env production --json"
+    ]
+  },
+  {
+    "id": "ml.provider.status",
+    "path": [
+      "ml",
+      "provider",
+      "status"
+    ],
+    "summary": "Inspect online GPU & edge ML provider readiness (together, modal, cf-workers-ai, dashboard-locks) without exposing secrets, and optionally probe live HTTP reachability.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "probe": {
+          "type": "boolean",
+          "default": false,
+          "description": "Ping configured providers and report live HTTP reachability and latency"
+        },
+        "app": {
+          "type": "string",
+          "description": "Target app ID (resolved via ~/.config/aisaas/apps.json or cwd)"
+        },
+        "dir": {
+          "type": "string",
+          "description": "Working project directory"
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "providers": {
+          "type": "object"
+        },
+        "recommended": {
+          "type": "object"
+        },
+        "probed": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "providers",
+        "recommended"
+      ]
+    },
+    "effects": {
+      "local": "read",
+      "remote": "read"
+    },
+    "risk": "low",
+    "permissions": [],
+    "confirmation": "none",
+    "mayIncurCost": false,
+    "supports": {
+      "dryRun": false,
+      "async": false,
+      "resume": false
+    },
+    "outputMode": "json",
+    "useWhen": [
+      "Checking whether Together AI, Modal, Cloudflare Workers AI, and Dashboard Canary Mutex credentials are configured",
+      "Verifying live HTTP connectivity and latency to configured GPU providers with --probe"
+    ],
+    "avoidWhen": [],
+    "examples": [
+      "aisaas ml provider status --json",
+      "aisaas ml provider status --probe --json"
+    ]
+  }
+]

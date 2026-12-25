@@ -1,0 +1,67 @@
+{
+  "schema_version": 1,
+  "channel": "poki",
+  "display_name": "Poki HTML5 Game Portal",
+  "version": "1.0.0",
+  "updated_at": "2026-12-19T00:00:00Z",
+  "source_url": "https://sdk.poki.com/requirements.html",
+  "qualifications": {
+    "supported_entities": ["personal", "enterprise"],
+    "iaa_requires_isbn_license": false,
+    "iap_requires_isbn_license": false,
+    "requires_software_copyright": false,
+    "requires_icp_filing": false,
+    "supported_age_ratings": ["All Ages", "Teen"],
+    "requires_privacy_popup": false,
+    "requires_anti_addiction_for_iap": false
+  },
+  "package_limits": {
+    "max_main_bytes": 15728640,
+    "max_total_bytes": 52428800
+  },
+  "a4_required_actions": [
+    "minigame_qualification_or_official_submit"
+  ],
+  "rules": [
+    {
+      "id": "poki.ai_content_redline",
+      "category": "content_redline",
+      "severity": "error",
+      "title": "Poki AI content disclosure & originality bar",
+      "description": "Games must disclose any AI-assisted assets and meet Poki originality standards (zero low-effort AI spam).",
+      "check_key": "aiContentCompliant",
+      "expected": "disclose_or_none",
+      "a4_human_only": false
+    },
+    {
+      "id": "poki.first_submission_throttle",
+      "category": "submission_throttle",
+      "severity": "error",
+      "title": "First-submission flagship throttle (1-2 games)",
+      "description": "Pitch only 1-2 flagship originals during initial review instead of mass-submitting.",
+      "check_key": "firstSubmissionBatchMax",
+      "expected": 2,
+      "a4_human_only": false
+    },
+    {
+      "id": "poki.no_outbound_or_cross_promo",
+      "category": "runtime_compliance",
+      "severity": "error",
+      "title": "Zero outbound links and cross-promotion in bundle",
+      "description": "Poki builds must strip site navigation, external links, and cross-promotion banners.",
+      "check_key": "noOutboundOrCrossPromo",
+      "expected": true,
+      "a4_human_only": false
+    },
+    {
+      "id": "poki.social_account_isolation",
+      "category": "account_isolation",
+      "severity": "error",
+      "title": "Project-isolated brand accounts",
+      "description": "Keep brand/social accounts strictly isolated per game portal project.",
+      "check_key": "socialAccountIsolated",
+      "expected": true,
+      "a4_human_only": false
+    }
+  ]
+}

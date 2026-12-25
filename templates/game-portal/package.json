@@ -1,0 +1,39 @@
+{
+  "name": "{{APP_SLUG}}",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "dev:api": "node scripts/dev.mjs --api-only",
+    "dev:web": "vite",
+    "dev:worker": "node scripts/dev.mjs --worker",
+    "build": "vite build && node scripts/prerender.mjs",
+    "build:prerender": "node scripts/prerender.mjs",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@aisaaskit/core": "^0.3.33",
+    "@aisaaskit/kit": "^0.3.33",
+    "hono": "^4.7.0",
+    "lucide-react": "^0.487.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "^1.13.15",
+    "@tailwindcss/vite": "^4.1.0",
+    "@types/node": "^22.12.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@vitejs/plugin-react": "^4.4.0",
+    "tailwindcss": "^4.1.0",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.0",
+    "vitest": "^3.2.4",
+    "wrangler": "^4.45.0"
+  }
+}

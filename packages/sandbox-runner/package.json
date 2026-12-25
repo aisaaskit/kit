@@ -1,0 +1,41 @@
+{
+  "name": "@aisaaskit/sandbox-runner",
+  "version": "0.3.33",
+  "type": "module",
+  "bin": {
+    "aisaas-sandbox-runner": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "start": "node ./dist/cli.js"
+  },
+  "devDependencies": {
+    "@aisaaskit/kit": "workspace:*",
+    "@types/node": "^22.12.0",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1"
+  },
+  "files": [
+    "dist",
+    "Dockerfile",
+    "README.md"
+  ],
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "homepage": "https://github.com/aisaaskit/kit",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/aisaaskit/kit.git",
+    "directory": "packages/sandbox-runner"
+  }
+}

@@ -1,0 +1,26 @@
+id: aisaaskit-ml-loop
+version: 2.0.0
+layer: L2
+kind: workflow
+summary: 3-5B vertical small-model flywheel covering PII-redacted dataset curation, TS/Python rule parity, Together/Modal/CF Workers AI GPU adapters, golden eval, quantization, and cloud-locked canary routing
+triggers:
+  categories: [ml, model, dataset, routing, distillation, gpu]
+  symptoms: [rule_parity_drift, high_llm_cost, model_retrain, low_confidence_escalation, canary_eval, provider_status]
+requires:
+  commands:
+    - base.whoami
+    - base.login
+    - ml.provider.status
+    - ml.dataset.export
+    - ml.dataset.synth
+    - ml.dataset.curate
+    - ml.dataset.audit
+    - ml.model.sync-spec
+    - ml.model.train
+    - ml.model.eval
+    - ml.model.quantize
+    - ml.model.deploy
+    - ml.model.route
+    - growth.economics
+  permissions: [traces.read, workspace.write, ml.train, ml.eval, ml.quantize, ml.deploy, ml.route]
+outputs: [provider_readiness, curated_dataset, parity_report, eval_scorecard, quantized_artifact, routing_status]

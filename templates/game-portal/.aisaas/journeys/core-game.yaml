@@ -1,0 +1,27 @@
+id: core-game-journey
+title: "Public player explores portal, uses companion solver, and launches instant HTML5 game without logging in"
+graph_node_ids: [page:/, page:/games/water-sort-alchemy, page:/tools/water-sort-solver, tracking_event:page_view, tracking_event:game_loaded, tracking_event:game_started, tracking_event:solver_attempt, tracking_event:solver_result, tracking_event:solver_to_game]
+steps:
+  - action: visit
+    path: /
+    expect:
+      status: 200
+      h1_count: 1
+      ssr_words_min: 60
+  - action: visit
+    path: /games/water-sort-alchemy/
+    expect:
+      status: 200
+      h1_count: 1
+      ssr_words_min: 60
+  - action: visit
+    path: /tools/water-sort-solver/
+    expect:
+      status: 200
+      h1_count: 1
+      ssr_words_min: 60
+  - action: visit
+    path: /games/water-sort-alchemy/play/
+    expect:
+      status: 200
+      events_emitted: [page_view, game_loaded, game_started]

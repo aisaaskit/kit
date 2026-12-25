@@ -1,0 +1,75 @@
+{
+  "schema_version": 1,
+  "channel": "adsense",
+  "display_name": "Google AdSense & H5 Games Ads Preflight",
+  "version": "1.0.0",
+  "updated_at": "2026-12-19T00:00:00Z",
+  "source_url": "https://support.google.com/adsense/answer/48182",
+  "qualifications": {
+    "supported_entities": ["personal", "enterprise"],
+    "iaa_requires_isbn_license": false,
+    "iap_requires_isbn_license": false,
+    "requires_software_copyright": false,
+    "requires_icp_filing": false,
+    "supported_age_ratings": ["All Ages"],
+    "requires_privacy_popup": true,
+    "requires_anti_addiction_for_iap": false
+  },
+  "package_limits": {
+    "max_main_bytes": 52428800,
+    "max_total_bytes": 104857600
+  },
+  "a4_required_actions": [],
+  "rules": [
+    {
+      "id": "adsense.thin_page_ratio",
+      "category": "adsense_preflight",
+      "severity": "error",
+      "title": "Low-value thin page ratio <= 30%",
+      "description": "Indexable thin pages must not exceed 30% of indexed URLs; mark thin /play/ pages as noindex, follow.",
+      "check_key": "thinPageRatioMax",
+      "expected": 0.3,
+      "a4_human_only": false
+    },
+    {
+      "id": "adsense.trust_chain_pages",
+      "category": "adsense_preflight",
+      "severity": "error",
+      "title": "Complete trust chain (About, Privacy Policy, Terms, Contact)",
+      "description": "Site must publish real About, Privacy Policy, Terms of Service, and Contact pages.",
+      "check_key": "hasTrustPages",
+      "expected": true,
+      "a4_human_only": false
+    },
+    {
+      "id": "adsense.zero_placeholder_copy",
+      "category": "adsense_preflight",
+      "severity": "error",
+      "title": "Zero placeholder or under-construction copy",
+      "description": "No Lorem ipsum, TBD, or Coming Soon placeholders on indexable pages.",
+      "check_key": "zeroPlaceholderCopy",
+      "expected": true,
+      "a4_human_only": false
+    },
+    {
+      "id": "adsense.ads_txt_present",
+      "category": "adsense_preflight",
+      "severity": "error",
+      "title": "Valid root ads.txt file",
+      "description": "Root /ads.txt must declare the matching Google AdSense publisher ID.",
+      "check_key": "hasAdsTxt",
+      "expected": true,
+      "a4_human_only": false
+    },
+    {
+      "id": "adsense.zero_kids_page_ads",
+      "category": "adsense_preflight",
+      "severity": "error",
+      "title": "Zero ads on kids/school pages",
+      "description": "Kids and school-targeted pages must render zero ad scripts or ad slots.",
+      "check_key": "zeroKidsPageAds",
+      "expected": true,
+      "a4_human_only": false
+    }
+  ]
+}

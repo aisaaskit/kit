@@ -1,0 +1,117 @@
+{
+  "schema_version": 1,
+  "channel": "xhs",
+  "display_name": "Xiaohongshu Mini Game (小红书小游戏)",
+  "version": "1.0.0",
+  "updated_at": "2026-12-19T00:00:00Z",
+  "source_url": "https://miniapp.xiaohongshu.com/doc/minigame",
+  "qualifications": {
+    "supported_entities": ["enterprise", "personal"],
+    "iaa_requires_isbn_license": false,
+    "iap_requires_isbn_license": true,
+    "requires_software_copyright": true,
+    "requires_icp_filing": true,
+    "supported_age_ratings": ["8+", "12+", "16+"],
+    "requires_privacy_popup": true,
+    "requires_anti_addiction_for_iap": true
+  },
+  "package_limits": {
+    "max_main_bytes": 4194304,
+    "max_total_bytes": 20971520
+  },
+  "a4_required_actions": [
+    "minigame_qualification_or_official_submit"
+  ],
+  "rules": [
+    {
+      "id": "xhs.entity_qualification",
+      "category": "qualification",
+      "severity": "error",
+      "title": "Xiaohongshu Mini Game Entity Qualification",
+      "description": "Requires approved Xiaohongshu Open Platform entity qualification (A4 human submission).",
+      "check_key": "entityType",
+      "expected": ["enterprise", "personal"],
+      "a4_human_only": true
+    },
+    {
+      "id": "xhs.iap_isbn_boundary",
+      "category": "license",
+      "severity": "error",
+      "title": "IAP requires ISBN / 版号 (IAA pure ad exempt)",
+      "description": "IAP requires ISBN/版号; pure IAA ad monetization is exempt.",
+      "check_key": "iapRequiresIsbn",
+      "expected": true,
+      "a4_human_only": true
+    },
+    {
+      "id": "xhs.software_copyright",
+      "category": "copyright",
+      "severity": "error",
+      "title": "Software Copyright (软著)",
+      "description": "Requires valid software copyright certificate or originality proof.",
+      "check_key": "hasSoftwareCopyright",
+      "expected": true,
+      "a4_human_only": true
+    },
+    {
+      "id": "xhs.icp_filing",
+      "category": "icp",
+      "severity": "error",
+      "title": "Mini-Game ICP Filing (小游戏备案)",
+      "description": "Requires MIIT mini-game ICP filing before official launch.",
+      "check_key": "hasIcpFiling",
+      "expected": true,
+      "a4_human_only": true
+    },
+    {
+      "id": "xhs.age_rating",
+      "category": "age_rating",
+      "severity": "error",
+      "title": "Age Rating Badge (8+ / 12+ / 16+)",
+      "description": "Game must display CADPA age rating on launch screen.",
+      "check_key": "ageRating",
+      "expected": ["8+", "12+", "16+"],
+      "a4_human_only": false
+    },
+    {
+      "id": "xhs.privacy_popup",
+      "category": "privacy",
+      "severity": "error",
+      "title": "Privacy Consent Popup",
+      "description": "Must prompt privacy authorization before accessing platform storage or user data.",
+      "check_key": "hasPrivacyPopup",
+      "expected": true,
+      "a4_human_only": false
+    },
+    {
+      "id": "xhs.anti_addiction",
+      "category": "anti_addiction",
+      "severity": "error",
+      "title": "Anti-Addiction Integration (防沉迷)",
+      "description": "Must enforce anti-addiction checks for minors when applicable.",
+      "check_key": "antiAddictionCompliant",
+      "expected": true,
+      "a4_human_only": false
+    },
+    {
+      "id": "xhs.main_package_4mb",
+      "category": "package_budget",
+      "severity": "error",
+      "title": "Primary Package <= 4.00 MB",
+      "description": "Xiaohongshu Mini Game main package must not exceed 4.00 MB (4,194,304 bytes).",
+      "check_key": "mainPackageBytesMax",
+      "expected": 4194304,
+      "a4_human_only": false
+    },
+    {
+      "id": "xhs.compat_shim",
+      "category": "runtime_compliance",
+      "severity": "error",
+      "title": "XHS wx -> xhs Compatibility Shim",
+      "description": "WeChat-derived Cocos builds for Xiaohongshu must inject the globalThis.wx = xhs compatibility shim in game.js.",
+      "check_key": "hasXhsShim",
+      "expected": true,
+      "a4_human_only": false
+    }
+  ]
+}

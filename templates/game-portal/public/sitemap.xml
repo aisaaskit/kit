@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>https://{{DOMAIN}}/</loc></url>
+  <url><loc>https://{{DOMAIN}}/games/</loc></url>
+  <url><loc>https://{{DOMAIN}}/games/water-sort-alchemy/</loc></url>
+  <url><loc>https://{{DOMAIN}}/games/rune-blocks/</loc></url>
+  <url><loc>https://{{DOMAIN}}/games/potion-2048/</loc></url>
+  <url><loc>https://{{DOMAIN}}/tools/</loc></url>
+  <url><loc>https://{{DOMAIN}}/tools/water-sort-solver/</loc></url>
+  <url><loc>https://{{DOMAIN}}/tools/block-puzzle-solver/</loc></url>
+  <url><loc>https://{{DOMAIN}}/about/</loc></url>
+</urlset>

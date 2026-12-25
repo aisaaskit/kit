@@ -1,0 +1,48 @@
+{
+  "name": "@aisaaskit/cli",
+  "version": "0.3.33",
+  "type": "module",
+  "bin": {
+    "aisaaskit": "./dist/bin.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "node ../../scripts/build-cli-atomic.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "prepublishOnly": "pnpm run build",
+    "prepack": "node bundle-resources.mjs",
+    "postpack": "node bundle-resources.mjs clean"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "@aisaaskit/core": "workspace:*",
+    "sharp": "^0.35.6",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/jsdom": "^21.1.7",
+    "@types/node": "^22.12.0",
+    "jsdom": "^25.0.1"
+  },
+  "files": [
+    "dist"
+  ],
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "homepage": "https://github.com/aisaaskit/kit",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/aisaaskit/kit.git",
+    "directory": "packages/cli"
+  }
+}

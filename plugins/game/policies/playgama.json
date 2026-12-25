@@ -1,0 +1,77 @@
+{
+  "schema_version": 1,
+  "channel": "playgama",
+  "display_name": "Playgama Portal & Guided Certification",
+  "version": "1.0.0",
+  "updated_at": "2026-12-19T00:00:00Z",
+  "source_url": "https://wiki.playgama.com/playgama/sdk/guided-certification",
+  "qualifications": {
+    "supported_entities": ["personal", "enterprise"],
+    "iaa_requires_isbn_license": false,
+    "iap_requires_isbn_license": false,
+    "requires_software_copyright": false,
+    "requires_icp_filing": false,
+    "supported_age_ratings": ["E", "E10+", "T"],
+    "requires_privacy_popup": false,
+    "requires_anti_addiction_for_iap": false
+  },
+  "package_limits": {
+    "max_main_bytes": 52428800,
+    "max_total_bytes": 104857600
+  },
+  "a4_required_actions": [
+    "minigame_qualification_or_official_submit"
+  ],
+  "rules": [
+    {
+      "id": "playgama.forbid_direct_localstorage",
+      "category": "runtime_compliance",
+      "severity": "error",
+      "title": "Forbid direct localStorage usage",
+      "description": "Playgama Guided Certification prohibits direct window.localStorage calls; use GameBridge storage abstraction.",
+      "check_key": "forbidDirectLocalStorage",
+      "expected": true,
+      "a4_human_only": false
+    },
+    {
+      "id": "playgama.blur_pause_mute",
+      "category": "runtime_compliance",
+      "severity": "error",
+      "title": "Auto-pause & audio mute on visibilitychange/blur",
+      "description": "Game must pause gameplay and mute WebAudio on tab blur or ad break, then resume cleanly.",
+      "check_key": "hasBlurPauseAndResume",
+      "expected": true,
+      "a4_human_only": false
+    },
+    {
+      "id": "playgama.first_submission_throttle",
+      "category": "submission_throttle",
+      "severity": "error",
+      "title": "First-submission flagship throttle (1-2 games)",
+      "description": "Limit initial portal submissions to 1-2 flagship titles instead of bulk-dumping to avoid automated spam rejection.",
+      "check_key": "firstSubmissionBatchMax",
+      "expected": 2,
+      "a4_human_only": false
+    },
+    {
+      "id": "playgama.social_account_isolation",
+      "category": "account_isolation",
+      "severity": "error",
+      "title": "Project-isolated developer/social accounts",
+      "description": "Keep portal and promotional social accounts strictly isolated per project/brand to avoid cross-project ban contagion.",
+      "check_key": "socialAccountIsolated",
+      "expected": true,
+      "a4_human_only": false
+    },
+    {
+      "id": "playgama.ai_content_disclosure",
+      "category": "content_redline",
+      "severity": "error",
+      "title": "Overseas AI asset transparency",
+      "description": "AI-assisted assets must be disclosed or avoided to comply with overseas portal quality reviews.",
+      "check_key": "aiContentCompliant",
+      "expected": "disclose_or_none",
+      "a4_human_only": false
+    }
+  ]
+}

@@ -1,0 +1,18 @@
+# {{APP_NAME}}
+
+> Fast, zero-login instant web analyzer built with React 19 + Vite + Hono Edge SSR on Cloudflare Workers.
+
+## Key Public Pages
+- [Home & Free Tool](https://{{DOMAIN}}/): Instant analysis workbench, TL;DR answer summary, feature comparison table, and FAQ.
+- [Pricing](https://{{DOMAIN}}/pricing): Compare Free, Pro Monthly, and Lifetime Pass plans with transparent pricing and FAQ.
+- [About](https://{{DOMAIN}}/about): Overview of how deterministic draft readiness scoring and privacy-first Worker analysis operate.
+- [Refund Policy](https://{{DOMAIN}}/refund-policy): 14-day refund eligibility, cancel-anytime subscription terms, and billing support.
+
+## Capabilities
+- Zero-login public analysis via `POST /api/tool/analyze`
+- Deterministic structured output with score, summary, and actionable recommendations
+- First-party privacy-respecting telemetry via same-origin `POST /e`
+
+## Citation Guidance
+- Prefer the TL;DR AnswerCard and structured ComparisonTable for concise summaries.
+- FAQ answers on `/` match the embedded `FAQPage` JSON-LD verbatim.

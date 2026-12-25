@@ -1,0 +1,34 @@
+id: aisaaskit-site-discovery
+version: 2.3.0
+layer: L1
+kind: workflow
+summary: Pre-build market, Console Vault OpenSEO keyword metrics, DuckDuckGo-fallback suggest, community pain, SERP weakness, competitor monetization, multi-domain, and Wiki site/* de-duplication/writeback discovery workflow for new AISaaS sites
+triggers:
+  categories: [discovery, research, ideation, niche, new_site, wiki_curate]
+  symptoms: [new_site_idea, keyword_research, competitor_analysis, domain_check, niche_selection, wiki_lint, knowledge_curation]
+requires:
+  commands:
+    - base.whoami
+    - base.login
+    - project.list
+    - discover.brief
+    - discover.keywords
+    - discover.suggest
+    - discover.serp
+    - discover.pain
+    - discover.spy
+    - discover.domain
+    - wiki.index
+    - wiki.read
+    - wiki.write
+    - wiki.query
+    - wiki.compile
+    - wiki.lint
+    - wiki.graduate
+    - wiki.sync
+    - wiki.topic.list
+    - wiki.topic.promote
+    - game.policy.check
+    - project.init
+  permissions: [network.read]
+outputs: [discovery_brief, keyword_matrix, competitor_monetization_report, domain_shortlist, go_no_go_recommendation]

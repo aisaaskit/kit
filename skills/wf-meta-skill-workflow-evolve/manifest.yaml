@@ -1,0 +1,24 @@
+id: wf-meta-skill-workflow-evolve
+version: 2.0.0
+layer: L4
+kind: workflow
+summary: L4 Closed-Loop 4 (L4_meta_evolve) meta-optimization orchestrator consuming LoopLog x AppGraph telemetry to propose single-variable Skill, Workflow DAG, or Model Routing improvements verified via blind replay and gated by A4 human approval
+triggers:
+  categories: [evolution, meta, skill, routing, evaluation]
+  symptoms: [skill_gap, model_limitation, high_rework, loop_regression, replay_regression, skill_promotion_requested]
+requires:
+  commands:
+    - base.whoami
+    - base.doctor
+    - ops.loops
+    - ops.cluster.status
+    - ai.eval.run
+    - ai.eval.compare
+    - ai.eval.harvest
+    - skill.history
+    - skill.publish
+    - skill.sync
+    - skill.install
+    - growth.cred.exec
+  permissions: [dashboard.read, patrol.eval, evolution.propose]
+outputs: [failure_attribution, evolution_proposal, blind_replay_scorecard, promotion_request]

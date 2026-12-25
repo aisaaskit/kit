@@ -1,0 +1,67 @@
+{
+  "schema_version": 1,
+  "channel": "crazygames",
+  "display_name": "CrazyGames HTML5 Portal",
+  "version": "1.0.0",
+  "updated_at": "2026-12-25T00:00:00Z",
+  "source_url": "https://docs.crazygames.com/requirements/intro/",
+  "qualifications": {
+    "supported_entities": ["personal", "enterprise"],
+    "iaa_requires_isbn_license": false,
+    "iap_requires_isbn_license": false,
+    "requires_software_copyright": false,
+    "requires_icp_filing": false,
+    "supported_age_ratings": ["All Ages", "Teen"],
+    "requires_privacy_popup": false,
+    "requires_anti_addiction_for_iap": false
+  },
+  "package_limits": {
+    "max_main_bytes": 52428800,
+    "max_total_bytes": 262144000
+  },
+  "a4_required_actions": [
+    "minigame_qualification_or_official_submit"
+  ],
+  "rules": [
+    {
+      "id": "crazygames.blur_pause_mute",
+      "category": "runtime_compliance",
+      "severity": "error",
+      "title": "Auto-pause & audio mute on tab blur / ad break",
+      "description": "CrazyGames QA requires gameplay and WebAudio to pause cleanly on tab blur or midgame/rewarded ad breaks.",
+      "check_key": "hasBlurPauseAndResume",
+      "expected": true,
+      "a4_human_only": false
+    },
+    {
+      "id": "crazygames.no_outbound_or_cross_promo",
+      "category": "runtime_compliance",
+      "severity": "error",
+      "title": "Zero outbound links and cross-promotion in bundle",
+      "description": "CrazyGames builds must strip external domain links, third-party store badges, and cross-promotion banners.",
+      "check_key": "noOutboundOrCrossPromo",
+      "expected": true,
+      "a4_human_only": false
+    },
+    {
+      "id": "crazygames.package_budget",
+      "category": "package_budget",
+      "severity": "error",
+      "title": "Initial HTML5 bundle <= 50 MB",
+      "description": "Keep initial HTML5 bundle under 50 MB for fast mobile & Chromebook loading on CrazyGames.",
+      "check_key": "mainPackageBytesMax",
+      "expected": 52428800,
+      "a4_human_only": false
+    },
+    {
+      "id": "crazygames.ai_content_disclosure",
+      "category": "content_redline",
+      "severity": "error",
+      "title": "CrazyGames AI content originality & disclosure",
+      "description": "AI-assisted assets must be disclosed and meet CrazyGames originality quality standards.",
+      "check_key": "aiContentCompliant",
+      "expected": "disclose_or_none",
+      "a4_human_only": false
+    }
+  ]
+}

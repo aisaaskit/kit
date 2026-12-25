@@ -1,0 +1,2205 @@
+import { randomUUID } from 'node:crypto'
+import { existsSync, readFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import {
+  controlApiPath,
+  EXIT_CODES,
+  projectApiPath,
+  type CommandSpec,
+} from '@aisaaskit/core/contracts'
+import { getBooleanFlag, getStringFlag } from '../core/argv.js'
+import { writeFileAtomicSecure } from '../core/atomic-fs.js'
+import {
+  consoleFetchJson,
+  resolveConsoleConnection,
+  type ConsoleTargetEnv,
+} from '../core/console-client.js'
+import { CliExecutionError, okResult } from '../core/envelope.js'
+import { resolveConfigDir, resolveHomeDir } from '../core/paths.js'
+import { resolveWranglerConfigPath } from '../core/project-paths.js'
+import type { CommandContext, CommandRegistry } from '../core/registry.js'
+import { runWranglerWithAuthFallback } from '../core/wrangler.js'
+import { parseJsonc } from '../core/yaml.js'
+import {
+  gmailCreateDraft,
+  gmailGetThread,
+  gmailSendMessage,
+  MAIL_USER_AGENT,
+  resolveGmailToken,
+} from './mail.js'
+import { buildTrackedUrl, resolvePromoteAppContext, slugifyCampaign } from './promote.js'
+
+export type OutreachAngle = 'geo_citation' | 'directory' | 'partnership' | 'backlink'
+export type LifecycleEmailKind = 'welcome' | 'activation_nudge' | 'export_delivery' | 'winback'
+export type CampaignEmailKind = LifecycleEmailKind | 'newsletter'
+
+export interface OutreachTarget {
+  rank: number
+  domain: string
+  citations: number
+  authority: number | null
+  source_type: 'third_party_source' | 'ai_source' | 'high_citation_domain'
+  sample_url: string | null
+  suggested_angle: OutreachAngle
+  suggested_contact: string
+  utm_preview: string
+  rationale: string
+}
+
+export interface OutreachLedgerEntry {
+  id: string
+  project_id: string
+  to: string
+  domain: string
+  campaign: string
+  angle: OutreachAngle
+  contact?: string
+  subject: string
+  thread_id: string | null
+  message_id: string | null
+  status: 'sent' | 'replied' | 'awaiting_reply' | 'due_for_followup'
+  sent_at: string
+  last_followup_at?: string
+  last_reply_at?: string
+  followups: number
+}
+
+export interface CampaignSendEntry {
+  id: string
+  project_id: string
+  kind: CampaignEmailKind
+  campaign: string
+  to: string
+  provider: 'gmail' | 'resend'
+  message_id: string | null
+  sent_at: string
+}
+
+export interface OutreachLedger {
+  version: 1
+  entries: OutreachLedgerEntry[]
+  campaign_sends: CampaignSendEntry[]
+}
+
+export interface LifecycleEmailTemplate {
+  kind: LifecycleEmailKind
+  project_id: string
+  product_name: string
+  subject: string
+  preheader: string
+  cta_label: string
+  cta_url: string
+  text_body: string
+  html_body: string
+}
+
+const KNOWN_DIRECTORY_DOMAINS = new Set([
+  'saashub.com',
+  'alternativeto.net',
+  'g2.com',
+  'capterra.com',
+  'producthunt.com',
+  'toolify.ai',
+  'futurepedia.io',
+  'theresanaiforthat.com',
+  'betalist.com',
+  'uneed.best',
+  'saasearch.io',
+  'glama.ai',
+  'pulsemcp.com',
+  'smithery.ai',
+  'mcp.so',
+  'mcptry.com',
+  'sourceforge.net',
+  'slashdot.org',
+  'getapp.com',
+  'softwareadvice.com',
+])
+
+const EMAIL_SIMPLE_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+
+function resolveRemoteEnv(
+  ctx: CommandContext,
+  fallback: 'sandbox' | 'production' = 'production',
+): 'sandbox' | 'production' {
+  const raw = ctx.env ?? getStringFlag(ctx.flags, 'env')
+  return raw === 'sandbox' ? 'sandbox' : fallback
+}
+
+function parsePositiveInt(raw: string | undefined, fallback: number, min = 1, max = 500): number {
+  if (!raw) return fallback
+  const n = Number.parseInt(raw.trim(), 10)
+  if (!Number.isFinite(n)) return fallback
+  return Math.max(min, Math.min(max, n))
+}
+
+function normalizeDomain(raw: string): string {
+  const trimmed = raw.trim().toLowerCase()
+  if (!trimmed) return ''
+  try {
+    const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`
+    return new URL(withProto).hostname.replace(/^www\./, '')
+  } catch {
+    return trimmed
+      .replace(/^https?:\/\//i, '')
+      .replace(/^www\./, '')
+      .split('/')[0]
+      .split('?')[0]
+      .trim()
+  }
+}
+
+function extractDomainFromEmail(email: string): string {
+  const idx = email.lastIndexOf('@')
+  if (idx < 0) return ''
+  return email.slice(idx + 1).trim().toLowerCase()
+}
+
+function utcDayKey(isoOrDate: string | Date = new Date()): string {
+  const d = typeof isoOrDate === 'string' ? new Date(isoOrDate) : isoOrDate
+  if (Number.isNaN(d.getTime())) return ''
+  return d.toISOString().slice(0, 10)
+}
+
+function daysSince(iso: string, nowMs = Date.now()): number {
+  const ts = Date.parse(iso)
+  if (!Number.isFinite(ts)) return 0
+  return Math.max(0, (nowMs - ts) / (24 * 60 * 60 * 1000))
+}
+
+export function resolveOutreachLedgerPath(ctx: CommandContext): string {
+  const explicit = getStringFlag(ctx.flags, 'ledger')?.trim()
+  if (explicit) return resolve(ctx.cwd, explicit)
+  const explicitDir = getStringFlag(ctx.flags, 'dir')?.trim()
+  const baseDir = explicitDir
+    ? resolve(ctx.cwd, explicitDir)
+    : ctx.projectDir
+      ? resolve(ctx.projectDir)
+      : resolve(ctx.cwd)
+  const home = resolveHomeDir()
+  if (baseDir === home || !existsSync(baseDir)) {
+    return join(resolveConfigDir(), 'state', 'outreach-ledger.json')
+  }
+  return resolve(baseDir, '.aisaas', 'outreach-ledger.json')
+}
+
+export function readOutreachLedger(ledgerPath: string): OutreachLedger {
+  if (!existsSync(ledgerPath)) {
+    return { version: 1, entries: [], campaign_sends: [] }
+  }
+  try {
+    const parsed = JSON.parse(readFileSync(ledgerPath, 'utf8')) as Partial<OutreachLedger>
+    return {
+      version: 1,
+      entries: Array.isArray(parsed.entries) ? parsed.entries : [],
+      campaign_sends: Array.isArray(parsed.campaign_sends) ? parsed.campaign_sends : [],
+    }
+  } catch {
+    return { version: 1, entries: [], campaign_sends: [] }
+  }
+}
+
+export function writeOutreachLedger(ledgerPath: string, ledger: OutreachLedger): void {
+  writeFileAtomicSecure(ledgerPath, `${JSON.stringify(ledger, null, 2)}\n`, 0o600)
+}
+
+function countOutreachSendsToday(ledger: OutreachLedger, todayKey: string): number {
+  let count = 0
+  for (const e of ledger.entries) {
+    if (utcDayKey(e.sent_at) === todayKey) count += 1
+    if (e.last_followup_at && utcDayKey(e.last_followup_at) === todayKey) count += 1
+  }
+  return count
+}
+
+function countCampaignSendsToday(
+  ledger: OutreachLedger,
+  todayKey: string,
+  provider: 'gmail' | 'resend',
+): number {
+  let count = 0
+  for (const c of ledger.campaign_sends) {
+    if (c.provider === provider && utcDayKey(c.sent_at) === todayKey) count += 1
+  }
+  if (provider === 'gmail') {
+    count += countOutreachSendsToday(ledger, todayKey)
+  }
+  return count
+}
+
+function suggestAngleForDomain(
+  domain: string,
+  sourceType: OutreachTarget['source_type'],
+): OutreachAngle {
+  if (KNOWN_DIRECTORY_DOMAINS.has(domain)) return 'directory'
+  if (sourceType === 'ai_source') return 'geo_citation'
+  if (/\b(blog|news|magazine|review|guide|wiki|docs)\b/i.test(domain)) return 'geo_citation'
+  if (/\b(directory|list|hub|catalog|tools|index)\b/i.test(domain)) return 'directory'
+  return sourceType === 'third_party_source' ? 'geo_citation' : 'partnership'
+}
+
+export function extractOutreachTargetsFromSeoPayload(
+  seoData: Record<string, unknown>,
+  opts: {
+    projectId: string
+    siteUrl: string
+    ownDomain?: string
+    campaign: string
+    limit: number
+  },
+): OutreachTarget[] {
+  const openseo =
+    seoData.openseo && typeof seoData.openseo === 'object' && !Array.isArray(seoData.openseo)
+      ? (seoData.openseo as Record<string, unknown>)
+      : {}
+  const geo =
+    seoData.geo && typeof seoData.geo === 'object' && !Array.isArray(seoData.geo)
+      ? (seoData.geo as Record<string, unknown>)
+      : {}
+
+  const buckets: Array<{
+    sourceType: OutreachTarget['source_type']
+    items: unknown[]
+  }> = [
+    {
+      sourceType: 'third_party_source',
+      items: [
+        ...(Array.isArray(openseo.third_party_sources) ? openseo.third_party_sources : []),
+        ...(Array.isArray(seoData.third_party_sources) ? seoData.third_party_sources : []),
+        ...(Array.isArray(geo.third_party_sources) ? geo.third_party_sources : []),
+      ],
+    },
+    {
+      sourceType: 'ai_source',
+      items: [
+        ...(Array.isArray(openseo.ai_sources) ? openseo.ai_sources : []),
+        ...(Array.isArray(seoData.ai_sources) ? seoData.ai_sources : []),
+        ...(Array.isArray(openseo.ai_citations) ? openseo.ai_citations : []),
+        ...(Array.isArray(seoData.ai_citations) ? seoData.ai_citations : []),
+        ...(Array.isArray(geo.ai_sources) ? geo.ai_sources : []),
+      ],
+    },
+    {
+      sourceType: 'high_citation_domain',
+      items: [
+        ...(Array.isArray(openseo.high_citation_domains) ? openseo.high_citation_domains : []),
+        ...(Array.isArray(seoData.high_citation_domains) ? seoData.high_citation_domains : []),
+        ...(Array.isArray(openseo.top_domains) ? openseo.top_domains : []),
+        ...(Array.isArray(seoData.top_domains) ? seoData.top_domains : []),
+        ...(Array.isArray(openseo.citation_domains) ? openseo.citation_domains : []),
+        ...(Array.isArray(seoData.citation_domains) ? seoData.citation_domains : []),
+      ],
+    },
+  ]
+
+  const ownDomain = opts.ownDomain ? normalizeDomain(opts.ownDomain) : normalizeDomain(opts.siteUrl)
+
+  interface Acc {
+    domain: string
+    citations: number
+    authority: number | null
+    sourceType: OutreachTarget['source_type']
+    sampleUrl: string | null
+  }
+  const byDomain = new Map<string, Acc>()
+
+  for (const bucket of buckets) {
+    for (const rawItem of bucket.items) {
+      let domain = ''
+      let citations = 1
+      let authority: number | null = null
+      let sampleUrl: string | null = null
+
+      if (typeof rawItem === 'string') {
+        domain = normalizeDomain(rawItem)
+        if (/^https?:\/\//i.test(rawItem)) sampleUrl = rawItem.trim()
+      } else if (rawItem && typeof rawItem === 'object' && !Array.isArray(rawItem)) {
+        const rec = rawItem as Record<string, unknown>
+        const rawDomain =
+          (typeof rec.domain === 'string' && rec.domain) ||
+          (typeof rec.host === 'string' && rec.host) ||
+          (typeof rec.source_domain === 'string' && rec.source_domain) ||
+          (typeof rec.url === 'string' && rec.url) ||
+          (typeof rec.sample_url === 'string' && rec.sample_url) ||
+          (typeof rec.name === 'string' && rec.name) ||
+          ''
+        domain = normalizeDomain(rawDomain)
+
+        const rawUrl =
+          (typeof rec.sample_url === 'string' && rec.sample_url) ||
+          (typeof rec.url === 'string' && rec.url) ||
+          (typeof rec.page_url === 'string' && rec.page_url) ||
+          (Array.isArray(rec.urls) && typeof rec.urls[0] === 'string' ? rec.urls[0] : '') ||
+          ''
+        if (rawUrl && /^https?:\/\//i.test(rawUrl)) {
+          sampleUrl = rawUrl.trim()
+        }
+
+        const citRaw =
+          rec.citations ??
+          rec.citation_count ??
+          rec.ai_citations ??
+          rec.mentions ??
+          rec.count ??
+          rec.hits
+        if (typeof citRaw === 'number' && Number.isFinite(citRaw) && citRaw > 0) {
+          citations = Math.trunc(citRaw)
+        } else if (typeof citRaw === 'string' && Number.isFinite(Number(citRaw))) {
+          citations = Math.max(1, Math.trunc(Number(citRaw)))
+        }
+
+        const drRaw = rec.dr ?? rec.domain_rating ?? rec.authority ?? rec.da ?? rec.score
+        if (typeof drRaw === 'number' && Number.isFinite(drRaw)) {
+          authority = Math.round(drRaw)
+        }
+      }
+
+      if (!domain || !domain.includes('.')) continue
+      if (ownDomain && (domain === ownDomain || domain.endsWith(`.${ownDomain}`))) continue
+
+      const existing = byDomain.get(domain)
+      if (existing) {
+        existing.citations = Math.max(existing.citations, citations)
+        if (authority !== null) {
+          existing.authority = existing.authority !== null ? Math.max(existing.authority, authority) : authority
+        }
+        if (!existing.sampleUrl && sampleUrl) existing.sampleUrl = sampleUrl
+        if (existing.sourceType === 'high_citation_domain' && bucket.sourceType !== 'high_citation_domain') {
+          existing.sourceType = bucket.sourceType
+        }
+      } else {
+        byDomain.set(domain, {
+          domain,
+          citations,
+          authority,
+          sourceType: bucket.sourceType,
+          sampleUrl,
+        })
+      }
+    }
+  }
+
+  const ranked = Array.from(byDomain.values()).sort((a, b) => {
+    const scoreA = a.citations * 10 + (a.authority ?? 0) + (a.sourceType === 'ai_source' ? 15 : 0)
+    const scoreB = b.citations * 10 + (b.authority ?? 0) + (b.sourceType === 'ai_source' ? 15 : 0)
+    return scoreB - scoreA || b.citations - a.citations || a.domain.localeCompare(b.domain)
+  })
+
+  return ranked.slice(0, opts.limit).map((item, idx) => {
+    const angle = suggestAngleForDomain(item.domain, item.sourceType)
+    const utmPreview = buildTrackedUrl(opts.siteUrl, {
+      source: 'email_outreach',
+      medium: 'outreach',
+      campaign: opts.campaign,
+      content: item.domain,
+    })
+    const suggestedContact =
+      angle === 'directory'
+        ? `submissions@${item.domain}`
+        : angle === 'partnership'
+          ? `partnerships@${item.domain}`
+          : `editorial@${item.domain}`
+    const rationale =
+      item.sourceType === 'ai_source'
+        ? `Cited ${item.citations}x in AI search answers; strong GEO citation leverage`
+        : item.sourceType === 'third_party_source'
+          ? `Top 3rd-party citation source (${item.citations} mentions) surfaced by OpenSEO`
+          : `High-citation referring domain (${item.citations} citations${item.authority !== null ? `, DR ${item.authority}` : ''})`
+
+    return {
+      rank: idx + 1,
+      domain: item.domain,
+      citations: item.citations,
+      authority: item.authority,
+      source_type: item.sourceType,
+      sample_url: item.sampleUrl,
+      suggested_angle: angle,
+      suggested_contact: suggestedContact,
+      utm_preview: utmPreview,
+      rationale,
+    }
+  })
+}
+
+export function generateOutreachEmail(input: {
+  projectId: string
+  productName: string
+  productUrl: string
+  tagline: string
+  to: string
+  domain: string
+  contact?: string
+  angle: OutreachAngle
+  campaign: string
+}): { subject: string; body: string; tracked_url: string } {
+  const greeting = input.contact?.trim() ? `Hi ${input.contact.trim()},` : `Hi ${input.domain || 'team'},`
+  const trackedUrl = buildTrackedUrl(input.productUrl, {
+    source: 'email_outreach',
+    medium: 'outreach',
+    campaign: input.campaign,
+    content: input.domain || input.angle,
+  })
+  const domainLabel = input.domain || 'your site'
+
+  switch (input.angle) {
+    case 'directory':
+      return {
+        tracked_url: trackedUrl,
+        subject: `Listing update / submission for ${input.productName} on ${domainLabel}`,
+        body: [
+          greeting,
+          '',
+          `We maintain ${input.productName} (${trackedUrl}) — ${input.tagline}.`,
+          '',
+          `Many readers discovering tools in this category use ${domainLabel}, and we'd love to make sure ${input.productName} has an accurate, up-to-date listing (free instant access, zero login required).`,
+          '',
+          `Happy to share concise product specs, screenshots, or a direct comparison table if helpful.`,
+          '',
+          `Best regards,`,
+          `${input.productName} Team`,
+        ].join('\n'),
+      }
+    case 'partnership':
+      return {
+        tracked_url: trackedUrl,
+        subject: `Quick partnership idea: ${input.productName} × ${domainLabel}`,
+        body: [
+          greeting,
+          '',
+          `We've been following ${domainLabel}'s work and think our audiences overlap nicely.`,
+          '',
+          `We built ${input.productName} (${trackedUrl}) — ${input.tagline}. Would you be open to a lightweight collaboration (co-authored guide, free Pro access for your readers, or mutual resource mention)?`,
+          '',
+          `If this is relevant, I can send over a 3-bullet outline you can skim in 30 seconds.`,
+          '',
+          `Best,`,
+          `${input.productName} Team`,
+        ].join('\n'),
+      }
+    case 'backlink':
+      return {
+        tracked_url: trackedUrl,
+        subject: `Resource suggestion for ${domainLabel}: ${input.productName}`,
+        body: [
+          greeting,
+          '',
+          `Came across your resource coverage on ${domainLabel} — really clear breakdown.`,
+          '',
+          `We recently shipped ${input.productName} (${trackedUrl}): ${input.tagline}. Since it runs directly in the browser with no signup wall, it might be a useful free reference link for readers on that page.`,
+          '',
+          `No pressure at all — happy to send any benchmark data or verify details if you decide to include it.`,
+          '',
+          `Cheers,`,
+          `${input.productName} Team`,
+        ].join('\n'),
+      }
+    case 'geo_citation':
+    default:
+      return {
+        tracked_url: trackedUrl,
+        subject: `Quick data / fact sheet for ${domainLabel}'s coverage (${input.productName})`,
+        body: [
+          greeting,
+          '',
+          `Noticed ${domainLabel} is one of the primary references surfaced in search and AI answers for this space.`,
+          '',
+          `We build ${input.productName} (${trackedUrl}) — ${input.tagline}. If you're updating your comparison or roundup soon, I'd be glad to share verified specs, pricing, and benchmark notes (plus complimentary full access for hands-on testing).`,
+          '',
+          `Worth sending over a short fact sheet?`,
+          '',
+          `Best,`,
+          `${input.productName} Team`,
+        ].join('\n'),
+      }
+  }
+}
+
+export function renderLifecycleEmailTemplate(input: {
+  kind: LifecycleEmailKind
+  projectId: string
+  productName: string
+  productUrl: string
+  recipientName?: string
+}): LifecycleEmailTemplate {
+  const greeting = input.recipientName?.trim() ? `Hi ${input.recipientName.trim()},` : 'Hi there,'
+  const campaignSlug = slugifyCampaign(input.kind)
+  const ctaUrl = buildTrackedUrl(input.productUrl, {
+    source: 'email',
+    medium: 'lifecycle',
+    campaign: campaignSlug,
+    content: input.projectId,
+  })
+
+  let subject: string
+  let preheader: string
+  let ctaLabel: string
+  let paragraphs: string[]
+
+  switch (input.kind) {
+    case 'welcome':
+      subject = `Welcome to ${input.productName} — get your first result in 60 seconds`
+      preheader = `Your workspace is ready. Run your first workflow in one click.`
+      ctaLabel = `Open ${input.productName}`
+      paragraphs = [
+        greeting,
+        `Thanks for joining ${input.productName}. Everything is set up so you can go straight from input to actionable output with zero setup friction.`,
+        `Start with one quick run here: ${ctaUrl}`,
+        `Reply directly to this email anytime if you have questions or want a specific template added.`,
+      ]
+      break
+    case 'activation_nudge':
+      subject = `Quick tip to unlock your first ${input.productName} result`
+      preheader = `Most users see value in under 2 minutes — here's the fastest path.`
+      ctaLabel = `Try a 1-click sample`
+      paragraphs = [
+        greeting,
+        `We noticed you signed up for ${input.productName} but haven't exported your first result yet.`,
+        `Jump right in with a pre-filled example so you can test the full workflow in under 2 minutes: ${ctaUrl}`,
+        `If anything got in your way, just hit reply and let us know — we read every message.`,
+      ]
+      break
+    case 'export_delivery':
+      subject = `Your ${input.productName} export is ready`
+      preheader = `Download, share, or re-run your latest output anytime.`
+      ctaLabel = `View & download export`
+      paragraphs = [
+        greeting,
+        `Your latest ${input.productName} export is ready to review, print, or share with your team.`,
+        `Access your workspace and export link here: ${ctaUrl}`,
+        `Need higher limits or batch exports? You can revisit your saved runs anytime from the same link.`,
+      ]
+      break
+    case 'winback':
+      subject = `New upgrades in ${input.productName} since your last visit`
+      preheader = `Faster workflow, cleaner exports, and new templates ready to try.`
+      ctaLabel = `See what's new`
+      paragraphs = [
+        greeting,
+        `It's been a little while since you last used ${input.productName}. We've shipped faster processing, cleaner exports, and new ready-to-use workflows based on user feedback.`,
+        `Take a quick look whenever you need it next: ${ctaUrl}`,
+        `As always, reply if there's a feature that would make ${input.productName} more useful for you.`,
+      ]
+      break
+  }
+
+  const textBody = [...paragraphs, '', `— The ${input.productName} Team`].join('\n\n')
+  const escapeHtml = (s: string): string =>
+    s
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+
+  const htmlParagraphs = paragraphs.map((p) => `<p>${escapeHtml(p)}</p>`).join('\n')
+  const htmlBody = [
+    `<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;line-height:1.6;color:#111827;max-width:600px;margin:0 auto;">`,
+    htmlParagraphs,
+    `<p style="margin:24px 0;"><a href="${escapeHtml(ctaUrl)}" style="display:inline-block;padding:10px 18px;background:#111827;color:#ffffff;text-decoration:none;border-radius:6px;font-weight:600;">${escapeHtml(ctaLabel)}</a></p>`,
+    `<p style="color:#6b7280;font-size:13px;">— The ${escapeHtml(input.productName)} Team</p>`,
+    `</div>`,
+  ].join('\n')
+
+  return {
+    kind: input.kind,
+    project_id: input.projectId,
+    product_name: input.productName,
+    subject,
+    preheader,
+    cta_label: ctaLabel,
+    cta_url: ctaUrl,
+    text_body: textBody,
+    html_body: htmlBody,
+  }
+}
+
+function parseRecipientList(rawTo: string, cwd: string): string[] {
+  const trimmed = rawTo.trim()
+  if (!trimmed) return []
+
+  let rawEmails: string[] = []
+  if (trimmed.startsWith('@')) {
+    const filePath = resolve(cwd, trimmed.slice(1).trim())
+    if (!existsSync(filePath)) {
+      throw new CliExecutionError({
+        code: 'RECIPIENT_FILE_NOT_FOUND',
+        category: 'args',
+        reason: `Recipient file not found: ${filePath}`,
+        exitCode: EXIT_CODES.INVALID_ARGS,
+      })
+    }
+    const content = readFileSync(filePath, 'utf8').trim()
+    if (content.startsWith('[') || content.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(content) as unknown
+        const arr = Array.isArray(parsed)
+          ? parsed
+          : parsed && typeof parsed === 'object' && Array.isArray((parsed as Record<string, unknown>).emails)
+            ? ((parsed as Record<string, unknown>).emails as unknown[])
+            : []
+        for (const item of arr) {
+          if (typeof item === 'string') rawEmails.push(item)
+          else if (item && typeof item === 'object' && typeof (item as Record<string, unknown>).email === 'string') {
+            rawEmails.push(String((item as Record<string, unknown>).email))
+          }
+        }
+      } catch {
+        rawEmails = content.split(/[\r\n,;]+/)
+      }
+    } else {
+      rawEmails = content.split(/[\r\n,;]+/)
+    }
+  } else {
+    rawEmails = trimmed.split(/[\r\n,;]+/)
+  }
+
+  const deduped: string[] = []
+  const seen = new Set<string>()
+  for (const item of rawEmails) {
+    const email = item.trim().toLowerCase()
+    if (!email) continue
+    if (!EMAIL_SIMPLE_RE.test(email)) {
+      throw new CliExecutionError({
+        code: 'INVALID_RECIPIENT_EMAIL',
+        category: 'args',
+        reason: `Invalid recipient email address: "${item.trim()}"`,
+        exitCode: EXIT_CODES.INVALID_ARGS,
+      })
+    }
+    if (!seen.has(email)) {
+      seen.add(email)
+      deduped.push(email)
+    }
+  }
+  return deduped
+}
+
+async function resolveResendApiKey(
+  ctx: CommandContext,
+  env: ConsoleTargetEnv,
+): Promise<string> {
+  try {
+    const conn = resolveConsoleConnection({
+      flags: ctx.flags,
+      cwd: ctx.cwd,
+      targetEnv: env,
+      allowMissing: true,
+    })
+    if (conn.baseUrl && conn.token) {
+      const vault = await consoleFetchJson<{
+        credentials?: Record<string, { env_vars?: Record<string, string>; payload?: { value?: string } }>
+        env_vars?: Record<string, string>
+      }>(conn, controlApiPath('/credentials/resolve'), {
+        method: 'POST',
+        body: { keys: ['resend_api_key'] },
+        headers: { 'User-Agent': MAIL_USER_AGENT },
+        timeoutMs: 10_000,
+      })
+      const key = (
+        vault?.credentials?.resend_api_key?.env_vars?.RESEND_API_KEY ??
+        vault?.credentials?.resend_api_key?.payload?.value ??
+        vault?.env_vars?.RESEND_API_KEY ??
+        ''
+      ).trim()
+      if (key) return key
+    }
+  } catch {
+    // Fall back to env var if Console vault unavailable
+  }
+
+  const envKey = (process.env.RESEND_API_KEY ?? '').trim()
+  if (envKey) return envKey
+
+  throw new CliExecutionError({
+    code: 'RESEND_API_KEY_MISSING',
+    category: 'authorization',
+    reason: 'Missing Resend API key (not found in Console Vault `resend_api_key` or RESEND_API_KEY env var).',
+    exitCode: EXIT_CODES.AWAITING_AUTH,
+  })
+}
+
+async function sendViaResend(input: {
+  apiKey: string
+  from: string
+  to: string
+  subject: string
+  text: string
+  html?: string
+}): Promise<{ id: string }> {
+  const res = await fetch('https://api.resend.com/emails', {
+    method: 'POST',
+    headers: {
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${input.apiKey}`,
+      'User-Agent': MAIL_USER_AGENT,
+    },
+    body: JSON.stringify({
+      from: input.from,
+      to: [input.to],
+      subject: input.subject,
+      text: input.text,
+      ...(input.html ? { html: input.html } : {}),
+    }),
+    signal: AbortSignal.timeout(15_000),
+  })
+  const raw = await res.text()
+  let data: Record<string, unknown> = {}
+  if (raw.trim()) {
+    try {
+      data = JSON.parse(raw) as Record<string, unknown>
+    } catch {
+      data = {}
+    }
+  }
+  if (!res.ok) {
+    throw new CliExecutionError({
+      code: `RESEND_HTTP_${res.status}`,
+      category: 'remote',
+      reason: `Resend API error (HTTP ${res.status}): ${String(data.message ?? data.error ?? res.statusText)}`,
+      exitCode: EXIT_CODES.EXECUTION_FAILED,
+      retryable: res.status === 429 || res.status >= 500,
+    })
+  }
+  return { id: String(data.id ?? '') }
+}
+
+async function bestEffortLogDistribution(
+  ctx: CommandContext,
+  env: 'sandbox' | 'production',
+  projectId: string,
+  payload: Record<string, unknown>,
+): Promise<{ ok: boolean; reason?: string }> {
+  try {
+    const conn = resolveConsoleConnection({
+      flags: ctx.flags,
+      cwd: ctx.cwd,
+      targetEnv: env,
+      allowMissing: true,
+    })
+    if (!conn.baseUrl || !conn.token) {
+      return { ok: false, reason: 'console_not_configured' }
+    }
+    await consoleFetchJson(conn, projectApiPath(projectId, env, '/distributions'), {
+      method: 'POST',
+      body: payload,
+      headers: { 'User-Agent': MAIL_USER_AGENT },
+      timeoutMs: 10_000,
+    })
+    return { ok: true }
+  } catch (err) {
+    return { ok: false, reason: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+async function bestEffortLogChange(
+  ctx: CommandContext,
+  env: 'sandbox' | 'production',
+  projectId: string,
+  payload: Record<string, unknown>,
+): Promise<{ ok: boolean; reason?: string }> {
+  try {
+    const conn = resolveConsoleConnection({
+      flags: ctx.flags,
+      cwd: ctx.cwd,
+      targetEnv: env,
+      allowMissing: true,
+    })
+    if (!conn.baseUrl || !conn.token) {
+      return { ok: false, reason: 'console_not_configured' }
+    }
+    await consoleFetchJson(conn, projectApiPath(projectId, env, '/changes'), {
+      method: 'POST',
+      body: payload,
+      headers: { 'User-Agent': MAIL_USER_AGENT },
+      timeoutMs: 10_000,
+    })
+    return { ok: true }
+  } catch (err) {
+    return { ok: false, reason: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+function resolveProjectInfo(ctx: CommandContext, fallbackProjectId?: string): {
+  projectId: string
+  name: string
+  baseUrl: string
+  domain: string
+  tagline: string
+} {
+  const explicitProject = (
+    getStringFlag(ctx.flags, 'project') ??
+    ctx.project ??
+    fallbackProjectId ??
+    ''
+  ).trim()
+  const explicitSiteUrl = (
+    getStringFlag(ctx.flags, 'site-url') ??
+    ''
+  ).trim()
+  const app = resolvePromoteAppContext({
+    projectDir: getStringFlag(ctx.flags, 'dir') ?? ctx.cwd,
+    appId: explicitProject || undefined,
+    explicitUrl: explicitSiteUrl || undefined,
+  })
+  const projectId = explicitProject || app.app_id || 'app'
+  const baseUrl = explicitSiteUrl || app.base_url || `https://${projectId}.com`
+  const domain = normalizeDomain(baseUrl)
+  return {
+    projectId,
+    name: app.name || projectId,
+    baseUrl,
+    domain,
+    tagline: app.tagline || `Fast online workflow for ${app.name || projectId}`,
+  }
+}
+
+function detectWranglerD1Database(projectDir: string): { dbName?: string; configPath?: string } {
+  const cfg = resolveWranglerConfigPath(projectDir)
+  if (!cfg) return {}
+  try {
+    const raw = readFileSync(cfg.absolute, 'utf8')
+    if (cfg.absolute.endsWith('.toml')) {
+      const dbMatch = /database_name\s*=\s*["']([^"']+)["']/.exec(raw)
+      const bindMatch = /binding\s*=\s*["']([^"']+)["']/.exec(raw)
+      return { dbName: dbMatch?.[1] ?? bindMatch?.[1], configPath: cfg.absolute }
+    }
+    const parsed = parseJsonc(raw) as {
+      d1_databases?: Array<{ database_name?: string; binding?: string }>
+    } | null
+    const first = parsed?.d1_databases?.[0]
+    return {
+      dbName: first?.database_name ?? first?.binding,
+      configPath: cfg.absolute,
+    }
+  } catch {
+    return { configPath: cfg.absolute }
+  }
+}
+
+// --- Command Specifications ---
+
+const CONSOLE_FLAGS = {
+  env: {
+    type: 'string',
+    enum: ['sandbox', 'production'],
+    default: 'production',
+    description: 'Target AISaaS Console environment (default: production)',
+  },
+  url: { type: 'string', description: 'Optional AISaaS Console URL override' },
+  token: { type: 'string', description: 'Optional AISaaS Console API token override' },
+  'allow-insecure-http': {
+    type: 'boolean',
+    default: false,
+    description: 'Allow non-HTTPS localhost Console URL in tests/local dev',
+  },
+}
+
+const GROWTH_OUTREACH_TARGETS_SPEC: CommandSpec = {
+  id: 'growth.outreach.targets',
+  path: ['growth', 'outreach', 'targets'],
+  summary:
+    'Fetch live Console SEO/GEO citation sources (OpenSEO third_party_sources / ai_sources) and return ranked outreach targets with suggested angles and UTM previews',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      project: { type: 'string', description: 'Target project ID' },
+      days: { type: 'integer', minimum: 1, maximum: 90, default: 30, description: 'SEO lookback window in days' },
+      limit: { type: 'integer', minimum: 1, maximum: 100, default: 20, description: 'Max ranked outreach targets to return' },
+      campaign: { type: 'string', default: 'geo-citation', description: 'UTM campaign slug for preview links' },
+      'site-url': { type: 'string', description: 'Optional canonical site URL override for UTM previews' },
+      ...CONSOLE_FLAGS,
+    },
+    required: ['project'],
+  },
+  outputSchema: {
+    type: 'object',
+    properties: {
+      project_id: { type: 'string' },
+      total_found: { type: 'number' },
+      targets: { type: 'array' },
+    },
+  },
+  effects: { local: 'none', remote: 'read' },
+  auth: 'required',
+  risk: 'low',
+  permissions: ['dashboard.read'],
+  confirmation: 'none',
+  mayIncurCost: false,
+  supports: { dryRun: false, async: false, resume: false },
+  outputMode: 'json',
+  useWhen: ['Mining high-citation third-party & AI search domains for GEO/backlink outreach'],
+  avoidWhen: [],
+  examples: ['aisaaskit growth outreach targets --project shopguard --env production --json'],
+}
+
+const GROWTH_OUTREACH_DRAFT_SPEC: CommandSpec = {
+  id: 'growth.outreach.draft',
+  path: ['growth', 'outreach', 'draft'],
+  summary:
+    'Generate a tailored high-signal outreach email (geo_citation, directory, partnership, or backlink) and optionally save it as a Gmail draft',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      project: { type: 'string', description: 'Target project ID' },
+      to: { type: 'string', description: 'Recipient email address' },
+      domain: { type: 'string', description: 'Target publication/directory domain (defaults to recipient email domain)' },
+      contact: { type: 'string', description: 'Optional recipient first name or editorial team name' },
+      angle: {
+        type: 'string',
+        enum: ['geo_citation', 'directory', 'partnership', 'backlink'],
+        default: 'geo_citation',
+        description: 'Outreach positioning angle',
+      },
+      campaign: { type: 'string', description: 'UTM campaign slug (default: outreach-<angle>)' },
+      'site-url': { type: 'string', description: 'Optional canonical product URL override' },
+      'create-gmail-draft': {
+        type: 'boolean',
+        default: false,
+        description: 'Create a real Gmail draft via Console Vault OAuth',
+      },
+      ...CONSOLE_FLAGS,
+    },
+    required: ['to'],
+  },
+  outputSchema: {
+    type: 'object',
+    properties: {
+      project_id: { type: 'string' },
+      to: { type: 'string' },
+      subject: { type: 'string' },
+      body: { type: 'string' },
+      gmail_draft_created: { type: 'boolean' },
+    },
+  },
+  effects: { local: 'none', remote: 'write' },
+  auth: 'optional',
+  risk: 'low',
+  permissions: ['mail.write'],
+  confirmation: 'none',
+  mayIncurCost: false,
+  supports: { dryRun: true, async: false, resume: false },
+  outputMode: 'json',
+  useWhen: ['Drafting personalized GEO citation, directory, or partnership outreach emails'],
+  avoidWhen: [],
+  examples: [
+    'aisaaskit growth outreach draft --project shopguard --to editor@example.com --domain example.com --angle geo_citation --create-gmail-draft --json',
+  ],
+}
+
+const GROWTH_OUTREACH_SEND_SPEC: CommandSpec = {
+  id: 'growth.outreach.send',
+  path: ['growth', 'outreach', 'send'],
+  summary:
+    'Send a tracked outreach email via Gmail with local ledger deduplication, daily send cap enforcement, and Console distribution attribution',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      project: { type: 'string', description: 'Target project ID' },
+      to: { type: 'string', description: 'Recipient email address' },
+      domain: { type: 'string', description: 'Target domain (defaults to recipient domain)' },
+      contact: { type: 'string', description: 'Optional contact name for auto-generated copy' },
+      angle: {
+        type: 'string',
+        enum: ['geo_citation', 'directory', 'partnership', 'backlink'],
+        default: 'geo_citation',
+        description: 'Outreach angle when auto-generating copy',
+      },
+      campaign: { type: 'string', description: 'Campaign slug used for dedup (project_id, to, campaign) and UTM tagging' },
+      subject: { type: 'string', description: 'Optional custom email subject (auto-generated if omitted)' },
+      body: { type: 'string', description: 'Optional custom email body (auto-generated if omitted)' },
+      cc: { type: 'string', description: 'Optional CC email address' },
+      'daily-cap': {
+        type: 'integer',
+        minimum: 1,
+        maximum: 500,
+        default: 20,
+        description: 'Max outbound outreach emails allowed per UTC day (default: 20)',
+      },
+      'site-url': { type: 'string', description: 'Optional canonical product URL override' },
+      ledger: { type: 'string', description: 'Optional path override for .aisaas/outreach-ledger.json' },
+      ...CONSOLE_FLAGS,
+    },
+    required: ['to'],
+  },
+  outputSchema: {
+    type: 'object',
+    properties: {
+      sent: { type: 'boolean' },
+      entry: { type: 'object' },
+      distribution_logged: { type: 'boolean' },
+    },
+  },
+  effects: { local: 'write', remote: 'write' },
+  auth: 'required',
+  risk: 'medium',
+  permissions: ['mail.send', 'dashboard.write'],
+  confirmation: 'none',
+  mayIncurCost: false,
+  supports: { dryRun: true, async: false, resume: false },
+  outputMode: 'json',
+  useWhen: ['Sending deduplicated, cap-governed outreach emails with Console distribution tracking'],
+  avoidWhen: [],
+  examples: [
+    'aisaaskit growth outreach send --project shopguard --to editor@example.com --domain example.com --campaign q1-geo --dry-run --json',
+  ],
+}
+
+const GROWTH_OUTREACH_STATUS_SPEC: CommandSpec = {
+  id: 'growth.outreach.status',
+  path: ['growth', 'outreach', 'status'],
+  summary:
+    'Summarize outreach ledger statuses and optionally sync Gmail threads (--sync-replies) to detect replied vs due_for_followup leads',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      project: { type: 'string', description: 'Optional project ID filter' },
+      all: { type: 'boolean', default: false, description: 'Include entries across all projects' },
+      'sync-replies': {
+        type: 'boolean',
+        default: false,
+        description: 'Inspect Gmail threads via Console Vault OAuth to update replied / awaiting_reply / due_for_followup',
+      },
+      'followup-days': {
+        type: 'integer',
+        minimum: 1,
+        maximum: 90,
+        default: 4,
+        description: 'Days without reply before marking due_for_followup (default: 4)',
+      },
+      ledger: { type: 'string', description: 'Optional path override for .aisaas/outreach-ledger.json' },
+      ...CONSOLE_FLAGS,
+    },
+  },
+  outputSchema: {
+    type: 'object',
+    properties: {
+      summary: { type: 'object' },
+      entries: { type: 'array' },
+    },
+  },
+  effects: { local: 'write', remote: 'read' },
+  auth: 'optional',
+  risk: 'low',
+  permissions: ['mail.read'],
+  confirmation: 'none',
+  mayIncurCost: false,
+  supports: { dryRun: false, async: false, resume: false },
+  outputMode: 'json',
+  useWhen: ['Reviewing outreach pipeline health and syncing Gmail reply statuses'],
+  avoidWhen: [],
+  examples: ['aisaaskit growth outreach status --project shopguard --sync-replies --followup-days 4 --json'],
+}
+
+const GROWTH_OUTREACH_FOLLOWUP_SPEC: CommandSpec = {
+  id: 'growth.outreach.followup',
+  path: ['growth', 'outreach', 'followup'],
+  summary:
+    'Preview or send polite in-thread follow-ups for due_for_followup outreach entries while respecting daily send caps',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      project: { type: 'string', description: 'Optional project ID filter' },
+      all: { type: 'boolean', default: false, description: 'Include due entries across all projects' },
+      'followup-days': {
+        type: 'integer',
+        minimum: 1,
+        maximum: 90,
+        default: 4,
+        description: 'Minimum days since last message before follow-up is due (default: 4)',
+      },
+      'max-followups': {
+        type: 'integer',
+        minimum: 1,
+        maximum: 10,
+        default: 2,
+        description: 'Maximum follow-ups per outreach thread (default: 2)',
+      },
+      'daily-cap': {
+        type: 'integer',
+        minimum: 1,
+        maximum: 500,
+        default: 20,
+        description: 'Max total outreach + follow-up emails per UTC day (default: 20)',
+      },
+      send: {
+        type: 'boolean',
+        default: false,
+        description: 'Actually send in-thread follow-ups via Gmail (previews by default)',
+      },
+      ledger: { type: 'string', description: 'Optional path override for .aisaas/outreach-ledger.json' },
+      ...CONSOLE_FLAGS,
+    },
+  },
+  outputSchema: {
+    type: 'object',
+    properties: {
+      mode: { type: 'string' },
+      due_count: { type: 'number' },
+      sent_count: { type: 'number' },
+      items: { type: 'array' },
+    },
+  },
+  effects: { local: 'write', remote: 'write' },
+  auth: 'optional',
+  risk: 'medium',
+  permissions: ['mail.send'],
+  confirmation: 'none',
+  mayIncurCost: false,
+  supports: { dryRun: true, async: false, resume: false },
+  outputMode: 'json',
+  useWhen: ['Following up politely on unanswered outreach threads after --followup-days'],
+  avoidWhen: [],
+  examples: [
+    'aisaaskit growth outreach followup --project shopguard --json',
+    'aisaaskit growth outreach followup --project shopguard --send --daily-cap 20 --json',
+  ],
+}
+
+const GROWTH_EMAIL_TEMPLATES_SPEC: CommandSpec = {
+  id: 'growth.email.templates',
+  path: ['growth', 'email', 'templates'],
+  summary:
+    'Render standardized lifecycle email templates (welcome, activation_nudge, export_delivery, winback) with UTM tracking links',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      kind: {
+        type: 'string',
+        enum: ['welcome', 'activation_nudge', 'export_delivery', 'winback'],
+        description: 'Lifecycle template kind (omit to render all 4 templates)',
+      },
+      project: { type: 'string', description: 'Target project ID' },
+      name: { type: 'string', description: 'Optional product display name or recipient name' },
+      url: { type: 'string', description: 'Canonical product URL for UTM CTA links' },
+      'site-url': { type: 'string', description: 'Alias for --url' },
+    },
+  },
+  outputSchema: {
+    type: 'object',
+    properties: {
+      project_id: { type: 'string' },
+      templates: { type: 'array' },
+    },
+  },
+  effects: { local: 'none', remote: 'none' },
+  auth: 'none',
+  risk: 'low',
+  permissions: [],
+  confirmation: 'none',
+  mayIncurCost: false,
+  supports: { dryRun: false, async: false, resume: false },
+  outputMode: 'json',
+  useWhen: ['Generating UTM-tagged lifecycle email copy for onboarding, activation, export delivery, or winback'],
+  avoidWhen: [],
+  examples: [
+    'aisaaskit growth email templates --kind welcome --project shopguard --name ShopGuard --url https://shopguard.com --json',
+  ],
+}
+
+const GROWTH_EMAIL_SUBSCRIBERS_SPEC: CommandSpec = {
+  id: 'growth.email.subscribers',
+  path: ['growth', 'email', 'subscribers'],
+  summary:
+    'Inspect email_subscribers D1 table stats/rows or output structured @aisaaskit/kit/email setup guidance if not yet provisioned',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      project: { type: 'string', description: 'Target project ID' },
+      db: { type: 'string', description: 'Optional Cloudflare D1 database name or binding override' },
+      limit: { type: 'integer', minimum: 1, maximum: 200, default: 50, description: 'Max subscriber rows to inspect' },
+      status: { type: 'string', description: 'Optional status filter (e.g. active, unsubscribed)' },
+      remote: { type: 'boolean', default: false, description: 'Query remote Cloudflare D1 instead of local state' },
+      env: { type: 'string', enum: ['local', 'sandbox', 'production'], default: 'production' },
+      dir: { type: 'string', description: 'Optional project directory containing wrangler config' },
+    },
+  },
+  outputSchema: {
+    type: 'object',
+    properties: {
+      provisioned: { type: 'boolean' },
+      table: { type: 'string' },
+      total: { type: 'number' },
+      rows: { type: 'array' },
+    },
+  },
+  effects: { local: 'read', remote: 'read' },
+  auth: 'none',
+  risk: 'low',
+  permissions: ['db.read'],
+  confirmation: 'none',
+  mayIncurCost: false,
+  supports: { dryRun: false, async: false, resume: false },
+  outputMode: 'json',
+  useWhen: ['Auditing email_subscribers list size/rows or checking setup instructions for @aisaaskit/kit/email'],
+  avoidWhen: [],
+  examples: ['aisaaskit growth email subscribers --project shopguard --json'],
+}
+
+const GROWTH_EMAIL_CAMPAIGN_SPEC: CommandSpec = {
+  id: 'growth.email.campaign',
+  path: ['growth', 'email', 'campaign'],
+  summary:
+    'Preview (--dry-run) or send a tracked lifecycle/newsletter email batch via Gmail or Resend with dedup, daily caps, UTM links, and Console attribution',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      project: { type: 'string', description: 'Target project ID' },
+      kind: {
+        type: 'string',
+        enum: ['welcome', 'activation_nudge', 'export_delivery', 'winback', 'newsletter'],
+        default: 'newsletter',
+        description: 'Campaign email kind',
+      },
+      to: {
+        type: 'string',
+        description: 'Comma-separated recipient emails or @path/to/recipients.(txt|csv|json)',
+      },
+      subject: { type: 'string', description: 'Email subject (optional when --kind is a lifecycle template)' },
+      body: { type: 'string', description: 'Email body (optional when --kind is a lifecycle template)' },
+      provider: {
+        type: 'string',
+        enum: ['gmail', 'resend'],
+        default: 'gmail',
+        description: 'Outbound email transport provider',
+      },
+      from: { type: 'string', description: 'Sender email address (used when --provider resend)' },
+      campaign: { type: 'string', description: 'UTM & dedup campaign slug (default: <kind>-<YYYY-MM-DD>)' },
+      'site-url': { type: 'string', description: 'Canonical product URL for UTM links' },
+      'daily-cap': {
+        type: 'integer',
+        minimum: 1,
+        maximum: 500,
+        default: 20,
+        description: 'Max emails allowed per UTC day (default: 20)',
+      },
+      ledger: { type: 'string', description: 'Optional path override for .aisaas/outreach-ledger.json' },
+      ...CONSOLE_FLAGS,
+    },
+    required: ['to'],
+  },
+  outputSchema: {
+    type: 'object',
+    properties: {
+      provider: { type: 'string' },
+      sent_count: { type: 'number' },
+      skipped_duplicate: { type: 'array' },
+      skipped_daily_cap: { type: 'array' },
+    },
+  },
+  effects: { local: 'write', remote: 'write' },
+  auth: 'optional',
+  risk: 'medium',
+  permissions: ['mail.send', 'dashboard.write'],
+  confirmation: 'none',
+  mayIncurCost: false,
+  supports: { dryRun: true, async: false, resume: false },
+  outputMode: 'json',
+  useWhen: ['Sending a deduplicated, cap-limited lifecycle or newsletter email batch with UTM attribution'],
+  avoidWhen: [],
+  examples: [
+    'aisaaskit growth email campaign --project shopguard --kind welcome --to a@example.com,b@example.com --dry-run --json',
+  ],
+}
+
+export function registerEmailGrowthCommands(registry: CommandRegistry): void {
+  // 1. growth outreach targets
+  registry.register(
+    GROWTH_OUTREACH_TARGETS_SPEC,
+    async (ctx) => {
+      const env = resolveRemoteEnv(ctx)
+      const info = resolveProjectInfo(ctx)
+      const days = parsePositiveInt(getStringFlag(ctx.flags, 'days'), 30, 1, 90)
+      const limit = parsePositiveInt(getStringFlag(ctx.flags, 'limit'), 20, 1, 100)
+      const campaign = slugifyCampaign(getStringFlag(ctx.flags, 'campaign') ?? 'geo-citation')
+
+      const conn = resolveConsoleConnection({
+        flags: ctx.flags,
+        cwd: ctx.cwd,
+        targetEnv: env,
+        allowInsecureHttp: getBooleanFlag(ctx.flags, 'allow-insecure-http'),
+      })
+
+      const seoData = await consoleFetchJson<Record<string, unknown>>(
+        conn,
+        projectApiPath(info.projectId, env, `/seo?days=${days}`),
+        {
+          method: 'GET',
+          headers: { 'User-Agent': MAIL_USER_AGENT },
+        },
+      )
+
+      const ownDomain =
+        typeof seoData.domain === 'string' && seoData.domain.trim()
+          ? seoData.domain.trim()
+          : info.domain
+      const siteUrl =
+        getStringFlag(ctx.flags, 'site-url')?.trim() ||
+        (ownDomain ? `https://${normalizeDomain(ownDomain)}` : info.baseUrl)
+
+      const targets = extractOutreachTargetsFromSeoPayload(seoData ?? {}, {
+        projectId: info.projectId,
+        siteUrl,
+        ownDomain,
+        campaign,
+        limit,
+      })
+
+      return okResult(GROWTH_OUTREACH_TARGETS_SPEC.id, {
+        project_id: info.projectId,
+        env,
+        days,
+        utm_campaign: campaign,
+        total_found: targets.length,
+        targets,
+      })
+    },
+    { service: 'growth', owner: 'builtin' },
+  )
+
+  // 2. growth outreach draft
+  registry.register(
+    GROWTH_OUTREACH_DRAFT_SPEC,
+    async (ctx) => {
+      const env = resolveRemoteEnv(ctx)
+      const info = resolveProjectInfo(ctx)
+      const to = getStringFlag(ctx.flags, 'to')!.trim()
+      if (!EMAIL_SIMPLE_RE.test(to)) {
+        throw new CliExecutionError({
+          code: 'INVALID_RECIPIENT_EMAIL',
+          category: 'args',
+          reason: `Invalid recipient email address: "${to}"`,
+          exitCode: EXIT_CODES.INVALID_ARGS,
+        })
+      }
+      const domain = normalizeDomain(
+        getStringFlag(ctx.flags, 'domain') ?? extractDomainFromEmail(to),
+      )
+      const contact = getStringFlag(ctx.flags, 'contact')?.trim() || undefined
+      const angle = (getStringFlag(ctx.flags, 'angle') ?? 'geo_citation') as OutreachAngle
+      const campaign = slugifyCampaign(
+        getStringFlag(ctx.flags, 'campaign') ?? `outreach-${angle}`,
+      )
+      const createGmailDraft = getBooleanFlag(ctx.flags, 'create-gmail-draft')
+
+      const generated = generateOutreachEmail({
+        projectId: info.projectId,
+        productName: info.name,
+        productUrl: info.baseUrl,
+        tagline: info.tagline,
+        to,
+        domain,
+        contact,
+        angle,
+        campaign,
+      })
+
+      let gmailDraft: { draft_id: string; message_id: string; thread_id: string } | undefined
+      if (createGmailDraft && !ctx.dryRun) {
+        const accessToken = await resolveGmailToken({
+          env,
+          flags: ctx.flags,
+          cwd: ctx.cwd,
+          allowInsecureHttp: getBooleanFlag(ctx.flags, 'allow-insecure-http'),
+        })
+        const created = await gmailCreateDraft(accessToken, {
+          to,
+          subject: generated.subject,
+          body: generated.body,
+        })
+        gmailDraft = {
+          draft_id: created.draft_id,
+          message_id: created.message_id,
+          thread_id: created.thread_id,
+        }
+      }
+
+      return okResult(GROWTH_OUTREACH_DRAFT_SPEC.id, {
+        project_id: info.projectId,
+        to,
+        domain,
+        ...(contact ? { contact } : {}),
+        angle,
+        campaign,
+        tracked_url: generated.tracked_url,
+        subject: generated.subject,
+        body: generated.body,
+        dry_run: ctx.dryRun,
+        gmail_draft_created: Boolean(gmailDraft),
+        ...(gmailDraft ? { gmail_draft: gmailDraft } : {}),
+      })
+    },
+    { service: 'growth', owner: 'builtin' },
+  )
+
+  // 3. growth outreach send
+  registry.register(
+    GROWTH_OUTREACH_SEND_SPEC,
+    async (ctx) => {
+      const env = resolveRemoteEnv(ctx)
+      const info = resolveProjectInfo(ctx)
+      const to = getStringFlag(ctx.flags, 'to')!.trim()
+      if (!EMAIL_SIMPLE_RE.test(to)) {
+        throw new CliExecutionError({
+          code: 'INVALID_RECIPIENT_EMAIL',
+          category: 'args',
+          reason: `Invalid recipient email address: "${to}"`,
+          exitCode: EXIT_CODES.INVALID_ARGS,
+        })
+      }
+
+      const domain = normalizeDomain(
+        getStringFlag(ctx.flags, 'domain') ?? extractDomainFromEmail(to),
+      )
+      const contact = getStringFlag(ctx.flags, 'contact')?.trim() || undefined
+      const angle = (getStringFlag(ctx.flags, 'angle') ?? 'geo_citation') as OutreachAngle
+      const campaign = slugifyCampaign(
+        getStringFlag(ctx.flags, 'campaign') ?? `outreach-${angle}`,
+      )
+      const dailyCap = parsePositiveInt(getStringFlag(ctx.flags, 'daily-cap'), 20, 1, 500)
+      const cc = getStringFlag(ctx.flags, 'cc')?.trim() || undefined
+
+      const generated = generateOutreachEmail({
+        projectId: info.projectId,
+        productName: info.name,
+        productUrl: info.baseUrl,
+        tagline: info.tagline,
+        to,
+        domain,
+        contact,
+        angle,
+        campaign,
+      })
+      const subject = getStringFlag(ctx.flags, 'subject')?.trim() || generated.subject
+      const body = getStringFlag(ctx.flags, 'body') ?? generated.body
+
+      const ledgerPath = resolveOutreachLedgerPath(ctx)
+      const ledger = readOutreachLedger(ledgerPath)
+      const normalizedTo = to.toLowerCase()
+      const normalizedProject = info.projectId.toLowerCase()
+
+      const duplicate = ledger.entries.find(
+        (e) =>
+          e.project_id.toLowerCase() === normalizedProject &&
+          e.to.toLowerCase() === normalizedTo &&
+          e.campaign.toLowerCase() === campaign.toLowerCase(),
+      )
+      if (duplicate) {
+        throw new CliExecutionError({
+          code: 'OUTREACH_DUPLICATE',
+          category: 'contract',
+          reason: `Duplicate outreach blocked for (${info.projectId}, ${to}, ${campaign}); already sent at ${duplicate.sent_at} (id=${duplicate.id}).`,
+          hint: 'Use a new --campaign slug or run `aisaaskit growth outreach followup` to follow up in-thread.',
+          exitCode: EXIT_CODES.CONTRACT_CONFLICT,
+          data: { existing_entry: duplicate },
+        })
+      }
+
+      const todayKey = utcDayKey()
+      const sentToday = countOutreachSendsToday(ledger, todayKey)
+      if (sentToday >= dailyCap) {
+        throw new CliExecutionError({
+          code: 'OUTREACH_DAILY_CAP_REACHED',
+          category: 'gate',
+          reason: `Daily outreach send cap reached (${sentToday}/${dailyCap} sent on ${todayKey} UTC).`,
+          hint: 'Wait until the next UTC day or explicitly raise --daily-cap.',
+          exitCode: EXIT_CODES.GATE_FAILED,
+          data: { sent_today: sentToday, daily_cap: dailyCap, utc_date: todayKey },
+        })
+      }
+
+      if (ctx.dryRun) {
+        return okResult(GROWTH_OUTREACH_SEND_SPEC.id, {
+          dry_run: true,
+          sent: false,
+          project_id: info.projectId,
+          to,
+          domain,
+          campaign,
+          angle,
+          subject,
+          body,
+          sent_today: sentToday,
+          daily_cap: dailyCap,
+          remaining_today: Math.max(0, dailyCap - sentToday),
+          ledger_path: ledgerPath,
+        })
+      }
+
+      const accessToken = await resolveGmailToken({
+        env,
+        flags: ctx.flags,
+        cwd: ctx.cwd,
+        allowInsecureHttp: getBooleanFlag(ctx.flags, 'allow-insecure-http'),
+      })
+      const sent = await gmailSendMessage(accessToken, { to, subject, body, cc })
+      const nowIso = new Date().toISOString()
+
+      const entry: OutreachLedgerEntry = {
+        id: `out_${randomUUID().slice(0, 12)}`,
+        project_id: info.projectId,
+        to,
+        domain,
+        campaign,
+        angle,
+        ...(contact ? { contact } : {}),
+        subject,
+        thread_id: sent.thread_id || null,
+        message_id: sent.message_id || null,
+        status: 'sent',
+        sent_at: nowIso,
+        followups: 0,
+      }
+      ledger.entries.push(entry)
+      writeOutreachLedger(ledgerPath, ledger)
+
+      const distRes = await bestEffortLogDistribution(ctx, env, info.projectId, {
+        kind: 'outreach',
+        channel: 'gmail',
+        title: `${domain || to} (${campaign})`,
+        target_name: domain || to,
+        status: 'submitted',
+        utm_campaign: campaign,
+        notes: `Outreach sent via CLI (${entry.id}) to ${to}; thread=${sent.thread_id}; subject=${subject}`,
+      })
+
+      return okResult(
+        GROWTH_OUTREACH_SEND_SPEC.id,
+        {
+          sent: true,
+          entry,
+          sent_today: sentToday + 1,
+          daily_cap: dailyCap,
+          ledger_path: ledgerPath,
+          distribution_logged: distRes.ok,
+        },
+        {
+          notices: !distRes.ok
+            ? [`Console distribution attribution skipped: ${distRes.reason}`]
+            : undefined,
+        },
+      )
+    },
+    { service: 'growth', owner: 'builtin' },
+  )
+
+  // 4. growth outreach status
+  registry.register(
+    GROWTH_OUTREACH_STATUS_SPEC,
+    async (ctx) => {
+      const env = resolveRemoteEnv(ctx)
+      const showAll = getBooleanFlag(ctx.flags, 'all')
+      const projectFilter = showAll
+        ? undefined
+        : (getStringFlag(ctx.flags, 'project') ?? ctx.project ?? '').trim() || undefined
+      const syncReplies = getBooleanFlag(ctx.flags, 'sync-replies')
+      const followupDays = parsePositiveInt(getStringFlag(ctx.flags, 'followup-days'), 4, 1, 90)
+      const ledgerPath = resolveOutreachLedgerPath(ctx)
+      const ledger = readOutreachLedger(ledgerPath)
+
+      const matching = projectFilter
+        ? ledger.entries.filter(
+            (e) => e.project_id.toLowerCase() === projectFilter.toLowerCase(),
+          )
+        : ledger.entries
+
+      let syncedThreads = 0
+      let ledgerModified = false
+      const nowMs = Date.now()
+
+      if (syncReplies && matching.length > 0) {
+        const accessToken = await resolveGmailToken({
+          env,
+          flags: ctx.flags,
+          cwd: ctx.cwd,
+          allowInsecureHttp: getBooleanFlag(ctx.flags, 'allow-insecure-http'),
+        })
+
+        for (const entry of matching) {
+          if (!entry.thread_id) continue
+          const thread = await gmailGetThread(accessToken, entry.thread_id)
+          syncedThreads += 1
+          const recipientLower = entry.to.toLowerCase()
+          const replyMsg = thread.messages.find((m) => {
+            if (entry.message_id && m.id === entry.message_id) return false
+            const fromLower = m.from.toLowerCase()
+            const isFromRecipient = fromLower.includes(recipientLower)
+            const isInbound = m.labels.includes('INBOX') && !m.labels.includes('SENT')
+            return isFromRecipient || isInbound
+          })
+
+          if (replyMsg) {
+            if (entry.status !== 'replied') {
+              entry.status = 'replied'
+              entry.last_reply_at = replyMsg.date || new Date(nowMs).toISOString()
+              ledgerModified = true
+            }
+          } else {
+            const refIso = entry.last_followup_at ?? entry.sent_at
+            const nextStatus: OutreachLedgerEntry['status'] =
+              daysSince(refIso, nowMs) >= followupDays ? 'due_for_followup' : 'awaiting_reply'
+            if (entry.status !== nextStatus) {
+              entry.status = nextStatus
+              ledgerModified = true
+            }
+          }
+        }
+        if (ledgerModified) {
+          writeOutreachLedger(ledgerPath, ledger)
+        }
+      }
+
+      const computedEntries = matching.map((entry) => {
+        const refIso = entry.last_followup_at ?? entry.sent_at
+        const ageDays = Number(daysSince(refIso, nowMs).toFixed(2))
+        const effectiveStatus: OutreachLedgerEntry['status'] =
+          entry.status === 'replied'
+            ? 'replied'
+            : ageDays >= followupDays
+              ? 'due_for_followup'
+              : 'awaiting_reply'
+        return {
+          ...entry,
+          status: effectiveStatus,
+          age_days: ageDays,
+        }
+      })
+
+      const summary = {
+        total: computedEntries.length,
+        replied: computedEntries.filter((e) => e.status === 'replied').length,
+        awaiting_reply: computedEntries.filter((e) => e.status === 'awaiting_reply').length,
+        due_for_followup: computedEntries.filter((e) => e.status === 'due_for_followup').length,
+      }
+
+      return okResult(GROWTH_OUTREACH_STATUS_SPEC.id, {
+        project_id: projectFilter ?? 'all',
+        synced_replies: syncReplies,
+        synced_threads: syncedThreads,
+        followup_days: followupDays,
+        ledger_path: ledgerPath,
+        summary,
+        entries: computedEntries,
+      })
+    },
+    { service: 'growth', owner: 'builtin' },
+  )
+
+  // 5. growth outreach followup
+  registry.register(
+    GROWTH_OUTREACH_FOLLOWUP_SPEC,
+    async (ctx) => {
+      const env = resolveRemoteEnv(ctx)
+      const showAll = getBooleanFlag(ctx.flags, 'all')
+      const projectFilter = showAll
+        ? undefined
+        : (getStringFlag(ctx.flags, 'project') ?? ctx.project ?? '').trim() || undefined
+      const followupDays = parsePositiveInt(getStringFlag(ctx.flags, 'followup-days'), 4, 1, 90)
+      const maxFollowups = parsePositiveInt(getStringFlag(ctx.flags, 'max-followups'), 2, 1, 10)
+      const dailyCap = parsePositiveInt(getStringFlag(ctx.flags, 'daily-cap'), 20, 1, 500)
+      const shouldSend = getBooleanFlag(ctx.flags, 'send') && !ctx.dryRun
+      const ledgerPath = resolveOutreachLedgerPath(ctx)
+      const ledger = readOutreachLedger(ledgerPath)
+
+      const nowMs = Date.now()
+      const candidates = ledger.entries.filter((entry) => {
+        if (projectFilter && entry.project_id.toLowerCase() !== projectFilter.toLowerCase()) {
+          return false
+        }
+        if (entry.status === 'replied') return false
+        if (entry.followups >= maxFollowups) return false
+        const refIso = entry.last_followup_at ?? entry.sent_at
+        return daysSince(refIso, nowMs) >= followupDays
+      })
+
+      const todayKey = utcDayKey(new Date(nowMs))
+      let sentToday = countOutreachSendsToday(ledger, todayKey)
+      let accessToken: string | undefined
+      if (shouldSend && candidates.length > 0 && sentToday < dailyCap) {
+        accessToken = await resolveGmailToken({
+          env,
+          flags: ctx.flags,
+          cwd: ctx.cwd,
+          allowInsecureHttp: getBooleanFlag(ctx.flags, 'allow-insecure-http'),
+        })
+      }
+
+      const items: Array<Record<string, unknown>> = []
+      let sentCount = 0
+      let skippedDailyCap = 0
+
+      for (const entry of candidates) {
+        const subject = /^re:/i.test(entry.subject) ? entry.subject : `Re: ${entry.subject}`
+        const greeting = entry.contact?.trim() ? `Hi ${entry.contact.trim()},` : 'Hi there,'
+        const followupNum = entry.followups + 1
+        const body = [
+          greeting,
+          '',
+          followupNum === 1
+            ? `Just gently bumping this in case it got buried in your inbox — happy to send a concise 3-bullet summary or direct access link if helpful.`
+            : `Last quick follow-up on this — totally understand if now isn't the right time, and I won't clutter your inbox further.`,
+          '',
+          `Thanks either way!`,
+        ].join('\n')
+
+        if (!shouldSend) {
+          items.push({
+            id: entry.id,
+            project_id: entry.project_id,
+            to: entry.to,
+            thread_id: entry.thread_id,
+            subject,
+            body,
+            followup_number: followupNum,
+            sent: false,
+          })
+          continue
+        }
+
+        if (sentToday >= dailyCap || !accessToken) {
+          skippedDailyCap += 1
+          items.push({
+            id: entry.id,
+            project_id: entry.project_id,
+            to: entry.to,
+            thread_id: entry.thread_id,
+            subject,
+            followup_number: followupNum,
+            sent: false,
+            skipped_reason: 'daily_cap_reached',
+          })
+          continue
+        }
+
+        const sent = await gmailSendMessage(accessToken, {
+          to: entry.to,
+          subject,
+          body,
+          replyTo: entry.message_id ?? undefined,
+          threadId: entry.thread_id ?? undefined,
+        })
+        const nowIso = new Date().toISOString()
+        entry.followups += 1
+        entry.last_followup_at = nowIso
+        entry.status = 'awaiting_reply'
+        if (sent.thread_id && !entry.thread_id) entry.thread_id = sent.thread_id
+        sentToday += 1
+        sentCount += 1
+
+        items.push({
+          id: entry.id,
+          project_id: entry.project_id,
+          to: entry.to,
+          thread_id: sent.thread_id || entry.thread_id,
+          message_id: sent.message_id,
+          subject,
+          followup_number: entry.followups,
+          sent: true,
+        })
+      }
+
+      if (sentCount > 0) {
+        writeOutreachLedger(ledgerPath, ledger)
+      }
+
+      const notices: string[] = []
+      if (skippedDailyCap > 0) {
+        notices.push(
+          `Daily send cap (${dailyCap}) reached; skipped ${skippedDailyCap} due follow-up(s).`,
+        )
+      }
+
+      return okResult(
+        GROWTH_OUTREACH_FOLLOWUP_SPEC.id,
+        {
+          mode: shouldSend ? 'sent' : 'preview',
+          dry_run: ctx.dryRun,
+          project_id: projectFilter ?? 'all',
+          followup_days: followupDays,
+          due_count: candidates.length,
+          sent_count: sentCount,
+          skipped_daily_cap: skippedDailyCap,
+          sent_today: sentToday,
+          daily_cap: dailyCap,
+          items,
+        },
+        { notices: notices.length > 0 ? notices : undefined },
+      )
+    },
+    { service: 'growth', owner: 'builtin' },
+  )
+
+  // 6. growth email templates
+  registry.register(
+    GROWTH_EMAIL_TEMPLATES_SPEC,
+    async (ctx) => {
+      const explicitKind = getStringFlag(ctx.flags, 'kind')?.trim() as
+        | LifecycleEmailKind
+        | undefined
+      const info = resolveProjectInfo(ctx)
+      const explicitUrl = (
+        getStringFlag(ctx.flags, 'url') ??
+        getStringFlag(ctx.flags, 'site-url') ??
+        ''
+      ).trim()
+      const productUrl = explicitUrl || info.baseUrl
+      const explicitName = getStringFlag(ctx.flags, 'name')?.trim()
+      const productName = explicitName || info.name
+
+      const kinds: LifecycleEmailKind[] = explicitKind
+        ? [explicitKind]
+        : ['welcome', 'activation_nudge', 'export_delivery', 'winback']
+
+      const templates = kinds.map((kind) =>
+        renderLifecycleEmailTemplate({
+          kind,
+          projectId: info.projectId,
+          productName,
+          productUrl,
+        }),
+      )
+
+      return okResult(GROWTH_EMAIL_TEMPLATES_SPEC.id, {
+        project_id: info.projectId,
+        product_name: productName,
+        product_url: productUrl,
+        ...(explicitKind ? { template: templates[0] } : {}),
+        templates,
+      })
+    },
+    { service: 'growth', owner: 'builtin' },
+  )
+
+  // 7. growth email subscribers
+  registry.register(
+    GROWTH_EMAIL_SUBSCRIBERS_SPEC,
+    async (ctx) => {
+      const info = resolveProjectInfo(ctx)
+      const projectDir = resolve(ctx.cwd, getStringFlag(ctx.flags, 'dir') ?? '.')
+      const explicitDb = getStringFlag(ctx.flags, 'db')?.trim()
+      const limit = parsePositiveInt(getStringFlag(ctx.flags, 'limit'), 50, 1, 200)
+      const statusFilter = getStringFlag(ctx.flags, 'status')?.trim()
+      const isRemote = getBooleanFlag(ctx.flags, 'remote')
+
+      const detected = explicitDb ? { dbName: explicitDb } : detectWranglerD1Database(projectDir)
+      const setupGuidance = {
+        package: '@aisaaskit/kit/email',
+        summary:
+          'Provision the `email_subscribers` table and subscribe/unsubscribe handlers using `@aisaaskit/kit/email`.',
+        migration_sql:
+          "CREATE TABLE IF NOT EXISTS email_subscribers (id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, status TEXT NOT NULL DEFAULT 'active', source TEXT, utm_campaign TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);",
+        next_steps: [
+          'Import `createEmailSubscriberRoutes` / schema helpers from `@aisaaskit/kit/email` in your Worker.',
+          'Apply the `email_subscribers` D1 migration via `aisaaskit db migrate --env production`.',
+          'Re-run `aisaaskit growth email subscribers --project <id> --db <d1_name> --remote --json`.',
+        ],
+      }
+
+      if (!detected.dbName) {
+        return okResult(GROWTH_EMAIL_SUBSCRIBERS_SPEC.id, {
+          project_id: info.projectId,
+          provisioned: false,
+          table: 'email_subscribers',
+          total: 0,
+          by_status: {},
+          rows: [],
+          setup_guidance: setupGuidance,
+        })
+      }
+
+      const safeStatus = statusFilter ? statusFilter.replace(/[^a-zA-Z0-9_-]/g, '') : ''
+      const whereClause = safeStatus ? ` WHERE status = '${safeStatus}'` : ''
+      const sql = `SELECT status, COUNT(*) AS cnt FROM email_subscribers GROUP BY status; SELECT id, email, status, source, created_at FROM email_subscribers${whereClause} ORDER BY created_at DESC LIMIT ${limit};`
+
+      const args = [
+        'd1',
+        'execute',
+        detected.dbName,
+        ...(isRemote ? ['--remote'] : ['--local']),
+        '--json',
+        '--command',
+        sql,
+      ]
+      if (detected.configPath) {
+        args.push('--config', detected.configPath)
+      }
+
+      const res = runWranglerWithAuthFallback(args, { cwd: projectDir, timeoutMs: 12_000 })
+      const combinedOut = `${res.stdout ?? ''}\n${res.stderr ?? ''}`
+      if (
+        res.status !== 0 ||
+        /no such table:\s*email_subscribers/i.test(combinedOut)
+      ) {
+        return okResult(
+          GROWTH_EMAIL_SUBSCRIBERS_SPEC.id,
+          {
+            project_id: info.projectId,
+            database: detected.dbName,
+            provisioned: false,
+            table: 'email_subscribers',
+            total: 0,
+            by_status: {},
+            rows: [],
+            setup_guidance: setupGuidance,
+          },
+          {
+            notices: [
+              'Table `email_subscribers` is not provisioned yet in the target D1 database; see setup_guidance for `@aisaaskit/kit/email`.',
+            ],
+          },
+        )
+      }
+
+      let byStatus: Record<string, number> = {}
+      let rows: Array<Record<string, unknown>> = []
+      let total = 0
+      try {
+        const jsonStart = (res.stdout ?? '').indexOf('[')
+        const parsed = JSON.parse((res.stdout ?? '').slice(Math.max(0, jsonStart))) as Array<{
+          results?: Array<Record<string, unknown>>
+        }>
+        const statRows = parsed[0]?.results ?? []
+        for (const r of statRows) {
+          const st = String(r.status ?? 'unknown')
+          const cnt = Number(r.cnt ?? 0) || 0
+          byStatus[st] = cnt
+          total += cnt
+        }
+        rows = parsed[1]?.results ?? []
+      } catch {
+        byStatus = {}
+        rows = []
+      }
+
+      return okResult(GROWTH_EMAIL_SUBSCRIBERS_SPEC.id, {
+        project_id: info.projectId,
+        database: detected.dbName,
+        provisioned: true,
+        table: 'email_subscribers',
+        total,
+        by_status: byStatus,
+        rows,
+      })
+    },
+    { service: 'growth', owner: 'builtin' },
+  )
+
+  // 8. growth email campaign
+  registry.register(
+    GROWTH_EMAIL_CAMPAIGN_SPEC,
+    async (ctx) => {
+      const env = resolveRemoteEnv(ctx)
+      const info = resolveProjectInfo(ctx)
+      const kind = (getStringFlag(ctx.flags, 'kind') ?? 'newsletter') as CampaignEmailKind
+      const provider = (getStringFlag(ctx.flags, 'provider') ?? 'gmail') as 'gmail' | 'resend'
+      const dailyCap = parsePositiveInt(getStringFlag(ctx.flags, 'daily-cap'), 20, 1, 500)
+      const todayKey = utcDayKey()
+      const campaign = slugifyCampaign(
+        getStringFlag(ctx.flags, 'campaign') ?? `${kind}-${todayKey}`,
+      )
+
+      const recipients = parseRecipientList(getStringFlag(ctx.flags, 'to')!, ctx.cwd)
+      if (recipients.length === 0) {
+        throw new CliExecutionError({
+          code: 'MISSING_RECIPIENTS',
+          category: 'args',
+          reason: 'No valid recipient email addresses provided via --to.',
+          exitCode: EXIT_CODES.INVALID_ARGS,
+        })
+      }
+
+      const utmUrl = buildTrackedUrl(info.baseUrl, {
+        source: 'email',
+        medium: kind === 'newsletter' ? 'newsletter' : 'lifecycle',
+        campaign,
+        content: info.projectId,
+      })
+
+      let subject = getStringFlag(ctx.flags, 'subject')?.trim() ?? ''
+      let body = getStringFlag(ctx.flags, 'body') ?? ''
+      let htmlBody: string | undefined
+
+      if (kind !== 'newsletter') {
+        const tpl = renderLifecycleEmailTemplate({
+          kind,
+          projectId: info.projectId,
+          productName: info.name,
+          productUrl: info.baseUrl,
+        })
+        if (!subject) subject = tpl.subject
+        if (!body) {
+          body = tpl.text_body
+          htmlBody = tpl.html_body
+        }
+      }
+
+      if (!subject || !body) {
+        throw new CliExecutionError({
+          code: 'MISSING_EMAIL_CONTENT',
+          category: 'args',
+          reason: 'Newsletter campaigns require both --subject and --body (or choose a lifecycle --kind).',
+          exitCode: EXIT_CODES.INVALID_ARGS,
+        })
+      }
+
+      if (!body.includes('utm_source=')) {
+        body = `${body.trim()}\n\n${utmUrl}`
+      }
+
+      const ledgerPath = resolveOutreachLedgerPath(ctx)
+      const ledger = readOutreachLedger(ledgerPath)
+      let sentToday = countCampaignSendsToday(ledger, todayKey, provider)
+
+      const skippedDuplicate: string[] = []
+      const skippedDailyCap: string[] = []
+      const toSend: string[] = []
+
+      for (const email of recipients) {
+        const alreadySent = ledger.campaign_sends.some(
+          (s) =>
+            s.project_id.toLowerCase() === info.projectId.toLowerCase() &&
+            s.to.toLowerCase() === email &&
+            s.campaign.toLowerCase() === campaign.toLowerCase(),
+        )
+        if (alreadySent) {
+          skippedDuplicate.push(email)
+          continue
+        }
+        if (sentToday + toSend.length >= dailyCap) {
+          skippedDailyCap.push(email)
+          continue
+        }
+        toSend.push(email)
+      }
+
+      if (ctx.dryRun) {
+        return okResult(GROWTH_EMAIL_CAMPAIGN_SPEC.id, {
+          dry_run: true,
+          provider,
+          project_id: info.projectId,
+          kind,
+          campaign,
+          subject,
+          body_preview: body.slice(0, 300),
+          utm_url: utmUrl,
+          recipients_total: recipients.length,
+          recipients_to_send: toSend,
+          sent_count: 0,
+          skipped_duplicate: skippedDuplicate,
+          skipped_daily_cap: skippedDailyCap,
+          sent_today: sentToday,
+          daily_cap: dailyCap,
+        })
+      }
+
+      let gmailAccessToken: string | undefined
+      let resendApiKey: string | undefined
+      const fromAddress =
+        getStringFlag(ctx.flags, 'from')?.trim() || `hello@${info.domain || 'aisaaskit.app'}`
+
+      if (toSend.length > 0) {
+        if (provider === 'gmail') {
+          gmailAccessToken = await resolveGmailToken({
+            env,
+            flags: ctx.flags,
+            cwd: ctx.cwd,
+            allowInsecureHttp: getBooleanFlag(ctx.flags, 'allow-insecure-http'),
+          })
+        } else {
+          resendApiKey = await resolveResendApiKey(ctx, env)
+        }
+      }
+
+      const delivered: Array<{ to: string; message_id: string }> = []
+      for (const email of toSend) {
+        let messageId = ''
+        if (provider === 'gmail') {
+          const res = await gmailSendMessage(gmailAccessToken!, {
+            to: email,
+            subject,
+            body,
+          })
+          messageId = res.message_id
+        } else {
+          const res = await sendViaResend({
+            apiKey: resendApiKey!,
+            from: fromAddress,
+            to: email,
+            subject,
+            text: body,
+            html: htmlBody,
+          })
+          messageId = res.id
+        }
+
+        const nowIso = new Date().toISOString()
+        ledger.campaign_sends.push({
+          id: `cmp_${randomUUID().slice(0, 12)}`,
+          project_id: info.projectId,
+          kind,
+          campaign,
+          to: email,
+          provider,
+          message_id: messageId || null,
+          sent_at: nowIso,
+        })
+        delivered.push({ to: email, message_id: messageId })
+        sentToday += 1
+      }
+
+      if (delivered.length > 0) {
+        writeOutreachLedger(ledgerPath, ledger)
+      }
+
+      let distributionLogged = false
+      let changeLogged = false
+      if (delivered.length > 0) {
+        const [distRes, changeRes] = await Promise.all([
+          bestEffortLogDistribution(ctx, env, info.projectId, {
+            kind: 'email_campaign',
+            channel: 'newsletter',
+            title: `${kind}: ${subject}`.slice(0, 120),
+            target_name: `${provider}:${campaign}`,
+            status: 'live',
+            utm_campaign: campaign,
+            notes: `Sent ${delivered.length} ${kind} email(s) via ${provider} (skipped_dup=${skippedDuplicate.length}, skipped_cap=${skippedDailyCap.length})`,
+          }),
+          bestEffortLogChange(ctx, env, info.projectId, {
+            change_type: 'email_campaign',
+            summary: `Email campaign "${campaign}" (${kind}) sent to ${delivered.length} recipient(s) via ${provider}`,
+            metadata: {
+              kind,
+              campaign,
+              provider,
+              sent_count: delivered.length,
+              utm_url: utmUrl,
+            },
+          }),
+        ])
+        distributionLogged = distRes.ok
+        changeLogged = changeRes.ok
+      }
+
+      return okResult(GROWTH_EMAIL_CAMPAIGN_SPEC.id, {
+        dry_run: false,
+        provider,
+        project_id: info.projectId,
+        kind,
+        campaign,
+        subject,
+        utm_url: utmUrl,
+        recipients_total: recipients.length,
+        sent_count: delivered.length,
+        delivered,
+        skipped_duplicate: skippedDuplicate,
+        skipped_daily_cap: skippedDailyCap,
+        sent_today: sentToday,
+        daily_cap: dailyCap,
+        attribution: {
+          distribution_logged: distributionLogged,
+          change_logged: changeLogged,
+        },
+      })
+    },
+    { service: 'growth', owner: 'builtin' },
+  )
+}

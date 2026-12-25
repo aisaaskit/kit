@@ -1,0 +1,12 @@
+{
+  "plugin_id": "aisaas-plugin-ml",
+  "version": "0.2.3",
+  "service": "ml",
+  "cli_api": "^2.0.0",
+  "commands": "./commands.json",
+  "entry": "./dist/index.js",
+  "requires": [
+    "project.logs",
+    "growth.economics"
+  ]
+}

@@ -1,0 +1,125 @@
+{
+  "schema_version": 1,
+  "site_name": "{{APP_NAME}}",
+  "brand_suffix": " | {{APP_NAME}}",
+  "ad_provider": "h5_ads",
+  "games": [
+    {
+      "slug": "water-sort-alchemy",
+      "title": "Water Sort Alchemy",
+      "version": "1.2.0",
+      "engine": "html5",
+      "orientation": "portrait",
+      "featured": true,
+      "kids": false,
+      "archived": false,
+      "genre": "Color Sorting Puzzle",
+      "summary": "Pour elemental potions between glass flasks until every tube holds a single pure color.",
+      "tldr": "Sort 4-layer potion flasks in minimal moves: keep one empty flask as a buffer, uncover deep matching colors first, and avoid splitting completed stacks.",
+      "cover": {
+        "fallback": "/covers/water-sort-alchemy.svg",
+        "width": 640,
+        "height": 360,
+        "alt": "Water Sort Alchemy glowing elemental potion flasks"
+      },
+      "metrics": {
+        "avgSessionMinutes": 7,
+        "difficulty": "Easy to Hard",
+        "offlineReady": "Yes",
+        "controls": "Click / Tap"
+      },
+      "solverSlug": "water-sort-solver",
+      "solverTitle": "Water Sort Puzzle Solver",
+      "solverSummary": "Enter your current tube colors to compute the shortest step-by-step pour sequence instantly.",
+      "playNext": ["rune-blocks", "potion-2048"],
+      "channels": ["playgama", "itch", "wx", "tt", "xhs"],
+      "faqs": [
+        {
+          "question": "How do you solve stuck Water Sort Alchemy levels?",
+          "answer": "Always reserve at least one empty flask as a swap buffer and prioritize freeing buried colors that already have two or more matching top layers."
+        },
+        {
+          "question": "Can I play Water Sort Alchemy without creating an account?",
+          "answer": "Yes. Every puzzle level and the companion Water Sort Solver work immediately in your browser with zero login wall."
+        }
+      ]
+    },
+    {
+      "slug": "rune-blocks",
+      "title": "Rune Blocks",
+      "version": "1.1.0",
+      "engine": "cocos",
+      "orientation": "portrait",
+      "featured": true,
+      "kids": false,
+      "archived": false,
+      "genre": "8x8 Block Puzzle",
+      "summary": "Place carved rune shapes on an 8x8 board to trigger multi-line combos without running out of space.",
+      "tldr": "Protect the center 3x3 square for large blocks, clear rows and columns simultaneously for combo multipliers, and never leave isolated single-cell gaps.",
+      "cover": {
+        "fallback": "/covers/rune-blocks.svg",
+        "width": 640,
+        "height": 360,
+        "alt": "Rune Blocks 8x8 stone puzzle board"
+      },
+      "metrics": {
+        "avgSessionMinutes": 9,
+        "difficulty": "Medium",
+        "offlineReady": "Yes",
+        "controls": "Drag / Touch"
+      },
+      "solverSlug": "block-puzzle-solver",
+      "solverTitle": "8x8 Block Puzzle Solver",
+      "solverSummary": "Input your 8x8 grid and next 3 pieces to find the highest-scoring surviving placement sequence.",
+      "playNext": ["potion-2048", "water-sort-alchemy"],
+      "channels": ["wx", "tt", "xhs", "playgama", "poki"],
+      "faqs": [
+        {
+          "question": "What is the best strategy for high scores in Rune Blocks?",
+          "answer": "Keep a clean 3x3 pocket open for large square blocks and chain consecutive line clears to stack the combo multiplier."
+        },
+        {
+          "question": "Does Rune Blocks work on mobile browsers and mini-games?",
+          "answer": "Yes. It runs via GameBridge on mobile web, WeChat, Douyin, Xiaohongshu, and HTML5 portals."
+        }
+      ]
+    },
+    {
+      "slug": "potion-2048",
+      "title": "Potion 2048",
+      "version": "1.0.0",
+      "engine": "phaser",
+      "orientation": "responsive",
+      "featured": false,
+      "kids": false,
+      "archived": false,
+      "genre": "Number Merge Puzzle",
+      "summary": "Slide and merge matching alchemy vials on a 4x4 grid to brew the legendary 2048 Philosopher Elixir.",
+      "tldr": "Anchor your highest tile in one corner and build a strictly decreasing snake along the edge; avoid swiping in the direction that unseats your corner tile.",
+      "cover": {
+        "fallback": "/covers/potion-2048.svg",
+        "width": 640,
+        "height": 360,
+        "alt": "Potion 2048 4x4 merge grid"
+      },
+      "metrics": {
+        "avgSessionMinutes": 6,
+        "difficulty": "Medium",
+        "offlineReady": "Yes",
+        "controls": "Arrow Keys / Swipe"
+      },
+      "playNext": ["water-sort-alchemy", "rune-blocks"],
+      "channels": ["playgama", "itch", "y8"],
+      "faqs": [
+        {
+          "question": "Why should I lock my highest tile in a corner in Potion 2048?",
+          "answer": "Locking the highest tile in one corner keeps adjacent merge chains predictable and prevents low tiles from trapping your board."
+        },
+        {
+          "question": "Do arrow keys scroll the page while playing?",
+          "answer": "No. The play shell intercepts Arrow and Space key events so the viewport stays locked during gameplay."
+        }
+      ]
+    }
+  ]
+}

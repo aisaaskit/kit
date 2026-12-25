@@ -1,0 +1,50 @@
+{
+  "name": "@aisaaskit/plugin-patrol",
+  "version": "0.3.33",
+  "description": "Autonomous L1-L4 closed-loop patrol orchestrator, 2PC release daemon, and CLI plugin for AISaaS Kit",
+  "type": "module",
+  "bin": {
+    "aisaaskit-patrol-daemon": "./dist/cli-daemon.js",
+    "aisaas-patrol-daemon": "./dist/cli-daemon.js",
+    "pipeline-daemon": "./dist/cli-daemon.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./plugin.json": "./plugin.json",
+    "./commands.json": "./plugins/patrol/commands.json"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "pretest": "pnpm run build",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@aisaaskit/core": "workspace:*",
+    "yaml": "^2.7.1",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.4",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1"
+  },
+  "files": [
+    "dist",
+    "plugin.json",
+    "plugins"
+  ],
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "homepage": "https://github.com/aisaaskit/kit",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/aisaaskit/kit.git",
+    "directory": "plugins/patrol"
+  }
+}

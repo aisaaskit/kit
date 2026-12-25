@@ -1,0 +1,50 @@
+id: aisaaskit-dev
+version: 2.0.4
+layer: L1
+kind: workflow
+summary: End-to-end single-site and multi-site workspace AISaaS development, capability wiring, SDK version governance, AppGraph verification, and gated deployment workflow
+triggers:
+  categories: [dev, scaffold, deploy, adopt, upgrade, workspace]
+  symptoms: [new_app_init, existing_repo_adopt, pre_release_verify, sdk_version_drift]
+requires:
+  commands:
+    - schema.query
+    - base.whoami
+    - base.login
+    - base.doctor
+    - base.update
+    - discover.brief
+    - discover.spy
+    - project.list
+    - project.link
+    - project.init
+    - project.adopt
+    - project.add
+    - project.register
+    - project.freeze
+    - project.inspect
+    - project.logs
+    - project.upgrade
+    - project.verify
+    - project.graph.export
+    - project.graph.query
+    - project.graph.push
+    - project.graph.diff
+    - qa.walkthrough
+    - env.provision
+    - env.check
+    - env.secrets
+    - env.set
+    - db.status
+    - db.migrate
+    - deploy.plan
+    - deploy.push
+    - deploy.verify
+    - ops.ticket.create
+    - ops.loops
+    - skill.install
+    - wiki.query
+    - mcp.config
+    - mcp.serve
+  permissions: [workspace.write, db.read, deploy.plan]
+outputs: [app_graph, verification_report, deploy_plan, release_record]

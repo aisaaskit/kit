@@ -1,0 +1,38 @@
+id: wf-saas-growth-conversion
+version: 2.0.3
+layer: L3
+kind: workflow
+summary: L3 Closed-Loop 3 (L3_saas_growth_conversion) orchestrator for multi-site 8-dimension growth audits, D1 non-QA funnel forensics, SEO/GEO acquisition, 4-layer unit economics, distribution, and confound-protected conversion experiments
+triggers:
+  categories: [growth, analytics, seo, geo, conversion, monetization, mcp, experiments, distribution]
+  symptoms: [funnel_drop, traffic_drop, conversion_drop, low_ctr, zero_click_ctr, indexing_gap, indexing_lag, margin_compression, negative_margin, tracking_inversion, experiment_due, experiment_review, daily_digest]
+requires:
+  commands:
+    - base.whoami
+    - project.list
+    - project.link
+    - project.freeze
+    - growth.audit
+    - growth.sync.status
+    - growth.sync.run
+    - growth.diagnose
+    - growth.funnel
+    - growth.breakdown
+    - growth.economics
+    - growth.seo
+    - growth.indexnow
+    - growth.distribution.list
+    - growth.distribution.add
+    - growth.change.log
+    - growth.change.list
+    - growth.experiment.create
+    - growth.experiment.list
+    - growth.experiment.evaluate
+    - growth.experiment.stop
+    - growth.promote.kit
+    - growth.promote.radar
+    - growth.promote.gap
+    - growth.promote.roi
+    - growth.cred.exec
+  permissions: [dashboard.read, workspace.write, growth.write]
+outputs: [growth_diagnosis, forensic_chain, experiment_spec, change_record, experiment_verdict]

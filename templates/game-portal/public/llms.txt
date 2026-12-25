@@ -1,0 +1,13 @@
+# {{APP_NAME}}
+
+> Free browser-based puzzle games and instant step-by-step solvers with zero login wall.
+
+## Key Pages
+- Home: https://{{DOMAIN}}/
+- Games Directory: https://{{DOMAIN}}/games/
+- Solvers Directory: https://{{DOMAIN}}/tools/
+- About: https://{{DOMAIN}}/about/
+
+## Indexing Policy
+- Public guide pages (`/games/<slug>/`) and solver pages (`/tools/<slug>/`) are indexable (`index, follow`) with structured JSON-LD metadata.
+- Fullscreen canvas play pages (`/games/<slug>/play/`) are explicitly `noindex, follow` to avoid thin-page index bloat.

@@ -1,0 +1,107 @@
+{
+  "schema_version": 1,
+  "channel": "tt",
+  "display_name": "Douyin / ByteDance Mini Game (抖音小游戏)",
+  "version": "1.0.0",
+  "updated_at": "2026-12-19T00:00:00Z",
+  "source_url": "https://developer.open-douyin.com/docs/resource/zh-CN/mini-game/operation/review-guidelines",
+  "qualifications": {
+    "supported_entities": ["enterprise", "individual_business"],
+    "iaa_requires_isbn_license": false,
+    "iap_requires_isbn_license": true,
+    "requires_software_copyright": true,
+    "requires_icp_filing": true,
+    "supported_age_ratings": ["8+", "12+", "16+"],
+    "requires_privacy_popup": true,
+    "requires_anti_addiction_for_iap": true
+  },
+  "package_limits": {
+    "max_main_bytes": 4194304,
+    "max_total_bytes": 20971520
+  },
+  "a4_required_actions": [
+    "minigame_qualification_or_official_submit"
+  ],
+  "rules": [
+    {
+      "id": "tt.entity_qualification",
+      "category": "qualification",
+      "severity": "error",
+      "title": "Douyin Open Platform Entity Qualification",
+      "description": "Douyin Mini Games require a verified enterprise or eligible individual-business entity (A4 human submission).",
+      "check_key": "entityType",
+      "expected": ["enterprise", "individual_business"],
+      "a4_human_only": true
+    },
+    {
+      "id": "tt.iap_isbn_boundary",
+      "category": "license",
+      "severity": "error",
+      "title": "IAP requires ISBN / 版号 (IAA pure ad exempt)",
+      "description": "IAP monetization requires ISBN/版号; pure IAA ad monetization is permitted without 版号.",
+      "check_key": "iapRequiresIsbn",
+      "expected": true,
+      "a4_human_only": true
+    },
+    {
+      "id": "tt.software_copyright",
+      "category": "copyright",
+      "severity": "error",
+      "title": "Software Copyright (软著)",
+      "description": "Valid software copyright registration matching the developer entity is required.",
+      "check_key": "hasSoftwareCopyright",
+      "expected": true,
+      "a4_human_only": true
+    },
+    {
+      "id": "tt.icp_filing",
+      "category": "icp",
+      "severity": "error",
+      "title": "Douyin Mini-Game ICP Filing (小游戏备案)",
+      "description": "MIIT mini-game ICP filing must be completed before official publication.",
+      "check_key": "hasIcpFiling",
+      "expected": true,
+      "a4_human_only": true
+    },
+    {
+      "id": "tt.age_rating",
+      "category": "age_rating",
+      "severity": "error",
+      "title": "Age Rating Display (8+ / 12+ / 16+)",
+      "description": "Loading/home screen must display CADPA age rating.",
+      "check_key": "ageRating",
+      "expected": ["8+", "12+", "16+"],
+      "a4_human_only": false
+    },
+    {
+      "id": "tt.privacy_popup",
+      "category": "privacy",
+      "severity": "error",
+      "title": "User Privacy Agreement Popup",
+      "description": "Must show clear privacy agreement consent before reading device/user identifiers.",
+      "check_key": "hasPrivacyPopup",
+      "expected": true,
+      "a4_human_only": false
+    },
+    {
+      "id": "tt.anti_addiction",
+      "category": "anti_addiction",
+      "severity": "error",
+      "title": "Anti-Addiction Integration (防沉迷)",
+      "description": "Must satisfy ByteDance minor protection and anti-addiction rules.",
+      "check_key": "antiAddictionCompliant",
+      "expected": true,
+      "a4_human_only": false
+    },
+    {
+      "id": "tt.main_package_4mb",
+      "category": "package_budget",
+      "severity": "error",
+      "title": "Primary Package <= 4.00 MB",
+      "description": "Douyin Mini Game main package must be <= 4.00 MB (4,194,304 bytes).",
+      "check_key": "mainPackageBytesMax",
+      "expected": 4194304,
+      "a4_human_only": false
+    }
+  ]
+}

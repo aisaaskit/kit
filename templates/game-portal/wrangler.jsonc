@@ -1,0 +1,83 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "{{APP_SLUG}}",
+  "main": "server/index.ts",
+  "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "html_handling": "none",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": true
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "migrations_dir": "database/migrations",
+      "database_name": "{{APP_SLUG}}-local-db",
+      "database_id": "local-{{APP_SLUG}}-d1"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "STORAGE",
+      "bucket_name": "{{APP_SLUG}}-local-r2"
+    }
+  ],
+  "vars": {
+    "ENVIRONMENT": "local",
+    "ROBOTS_NOINDEX": "true"
+  },
+  "env": {
+    "sandbox": {
+      "name": "{{APP_SLUG}}-sandbox",
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "migrations_dir": "database/migrations",
+          "database_name": "{{APP_SLUG}}-sandbox-db",
+          "database_id": "sandbox-{{APP_SLUG}}-d1"
+        }
+      ],
+      "r2_buckets": [
+        {
+          "binding": "STORAGE",
+          "bucket_name": "{{APP_SLUG}}-sandbox-r2"
+        }
+      ],
+      // Optional same-account enterprise optimization (uncomment only if `aisaas-dashboard` runs in your own Cloudflare account):
+      // "services": [{ "binding": "DASHBOARD", "service": "aisaas-dashboard" }],
+      // Default cross-account telemetry uses HTTPS AISAAS_DASHBOARD_URL + Worker secret AISAAS_DASHBOARD_TOKEN:
+      "vars": {
+        "ENVIRONMENT": "sandbox",
+        "ROBOTS_NOINDEX": "true",
+        "AISAAS_DASHBOARD_URL": "https://console-sandbox.aisaaskit.app"
+      }
+    },
+    "production": {
+      "name": "{{APP_SLUG}}-production",
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "migrations_dir": "database/migrations",
+          "database_name": "{{APP_SLUG}}-prod-db",
+          "database_id": "prod-{{APP_SLUG}}-d1"
+        }
+      ],
+      "r2_buckets": [
+        {
+          "binding": "STORAGE",
+          "bucket_name": "{{APP_SLUG}}-prod-r2"
+        }
+      ],
+      // Optional same-account enterprise optimization (uncomment only if `aisaas-dashboard` runs in your own Cloudflare account):
+      // "services": [{ "binding": "DASHBOARD", "service": "aisaas-dashboard" }],
+      // Default cross-account telemetry uses HTTPS AISAAS_DASHBOARD_URL + Worker secret AISAAS_DASHBOARD_TOKEN:
+      "vars": {
+        "ENVIRONMENT": "production",
+        "ROBOTS_NOINDEX": "false",
+        "AISAAS_DASHBOARD_URL": "https://console.aisaaskit.app"
+      }
+    }
+  }
+}

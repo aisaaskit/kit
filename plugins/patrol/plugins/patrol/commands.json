@@ -1,0 +1,1626 @@
+[
+  {
+    "id": "patrol.daemon",
+    "path": ["patrol", "daemon"],
+    "summary": "Start the Safe Pull Daemon polling /v1/control/action-center?dispatchable=true with idempotent claim",
+    "inputSchema": {
+      "type": "object",
+      "required": ["env"],
+      "properties": {
+        "interval-seconds": {
+          "type": "integer",
+          "minimum": 10,
+          "description": "Polling interval in seconds"
+        },
+        "once": {
+          "type": "boolean",
+          "description": "Run a single poll-and-dispatch tick and exit"
+        },
+        "env": {
+          "type": "string",
+          "enum": ["local", "sandbox", "production", "all"],
+          "description": "Target Control Plane environment (or all for unified sandbox + production polling)"
+        },
+        "max-tasks": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Maximum dispatchable tasks to claim per tick"
+        },
+        "max-concurrent": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Maximum concurrent cross-project tasks per tick"
+        },
+        "app": {
+          "type": "string",
+          "description": "Optional app ID filter"
+        },
+        "project": {
+          "type": "string",
+          "description": "Project ID (alias for --app)"
+        },
+        "autonomy": {
+          "type": "string",
+          "enum": ["A1", "A2", "A3"],
+          "description": "Daemon autonomy ceiling"
+        },
+        "executor": {
+          "type": "string",
+          "enum": ["smoke", "agy", "claude", "codex"],
+          "description": "Execution runtime backend"
+        },
+        "agents-config": {
+          "type": "string",
+          "description": "Path to agents.yaml configuration"
+        },
+        "smoke-url": {
+          "type": "string",
+          "description": "Override smoke check URL"
+        },
+        "runner-id": {
+          "type": "string",
+          "description": "Runner host identifier"
+        },
+        "state-dir": {
+          "type": "string",
+          "description": "Local daemon state directory"
+        },
+        "url": {
+          "type": "string",
+          "description": "Override Control Plane / Dashboard base URL"
+        },
+        "seed-demo-item": {
+          "type": "boolean",
+          "description": "Seed a demo action item before polling"
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "status": { "type": "string" },
+        "exit_code": { "type": "integer" }
+      }
+    },
+    "effects": {
+      "local": "write",
+      "remote": "write"
+    },
+    "risk": "medium",
+    "permissions": ["patrol.daemon", "action-center.claim"],
+    "confirmation": "none",
+    "mayIncurCost": true,
+    "supports": {
+      "dryRun": false,
+      "async": true,
+      "resume": true
+    },
+    "outputMode": "jsonl",
+    "useWhen": ["Running continuous autonomous pull-and-dispatch on a runner host"],
+    "avoidWhen": [],
+    "examples": [
+      "aisaaskit patrol daemon --env sandbox --interval-seconds 120 --format jsonl",
+      "aisaaskit patrol daemon --env sandbox --once --max-tasks 2 --json"
+    ]
+  },
+  {
+    "id": "patrol.plan",
+    "path": ["patrol", "plan"],
+    "summary": "Compile and validate a Task DAG (acyclic, non-overlapping write_scope, verification criteria)",
+    "inputSchema": {
+      "type": "object",
+      "required": ["app", "env", "workflow"],
+      "properties": {
+        "app": {
+          "type": "string",
+          "description": "Target app ID"
+        },
+        "project": {
+          "type": "string",
+          "description": "Project ID (alias for --app)"
+        },
+        "env": {
+          "type": "string",
+          "enum": ["local", "sandbox", "production"],
+          "description": "Target environment"
+        },
+        "workflow": {
+          "type": "string",
+          "description": "Closed-loop workflow ID"
+        },
+        "loop": {
+          "type": "string",
+          "enum": ["L1_saas_qa_repair", "L2_sdk_cli_qa_repair", "L3_saas_growth_conversion", "L4_meta_evolve"],
+          "description": "Optional closed-loop ID resolved to its workflow ID when --workflow is omitted"
+        },
+        "file": {
+          "type": "string",
+          "description": "Optional custom Task DAG JSON file"
+        },
+        "base-commit": {
+          "type": "string",
+          "description": "Git base commit ref for DAG nodes"
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "ordered_ids": { "type": "array" }
+      }
+    },
+    "effects": {
+      "local": "read",
+      "remote": "none"
+    },
+    "risk": "low",
+    "permissions": ["patrol.plan"],
+    "confirmation": "none",
+    "mayIncurCost": false,
+    "supports": {
+      "dryRun": true,
+      "async": false,
+      "resume": false
+    },
+    "outputMode": "json",
+    "useWhen": ["Validating a task DAG before dispatching agents"],
+    "avoidWhen": [],
+    "examples": [
+      "aisaaskit patrol plan --app example-audit --env sandbox --workflow wf-saas-qa-repair --json"
+    ]
+  },
+  {
+    "id": "patrol.run",
+    "path": ["patrol", "run"],
+    "summary": "Execute a closed-loop workflow PipelineRun across registered agent pools",
+    "inputSchema": {
+      "type": "object",
+      "required": ["app", "env", "workflow"],
+      "properties": {
+        "app": {
+          "type": "string",
+          "description": "Target app ID"
+        },
+        "project": {
+          "type": "string",
+          "description": "Project ID (alias for --app)"
+        },
+        "env": {
+          "type": "string",
+          "enum": ["local", "sandbox", "production"],
+          "description": "Target environment"
+        },
+        "workflow": {
+          "type": "string",
+          "description": "Closed-loop workflow ID"
+        },
+        "loop": {
+          "type": "string",
+          "enum": ["L1_saas_qa_repair", "L2_sdk_cli_qa_repair", "L3_saas_growth_conversion", "L4_meta_evolve"],
+          "description": "Optional closed-loop ID resolved to its workflow ID when --workflow is omitted"
+        },
+        "ticket": {
+          "type": "string",
+          "description": "Optional work-order ticket ID bound to this run"
+        },
+        "autonomy": {
+          "type": "string",
+          "enum": ["A1", "A2", "A3", "A4"],
+          "description": "Autonomy policy override"
+        },
+        "agents-config": {
+          "type": "string",
+          "description": "Optional agents.yaml configuration registered before synchronous DAG execution"
+        },
+        "async": {
+          "type": "boolean",
+          "description": "Enqueue PipelineRun asynchronously"
+        },
+        "state-dir": {
+          "type": "string",
+          "description": "Local orchestrator state directory"
+        },
+        "url": {
+          "type": "string",
+          "description": "Override Control Plane / Dashboard base URL"
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "run_id": { "type": "string" }
+      }
+    },
+    "effects": {
+      "local": "write",
+      "remote": "write"
+    },
+    "risk": "medium",
+    "permissions": ["patrol.run"],
+    "confirmation": "production",
+    "mayIncurCost": true,
+    "supports": {
+      "dryRun": true,
+      "async": true,
+      "resume": true
+    },
+    "outputMode": "json",
+    "useWhen": ["Running one of the 4 closed-loop workflows end-to-end"],
+    "avoidWhen": ["Cloud lock is unreachable and target env is production"],
+    "examples": [
+      "aisaaskit patrol run --app example-audit --env sandbox --workflow wf-saas-qa-repair --json",
+      "aisaaskit patrol run --app example-audit --env sandbox --workflow wf-saas-qa-repair --ticket TK-101 --json"
+    ]
+  },
+  {
+    "id": "patrol.status",
+    "path": ["patrol", "status"],
+    "summary": "Inspect PipelineRun status, DAG nodes, verdicts, and per-task execution attempts",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "PipelineRun ID (or pass positional <run-id>)"
+        },
+        "run": {
+          "type": "string",
+          "description": "Alias for --id"
+        },
+        "tasks": {
+          "type": "boolean",
+          "description": "Expand per-task and attempt execution history"
+        },
+        "app": {
+          "type": "string",
+          "description": "Optional app ID filter"
+        },
+        "project": {
+          "type": "string",
+          "description": "Project ID (alias for --app)"
+        },
+        "env": {
+          "type": "string",
+          "enum": ["local", "sandbox", "production"],
+          "description": "Optional environment filter"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Maximum LoopLog entries to inspect"
+        },
+        "state-dir": {
+          "type": "string",
+          "description": "Local orchestrator state directory"
+        },
+        "url": {
+          "type": "string",
+          "description": "Override Control Plane / Dashboard base URL"
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "run_id": { "type": "string" },
+        "tasks": { "type": "array" }
+      }
+    },
+    "effects": {
+      "local": "read",
+      "remote": "read"
+    },
+    "risk": "low",
+    "permissions": ["patrol.read"],
+    "confirmation": "none",
+    "mayIncurCost": false,
+    "supports": {
+      "dryRun": false,
+      "async": false,
+      "resume": false
+    },
+    "outputMode": "json",
+    "useWhen": ["Checking progress, DAG verdicts, blocked reasons, or task attempts of a PipelineRun"],
+    "avoidWhen": [],
+    "examples": [
+      "aisaaskit patrol status --id run-102 --json",
+      "aisaaskit patrol status run-102 --tasks --json"
+    ]
+  },
+  {
+    "id": "patrol.cancel",
+    "path": ["patrol", "cancel"],
+    "summary": "Stop future dispatch and safely reconcile in-flight external operations before canceling a PipelineRun",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "PipelineRun ID to cancel (or pass positional <run-id>)"
+        },
+        "run": {
+          "type": "string",
+          "description": "Alias for --id"
+        },
+        "env": {
+          "type": "string",
+          "enum": ["local", "sandbox", "production"],
+          "description": "Optional target environment"
+        },
+        "state-dir": {
+          "type": "string",
+          "description": "Local orchestrator state directory"
+        },
+        "url": {
+          "type": "string",
+          "description": "Override Control Plane / Dashboard base URL"
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object"
+    },
+    "effects": {
+      "local": "write",
+      "remote": "read"
+    },
+    "risk": "medium",
+    "permissions": ["patrol.cancel"],
+    "confirmation": "required",
+    "mayIncurCost": false,
+    "supports": {
+      "dryRun": false,
+      "async": false,
+      "resume": false
+    },
+    "outputMode": "json",
+    "useWhen": ["Aborting a running pipeline safely"],
+    "avoidWhen": [],
+    "examples": [
+      "aisaaskit patrol cancel --id run-102 --json",
+      "aisaaskit patrol cancel run-102 --json"
+    ]
+  },
+  {
+    "id": "patrol.resume",
+    "path": ["patrol", "resume"],
+    "summary": "Resume a PipelineRun from its latest persisted checkpoint after reconciling expired leases",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "PipelineRun ID to resume (or pass positional <run-id>)"
+        },
+        "run": {
+          "type": "string",
+          "description": "Alias for --id"
+        },
+        "env": {
+          "type": "string",
+          "enum": ["local", "sandbox", "production"],
+          "description": "Target environment"
+        },
+        "async": {
+          "type": "boolean",
+          "description": "Resume asynchronously"
+        },
+        "state-dir": {
+          "type": "string",
+          "description": "Local orchestrator state directory"
+        },
+        "url": {
+          "type": "string",
+          "description": "Override Control Plane / Dashboard base URL"
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object"
+    },
+    "effects": {
+      "local": "write",
+      "remote": "write"
+    },
+    "risk": "medium",
+    "permissions": ["patrol.run"],
+    "confirmation": "none",
+    "mayIncurCost": true,
+    "supports": {
+      "dryRun": false,
+      "async": true,
+      "resume": true
+    },
+    "outputMode": "json",
+    "useWhen": ["Recovering an interrupted run without re-running already verified remote writes"],
+    "avoidWhen": ["A reconciling task has unresolved remote state"],
+    "examples": [
+      "aisaaskit patrol resume --id run-102 --env sandbox --json",
+      "aisaaskit patrol resume run-102 --env sandbox --json"
+    ]
+  },
+  {
+    "id": "patrol.retry",
+    "path": ["patrol", "retry"],
+    "summary": "Create attempt_no + 1 for a failed or retry_wait task inside a PipelineRun",
+    "inputSchema": {
+      "type": "object",
+      "required": ["task"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "PipelineRun ID (or pass positional <run-id>)"
+        },
+        "run": {
+          "type": "string",
+          "description": "Alias for --id"
+        },
+        "task": {
+          "type": "string",
+          "description": "Failed task or step ID to retry"
+        },
+        "env": {
+          "type": "string",
+          "enum": ["local", "sandbox", "production"],
+          "description": "Optional target environment"
+        },
+        "state-dir": {
+          "type": "string",
+          "description": "Local orchestrator state directory"
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object"
+    },
+    "effects": {
+      "local": "write",
+      "remote": "none"
+    },
+    "risk": "low",
+    "permissions": ["patrol.run"],
+    "confirmation": "none",
+    "mayIncurCost": true,
+    "supports": {
+      "dryRun": false,
+      "async": false,
+      "resume": false
+    },
+    "outputMode": "json",
+    "useWhen": ["Retrying a failed task with new diagnostic evidence"],
+    "avoidWhen": ["Same error_signature failed twice with zero new evidence"],
+    "examples": [
+      "aisaaskit patrol retry --id run-102 --task step_walkthrough --json",
+      "aisaaskit patrol retry run-102 --task step_walkthrough --json"
+    ]
+  },
+  {
+    "id": "patrol.loops",
+    "path": ["patrol", "loops"],
+    "summary": "Read or batch-sync CLI and Agent LoopLog entries across local JSONL state and Dashboard Control Plane",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "app": {
+          "type": "string",
+          "description": "Optional app ID filter"
+        },
+        "project": {
+          "type": "string",
+          "description": "Project ID (alias for --app)"
+        },
+        "env": {
+          "type": "string",
+          "enum": ["local", "sandbox", "production"],
+          "description": "Target environment (reads Dashboard when sandbox/production, or local JSONL when local)"
+        },
+        "file": {
+          "type": "string",
+          "description": "Optional local JSONL LoopLog file path (defaults to .aisaas/state/loop-logs.jsonl or ~/.config/aisaas/state/loop-logs.jsonl)"
+        },
+        "source": {
+          "type": "string",
+          "enum": ["all", "cli", "friction"],
+          "description": "Filter LoopLog source: all (default, merges deterministic CLI LoopLogs and 4-Harness session friction logs), cli (CLI LoopLogs only), or friction (4-Harness session friction logs only)"
+        },
+        "friction-file": {
+          "type": "string",
+          "description": "Optional 4-Harness session friction JSONL file path (defaults to AISAAS_FRICTION_LOG_PATH or ~/.config/aisaas/patrol-daemon/loop-logs.jsonl)"
+        },
+        "loop-id": {
+          "type": "string",
+          "description": "Optional LoopId filter (e.g. L1_saas_qa_repair)"
+        },
+        "outcome": {
+          "type": "string",
+          "enum": ["completed", "failed", "blocked", "canceled", "skipped"],
+          "description": "Filter LoopLog entries by execution outcome"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Maximum LoopLog entries to return (default 50)"
+        },
+        "sync": {
+          "type": "boolean",
+          "description": "Batch-POST local JSONL LoopLog entries to Dashboard Control Plane"
+        },
+        "ingest-sessions": {
+          "type": "boolean",
+          "description": "Scan local AGY/Claude/Codex agent sessions for sanitized CLI workarounds & friction and append/sync to L2/L4 LoopLogs"
+        },
+        "summary": {
+          "type": "boolean",
+          "description": "Return a compact L4 friction cluster digest (total_logs, sources, by_code, by_failure_code, by_source, by_loop, top_patterns, friction_summary) and omit raw logs unless --verbose is passed"
+        },
+        "verbose": {
+          "type": "boolean",
+          "description": "Include raw logs array alongside --summary digest"
+        },
+        "run": {
+          "type": "string",
+          "description": "Optional PipelineRun ID filter"
+        },
+        "state-dir": {
+          "type": "string",
+          "description": "Local orchestrator state directory"
+        },
+        "url": {
+          "type": "string",
+          "description": "Override Control Plane / Dashboard base URL"
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "count": { "type": "integer" },
+        "logs": { "type": "array" },
+        "summary": { "type": "object" }
+      }
+    },
+    "effects": {
+      "local": "read",
+      "remote": "read"
+    },
+    "risk": "low",
+    "permissions": ["patrol.loops.read"],
+    "confirmation": "none",
+    "mayIncurCost": false,
+    "supports": {
+      "dryRun": false,
+      "async": false,
+      "resume": false
+    },
+    "outputMode": "json",
+    "useWhen": ["Auditing immutable LoopLog telemetry or syncing offline local JSONL entries to Control Plane"],
+    "avoidWhen": [],
+    "examples": [
+      "aisaaskit patrol loops --limit 50 --json",
+      "aisaaskit patrol loops --summary --json",
+      "aisaaskit patrol loops --summary --source friction --json",
+      "aisaaskit patrol loops --app example-audit --env sandbox --outcome failed --json",
+      "aisaaskit patrol loops --env sandbox --sync --json",
+      "aisaaskit patrol loops --ingest-sessions --env production --sync --summary --json"
+    ]
+  },
+  {
+    "id": "patrol.agent.list",
+    "path": ["patrol", "agent", "list"],
+    "summary": "List registered agent instances, quota groups, and aggregated role capability pools",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "by-pool": {
+          "type": "boolean",
+          "description": "Aggregate agent status counts by dynamic role capability pool"
+        },
+        "status": {
+          "type": "string",
+          "description": "Filter instances by health status"
+        },
+        "role": {
+          "type": "string",
+          "description": "Filter instances and pools by capability role"
+        },
+        "env": {
+          "type": "string",
+          "enum": ["local", "sandbox", "production"],
+          "description": "Optional target environment"
+        },
+        "state-dir": {
+          "type": "string",
+          "description": "Local orchestrator state directory"
+        },
+        "url": {
+          "type": "string",
+          "description": "Override Control Plane / Dashboard base URL"
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "instances": { "type": "array" },
+        "pools": { "type": "array" },
+        "quota_groups": { "type": "array" }
+      }
+    },
+    "effects": {
+      "local": "read",
+      "remote": "read"
+    },
+    "risk": "low",
+    "permissions": ["patrol.agent.read"],
+    "confirmation": "none",
+    "mayIncurCost": false,
+    "supports": {
+      "dryRun": false,
+      "async": false,
+      "resume": false
+    },
+    "outputMode": "json",
+    "useWhen": ["Inspecting registered agents, quota groups, and role capability pool capacity"],
+    "avoidWhen": [],
+    "examples": [
+      "aisaaskit patrol agent list --json",
+      "aisaaskit patrol agent list --by-pool --json"
+    ]
+  },
+  {
+    "id": "patrol.agent.show",
+    "path": ["patrol", "agent", "show"],
+    "summary": "Show detailed configuration, model profile, quota group, and revision for one agent instance",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Target agent instance ID (or pass positional <agent-id>)"
+        },
+        "env": {
+          "type": "string",
+          "enum": ["local", "sandbox", "production"],
+          "description": "Optional target environment"
+        },
+        "state-dir": {
+          "type": "string",
+          "description": "Local orchestrator state directory"
+        },
+        "url": {
+          "type": "string",
+          "description": "Override Control Plane / Dashboard base URL"
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object"
+    },
+    "effects": {
+      "local": "read",
+      "remote": "read"
+    },
+    "risk": "low",
+    "permissions": ["patrol.agent.read"],
+    "confirmation": "none",
+    "mayIncurCost": false,
+    "supports": {
+      "dryRun": false,
+      "async": false,
+      "resume": false
+    },
+    "outputMode": "json",
+    "useWhen": ["Inspecting a specific agent instance"],
+    "avoidWhen": [],
+    "examples": [
+      "aisaaskit patrol agent show --id code-a1 --json",
+      "aisaaskit patrol agent show code-a1 --json"
+    ]
+  },
+  {
+    "id": "patrol.agent.register",
+    "path": ["patrol", "agent", "register"],
+    "summary": "Idempotently register runner, model profiles, quota groups, and agent instances from agents.yaml",
+    "inputSchema": {
+      "type": "object",
+      "required": ["file"],
+      "properties": {
+        "file": {
+          "type": "string",
+          "description": "Path to agents.yaml or JSON configuration file"
+        },
+        "env": {
+          "type": "string",
+          "enum": ["local", "sandbox", "production"],
+          "description": "Optional target environment (syncs snapshot to Control Plane when sandbox/production)"
+        },
+        "state-dir": {
+          "type": "string",
+          "description": "Local orchestrator state directory"
+        },
+        "url": {
+          "type": "string",
+          "description": "Override Control Plane / Dashboard base URL"
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "runner_id": { "type": "string" },
+        "dry_run": { "type": "boolean" },
+        "actions": { "type": "array" }
+      }
+    },
+    "effects": {
+      "local": "write",
+      "remote": "none"
+    },
+    "risk": "low",
+    "permissions": ["patrol.agent.write"],
+    "confirmation": "none",
+    "mayIncurCost": false,
+    "supports": {
+      "dryRun": true,
+      "async": false,
+      "resume": false
+    },
+    "outputMode": "json",
+    "useWhen": ["Registering or updating agent instances and quota groups on a runner"],
+    "avoidWhen": ["Credential values are passed as plaintext secrets"],
+    "examples": [
+      "aisaaskit patrol agent register --file agents.yaml --dry-run --json",
+      "aisaaskit patrol agent register --file agents.yaml --json"
+    ]
+  },
+  {
+    "id": "patrol.agent.probe",
+    "path": ["patrol", "agent", "probe"],
+    "summary": "Run health probe transitioning an agent through registered/offline -> probing -> online",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Target agent instance ID (or pass positional <agent-id>)"
+        },
+        "env": {
+          "type": "string",
+          "enum": ["local", "sandbox", "production"],
+          "description": "Optional target environment"
+        },
+        "state-dir": {
+          "type": "string",
+          "description": "Local orchestrator state directory"
+        },
+        "url": {
+          "type": "string",
+          "description": "Override Control Plane / Dashboard base URL"
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object"
+    },
+    "effects": {
+      "local": "write",
+      "remote": "read"
+    },
+    "risk": "low",
+    "permissions": ["patrol.agent.write"],
+    "confirmation": "none",
+    "mayIncurCost": false,
+    "supports": {
+      "dryRun": false,
+      "async": false,
+      "resume": false
+    },
+    "outputMode": "json",
+    "useWhen": ["Activating a newly registered or reconnected agent instance"],
+    "avoidWhen": ["Probing an agent already actively draining"],
+    "examples": [
+      "aisaaskit patrol agent probe --id visual-01 --json",
+      "aisaaskit patrol agent probe visual-01 --json"
+    ]
+  },
+  {
+    "id": "patrol.agent.drain",
+    "path": ["patrol", "agent", "drain"],
+    "summary": "Gracefully drain an agent instance on Dashboard Control Plane (status -> draining)",
+    "inputSchema": {
+      "type": "object",
+      "required": ["env"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Target agent instance ID (or pass positional <agent-id>)"
+        },
+        "env": {
+          "type": "string",
+          "enum": ["local", "sandbox", "production"],
+          "description": "Target Control Plane environment"
+        },
+        "state-dir": {
+          "type": "string",
+          "description": "Local orchestrator state directory"
+        },
+        "url": {
+          "type": "string",
+          "description": "Override Control Plane / Dashboard base URL"
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object"
+    },
+    "effects": {
+      "local": "none",
+      "remote": "write"
+    },
+    "risk": "medium",
+    "permissions": ["patrol.agent.write"],
+    "confirmation": "none",
+    "mayIncurCost": false,
+    "supports": {
+      "dryRun": true,
+      "async": false,
+      "resume": false
+    },
+    "outputMode": "json",
+    "useWhen": ["Safely taking an agent offline for model/credential rotation without killing active work"],
+    "avoidWhen": [],
+    "examples": [
+      "aisaaskit patrol agent drain --id code-a2 --env sandbox --dry-run --json",
+      "aisaaskit patrol agent drain code-a2 --env production --json"
+    ]
+  },
+  {
+    "id": "patrol.agent.enable",
+    "path": ["patrol", "agent", "enable"],
+    "summary": "Re-enable a drained or offline agent instance on Dashboard Control Plane (status -> online)",
+    "inputSchema": {
+      "type": "object",
+      "required": ["env"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Target agent instance ID (or pass positional <agent-id>)"
+        },
+        "env": {
+          "type": "string",
+          "enum": ["local", "sandbox", "production"],
+          "description": "Target Control Plane environment"
+        },
+        "state-dir": {
+          "type": "string",
+          "description": "Local orchestrator state directory"
+        },
+        "url": {
+          "type": "string",
+          "description": "Override Control Plane / Dashboard base URL"
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object"
+    },
+    "effects": {
+      "local": "none",
+      "remote": "write"
+    },
+    "risk": "low",
+    "permissions": ["patrol.agent.write"],
+    "confirmation": "none",
+    "mayIncurCost": false,
+    "supports": {
+      "dryRun": true,
+      "async": false,
+      "resume": false
+    },
+    "outputMode": "json",
+    "useWhen": ["Bringing a drained or disabled agent back online"],
+    "avoidWhen": [],
+    "examples": [
+      "aisaaskit patrol agent enable --id code-a2 --env sandbox --dry-run --json",
+      "aisaaskit patrol agent enable code-a2 --env production --json"
+    ]
+  },
+  {
+    "id": "patrol.agent.locks",
+    "path": ["patrol", "agent", "locks"],
+    "summary": "Inspect active local physical locks (slots/worktree/port) and remote global logical locks",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "app": {
+          "type": "string",
+          "description": "Filter locks by app ID"
+        },
+        "project": {
+          "type": "string",
+          "description": "Project ID (alias for --app)"
+        },
+        "env": {
+          "type": "string",
+          "enum": ["local", "sandbox", "production"],
+          "description": "Filter locks by target environment"
+        },
+        "all": {
+          "type": "boolean",
+          "description": "Include historical released and expired locks (defaults to active locks only)"
+        },
+        "state-dir": {
+          "type": "string",
+          "description": "Local orchestrator state directory"
+        },
+        "url": {
+          "type": "string",
+          "description": "Override Control Plane / Dashboard base URL"
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "locks": { "type": "array" }
+      }
+    },
+    "effects": {
+      "local": "read",
+      "remote": "read"
+    },
+    "risk": "low",
+    "permissions": ["patrol.agent.locks.read"],
+    "confirmation": "none",
+    "mayIncurCost": false,
+    "supports": {
+      "dryRun": false,
+      "async": false,
+      "resume": false
+    },
+    "outputMode": "json",
+    "useWhen": ["Diagnosing lock contention, deploy mutexes, or canary mutexes"],
+    "avoidWhen": [],
+    "examples": [
+      "aisaaskit patrol agent locks --json",
+      "aisaaskit patrol agent locks --env sandbox --json",
+      "aisaaskit patrol agent locks --env sandbox --all --json"
+    ]
+  },
+  {
+    "id": "patrol.eval.run",
+    "path": ["patrol", "eval", "run"],
+    "summary": "Execute an isolated replay suite against a versioned Skill or Workflow baseline",
+    "inputSchema": {
+      "type": "object",
+      "required": ["suite", "target"],
+      "properties": {
+        "suite": {
+          "type": "string",
+          "description": "Evaluation replay suite ID"
+        },
+        "target": {
+          "type": "string",
+          "description": "Versioned skill or workflow baseline reference"
+        },
+        "app": {
+          "type": "string",
+          "description": "Optional app ID filter when sourcing Dashboard LoopLogs"
+        },
+        "project": {
+          "type": "string",
+          "description": "Project ID (alias for --app)"
+        },
+        "fixture": {
+          "type": "string",
+          "description": "Optional local replay fixture or LoopLog JSON/JSONL file"
+        },
+        "file": {
+          "type": "string",
+          "description": "Alias for --fixture"
+        },
+        "run": {
+          "type": "string",
+          "description": "Optional PipelineRun ID filter"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Maximum LoopLog entries to load"
+        },
+        "base-commit": {
+          "type": "string",
+          "description": "Git commit ref for snapshot provenance"
+        },
+        "sdk-version": {
+          "type": "string",
+          "description": "SDK version for snapshot provenance"
+        },
+        "scoring-rule-version": {
+          "type": "string",
+          "description": "Section 8.2 scoring rule version"
+        },
+        "env": {
+          "type": "string",
+          "enum": ["local", "sandbox", "production"],
+          "description": "Optional target environment"
+        },
+        "state-dir": {
+          "type": "string",
+          "description": "Local orchestrator state directory"
+        },
+        "url": {
+          "type": "string",
+          "description": "Override Control Plane / Dashboard base URL"
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "eval_run_id": { "type": "string" }
+      }
+    },
+    "effects": {
+      "local": "write",
+      "remote": "read"
+    },
+    "risk": "low",
+    "permissions": ["patrol.eval.run"],
+    "confirmation": "none",
+    "mayIncurCost": true,
+    "supports": {
+      "dryRun": true,
+      "async": false,
+      "resume": false
+    },
+    "outputMode": "json",
+    "useWhen": ["Measuring Section 8.2 metrics on a held-out replay suite"],
+    "avoidWhen": ["Targeting production customer data directly"],
+    "examples": [
+      "aisaaskit patrol eval run --suite patrol-gates --target wf-saas-qa-repair@1.0.0 --json"
+    ]
+  },
+  {
+    "id": "patrol.eval.compare",
+    "path": ["patrol", "eval", "compare"],
+    "summary": "General-purpose blind replay scorecard comparison between any two replay runs/snapshots (improved | regressed | unchanged | inconclusive)",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "suite": {
+          "type": "string",
+          "description": "Evaluation replay suite ID (defaults to baseline snapshot suite or patrol-gates)"
+        },
+        "baseline": {
+          "type": "string",
+          "description": "Baseline snapshot file, inline JSON, eval_run_id, or version ref (or pass positional <baseline_id> <candidate_id>)"
+        },
+        "candidate": {
+          "type": "string",
+          "description": "Candidate snapshot file, inline JSON, eval_run_id, or version ref (or pass positional <baseline_id> <candidate_id>)"
+        },
+        "app": {
+          "type": "string",
+          "description": "Optional app ID when comparing snapshots derived from Dashboard LoopLogs"
+        },
+        "project": {
+          "type": "string",
+          "description": "Project ID (alias for --app)"
+        },
+        "touched-paths": {
+          "type": "string",
+          "description": "Comma-separated touched file paths checked against read-only protection zone"
+        },
+        "min-samples": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Minimum sample count threshold"
+        },
+        "improvement-threshold": {
+          "type": "number",
+          "description": "Minimum delta required for an improved verdict"
+        },
+        "max-cost-increase-ratio": {
+          "type": "number",
+          "description": "Maximum allowed relative cost increase ratio"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Maximum LoopLog entries to inspect"
+        },
+        "env": {
+          "type": "string",
+          "enum": ["local", "sandbox", "production"],
+          "description": "Optional target environment"
+        },
+        "state-dir": {
+          "type": "string",
+          "description": "Local orchestrator state directory"
+        },
+        "url": {
+          "type": "string",
+          "description": "Override Control Plane / Dashboard base URL"
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "verdict": {
+          "type": "string",
+          "enum": ["improved", "regressed", "unchanged", "inconclusive"]
+        },
+        "promotable": { "type": "boolean" }
+      }
+    },
+    "effects": {
+      "local": "read",
+      "remote": "read"
+    },
+    "risk": "low",
+    "permissions": ["patrol.eval.run"],
+    "confirmation": "none",
+    "mayIncurCost": true,
+    "supports": {
+      "dryRun": false,
+      "async": false,
+      "resume": false
+    },
+    "outputMode": "json",
+    "useWhen": ["General-purpose blind replay scorecard comparison between any two replay runs or snapshots (improved | regressed | unchanged | inconclusive)"],
+    "avoidWhen": ["Baseline and candidate use different commits or SDK versions"],
+    "examples": [
+      "aisaaskit patrol eval compare --suite patrol-gates --baseline wf-saas-qa-repair@1.0.0 --candidate wf-saas-qa-repair@1.0.1 --json",
+      "aisaaskit patrol eval compare eval-101 eval-102 --json"
+    ]
+  },
+  {
+    "id": "patrol.eval.report",
+    "path": ["patrol", "eval", "report"],
+    "summary": "Generate Section 8.2 scorecard with exact numerators, denominators, coverage, and cost breakdown",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Evaluation run ID or PipelineRun ID (or pass positional <eval-run-id>)"
+        },
+        "run": {
+          "type": "string",
+          "description": "Alias for --id"
+        },
+        "app": {
+          "type": "string",
+          "description": "Optional app ID filter"
+        },
+        "project": {
+          "type": "string",
+          "description": "Project ID (alias for --app)"
+        },
+        "env": {
+          "type": "string",
+          "enum": ["local", "sandbox", "production"],
+          "description": "Optional target environment"
+        },
+        "file": {
+          "type": "string",
+          "description": "Optional local snapshot or LoopLog fixture file"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Maximum LoopLog entries to aggregate"
+        },
+        "state-dir": {
+          "type": "string",
+          "description": "Local orchestrator state directory"
+        },
+        "url": {
+          "type": "string",
+          "description": "Override Control Plane / Dashboard base URL"
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object"
+    },
+    "effects": {
+      "local": "read",
+      "remote": "read"
+    },
+    "risk": "low",
+    "permissions": ["patrol.eval.read"],
+    "confirmation": "none",
+    "mayIncurCost": false,
+    "supports": {
+      "dryRun": false,
+      "async": false,
+      "resume": false
+    },
+    "outputMode": "json",
+    "useWhen": ["Reviewing evaluation metrics and failure cases before A4 promotion review"],
+    "avoidWhen": [],
+    "examples": [
+      "aisaaskit patrol eval report --id eval-105 --json",
+      "aisaaskit patrol eval report eval-105 --json"
+    ]
+  },
+  {
+    "id": "patrol.evolve.list",
+    "path": ["patrol", "evolve", "list"],
+    "summary": "List evolution proposals from Control Plane (/v1/control/evolution/proposals) or local proposal store",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "description": "Filter proposals by status (pending, approved, promoted, rejected, rolled_back)"
+        },
+        "env": {
+          "type": "string",
+          "enum": ["local", "sandbox", "production"],
+          "description": "Target environment"
+        },
+        "app": {
+          "type": "string",
+          "description": "Optional app ID filter"
+        },
+        "project": {
+          "type": "string",
+          "description": "Project ID (alias for --app)"
+        },
+        "workflow": {
+          "type": "string",
+          "description": "Optional target workflow ID filter"
+        },
+        "file": {
+          "type": "string",
+          "description": "Optional local proposals JSON/JSONL file path"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Maximum proposals to return"
+        },
+        "state-dir": {
+          "type": "string",
+          "description": "Local orchestrator state directory"
+        },
+        "url": {
+          "type": "string",
+          "description": "Override Control Plane / Dashboard base URL"
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "count": { "type": "integer" },
+        "proposals": { "type": "array" }
+      }
+    },
+    "effects": {
+      "local": "read",
+      "remote": "read"
+    },
+    "risk": "low",
+    "permissions": ["patrol.evolve.read"],
+    "confirmation": "none",
+    "mayIncurCost": false,
+    "supports": {
+      "dryRun": false,
+      "async": false,
+      "resume": false
+    },
+    "outputMode": "json",
+    "useWhen": ["Inspecting pending or promoted evolution proposals across Control Plane or local store"],
+    "avoidWhen": [],
+    "examples": [
+      "aisaaskit patrol evolve list --env sandbox --json",
+      "aisaaskit patrol evolve list --env production --status pending --json"
+    ]
+  },
+  {
+    "id": "patrol.evolve.propose",
+    "path": ["patrol", "evolve", "propose"],
+    "summary": "Propose a single-variable Skill, Workflow DAG, or Model Routing candidate from LoopLog evidence",
+    "inputSchema": {
+      "type": "object",
+      "required": ["workflow"],
+      "properties": {
+        "workflow": {
+          "type": "string",
+          "description": "Target closed-loop workflow ID"
+        },
+        "run": {
+          "type": "string",
+          "description": "Source PipelineRun ID providing LoopLog evidence"
+        },
+        "skill": {
+          "type": "string",
+          "description": "Optional target skill ID for single-variable skill evolution"
+        },
+        "app": {
+          "type": "string",
+          "description": "Optional app ID filter when fetching Dashboard LoopLogs"
+        },
+        "project": {
+          "type": "string",
+          "description": "Project ID (alias for --app)"
+        },
+        "env": {
+          "type": "string",
+          "enum": ["local", "sandbox", "production"],
+          "description": "Target environment"
+        },
+        "file": {
+          "type": "string",
+          "description": "Optional local LoopLog JSON/JSONL evidence file"
+        },
+        "touched-paths": {
+          "type": "string",
+          "description": "Comma-separated candidate paths checked against read-only protection zone"
+        },
+        "create-tickets": {
+          "type": "boolean",
+          "description": "Create real persisted sdk_bug tickets in Control Plane for proposed sdk_bug_routes (default false: emit proposed_ticket_draft only)"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Maximum LoopLog entries to analyze"
+        },
+        "state-dir": {
+          "type": "string",
+          "description": "Local orchestrator state directory"
+        },
+        "url": {
+          "type": "string",
+          "description": "Override Control Plane / Dashboard base URL"
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "proposal_id": { "type": "string" }
+      }
+    },
+    "effects": {
+      "local": "write",
+      "remote": "read"
+    },
+    "risk": "low",
+    "permissions": ["patrol.evolve.propose"],
+    "confirmation": "none",
+    "mayIncurCost": true,
+    "supports": {
+      "dryRun": true,
+      "async": false,
+      "resume": false
+    },
+    "outputMode": "json",
+    "useWhen": ["Synthesizing targeted single-variable improvements from LoopLog x AppGraph hotspots"],
+    "avoidWhen": ["Candidate would touch L0 gates, A4 guardrails, or hidden eval answers"],
+    "examples": [
+      "aisaaskit patrol evolve propose --workflow wf-saas-qa-repair --run run-121 --json",
+      "aisaaskit patrol evolve propose --workflow wf-saas-qa-repair --run run-121 --skill aisaaskit-app-walkthrough --json"
+    ]
+  },
+  {
+    "id": "patrol.evolve.test",
+    "path": ["patrol", "evolve", "test"],
+    "summary": "Pre-promotion safety gate for a specific evolution proposal (--id / --proposal), enforcing read-only protection zones (touched-paths / touched-symbols) plus protected golden suite non-regression before patrol evolve promote",
+    "inputSchema": {
+      "type": "object",
+      "required": ["suite"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Evolution proposal ID or file (or pass positional <proposal-id>)"
+        },
+        "proposal": {
+          "type": "string",
+          "description": "Alias for --id"
+        },
+        "suite": {
+          "type": "string",
+          "description": "Protected golden evaluation replay suite ID"
+        },
+        "file": {
+          "type": "string",
+          "description": "Optional local proposal fixture JSON file"
+        },
+        "baseline": {
+          "type": "string",
+          "description": "Optional baseline replay snapshot file"
+        },
+        "candidate": {
+          "type": "string",
+          "description": "Optional candidate replay snapshot file"
+        },
+        "touched-paths": {
+          "type": "string",
+          "description": "Comma-separated touched paths checked against read-only protection zone"
+        },
+        "touched-symbols": {
+          "type": "string",
+          "description": "Comma-separated touched symbols checked against read-only protection zone"
+        },
+        "env": {
+          "type": "string",
+          "enum": ["local", "sandbox", "production"],
+          "description": "Optional target environment"
+        },
+        "state-dir": {
+          "type": "string",
+          "description": "Local orchestrator state directory"
+        },
+        "url": {
+          "type": "string",
+          "description": "Override Control Plane / Dashboard base URL"
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object"
+    },
+    "effects": {
+      "local": "read",
+      "remote": "none"
+    },
+    "risk": "low",
+    "permissions": ["patrol.eval.run"],
+    "confirmation": "none",
+    "mayIncurCost": false,
+    "supports": {
+      "dryRun": false,
+      "async": false,
+      "resume": false
+    },
+    "outputMode": "json",
+    "useWhen": ["Pre-promotion safety gate for a specific evolution proposal (--id / --proposal), enforcing read-only protection zones (touched-paths / touched-symbols) plus protected golden suite non-regression before patrol evolve promote"],
+    "avoidWhen": [],
+    "examples": [
+      "aisaaskit patrol evolve test --id evp-101 --suite patrol-gates --json",
+      "aisaaskit patrol evolve test evp-101 --suite patrol-gates --json"
+    ]
+  },
+  {
+    "id": "patrol.evolve.promote",
+    "path": ["patrol", "evolve", "promote"],
+    "summary": "Promote a blind-replay-improved candidate into aisaas.lock (A4 ALWAYS_REQUIRE_HUMAN)",
+    "inputSchema": {
+      "type": "object",
+      "required": ["approval-token", "env"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Evolution proposal ID to promote (or pass positional <proposal-id>)"
+        },
+        "proposal": {
+          "type": "string",
+          "description": "Alias for --id"
+        },
+        "approval-token": {
+          "type": "string",
+          "description": "Explicit A4 human approval token (>= 8 chars)"
+        },
+        "env": {
+          "type": "string",
+          "enum": ["local", "sandbox", "production"],
+          "description": "Target environment"
+        },
+        "comparison": {
+          "type": "string",
+          "description": "Optional blind-replay comparison verdict JSON file"
+        },
+        "touched-paths": {
+          "type": "string",
+          "description": "Comma-separated touched paths checked against read-only protection zone"
+        },
+        "touched-symbols": {
+          "type": "string",
+          "description": "Comma-separated touched symbols checked against read-only protection zone"
+        },
+        "lock-file": {
+          "type": "string",
+          "description": "Optional explicit aisaas.lock path to write promoted version lock"
+        },
+        "state-dir": {
+          "type": "string",
+          "description": "Local orchestrator state directory"
+        },
+        "url": {
+          "type": "string",
+          "description": "Override Control Plane / Dashboard base URL"
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object"
+    },
+    "effects": {
+      "local": "write",
+      "remote": "write"
+    },
+    "risk": "high",
+    "permissions": ["patrol.evolve.promote", "a4.human_approved"],
+    "confirmation": "required",
+    "mayIncurCost": false,
+    "supports": {
+      "dryRun": true,
+      "async": false,
+      "resume": false
+    },
+    "outputMode": "json",
+    "useWhen": ["Applying an approved skill/workflow evolution after A4 maintainer sign-off"],
+    "avoidWhen": ["Automated promotion without explicit A4 human approval"],
+    "examples": [
+      "aisaaskit patrol evolve promote --id evp-101 --approval-token <human-token> --env sandbox --dry-run --json",
+      "aisaaskit patrol evolve promote --proposal evp-101 --approval-token <human-token> --env production --json"
+    ]
+  },
+  {
+    "id": "patrol.evolve.rollback",
+    "path": ["patrol", "evolve", "rollback"],
+    "summary": "Revert a promoted Skill or Workflow version in aisaas.lock back to previous stable digest",
+    "inputSchema": {
+      "type": "object",
+      "required": ["workflow", "to-version", "env"],
+      "properties": {
+        "workflow": {
+          "type": "string",
+          "description": "Target workflow or skill ID to revert"
+        },
+        "to-version": {
+          "type": "string",
+          "description": "Previous stable version or digest to restore"
+        },
+        "env": {
+          "type": "string",
+          "enum": ["local", "sandbox", "production"],
+          "description": "Target environment"
+        },
+        "reason": {
+          "type": "string",
+          "description": "Rollback audit reason"
+        },
+        "state-dir": {
+          "type": "string",
+          "description": "Local orchestrator state directory"
+        },
+        "url": {
+          "type": "string",
+          "description": "Override Control Plane / Dashboard base URL"
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object"
+    },
+    "effects": {
+      "local": "write",
+      "remote": "write"
+    },
+    "risk": "medium",
+    "permissions": ["patrol.evolve.rollback"],
+    "confirmation": "required",
+    "mayIncurCost": false,
+    "supports": {
+      "dryRun": true,
+      "async": false,
+      "resume": false
+    },
+    "outputMode": "json",
+    "useWhen": ["Immediately disabling a regressed skill/workflow canary"],
+    "avoidWhen": [],
+    "examples": [
+      "aisaaskit patrol evolve rollback --workflow wf-saas-qa-repair --to-version 1.0.0 --env production --json",
+      "aisaaskit patrol evolve rollback --workflow wf-saas-qa-repair --to-version 1.0.0 --env sandbox --dry-run --json"
+    ]
+  }
+]

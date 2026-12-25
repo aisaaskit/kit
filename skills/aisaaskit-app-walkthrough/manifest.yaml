@@ -1,0 +1,31 @@
+id: aisaaskit-app-walkthrough
+version: 2.0.2
+layer: L1
+kind: workflow
+summary: AppGraph-targeted, QA-isolated browser and business journey walkthrough, smoke verification, ticket triage, and cross-agent handoff
+triggers:
+  categories: [qa, walkthrough, smoke, regression, browser]
+  symptoms: [route_changed, funnel_drop, post_deploy_verify, broken_page, business_journey_failed]
+requires:
+  commands:
+    - base.whoami
+    - base.login
+    - project.list
+    - project.link
+    - project.graph.export
+    - project.graph.query
+    - project.graph.diff
+    - project.logs
+    - qa.smoke
+    - qa.walkthrough
+    - qa.seo
+    - ops.ticket.create
+    - ops.ticket.list
+    - ops.ticket.show
+    - ops.ticket.claim
+    - ops.ticket.comment
+    - ops.ticket.handoff
+    - ops.ticket.close
+    - ops.loops
+  permissions: [qa.run, qa.write, logs.read, dashboard.write]
+outputs: [walkthrough_report, browser_evidence, tickets, evidence_refs, ticket_handoff]

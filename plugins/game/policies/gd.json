@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "channel": "gd",
+  "display_name": "GameDistribution (Azerion) HTML5 Portal",
+  "version": "1.0.0",
+  "updated_at": "2026-12-25T00:00:00Z",
+  "source_url": "https://gamedistribution.com/sdk",
+  "qualifications": {
+    "supported_entities": ["personal", "enterprise"],
+    "iaa_requires_isbn_license": false,
+    "iap_requires_isbn_license": false,
+    "requires_software_copyright": false,
+    "requires_icp_filing": false,
+    "supported_age_ratings": ["All Ages", "Teen"],
+    "requires_privacy_popup": false,
+    "requires_anti_addiction_for_iap": false
+  },
+  "package_limits": {
+    "max_main_bytes": 52428800,
+    "max_total_bytes": 104857600
+  },
+  "a4_required_actions": [
+    "minigame_qualification_or_official_submit"
+  ],
+  "rules": [
+    {
+      "id": "gd.blur_pause_mute",
+      "category": "runtime_compliance",
+      "severity": "error",
+      "title": "Pause gameplay & mute audio during gdsdk ad breaks and tab blur",
+      "description": "GameDistribution requires pausing game logic and muting audio on SDK_GAME_PAUSE and tab visibility loss.",
+      "check_key": "hasBlurPauseAndResume",
+      "expected": true,
+      "a4_human_only": false
+    },
+    {
+      "id": "gd.no_outbound_or_cross_promo",
+      "category": "runtime_compliance",
+      "severity": "error",
+      "title": "Zero external links or site branding in syndicated bundle",
+      "description": "GameDistribution syndicates across publisher partner sites and forbids external outbound links or cross-promo.",
+      "check_key": "noOutboundOrCrossPromo",
+      "expected": true,
+      "a4_human_only": false
+    },
+    {
+      "id": "gd.package_budget",
+      "category": "package_budget",
+      "severity": "error",
+      "title": "Initial ZIP bundle <= 50 MB",
+      "description": "GameDistribution ZIP archive initial payload must remain within 50 MB.",
+      "check_key": "mainPackageBytesMax",
+      "expected": 52428800,
+      "a4_human_only": false
+    }
+  ]
+}

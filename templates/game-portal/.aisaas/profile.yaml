@@ -1,0 +1,30 @@
+project_id: {{APP_SLUG}}
+name: {{APP_NAME}}
+template: game-portal
+capabilities: [analytics, seo]
+primary_goal: "Deliver an instant, login-free HTML5 puzzle game portal and companion solver suite with zero-CLS layout, SEO/GEO structured data, and first-party funnel tracking."
+autonomy:
+  level: A2
+  pull_interval_seconds: 120
+  daily_budget_usd: 15
+  auto_release_allowlist:
+    enabled: false
+    paths: []
+    require_independent_verify: true
+    allow_schema_migrations: false
+funnels:
+  - id: core_game
+    name: "Game Portal Engagement Funnel"
+    events: [page_view, game_loaded, game_started, game_completed]
+  - id: solver_to_game
+    name: "Solver to Game Conversion Funnel"
+    events: [solver_attempt, solver_result, solver_to_game, game_started]
+guardrails:
+  - zero_login_wall_public_entry
+  - faq_jsonld_exact_parity
+  - zero_cross_env_resource_mixing
+  - qa_traffic_isolation
+  - play_next_zero_orphan_islands
+rollback:
+  strategy: code_only
+  require_health_check: true

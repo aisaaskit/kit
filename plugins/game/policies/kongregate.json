@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "channel": "kongregate",
+  "display_name": "Kongregate HTML5 Portal",
+  "version": "1.0.0",
+  "updated_at": "2026-12-25T00:00:00Z",
+  "source_url": "https://docs.kongregate.com/",
+  "qualifications": {
+    "supported_entities": ["personal", "enterprise"],
+    "iaa_requires_isbn_license": false,
+    "iap_requires_isbn_license": false,
+    "requires_software_copyright": false,
+    "requires_icp_filing": false,
+    "supported_age_ratings": ["E", "E10+", "T"],
+    "requires_privacy_popup": false,
+    "requires_anti_addiction_for_iap": false
+  },
+  "package_limits": {
+    "max_main_bytes": 52428800,
+    "max_total_bytes": 104857600
+  },
+  "a4_required_actions": [
+    "minigame_qualification_or_official_submit"
+  ],
+  "rules": [
+    {
+      "id": "kongregate.no_outbound_or_cross_promo",
+      "category": "runtime_compliance",
+      "severity": "error",
+      "title": "Zero outbound links and cross-promotion in Kongregate iframe bundle",
+      "description": "Kongregate HTML5 iframe ZIP bundles must be self-contained with zero external outbound links or cross-promo.",
+      "check_key": "noOutboundOrCrossPromo",
+      "expected": true,
+      "a4_human_only": false
+    },
+    {
+      "id": "kongregate.blur_pause_mute",
+      "category": "runtime_compliance",
+      "severity": "error",
+      "title": "Auto-pause & audio mute on tab blur",
+      "description": "Game must pause and mute audio cleanly when losing browser tab focus.",
+      "check_key": "hasBlurPauseAndResume",
+      "expected": true,
+      "a4_human_only": false
+    },
+    {
+      "id": "kongregate.package_budget",
+      "category": "package_budget",
+      "severity": "error",
+      "title": "Bundle size <= 50 MB",
+      "description": "Kongregate HTML5 ZIP bundle must remain within 50 MB.",
+      "check_key": "mainPackageBytesMax",
+      "expected": 52428800,
+      "a4_human_only": false
+    }
+  ]
+}
