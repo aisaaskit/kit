@@ -18,6 +18,7 @@ import {
 } from '@aisaaskit/kit/storage'
 import { createR2WorkspaceFS } from '@aisaaskit/agent/workspace-fs'
 import {
+  collectExtraReadOnlyRuntimeBinds,
   createSandboxRunnerServer,
   createSandboxServer,
   detectBwrapPath,
@@ -1162,8 +1163,8 @@ rl.on('line', (line) => {
       }
     })
 
-    it('syncs SANDBOX_RUNNER_VERSION to 0.7.10, probes bwrap namespace capability, and prefers /bin/bash for ulimit', () => {
-      expect(SANDBOX_RUNNER_VERSION).toBe('0.7.10')
+    it('syncs SANDBOX_RUNNER_VERSION to 0.7.11, probes bwrap namespace capability, and prefers /bin/bash for ulimit', () => {
+      expect(SANDBOX_RUNNER_VERSION).toBe('0.7.11')
 
       const noStandardPaths = () => {
         const err = new Error('ENOENT') as NodeJS.ErrnoException
@@ -1207,6 +1208,18 @@ rl.on('line', (line) => {
       expect(detectPreferredShellPath((p) => p === '/bin/bash')).toBe('/bin/bash')
       expect(detectPreferredShellPath((p) => p === '/usr/bin/bash')).toBe('/usr/bin/bash')
       expect(detectPreferredShellPath(() => false)).toBe('/bin/sh')
+
+      // Extra read-only runtime binds expose non-/usr Node bin dirs (e.g. GitHub Actions hostedtoolcache / nvm) without exposing /home or /opt
+      expect(collectExtraReadOnlyRuntimeBinds('/opt/hostedtoolcache/node/22.24.0/x64/bin/node')).toEqual([
+        '/opt/hostedtoolcache/node/22.24.0/x64/bin',
+      ])
+      expect(collectExtraReadOnlyRuntimeBinds('/home/runner/.nvm/versions/node/v22.12.0/bin/node')).toEqual([
+        '/home/runner/.nvm/versions/node/v22.12.0/bin',
+      ])
+      expect(collectExtraReadOnlyRuntimeBinds('/usr/bin/node')).toEqual([])
+      expect(collectExtraReadOnlyRuntimeBinds('/bin/node')).toEqual([])
+      expect(collectExtraReadOnlyRuntimeBinds('/home/runner/node')).toEqual([])
+      expect(collectExtraReadOnlyRuntimeBinds('/opt/node')).toEqual([])
     })
 
     it('resolves bwrap via fs.accessSync(X_OK) on standard paths before falling back to which, uses stdio:pipe, and emits sandbox_runner_bwrap_probe_failed in auto mode', async () => {

@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash, timingSafeEqual } from 'node:crypto'
-import { accessSync, constants as fsConstants, existsSync, type Stats } from 'node:fs'
+import { accessSync, constants as fsConstants, existsSync, realpathSync, type Stats } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import * as http from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -8,7 +8,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 
-export const SANDBOX_RUNNER_VERSION = '0.7.10'
+export const SANDBOX_RUNNER_VERSION = '0.7.11'
 
 export type SandboxIsolationMode = 'auto' | 'bwrap' | 'process'
 export type ResolvedIsolationMode = 'bwrap' | 'process'
@@ -368,6 +368,37 @@ export function detectPreferredShellPath(existsFn: (p: string) => boolean = exis
   if (existsFn('/bin/bash')) return '/bin/bash'
   if (existsFn('/usr/bin/bash')) return '/usr/bin/bash'
   return '/bin/sh'
+}
+
+const ALREADY_MOUNTED_BWRAP_ROOTS = new Set(['usr', 'bin', 'lib', 'lib64', 'etc', 'proc', 'dev', 'tmp'])
+const FORBIDDEN_BWRAP_EXACT_DIRS = new Set(['/', '/home', '/root', '/var', '/opt', '/srv', '/mnt', '/media'])
+
+/**
+ * Returns additional read-only runtime bin directories needed inside bwrap when Node
+ * lives outside standard `/usr` or `/bin` trees (e.g. GitHub Actions `/opt/hostedtoolcache/node/.../bin`,
+ * nvm/fnm/volta installations). Only binds the exact `bin` directory holding `execPath`
+ * (never broad `/opt`, `/home`, or user home directories).
+ */
+export function collectExtraReadOnlyRuntimeBinds(execPath: string = process.execPath): string[] {
+  const candidates = new Set<string>()
+  const addFromExec = (raw: string) => {
+    if (!raw || !raw.startsWith('/')) return
+    const binDir = path.posix.dirname(raw.replaceAll('\\', '/'))
+    const segments = binDir.split('/').filter(Boolean)
+    if (segments.length < 2) return
+    if (ALREADY_MOUNTED_BWRAP_ROOTS.has(segments[0]!)) return
+    if (FORBIDDEN_BWRAP_EXACT_DIRS.has(binDir)) return
+    if ((segments[0] === 'home' || segments[0] === 'root') && segments.length < 3) return
+    candidates.add(binDir)
+  }
+  addFromExec(execPath)
+  try {
+    const resolved = realpathSync(execPath)
+    addFromExec(resolved)
+  } catch {
+    // ignore synthetic/unresolvable paths in unit tests
+  }
+  return [...candidates]
 }
 
 function detectSystemdRunPath(): string | null {
@@ -1237,6 +1268,7 @@ export function createSandboxRunnerServer(
             '--ro-bind-try', '/lib', '/lib',
             '--ro-bind-try', '/lib64', '/lib64',
             '--ro-bind-try', '/etc', '/etc',
+            ...collectExtraReadOnlyRuntimeBinds().flatMap((dir) => ['--ro-bind-try', dir, dir]),
             '--proc', '/proc',
             '--dev', '/dev',
             '--tmpfs', '/tmp',

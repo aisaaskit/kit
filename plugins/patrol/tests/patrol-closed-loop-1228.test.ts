@@ -379,8 +379,8 @@ describe('Patrol Closed-Loop Hardening (1228)', () => {
         sdkPolicyBody: {
           packages: {
             '@aisaaskit/cli': {
-              latest: '0.7.10',
-              recommended: '0.7.10',
+              latest: '0.7.11',
+              recommended: '0.7.11',
               min_required: '0.7.5',
               blocked_versions: ['0.7.6'],
             },

@@ -276,7 +276,7 @@ describe('L4 Self-Evolution Defect Regressions (TK-f1f19c3957d9, TK-995f8caabc6b
     expect(detectedVersion.length).toBeGreaterThan(0)
 
     const monorepoDetected = resolveCurrentSdkVersion({ cwd: makeTempDir('sdk-ver-isolated-') })
-    expect(monorepoDetected).toBe('0.7.10')
+    expect(monorepoDetected).toBe('0.7.11')
 
     // 1b. Resolves `@aisaaskit/cli` version when invoked via `npm i -g aisaaskit` root `bin.js`
     const npmNestedRoot = makeTempDir('sdk-ver-npm-nested-')
