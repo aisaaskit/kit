@@ -1,37 +1,39 @@
 {
   "name": "@aisaaskit/core",
-  "version": "0.3.33",
+  "version": "0.7.9",
+  "description": "Edge-safe core primitives for AISaaS Kit — typed site config, secret-leakage guards, action contracts, AppGraph DAG verification, and first-party tracking schemas",
   "type": "module",
   "sideEffects": false,
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
-    },
-    "./contracts": {
-      "types": "./dist/contracts/index.d.ts",
-      "default": "./dist/contracts/index.js"
     }
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "prepublishOnly": "pnpm run build && node ../../scripts/assert-clean-publish.mjs"
   },
   "dependencies": {
     "zod": "^3.24.2"
   },
   "files": [
-    "dist"
+    "dist",
+    "!dist/**/*.map"
   ],
   "license": "MIT",
   "publishConfig": {
     "access": "public"
   },
-  "homepage": "https://github.com/aisaaskit/kit",
+  "homepage": "https://aisaaskit.app",
   "repository": {
     "type": "git",
-    "url": "https://github.com/aisaaskit/kit.git",
+    "url": "git+https://github.com/aisaaskit/kit.git",
     "directory": "packages/core"
+  },
+  "bugs": {
+    "url": "https://github.com/aisaaskit/kit/issues"
   }
 }

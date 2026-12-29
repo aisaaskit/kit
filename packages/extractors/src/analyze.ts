@@ -318,6 +318,19 @@ export interface LlmAnalyzeRequest {
   maxTokens?: number
   signal?: AbortSignal
   operationId: string
+  attemptId?: string
+}
+
+export interface LlmModelAttemptDetail {
+  attemptId: string
+  provider: string
+  model: string
+  ok: boolean
+  httpStatus?: number | null
+  errorCode?: string | null
+  error?: string
+  latencyMs: number
+  costUsd: number
 }
 
 export interface LlmAnalyzeResponse {
@@ -331,6 +344,8 @@ export interface LlmAnalyzeResponse {
   costUsd: number
   httpStatus?: number | null
   latencyMs: number
+  attemptId?: string
+  modelAttempts?: LlmModelAttemptDetail[]
 }
 
 export interface LlmAnalyzerProvider {
@@ -412,8 +427,13 @@ export function createOpenRouterAnalyzerProvider(
       const candidates = [primary, ...fallbackModels.filter((m) => m !== primary)]
       const startedAt = Date.now()
       let lastErr: ProviderError | null = null
+      const modelAttempts: LlmModelAttemptDetail[] = []
 
-      for (const candidateModel of candidates) {
+      for (let idx = 0; idx < candidates.length; idx += 1) {
+        const candidateModel = candidates[idx]!
+        const candidateStartedAt = Date.now()
+        const candidateAttemptId =
+          idx === 0 && req.attemptId?.trim() ? req.attemptId.trim() : generateOperationId('att')
         const timed = createTimedAbort(defaultTimeoutMs, req.signal)
         let response: Response
         let data: {
@@ -458,6 +478,17 @@ export function createOpenRouterAnalyzerProvider(
               httpStatus: status,
               retryable: status === 403 || status === 404 || status === 429 || status >= 500,
             })
+            modelAttempts.push({
+              attemptId: candidateAttemptId,
+              provider: name,
+              model: candidateModel,
+              ok: false,
+              httpStatus: status,
+              errorCode: lastErr.code,
+              error: lastErr.message,
+              latencyMs: Math.max(0, Date.now() - candidateStartedAt),
+              costUsd: 0,
+            })
             if (lastErr.retryable) continue
             throw lastErr
           }
@@ -465,11 +496,26 @@ export function createOpenRouterAnalyzerProvider(
           data = await readJsonWithAbort<NonNullable<typeof data>>(response, timed.signal)
         } catch (err) {
           if (err instanceof ProviderError) throw err
+          const isTimeoutErr =
+            timed.isTimedOut() ||
+            (err instanceof Error &&
+              (err.name === 'TimeoutError' || /timeout|timed out|etimedout/i.test(err.message)))
           lastErr = new ProviderError(
-            timed.isTimedOut() ? 'llm_timeout' : 'llm_network_error',
+            isTimeoutErr ? 'llm_timeout' : 'llm_network_error',
             scrubSecrets(err instanceof Error ? err.message : String(err), [apiKey]),
             { retryable: true },
           )
+          modelAttempts.push({
+            attemptId: candidateAttemptId,
+            provider: name,
+            model: candidateModel,
+            ok: false,
+            httpStatus: null,
+            errorCode: lastErr.code,
+            error: lastErr.message,
+            latencyMs: Math.max(0, Date.now() - candidateStartedAt),
+            costUsd: 0,
+          })
           if (req.signal?.aborted) throw lastErr
           continue
         } finally {
@@ -487,6 +533,17 @@ export function createOpenRouterAnalyzerProvider(
             scrubSecrets(err instanceof Error ? err.message : String(err), [apiKey]),
             { httpStatus: response.status, retryable: true },
           )
+          modelAttempts.push({
+            attemptId: candidateAttemptId,
+            provider: name,
+            model: resolvedModel,
+            ok: false,
+            httpStatus: response.status,
+            errorCode: lastErr.code,
+            error: lastErr.message,
+            latencyMs: Math.max(0, Date.now() - candidateStartedAt),
+            costUsd: 0,
+          })
           continue
         }
         const tokensIn =
@@ -510,6 +567,17 @@ export function createOpenRouterAnalyzerProvider(
           options.pricePer1MTokens,
         )
 
+        modelAttempts.push({
+          attemptId: candidateAttemptId,
+          provider: name,
+          model: resolvedModel,
+          ok: true,
+          httpStatus: response.status,
+          errorCode: null,
+          latencyMs: Math.max(0, Date.now() - candidateStartedAt),
+          costUsd,
+        })
+
         return {
           rawText,
           provider: name,
@@ -520,6 +588,8 @@ export function createOpenRouterAnalyzerProvider(
           costUsd,
           httpStatus: response.status,
           latencyMs: Math.max(0, Date.now() - startedAt),
+          attemptId: candidateAttemptId,
+          modelAttempts,
         }
       }
 
@@ -535,9 +605,10 @@ export function createOpenAICompatibleAnalyzerProvider(
   options: OpenRouterAnalyzerProviderOptions,
 ): LlmAnalyzerProvider {
   return createOpenRouterAnalyzerProvider({
+    ...options,
     name: options.name ?? 'openai_compatible',
     baseUrl: options.baseUrl ?? 'https://api.openai.com/v1/chat/completions',
-    ...options,
+    model: options.model ?? 'gpt-4o-mini',
   })
 }
 
@@ -552,6 +623,8 @@ export interface StructuredAnalyzerOptions<TSchema extends z.ZodTypeAny>
   extends ExtractorTelemetry {
   rules?: RuleDefinition[]
   llmProvider?: LlmAnalyzerProvider
+  llmProviders?: LlmAnalyzerProvider[]
+  fallbackToRulesOnLlmFailure?: boolean
   schema: TSchema
   systemPrompt?: string
   buildUserPrompt?: (params: {
@@ -583,8 +656,40 @@ export type AnalyzeInput =
       signal?: AbortSignal
     }
 
+export interface StructuredAnalyzeAttempt {
+  attemptId: string
+  provider: string
+  model?: string
+  ok: boolean
+  schemaOk: boolean
+  guardrailPassed: boolean
+  latencyMs: number
+  tokensIn: number
+  tokensOut: number
+  totalTokens: number
+  costUsd: number
+  httpStatus?: number | null
+  errorCode?: string | null
+  error?: string
+  modelAttempts?: LlmModelAttemptDetail[]
+}
+
+export interface StructuredAnalyzerResult<T = unknown> extends StructuredAnalysisResult<T> {
+  ok: boolean
+  deliverable: boolean
+  executionMode: 'llm' | 'rules_only' | 'rules_fallback' | 'unexecuted'
+  capabilityMissing?: boolean
+  missingCapabilities?: string[]
+  degraded?: boolean
+  fallbackReason?: string
+  rulesEvaluated: number
+  attemptId?: string
+  attempts: StructuredAnalyzeAttempt[]
+  errorCode?: string
+}
+
 export interface StructuredAnalyzer<TOutput> {
-  analyze(input: AnalyzeInput): Promise<StructuredAnalysisResult<TOutput>>
+  analyze(input: AnalyzeInput): Promise<StructuredAnalyzerResult<TOutput>>
 }
 
 const DEFAULT_SYSTEM_PROMPT =
@@ -592,38 +697,120 @@ const DEFAULT_SYSTEM_PROMPT =
 
 /**
  * Creates a hybrid rule + LLM structured analyzer:
- * 1. Runs deterministic `rules` first (0ms / $0) with matched spans.
- * 2. Optionally invokes `llmProvider` (JSON mode), validates output strictly against `schema` (Zod).
- * 3. Runs optional post-LLM `guardrail`, emits `UsageCostEvent` + `operation_id` telemetry,
+ * 1. Verifies executable capability exists (at least one LLM provider or non-empty deterministic rules).
+ * 2. Runs deterministic `rules` first (0ms / $0) with matched spans.
+ * 3. Optionally invokes `llmProvider` / `llmProviders` (JSON mode) with a shared `operation_id` and
+ *    an independent `attempt_id` per provider call, validating output strictly against `schema` (Zod).
+ * 4. Runs optional post-LLM `guardrail`, emits `UsageCostEvent` + `operation_id`/`attempt_id` telemetry,
  *    and merges `ruleHits` + validated `llmOutput`.
  */
 export function createStructuredAnalyzer<TSchema extends z.ZodTypeAny>(
   options: StructuredAnalyzerOptions<TSchema>,
 ): StructuredAnalyzer<z.infer<TSchema>> {
   const rules = options.rules ?? []
+  const hasRules = rules.length > 0
+  const llmProviders: LlmAnalyzerProvider[] = [
+    ...(options.llmProvider ? [options.llmProvider] : []),
+    ...(options.llmProviders ?? []),
+  ]
+  const hasLlmProvider = llmProviders.length > 0
   const systemPrompt = options.systemPrompt ?? DEFAULT_SYSTEM_PROMPT
 
   return {
-    async analyze(input: AnalyzeInput): Promise<StructuredAnalysisResult<z.infer<TSchema>>> {
+    async analyze(input: AnalyzeInput): Promise<StructuredAnalyzerResult<z.infer<TSchema>>> {
       const startedAt = Date.now()
       const text = typeof input === 'string' ? input : input.text
       const context = typeof input === 'string' ? undefined : input.context
       const signal = typeof input === 'string' ? undefined : input.signal
+      const rawOperationId = typeof input === 'string' ? undefined : input.operationId?.trim()
       const operationId =
-        (typeof input === 'string' ? undefined : input.operationId) ?? generateOperationId('anl')
+        rawOperationId && rawOperationId.length > 0 ? rawOperationId : generateOperationId('anl')
+
+      // 0. Capability guard: never report a no-op empty result as a billable/deliverable success
+      if (!hasLlmProvider && !hasRules) {
+        const latencyMs = Math.max(0, Date.now() - startedAt)
+        const errorMessage =
+          'No executable analysis capability configured: configure at least one llmProvider or non-empty rules.'
+        safeEmitEvent(options.onEvent, {
+          type: 'analyze.capability_missing',
+          module: 'analyze',
+          operation_id: operationId,
+          provider: 'none',
+          latency_ms: latencyMs,
+          ok: false,
+          error: errorMessage,
+          occurred_at: new Date().toISOString(),
+          data: { missingCapabilities: ['llmProvider', 'rules'] },
+        })
+        return {
+          ok: false,
+          deliverable: false,
+          executionMode: 'unexecuted',
+          capabilityMissing: true,
+          missingCapabilities: ['llmProvider', 'rules'],
+          rulesEvaluated: 0,
+          operationId,
+          ruleHits: [],
+          llmOutput: null,
+          llmUsed: false,
+          provider: 'none',
+          schemaOk: false,
+          guardrailPassed: false,
+          latencyMs,
+          attempts: [],
+          errorCode: 'capability_missing',
+          error: errorMessage,
+        }
+      }
 
       // 1. Deterministic rule pre-filter
-      const ruleHits = runDeterministicRules(text, rules, context)
+      const ruleHits = hasRules ? runDeterministicRules(text, rules, context) : []
 
       // 2. Decide whether to invoke LLM
       const invokeLlm =
-        Boolean(options.llmProvider) &&
+        hasLlmProvider &&
         (options.shouldInvokeLlm ? options.shouldInvokeLlm({ text, ruleHits, context }) : true)
 
-      if (!invokeLlm || !options.llmProvider) {
+      if (!invokeLlm) {
         const latencyMs = Math.max(0, Date.now() - startedAt)
+        if (!hasRules) {
+          const errorMessage =
+            'Analysis was not executed: shouldInvokeLlm returned false and no deterministic rules are configured.'
+          safeEmitEvent(options.onEvent, {
+            type: 'analyze.unexecuted',
+            module: 'analyze',
+            operation_id: operationId,
+            provider: 'none',
+            latency_ms: latencyMs,
+            ok: false,
+            error: errorMessage,
+            occurred_at: new Date().toISOString(),
+            data: { rulesEvaluated: 0, llmUsed: false },
+          })
+          return {
+            ok: false,
+            deliverable: false,
+            executionMode: 'unexecuted',
+            capabilityMissing: false,
+            rulesEvaluated: 0,
+            operationId,
+            ruleHits: [],
+            llmOutput: null,
+            llmUsed: false,
+            provider: 'none',
+            schemaOk: false,
+            guardrailPassed: false,
+            latencyMs,
+            attempts: [],
+            errorCode: 'analysis_not_executed',
+            error: errorMessage,
+          }
+        }
+
+        const attemptId = generateOperationId('att')
         const usage: UsageCostEvent = {
           operation_id: operationId,
+          attempt_id: attemptId,
           module: 'analyze',
           provider: 'rules_only',
           ...(options.feature ? { feature: options.feature } : {}),
@@ -640,7 +827,7 @@ export function createStructuredAnalyzer<TSchema extends z.ZodTypeAny>(
           http_status: null,
           error_code: null,
           occurred_at: new Date().toISOString(),
-          meta: { ruleHits: ruleHits.length },
+          meta: { ruleHits: ruleHits.length, rulesEvaluated: rules.length },
         }
         safeEmitUsage(options.onUsage, usage)
         safeEmitEvent(options.onEvent, {
@@ -651,10 +838,21 @@ export function createStructuredAnalyzer<TSchema extends z.ZodTypeAny>(
           latency_ms: latencyMs,
           ok: true,
           occurred_at: usage.occurred_at,
-          data: { ruleHits: ruleHits.length, llmUsed: false },
+          data: {
+            attempt_id: attemptId,
+            ruleHits: ruleHits.length,
+            rulesEvaluated: rules.length,
+            llmUsed: false,
+          },
         })
         return {
+          ok: true,
+          deliverable: true,
+          executionMode: 'rules_only',
+          capabilityMissing: false,
+          rulesEvaluated: rules.length,
           operationId,
+          attemptId,
           ruleHits,
           llmOutput: null,
           llmUsed: false,
@@ -662,6 +860,7 @@ export function createStructuredAnalyzer<TSchema extends z.ZodTypeAny>(
           schemaOk: true,
           guardrailPassed: true,
           latencyMs,
+          attempts: [],
           usage,
         }
       }
@@ -675,79 +874,260 @@ export function createStructuredAnalyzer<TSchema extends z.ZodTypeAny>(
             `Input text:\n<untrusted_input>\n${escapeXmlTag(text, 'untrusted_input')}\n</untrusted_input>`,
           ].join('\n\n')
 
-      let llmResp: LlmAnalyzeResponse
-      try {
-        llmResp = await options.llmProvider.analyze({
-          systemPrompt,
-          userPrompt,
-          model: options.model,
-          temperature: options.temperature,
-          maxTokens: options.maxTokens,
-          signal,
-          operationId,
-        })
-      } catch (err) {
-        const latencyMs = Math.max(0, Date.now() - startedAt)
-        const errorCode = err instanceof ProviderError ? err.code : 'llm_error'
-        const httpStatus = err instanceof ProviderError ? err.httpStatus ?? null : null
-        const errorMessage = err instanceof Error ? err.message : String(err)
-        const usage: UsageCostEvent = {
-          operation_id: operationId,
-          module: 'analyze',
-          provider: options.llmProvider.name,
-          ...(options.model ? { model: options.model } : {}),
-          ...(options.feature ? { feature: options.feature } : {}),
-          unit_type: 'tokens',
-          tokens_in: 0,
-          tokens_out: 0,
-          total_tokens: 0,
-          cost_usd: 0,
-          latency_ms: latencyMs,
-          ok: false,
-          schema_ok: false,
-          guardrail_passed: false,
-          http_status: httpStatus,
-          error_code: errorCode,
-          occurred_at: new Date().toISOString(),
-        }
-        safeEmitUsage(options.onUsage, usage)
-        safeEmitEvent(options.onEvent, {
-          type: 'analyze.failed',
-          module: 'analyze',
-          operation_id: operationId,
-          provider: options.llmProvider.name,
-          latency_ms: latencyMs,
-          ok: false,
-          error: errorMessage,
-          occurred_at: usage.occurred_at,
-        })
-        return {
-          operationId,
-          ruleHits,
-          llmOutput: null,
-          llmUsed: true,
-          provider: options.llmProvider.name,
-          ...(options.model ? { model: options.model } : {}),
-          schemaOk: false,
-          guardrailPassed: false,
-          latencyMs,
-          usage,
-          error: errorMessage,
-        }
-      }
+      const attempts: StructuredAnalyzeAttempt[] = []
+      let lastFailure: {
+        provider: string
+        model?: string
+        attemptId: string
+        usage: UsageCostEvent
+        errorCode: string
+        errorMessage: string
+        issues?: Array<{ path: Array<string | number>; message: string }>
+      } | null = null
 
-      // 3. Parse JSON & strictly validate against Zod schema
-      let rawParsed: unknown
-      try {
-        rawParsed =
-          llmResp.parsedJson !== undefined
-            ? llmResp.parsedJson
-            : extractJsonFromLlmText(llmResp.rawText)
-      } catch (err) {
-        const latencyMs = Math.max(0, Date.now() - startedAt)
-        const errorMessage = err instanceof Error ? err.message : String(err)
+      for (const llmProvider of llmProviders) {
+        const attemptStartedAt = Date.now()
+        const requestedAttemptId = generateOperationId('att')
+        let llmResp: LlmAnalyzeResponse
+        try {
+          llmResp = await llmProvider.analyze({
+            systemPrompt,
+            userPrompt,
+            model: options.model,
+            temperature: options.temperature,
+            maxTokens: options.maxTokens,
+            signal,
+            operationId,
+            attemptId: requestedAttemptId,
+          })
+        } catch (err) {
+          const attemptLatencyMs = Math.max(0, Date.now() - attemptStartedAt)
+          const isTimeoutErr =
+            err instanceof Error &&
+            (err.name === 'TimeoutError' || /timeout|timed out|etimedout/i.test(err.message))
+          const errorCode =
+            err instanceof ProviderError
+              ? err.code
+              : isTimeoutErr
+                ? 'llm_timeout'
+                : 'llm_error'
+          const httpStatus = err instanceof ProviderError ? err.httpStatus ?? null : null
+          const errorMessage = err instanceof Error ? err.message : String(err)
+          const usage: UsageCostEvent = {
+            operation_id: operationId,
+            attempt_id: requestedAttemptId,
+            module: 'analyze',
+            provider: llmProvider.name,
+            ...(options.model ? { model: options.model } : {}),
+            ...(options.feature ? { feature: options.feature } : {}),
+            unit_type: 'tokens',
+            tokens_in: 0,
+            tokens_out: 0,
+            total_tokens: 0,
+            cost_usd: 0,
+            latency_ms: attemptLatencyMs,
+            ok: false,
+            schema_ok: false,
+            guardrail_passed: false,
+            http_status: httpStatus,
+            error_code: errorCode,
+            occurred_at: new Date().toISOString(),
+          }
+          safeEmitUsage(options.onUsage, usage)
+          safeEmitEvent(options.onEvent, {
+            type: 'analyze.failed',
+            module: 'analyze',
+            operation_id: operationId,
+            provider: llmProvider.name,
+            latency_ms: attemptLatencyMs,
+            ok: false,
+            error: errorMessage,
+            occurred_at: usage.occurred_at,
+            data: { attempt_id: requestedAttemptId, error_code: errorCode },
+          })
+          attempts.push({
+            attemptId: requestedAttemptId,
+            provider: llmProvider.name,
+            ...(options.model ? { model: options.model } : {}),
+            ok: false,
+            schemaOk: false,
+            guardrailPassed: false,
+            latencyMs: attemptLatencyMs,
+            tokensIn: 0,
+            tokensOut: 0,
+            totalTokens: 0,
+            costUsd: 0,
+            httpStatus,
+            errorCode,
+            error: errorMessage,
+          })
+          lastFailure = {
+            provider: llmProvider.name,
+            ...(options.model ? { model: options.model } : {}),
+            attemptId: requestedAttemptId,
+            usage,
+            errorCode,
+            errorMessage,
+          }
+          if (signal?.aborted) break
+          continue
+        }
+
+        const attemptId = llmResp.attemptId?.trim() || requestedAttemptId
+
+        // 3. Parse JSON & strictly validate against Zod schema
+        let rawParsed: unknown
+        try {
+          rawParsed =
+            llmResp.parsedJson !== undefined
+              ? llmResp.parsedJson
+              : extractJsonFromLlmText(llmResp.rawText)
+        } catch (err) {
+          const attemptLatencyMs = Math.max(0, Date.now() - attemptStartedAt)
+          const errorMessage = err instanceof Error ? err.message : String(err)
+          const usage: UsageCostEvent = {
+            operation_id: operationId,
+            attempt_id: attemptId,
+            module: 'analyze',
+            provider: llmResp.provider,
+            model: llmResp.model,
+            ...(options.feature ? { feature: options.feature } : {}),
+            unit_type: 'tokens',
+            units: llmResp.totalTokens,
+            tokens_in: llmResp.tokensIn,
+            tokens_out: llmResp.tokensOut,
+            total_tokens: llmResp.totalTokens,
+            cost_usd: roundUsd(llmResp.costUsd),
+            latency_ms: attemptLatencyMs,
+            ok: false,
+            schema_ok: false,
+            guardrail_passed: false,
+            http_status: llmResp.httpStatus ?? 200,
+            error_code: 'invalid_json',
+            occurred_at: new Date().toISOString(),
+          }
+          safeEmitUsage(options.onUsage, usage)
+          safeEmitEvent(options.onEvent, {
+            type: 'analyze.schema_failed',
+            module: 'analyze',
+            operation_id: operationId,
+            provider: llmResp.provider,
+            latency_ms: attemptLatencyMs,
+            ok: false,
+            error: errorMessage,
+            occurred_at: usage.occurred_at,
+            data: { attempt_id: attemptId, error_code: 'invalid_json' },
+          })
+          attempts.push({
+            attemptId,
+            provider: llmResp.provider,
+            model: llmResp.model,
+            ok: false,
+            schemaOk: false,
+            guardrailPassed: false,
+            latencyMs: attemptLatencyMs,
+            tokensIn: llmResp.tokensIn,
+            tokensOut: llmResp.tokensOut,
+            totalTokens: llmResp.totalTokens,
+            costUsd: roundUsd(llmResp.costUsd),
+            httpStatus: llmResp.httpStatus ?? 200,
+            errorCode: 'invalid_json',
+            error: errorMessage,
+            ...(llmResp.modelAttempts ? { modelAttempts: llmResp.modelAttempts } : {}),
+          })
+          lastFailure = {
+            provider: llmResp.provider,
+            model: llmResp.model,
+            attemptId,
+            usage,
+            errorCode: 'invalid_json',
+            errorMessage,
+          }
+          continue
+        }
+
+        const validated = options.schema.safeParse(rawParsed)
+        if (!validated.success) {
+          const attemptLatencyMs = Math.max(0, Date.now() - attemptStartedAt)
+          const issues = validated.error.issues.map((issue) => ({
+            path: issue.path,
+            message: issue.message,
+          }))
+          const errorMessage = `Zod schema validation failed: ${validated.error.message}`
+          const usage: UsageCostEvent = {
+            operation_id: operationId,
+            attempt_id: attemptId,
+            module: 'analyze',
+            provider: llmResp.provider,
+            model: llmResp.model,
+            ...(options.feature ? { feature: options.feature } : {}),
+            unit_type: 'tokens',
+            units: llmResp.totalTokens,
+            tokens_in: llmResp.tokensIn,
+            tokens_out: llmResp.tokensOut,
+            total_tokens: llmResp.totalTokens,
+            cost_usd: roundUsd(llmResp.costUsd),
+            latency_ms: attemptLatencyMs,
+            ok: false,
+            schema_ok: false,
+            guardrail_passed: false,
+            http_status: llmResp.httpStatus ?? 200,
+            error_code: 'schema_validation_failed',
+            occurred_at: new Date().toISOString(),
+            meta: { issueCount: issues.length },
+          }
+          safeEmitUsage(options.onUsage, usage)
+          safeEmitEvent(options.onEvent, {
+            type: 'analyze.schema_failed',
+            module: 'analyze',
+            operation_id: operationId,
+            provider: llmResp.provider,
+            latency_ms: attemptLatencyMs,
+            ok: false,
+            error: validated.error.message,
+            occurred_at: usage.occurred_at,
+            data: { attempt_id: attemptId, error_code: 'schema_validation_failed' },
+          })
+          attempts.push({
+            attemptId,
+            provider: llmResp.provider,
+            model: llmResp.model,
+            ok: false,
+            schemaOk: false,
+            guardrailPassed: false,
+            latencyMs: attemptLatencyMs,
+            tokensIn: llmResp.tokensIn,
+            tokensOut: llmResp.tokensOut,
+            totalTokens: llmResp.totalTokens,
+            costUsd: roundUsd(llmResp.costUsd),
+            httpStatus: llmResp.httpStatus ?? 200,
+            errorCode: 'schema_validation_failed',
+            error: errorMessage,
+            ...(llmResp.modelAttempts ? { modelAttempts: llmResp.modelAttempts } : {}),
+          })
+          lastFailure = {
+            provider: llmResp.provider,
+            model: llmResp.model,
+            attemptId,
+            usage,
+            errorCode: 'schema_validation_failed',
+            errorMessage,
+            issues,
+          }
+          continue
+        }
+
+        // 4. Optional post-LLM guardrail
+        const guardrailRes = options.guardrail
+          ? options.guardrail(validated.data, ruleHits)
+          : { passed: true, violations: [] }
+
+        const attemptLatencyMs = Math.max(0, Date.now() - attemptStartedAt)
+        const totalLatencyMs = Math.max(0, Date.now() - startedAt)
+        const guardrailOk = guardrailRes.passed
         const usage: UsageCostEvent = {
           operation_id: operationId,
+          attempt_id: attemptId,
           module: 'analyze',
           provider: llmResp.provider,
           model: llmResp.model,
@@ -758,154 +1138,153 @@ export function createStructuredAnalyzer<TSchema extends z.ZodTypeAny>(
           tokens_out: llmResp.tokensOut,
           total_tokens: llmResp.totalTokens,
           cost_usd: roundUsd(llmResp.costUsd),
-          latency_ms: latencyMs,
-          ok: false,
-          schema_ok: false,
-          guardrail_passed: false,
+          latency_ms: attemptLatencyMs,
+          ok: guardrailOk,
+          schema_ok: true,
+          guardrail_passed: guardrailOk,
           http_status: llmResp.httpStatus ?? 200,
-          error_code: 'invalid_json',
+          error_code: guardrailOk ? null : 'guardrail_failed',
           occurred_at: new Date().toISOString(),
+          meta: { ruleHits: ruleHits.length, rulesEvaluated: rules.length },
         }
+
         safeEmitUsage(options.onUsage, usage)
+        attempts.push({
+          attemptId,
+          provider: llmResp.provider,
+          model: llmResp.model,
+          ok: guardrailOk,
+          schemaOk: true,
+          guardrailPassed: guardrailOk,
+          latencyMs: attemptLatencyMs,
+          tokensIn: llmResp.tokensIn,
+          tokensOut: llmResp.tokensOut,
+          totalTokens: llmResp.totalTokens,
+          costUsd: roundUsd(llmResp.costUsd),
+          httpStatus: llmResp.httpStatus ?? 200,
+          errorCode: guardrailOk ? null : 'guardrail_failed',
+          ...(llmResp.modelAttempts ? { modelAttempts: llmResp.modelAttempts } : {}),
+        })
+
         safeEmitEvent(options.onEvent, {
-          type: 'analyze.schema_failed',
+          type: guardrailOk ? 'analyze.completed' : 'analyze.guardrail_failed',
           module: 'analyze',
           operation_id: operationId,
           provider: llmResp.provider,
-          latency_ms: latencyMs,
-          ok: false,
-          error: errorMessage,
+          latency_ms: totalLatencyMs,
+          ok: guardrailOk,
+          ...(guardrailOk
+            ? {}
+            : {
+                error:
+                  guardrailRes.violations && guardrailRes.violations.length > 0
+                    ? `Guardrail failed: ${guardrailRes.violations.join('; ')}`
+                    : 'Guardrail check failed',
+              }),
           occurred_at: usage.occurred_at,
+          data: {
+            attempt_id: attemptId,
+            model: llmResp.model,
+            ruleHits: ruleHits.length,
+            rulesEvaluated: rules.length,
+            guardrailPassed: guardrailOk,
+            costUsd: usage.cost_usd,
+          },
         })
+
         return {
+          ok: guardrailOk,
+          deliverable: guardrailOk,
+          executionMode: 'llm',
+          capabilityMissing: false,
+          rulesEvaluated: rules.length,
           operationId,
+          attemptId,
           ruleHits,
-          llmOutput: null,
+          llmOutput: validated.data,
           llmUsed: true,
           provider: llmResp.provider,
           model: llmResp.model,
-          schemaOk: false,
-          guardrailPassed: false,
-          latencyMs,
+          schemaOk: true,
+          guardrailPassed: guardrailOk,
+          ...(guardrailRes.violations && guardrailRes.violations.length > 0
+            ? { guardrailViolations: guardrailRes.violations }
+            : {}),
+          ...(!guardrailOk
+            ? {
+                errorCode: 'guardrail_failed',
+                error:
+                  guardrailRes.violations && guardrailRes.violations.length > 0
+                    ? `Guardrail failed: ${guardrailRes.violations.join('; ')}`
+                    : 'Guardrail check failed',
+              }
+            : {}),
+          latencyMs: totalLatencyMs,
+          attempts,
           usage,
-          error: errorMessage,
         }
       }
 
-      const validated = options.schema.safeParse(rawParsed)
-      if (!validated.success) {
-        const latencyMs = Math.max(0, Date.now() - startedAt)
-        const issues = validated.error.issues.map((issue) => ({
-          path: issue.path,
-          message: issue.message,
-        }))
-        const usage: UsageCostEvent = {
-          operation_id: operationId,
-          module: 'analyze',
-          provider: llmResp.provider,
-          model: llmResp.model,
-          ...(options.feature ? { feature: options.feature } : {}),
-          unit_type: 'tokens',
-          units: llmResp.totalTokens,
-          tokens_in: llmResp.tokensIn,
-          tokens_out: llmResp.tokensOut,
-          total_tokens: llmResp.totalTokens,
-          cost_usd: roundUsd(llmResp.costUsd),
-          latency_ms: latencyMs,
-          ok: false,
-          schema_ok: false,
-          guardrail_passed: false,
-          http_status: llmResp.httpStatus ?? 200,
-          error_code: 'schema_validation_failed',
-          occurred_at: new Date().toISOString(),
-          meta: { issueCount: issues.length },
-        }
-        safeEmitUsage(options.onUsage, usage)
+      const totalLatencyMs = Math.max(0, Date.now() - startedAt)
+      if (options.fallbackToRulesOnLlmFailure && hasRules) {
         safeEmitEvent(options.onEvent, {
-          type: 'analyze.schema_failed',
+          type: 'analyze.degraded_to_rules',
           module: 'analyze',
           operation_id: operationId,
-          provider: llmResp.provider,
-          latency_ms: latencyMs,
-          ok: false,
-          error: validated.error.message,
-          occurred_at: usage.occurred_at,
+          provider: 'rules_only',
+          latency_ms: totalLatencyMs,
+          ok: true,
+          occurred_at: new Date().toISOString(),
+          data: {
+            fallbackReason: lastFailure?.errorCode ?? 'llm_failed',
+            ruleHits: ruleHits.length,
+            rulesEvaluated: rules.length,
+            attempts: attempts.length,
+          },
         })
         return {
+          ok: true,
+          deliverable: true,
+          executionMode: 'rules_fallback',
+          degraded: true,
+          fallbackReason: lastFailure?.errorMessage ?? 'llm_failed',
+          capabilityMissing: false,
+          rulesEvaluated: rules.length,
           operationId,
+          ...(lastFailure?.attemptId ? { attemptId: lastFailure.attemptId } : {}),
           ruleHits,
           llmOutput: null,
           llmUsed: true,
-          provider: llmResp.provider,
-          model: llmResp.model,
-          schemaOk: false,
-          guardrailPassed: false,
-          latencyMs,
-          usage,
-          error: `Zod schema validation failed: ${validated.error.message}`,
-          issues,
+          provider: 'rules_only',
+          schemaOk: true,
+          guardrailPassed: true,
+          latencyMs: totalLatencyMs,
+          attempts,
+          ...(lastFailure?.usage ? { usage: lastFailure.usage } : {}),
         }
       }
-
-      // 4. Optional post-LLM guardrail
-      const guardrailRes = options.guardrail
-        ? options.guardrail(validated.data, ruleHits)
-        : { passed: true, violations: [] }
-
-      const latencyMs = Math.max(0, Date.now() - startedAt)
-      const usage: UsageCostEvent = {
-        operation_id: operationId,
-        module: 'analyze',
-        provider: llmResp.provider,
-        model: llmResp.model,
-        ...(options.feature ? { feature: options.feature } : {}),
-        unit_type: 'tokens',
-        units: llmResp.totalTokens,
-        tokens_in: llmResp.tokensIn,
-        tokens_out: llmResp.tokensOut,
-        total_tokens: llmResp.totalTokens,
-        cost_usd: roundUsd(llmResp.costUsd),
-        latency_ms: latencyMs,
-        ok: true,
-        schema_ok: true,
-        guardrail_passed: guardrailRes.passed,
-        http_status: llmResp.httpStatus ?? 200,
-        error_code: guardrailRes.passed ? null : 'guardrail_failed',
-        occurred_at: new Date().toISOString(),
-        meta: { ruleHits: ruleHits.length },
-      }
-
-      safeEmitUsage(options.onUsage, usage)
-      safeEmitEvent(options.onEvent, {
-        type: 'analyze.completed',
-        module: 'analyze',
-        operation_id: operationId,
-        provider: llmResp.provider,
-        latency_ms: latencyMs,
-        ok: true,
-        occurred_at: usage.occurred_at,
-        data: {
-          model: llmResp.model,
-          ruleHits: ruleHits.length,
-          guardrailPassed: guardrailRes.passed,
-          costUsd: usage.cost_usd,
-        },
-      })
 
       return {
+        ok: false,
+        deliverable: false,
+        executionMode: 'llm',
+        capabilityMissing: false,
+        rulesEvaluated: rules.length,
         operationId,
+        ...(lastFailure?.attemptId ? { attemptId: lastFailure.attemptId } : {}),
         ruleHits,
-        llmOutput: validated.data,
+        llmOutput: null,
         llmUsed: true,
-        provider: llmResp.provider,
-        model: llmResp.model,
-        schemaOk: true,
-        guardrailPassed: guardrailRes.passed,
-        ...(guardrailRes.violations && guardrailRes.violations.length > 0
-          ? { guardrailViolations: guardrailRes.violations }
-          : {}),
-        latencyMs,
-        usage,
+        provider: lastFailure?.provider ?? llmProviders[llmProviders.length - 1]!.name,
+        ...(lastFailure?.model ? { model: lastFailure.model } : {}),
+        schemaOk: false,
+        guardrailPassed: false,
+        latencyMs: totalLatencyMs,
+        attempts,
+        ...(lastFailure?.usage ? { usage: lastFailure.usage } : {}),
+        errorCode: lastFailure?.errorCode ?? 'llm_failed',
+        error: lastFailure?.errorMessage ?? 'All LLM providers failed',
+        ...(lastFailure?.issues ? { issues: lastFailure.issues } : {}),
       }
     },
   }

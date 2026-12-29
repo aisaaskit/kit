@@ -1,17 +1,25 @@
 id: aisaaskit-intake-triage
-version: 1.0.1
+version: 3.0.1
 layer: L1
+role_group: platform_ops
+stage: Ops
 kind: workflow
-summary: Unified Front-Desk Analysis Agent protocol across Feishu, Console SmartIntakePanel, and CLI (ops cluster intake) with 3-mode routing (answer_data, clarify, dispatch)
+work_order_type: ops
+default_autonomy: A1
+summary: Unified Front-Desk Analysis Agent protocol across Feishu, Console SmartIntakePanel, and CLI with 3-mode routing (answer_data, clarify, dispatch)
 triggers:
   categories: [ops, intake, triage, routing, frontdesk]
   symptoms: [user_request, feishu_message, console_intake, ambiguous_request, data_query]
 requires:
+  skills:
+    - aisaaskit-platform-evolve
   commands:
+    - base.next
     - ops.cluster.intake
     - ops.cluster.status
     - ops.cluster.category.list
     - ops.cluster.dispatch
+    - ops.cron.list
     - ops.ticket.list
     - ops.ticket.create
     - ops.memory.search
@@ -19,6 +27,13 @@ requires:
     - growth.diagnose
     - growth.funnel
     - growth.seo
-    - growth.cred.exec
-  permissions: [dashboard.read, ops.write]
-outputs: [intake_decision, direct_answer, clarifying_questions, dispatched_ticket]
+    - growth.mail.list
+    - growth.mail.read
+    - growth.mail.draft
+    - console.cred.exec
+  permissions: [dashboard.read, ops.write, workspace.read, mail.read]
+  step_permissions:
+    ops.cluster.intake: [dashboard.write]
+    ops.cluster.dispatch: [dashboard.write]
+    ops.ticket.create: [dashboard.write, workspace.write]
+    growth.mail.draft: [mail.write]

@@ -1,16 +1,23 @@
 id: aisaaskit-ui-craft
-version: 1.0.1
+version: 3.0.1
 layer: L2
-kind: specialist
-summary: Enforces architectural spaciousness, pre-UI layout archetype selection, anti-AI-slop rules, first-class multi-runtime AI image generation (AGY image-generator / Codex imagegen + sharp), and multimodal visual critique gates
+role_group: specialist
+stage: S2-S3
+kind: guard
+summary: Visual quality guard enforcing architectural spaciousness, pre-UI layout archetypes, anti-AI-slop rules, multi-runtime AI brand imagery, and multimodal screenshot critique
 triggers:
   categories: [ui, design, frontend, ux, visual_qa, branding]
-  symptoms: [header_overlap, ai_slop, demo_smell, placeholder_og, missing_visual_assets, layout_clipping, poor_hierarchy, visual_regression]
+  symptoms: [header_overlap, ai_slop, demo_smell, placeholder_og, missing_visual_assets, layout_clipping, poor_hierarchy, visual_regression, mobile_overflow, horizontal_overflow, mobile_button_occluded, cta_clipped, tap_target_too_small, cls_shift]
 requires:
+  skills:
+    - aisaaskit-platform-evolve
   commands:
-    - qa.walkthrough
-    - qa.smoke
-    - qa.seo
+    - project.assets.optimize
+    - project.qa.walkthrough
+    - project.qa.smoke
+    - project.qa.seo
     - project.verify
   permissions: [workspace.read, workspace.write, qa.run]
-outputs: [design_spec, brand_visual_assets, visual_critique_report, ui_craft_patch]
+  permission_map:
+    fs.read: workspace.read
+    fs.write: workspace.write

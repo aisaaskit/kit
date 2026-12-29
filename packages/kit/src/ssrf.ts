@@ -1,12 +1,25 @@
 import { AisaasError } from '@aisaaskit/core'
-import { hostMatchesAllowlist, isPrivateOrReservedIp } from './edge.js'
+import {
+  hostMatchesAllowlist,
+  isPrivateOrReservedIp,
+  safeFetch,
+  safeFetchWithAllowlist,
+  type SafeFetchOptions,
+  type SafeFetchWithAllowlistOptions,
+} from './edge.js'
 
-export { hostMatchesAllowlist }
+export {
+  hostMatchesAllowlist,
+  safeFetch,
+  safeFetchWithAllowlist,
+  type SafeFetchOptions,
+  type SafeFetchWithAllowlistOptions,
+}
 
 export interface PublicUrlGuardOptions {
   /** Human-readable resource label for error messages (default: 'URL'). */
   label?: string
-  /** Allow `http://` and private/loopback hosts (strictly for local dev/testing; default: false). */
+  /** Allow `http://` for public hosts (never permits private/loopback/metadata hosts; default: false). */
   allowInsecureHttp?: boolean
   /** Optional host allowlist (exact hostname, `.domain.com`, or `*.domain.com`). */
   allowedHosts?: ReadonlyArray<string>
@@ -84,7 +97,7 @@ export function assertSafePublicUrl(rawUrl: string, opts?: PublicUrlGuardOptions
     )
   }
 
-  if (!allowHttp && isBlockedPrivateHost(parsed.hostname)) {
+  if (isBlockedPrivateHost(parsed.hostname)) {
     throw new AisaasError(
       'FORBIDDEN',
       `Refusing to access private, loopback, or metadata host "${parsed.hostname}".`,

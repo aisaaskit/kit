@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { CliEnvelopeSchema, EXIT_CODES } from '@aisaaskit/core/contracts'
+import { CliEnvelopeSchema, EXIT_CODES } from '@aisaaskit/contracts'
 import { runCli } from '../index.js'
 
 const tempDirs: string[] = []
@@ -80,7 +80,7 @@ afterEach(async () => {
 
 describe('v0.3.23 ops cluster CLI command suite', () => {
   describe('progressive schema discovery', () => {
-    it('discovers all 10 commands via `schema "ops cluster"` and resolves `ops.cluster.dispatch`, `ops.cluster.dispatch.complete`, and `ops.cluster.intake`', async () => {
+    it('discovers all 12 commands via `schema "ops cluster"` and resolves `ops.cluster.dispatch`, `ops.cluster.dispatch.complete`, and `ops.cluster.intake`', async () => {
       const resResource = await runCli(['schema', 'ops cluster', '--json'], { cwd })
       expect(resResource.exitCode).toBe(EXIT_CODES.OK)
       const envResource = CliEnvelopeSchema.parse(JSON.parse(resResource.stdout))
@@ -94,6 +94,8 @@ describe('v0.3.23 ops cluster CLI command suite', () => {
       expect(dataResource.service).toBe('ops')
       expect(dataResource.resource).toBe('ops cluster')
       expect(dataResource.commands.map((c) => c.id)).toEqual([
+        'ops.cluster.breaker.list',
+        'ops.cluster.breaker.reset',
         'ops.cluster.category.list',
         'ops.cluster.category.set',
         'ops.cluster.dispatch',
@@ -187,7 +189,7 @@ describe('v0.3.23 ops cluster CLI command suite', () => {
           '--categories',
           'bug,feature,sdk_bug',
           '--skills',
-          'wf-saas-qa-repair,aisaaskit-dev',
+          'aisaaskit-loop-qa,aisaaskit-dev',
           '--max-concurrency',
           '3',
           '--priority',
@@ -215,7 +217,7 @@ describe('v0.3.23 ops cluster CLI command suite', () => {
           model_profile: 'gemini-carbon-high',
           display_name: 'Primary Coder',
           categories: ['bug', 'feature', 'sdk_bug'],
-          skills: ['wf-saas-qa-repair', 'aisaaskit-dev'],
+          skills: ['aisaaskit-loop-qa', 'aisaaskit-dev'],
           max_concurrency: 3,
           priority: 50,
           status: 'online',
@@ -254,7 +256,7 @@ describe('v0.3.23 ops cluster CLI command suite', () => {
 
       // 4. remove
       const removeRes = await runCli(
-        ['ops', 'cluster', 'remove', 'coder-01', '--dry-run', '--json'],
+        ['ops', 'cluster', 'remove', '--env', 'production', 'coder-01', '--dry-run', '--json'],
         { cwd },
       )
       expect(removeRes.exitCode).toBe(EXIT_CODES.OK)
@@ -305,8 +307,10 @@ describe('v0.3.23 ops cluster CLI command suite', () => {
       expect(JSON.parse(catSetRes.stdout).data).toMatchObject({
         dry_run: true,
         env: 'production',
-        method: 'POST',
-        path: '/v1/control/cluster/categories',
+        method: 'PATCH',
+        path: '/v1/control/cluster/categories/competitor_research',
+        fallback_method: 'POST',
+        fallback_path: '/v1/control/cluster/categories',
         payload: {
           category_key: 'competitor_research',
           key: 'competitor_research',
@@ -336,7 +340,7 @@ describe('v0.3.23 ops cluster CLI command suite', () => {
           '--project',
           'chaos',
           '--runner',
-          'runner-01',
+          'netcup-01',
           '--mark-running',
           '--dry-run',
           '--json',
@@ -350,9 +354,10 @@ describe('v0.3.23 ops cluster CLI command suite', () => {
         method: 'POST',
         path: '/v1/control/cluster/dispatch',
         payload: {
+          env: 'production',
           ticket_id: 'TK-404',
           project_id: 'chaos',
-          runner_id: 'runner-01',
+          runner_id: 'netcup-01',
           mark_running: true,
         },
       })
@@ -430,7 +435,7 @@ describe('v0.3.23 ops cluster CLI command suite', () => {
         env: 'production',
         method: 'POST',
         path: '/v1/control/cluster/dispatch',
-        payload: {},
+        payload: { env: 'production' },
       })
     })
   })
@@ -447,12 +452,12 @@ describe('v0.3.23 ops cluster CLI command suite', () => {
         ['ops', 'cluster', 'register', '--agent-id', 'a1', '--role', 'coder', '--model', 'gemini-carbon-high', '--json'],
         ['ops', 'cluster', 'pause', 'a1', '--json'],
         ['ops', 'cluster', 'resume', 'a1', '--json'],
-        ['ops', 'cluster', 'remove', 'a1', '--json'],
+        ['ops', 'cluster', 'remove', '--env', 'production', 'a1', '--json'],
         ['ops', 'cluster', 'category', 'list', '--json'],
-        ['ops', 'cluster', 'category', 'set', 'bug', '--skill', 'wf-saas-qa-repair', '--json'],
+        ['ops', 'cluster', 'category', 'set', 'bug', '--skill', 'aisaaskit-loop-qa', '--json'],
         ['ops', 'cluster', 'dispatch', 'TK-1', '--json'],
         ['ops', 'cluster', 'dispatch', 'complete', 'dsp_1', '--status', 'completed', '--json'],
-        ['ops', 'cluster', 'intake', 'Check AdPulse traffic', '--json'],
+        ['ops', 'cluster', 'intake', 'Check AngleCue traffic', '--json'],
       ]
 
       for (const argv of cases) {
@@ -472,12 +477,12 @@ describe('v0.3.23 ops cluster CLI command suite', () => {
     it('executes status, register, pause, resume, remove, category list, category set, and dispatch', async () => {
       const { baseUrl, requests } = await startMockClusterServer((req, res) => {
         res.setHeader('Content-Type', 'application/json')
-        if (req.method === 'GET' && req.url === '/v1/control/cluster/overview') {
+        if (req.method === 'GET' && req.url?.startsWith('/v1/control/cluster/overview')) {
           res.end(
             JSON.stringify({
               kpis: { online_agents: 2, active_dispatches: 1 },
               agents: [{ agent_id: 'coder-01', role: 'coder', status: 'online' }],
-              categories: [{ category_key: 'bug', skill_id: 'wf-saas-qa-repair' }],
+              categories: [{ category_key: 'bug', skill_id: 'aisaaskit-loop-qa' }],
               recent_dispatches: [{ ticket_id: 'TK-100', agent_id: 'coder-01', status: 'running' }],
               lifecycle_stages: ['backlog', 'ready', 'in_progress', 'in_review', 'done'],
             }),
@@ -486,7 +491,14 @@ describe('v0.3.23 ops cluster CLI command suite', () => {
         }
         if (req.method === 'POST' && req.url === '/v1/control/cluster/agents/register') {
           const b = req.body as Record<string, unknown>
-          res.end(JSON.stringify({ ok: true, agent: b, agent_id: b.agent_id, status: b.status }))
+          res.end(
+            JSON.stringify({
+              ok: true,
+              agent: b,
+              agent_id: b.agent_id,
+              status: b.status ?? 'online',
+            }),
+          )
           return
         }
         if (req.method === 'PATCH' && req.url === '/v1/control/cluster/agents/coder-01') {
@@ -567,7 +579,7 @@ describe('v0.3.23 ops cluster CLI command suite', () => {
           '--agent-id',
           'coder-01',
           '--runner',
-          'runner-01',
+          'netcup-01',
           '--role',
           'coder',
           '--model',
@@ -575,7 +587,7 @@ describe('v0.3.23 ops cluster CLI command suite', () => {
           '--categories',
           'bug,feature',
           '--skills',
-          'wf-saas-qa-repair',
+          'aisaaskit-loop-qa',
           '--max-concurrency',
           '2',
           '--priority',
@@ -602,7 +614,7 @@ describe('v0.3.23 ops cluster CLI command suite', () => {
       expect(JSON.parse(resumeRes.stdout).data).toMatchObject({ agent_id: 'coder-01', status: 'online' })
 
       // remove
-      const removeRes = await runCli(['ops', 'cluster', 'remove', 'coder-01', ...authArgs], { cwd })
+      const removeRes = await runCli(['ops', 'cluster', 'remove', '--env', 'production', 'coder-01', ...authArgs], { cwd })
       expect(removeRes.exitCode).toBe(EXIT_CODES.OK)
       expect(JSON.parse(removeRes.stdout).data).toMatchObject({ deleted: true, agent_id: 'coder-01' })
 
@@ -621,7 +633,7 @@ describe('v0.3.23 ops cluster CLI command suite', () => {
           '--key',
           'bug',
           '--skill',
-          'wf-saas-qa-repair',
+          'aisaaskit-loop-qa',
           '--mode',
           'scoped_repair',
           '--roles',
@@ -642,7 +654,7 @@ describe('v0.3.23 ops cluster CLI command suite', () => {
       expect(JSON.parse(catSetRes.stdout).data).toMatchObject({
         ok: true,
         category_key: 'bug',
-        skill_id: 'wf-saas-qa-repair',
+        skill_id: 'aisaaskit-loop-qa',
       })
 
       // dispatch (with --runner and --mark-running)
@@ -654,9 +666,9 @@ describe('v0.3.23 ops cluster CLI command suite', () => {
           '--ticket',
           'TK-900',
           '--project',
-          'adpulse',
+          'anglecue',
           '--runner',
-          'runner-01',
+          'netcup-01',
           '--mark-running',
           ...authArgs,
         ],
@@ -694,26 +706,30 @@ describe('v0.3.23 ops cluster CLI command suite', () => {
         },
       })
 
-      // Verify wire-level requests & headers
-      expect(requests).toHaveLength(9)
+      // Verify wire-level requests & headers (includes PATCH->404->POST fallback on category set)
+      expect(requests).toHaveLength(10)
       for (const r of requests) {
         expect(r.headers.authorization).toBe('Bearer tok_cluster_test')
       }
+      expect(requests[0].url).toBe('/v1/control/cluster/overview?env=production')
       expect(requests[1].body).toMatchObject({
         agent_id: 'coder-01',
-        runner_id: 'runner-01',
+        runner_id: 'netcup-01',
         role: 'coder',
         model_profile: 'gemini-carbon-high',
         categories: ['bug', 'feature'],
-        skills: ['wf-saas-qa-repair'],
+        skills: ['aisaaskit-loop-qa'],
         max_concurrency: 2,
         priority: 90,
       })
       expect(requests[2].body).toEqual({ status: 'paused' })
       expect(requests[3].body).toEqual({ status: 'online' })
-      expect(requests[6].body).toMatchObject({
+      expect(requests[6].method).toBe('PATCH')
+      expect(requests[6].url).toBe('/v1/control/cluster/categories/bug')
+      expect(requests[7].method).toBe('POST')
+      expect(requests[7].body).toMatchObject({
         category_key: 'bug',
-        skill_id: 'wf-saas-qa-repair',
+        skill_id: 'aisaaskit-loop-qa',
         execution_mode: 'scoped_repair',
         preferred_roles: ['coder', 'debugger'],
         preferred_model_profile: 'gemini-carbon-high',
@@ -721,15 +737,16 @@ describe('v0.3.23 ops cluster CLI command suite', () => {
         require_review: false,
         enabled: true,
       })
-      expect(requests[7].body).toEqual({
+      expect(requests[8].body).toEqual({
+        env: 'production',
         ticket_id: 'TK-900',
-        project_id: 'adpulse',
-        runner_id: 'runner-01',
+        project_id: 'anglecue',
+        runner_id: 'netcup-01',
         mark_running: true,
       })
-      expect(requests[8].method).toBe('PATCH')
-      expect(requests[8].url).toBe('/v1/control/cluster/dispatches/dsp_900')
-      expect(requests[8].body).toEqual({
+      expect(requests[9].method).toBe('PATCH')
+      expect(requests[9].url).toBe('/v1/control/cluster/dispatches/dsp_900')
+      expect(requests[9].body).toEqual({
         status: 'completed',
         note: 'PR merged and verified',
       })
@@ -737,7 +754,7 @@ describe('v0.3.23 ops cluster CLI command suite', () => {
 
     it('maps HTTP 401/403 cleanly and blocks HTTP redirects', async () => {
       const { baseUrl } = await startMockClusterServer((req, res) => {
-        if (req.url === '/v1/control/cluster/overview') {
+        if (req.url?.startsWith('/v1/control/cluster/overview')) {
           res.statusCode = 401
           res.setHeader('Content-Type', 'application/json')
           res.end(JSON.stringify({ error: 'unauthorized' }))
@@ -832,13 +849,13 @@ describe('ops.cluster.intake CLI command', () => {
         '--no-dispatch',
         '--force-dispatch',
         '--skip-if-chat',
-        'Investigate AdPulse 7d traffic drop',
+        'Investigate AngleCue 7d traffic drop',
         '--source',
         'feishu',
         '--project-hint',
-        'adpulse',
+        'anglecue',
         '--runner',
-        'runner-01',
+        'netcup-01',
         '--env',
         'sandbox',
         '--dry-run',
@@ -853,12 +870,12 @@ describe('ops.cluster.intake CLI command', () => {
       method: 'POST',
       path: '/v1/control/cluster/intake',
       payload: {
-        text: 'Investigate AdPulse 7d traffic drop',
+        text: 'Investigate AngleCue 7d traffic drop',
         source: 'feishu',
         env: 'sandbox',
         auto_dispatch: false,
-        project_hint: 'adpulse',
-        runner_id: 'runner-01',
+        project_hint: 'anglecue',
+        runner_id: 'netcup-01',
         force_dispatch: true,
         skip_if_chat: true,
         dry_run: true,
@@ -897,7 +914,7 @@ describe('ops.cluster.intake CLI command', () => {
               action: 'preview',
               dry_run: true,
               intent: 'research',
-              suggested_project: b.project_hint ?? 'adpulse',
+              suggested_project: b.project_hint ?? 'anglecue',
             }),
           )
           return
@@ -907,7 +924,7 @@ describe('ops.cluster.intake CLI command', () => {
             JSON.stringify({
               ok: true,
               action: 'answer_data',
-              answer: 'AdPulse had 1,420 sessions over the last 7d.',
+              answer: 'AngleCue had 1,420 sessions over the last 7d.',
               metrics: { sessions_7d: 1420 },
             }),
           )
@@ -920,7 +937,7 @@ describe('ops.cluster.intake CLI command', () => {
               action: 'clarify',
               clarification: {
                 question: 'Which project should we optimize?',
-                options: ['adpulse', 'shopguard', 'chaos'],
+                options: ['anglecue', 'dtcshield', 'chaos'],
               },
             }),
           )
@@ -944,7 +961,7 @@ describe('ops.cluster.intake CLI command', () => {
 
     // 1. Live --preview (sends dry_run: true to server)
     const previewRes = await runCli(
-      ['ops', 'cluster', 'intake', '--preview', 'Analyze competitor keywords', '--project-hint', 'adpulse', ...authArgs],
+      ['ops', 'cluster', 'intake', '--preview', 'Analyze competitor keywords', '--project-hint', 'anglecue', ...authArgs],
       { cwd },
     )
     expect(previewRes.exitCode).toBe(EXIT_CODES.OK)
@@ -952,19 +969,19 @@ describe('ops.cluster.intake CLI command', () => {
       ok: true,
       action: 'preview',
       dry_run: true,
-      suggested_project: 'adpulse',
+      suggested_project: 'anglecue',
     })
 
     // 2. answer_data response
     const answerRes = await runCli(
-      ['ops', 'cluster', 'intake', 'How much PV did AdPulse get?', ...authArgs],
+      ['ops', 'cluster', 'intake', 'How much PV did AngleCue get?', ...authArgs],
       { cwd },
     )
     expect(answerRes.exitCode).toBe(EXIT_CODES.OK)
     expect(JSON.parse(answerRes.stdout).data).toMatchObject({
       ok: true,
       action: 'answer_data',
-      answer: 'AdPulse had 1,420 sessions over the last 7d.',
+      answer: 'AngleCue had 1,420 sessions over the last 7d.',
     })
 
     // 3. clarify response
@@ -989,9 +1006,9 @@ describe('ops.cluster.intake CLI command', () => {
         'intake',
         'Fix mobile checkout button',
         '--project-hint',
-        'shopguard',
+        'dtcshield',
         '--runner',
-        'runner-01',
+        'netcup-01',
         '--force-dispatch',
         ...authArgs,
       ],
@@ -1011,11 +1028,11 @@ describe('ops.cluster.intake CLI command', () => {
       source: 'cli',
       env: 'production',
       auto_dispatch: true,
-      project_hint: 'adpulse',
+      project_hint: 'anglecue',
       dry_run: true,
     })
     expect(requests[1].body).toEqual({
-      text: 'How much PV did AdPulse get?',
+      text: 'How much PV did AngleCue get?',
       source: 'cli',
       env: 'production',
       auto_dispatch: true,
@@ -1031,8 +1048,8 @@ describe('ops.cluster.intake CLI command', () => {
       source: 'cli',
       env: 'production',
       auto_dispatch: true,
-      project_hint: 'shopguard',
-      runner_id: 'runner-01',
+      project_hint: 'dtcshield',
+      runner_id: 'netcup-01',
       force_dispatch: true,
     })
   })

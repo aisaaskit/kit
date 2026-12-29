@@ -641,18 +641,25 @@ describe('v0.4.0 @aisaaskit/kit growth, billing, guardrail & SEO primitives', ()
 
       const forwarder = createDashboardEventForwarder({
         baseUrl: 'https://dashboard.example.test',
-        projectId: 'adpulse',
+        projectId: 'anglecue',
         env: 'production',
         token: 'tok_test',
         fetchImpl: vi.fn(async (_url, init) => {
           const parsed = JSON.parse(String(init?.body ?? '{}')) as { events: FirstPartyEvent[] }
           forwardedBatches.push(parsed.events)
-          return new Response(JSON.stringify({ ok: true }), { status: 200 })
+          return new Response(
+            JSON.stringify({
+              accepted: parsed.events.map((e) => e.event_id),
+              duplicates: [],
+              rejected: [],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
         }),
       })
 
       const recorder = createServerConversionRecorder({
-        projectId: 'adpulse',
+        projectId: 'anglecue',
         env: 'production',
         sink: async (ev) => {
           sinkEvents.push(ev)
@@ -661,7 +668,7 @@ describe('v0.4.0 @aisaaskit/kit growth, billing, guardrail & SEO primitives', ()
       })
 
       // 1. Human request from Chrome extension with X-Visitor-Id + ctx.waitUntil + idempotencyKey
-      const extReq = new Request('https://adpulse.app/api/analyze', {
+      const extReq = new Request('https://anglecue.app/api/analyze', {
         method: 'POST',
         headers: { 'X-Visitor-Id': 'ext_vid_777' },
       })
@@ -709,11 +716,11 @@ describe('v0.4.0 @aisaaskit/kit growth, billing, guardrail & SEO primitives', ()
 
       // 3. QA detection via X-AISaaS-QA header
       const qaHeaderRes = await recordServerConversion({
-        projectId: 'adpulse',
+        projectId: 'anglecue',
         env: 'production',
         eventName: 'analysis_completed',
         actorKey: 'user:qa_tester',
-        request: new Request('https://adpulse.app/api/analyze', {
+        request: new Request('https://anglecue.app/api/analyze', {
           headers: { 'X-Visitor-Id': 'v_normal_looking', 'X-AISaaS-QA': '1' },
         }),
         dedupStore: new Set<string>(),
@@ -736,11 +743,11 @@ describe('v0.4.0 @aisaaskit/kit growth, billing, guardrail & SEO primitives', ()
       })
       const artifacts = compileTrackingArtifacts(tracking)
       const qaQueryRes = await recordServerConversion({
-        projectId: 'shopguard',
+        projectId: 'dtcshield',
         env: 'sandbox',
         eventName: 'scan_completed',
         actorKey: 'user:qa_2',
-        url: 'https://shopguard.com/api/scan?utm_source=qa',
+        url: 'https://dtcshield.com/api/scan?utm_source=qa',
         props: { score: 92 },
         whitelist: artifacts.serverWhitelist,
         dedupStore: new Set<string>(),
@@ -749,6 +756,336 @@ describe('v0.4.0 @aisaaskit/kit growth, billing, guardrail & SEO primitives', ()
       expect(qaQueryRes.classification.is_internal).toBe(true)
       expect(qaQueryRes.event?.utm_source).toBe('qa')
       expect(qaQueryRes.event?.traffic).toBe('internal')
+    })
+
+    it('P0-05: retries safely after 503/HTML/timeout without premature dedup on both sync and waitUntil paths while coalescing concurrent calls and keeping local sink at 1 write', async () => {
+      // 1. Sync path with maxRetries: 0 -> 1st attempt 503, 2nd attempt retries & succeeds, 3rd deduped!
+      const syncStore = new Set<string>()
+      const syncSinkEvents: FirstPartyEvent[] = []
+      const syncReceiver = new Map<string, FirstPartyEvent>()
+      let syncFetchCalls = 0
+
+      const syncForwarder = createDashboardEventForwarder({
+        baseUrl: 'https://dash.example.test',
+        projectId: 'p005-sync',
+        env: 'production',
+        token: 'tok_sync',
+        maxRetries: 0,
+        fetchImpl: async (_url, init) => {
+          syncFetchCalls += 1
+          if (syncFetchCalls === 1) {
+            return new Response('Service Unavailable', { status: 503 })
+          }
+          const parsed = JSON.parse(String(init?.body ?? '{}')) as { events: FirstPartyEvent[] }
+          const accepted: string[] = []
+          const duplicates: string[] = []
+          for (const ev of parsed.events) {
+            if (syncReceiver.has(ev.event_id)) duplicates.push(ev.event_id)
+            else {
+              syncReceiver.set(ev.event_id, ev)
+              accepted.push(ev.event_id)
+            }
+          }
+          return new Response(JSON.stringify({ accepted, duplicates, rejected: [] }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          })
+        },
+      })
+
+      const sync1 = await recordServerConversion({
+        projectId: 'p005-sync',
+        env: 'production',
+        eventName: 'checkout_completed',
+        actorKey: 'user:u1',
+        idempotencyKey: 'order_sync_503',
+        dedupStore: syncStore,
+        sink: (ev) => {
+          syncSinkEvents.push(ev)
+        },
+        forwarder: syncForwarder,
+      })
+      expect(sync1.ok).toBe(false)
+      expect(sync1.confirmed).toBe(false)
+      expect(sync1.deduplicated).toBe(false)
+      expect(syncFetchCalls).toBe(1)
+      expect(syncSinkEvents).toHaveLength(1)
+      expect(syncStore.size).toBe(0) // NOT prematurely deduped!
+
+      const sync2 = await recordServerConversion({
+        projectId: 'p005-sync',
+        env: 'production',
+        eventName: 'checkout_completed',
+        actorKey: 'user:u1',
+        idempotencyKey: 'order_sync_503',
+        dedupStore: syncStore,
+        sink: (ev) => {
+          syncSinkEvents.push(ev)
+        },
+        forwarder: syncForwarder,
+      })
+      expect(sync2.ok).toBe(true)
+      expect(sync2.confirmed).toBe(true)
+      expect(sync2.deduplicated).toBe(false)
+      expect(syncFetchCalls).toBe(2) // Executed 2nd attempt!
+      expect(syncSinkEvents).toHaveLength(1) // Local sink still written strictly ONCE!
+      expect(syncReceiver.size).toBe(1) // Receiver has strictly 1 valid record!
+      expect(syncStore.size).toBe(1) // Permanently deduped ONLY after confirmation!
+
+      const sync3 = await recordServerConversion({
+        projectId: 'p005-sync',
+        env: 'production',
+        eventName: 'checkout_completed',
+        actorKey: 'user:u1',
+        idempotencyKey: 'order_sync_503',
+        dedupStore: syncStore,
+        sink: (ev) => {
+          syncSinkEvents.push(ev)
+        },
+        forwarder: syncForwarder,
+      })
+      expect(sync3.ok).toBe(true)
+      expect(sync3.deduplicated).toBe(true)
+      expect(syncFetchCalls).toBe(2)
+      expect(syncSinkEvents).toHaveLength(1)
+
+      // 2. waitUntil path with maxRetries: 0 -> 1st attempt 503, 2nd attempt executes & confirms, 3rd deduped!
+      const bgStore = new Set<string>()
+      const bgSinkEvents: FirstPartyEvent[] = []
+      const bgReceiver = new Map<string, FirstPartyEvent>()
+      let bgFetchCalls = 0
+      const bgWaits: Promise<unknown>[] = []
+
+      const bgForwarder = createDashboardEventForwarder({
+        baseUrl: 'https://dash.example.test',
+        projectId: 'p005-bg',
+        env: 'production',
+        token: 'tok_bg',
+        maxRetries: 0,
+        fetchImpl: async (_url, init) => {
+          bgFetchCalls += 1
+          if (bgFetchCalls === 1) {
+            return new Response('Service Unavailable', { status: 503 })
+          }
+          const parsed = JSON.parse(String(init?.body ?? '{}')) as { events: FirstPartyEvent[] }
+          const accepted: string[] = []
+          for (const ev of parsed.events) {
+            bgReceiver.set(ev.event_id, ev)
+            accepted.push(ev.event_id)
+          }
+          return new Response(JSON.stringify({ accepted, duplicates: [], rejected: [] }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          })
+        },
+      })
+
+      const bg1 = await recordServerConversion({
+        projectId: 'p005-bg',
+        env: 'production',
+        eventName: 'checkout_completed',
+        actorKey: 'user:u2',
+        idempotencyKey: 'order_bg_503',
+        dedupStore: bgStore,
+        sink: (ev) => {
+          bgSinkEvents.push(ev)
+        },
+        forwarder: bgForwarder,
+        waitUntil: (p) => bgWaits.push(p),
+      })
+      expect(bg1.queued).toBe(true)
+      expect(bg1.confirmed).toBe(false)
+      expect(bg1.deduplicated).toBe(false)
+      const bg1Delivery = await bg1.deliveryPromise
+      expect(bg1Delivery).toMatchObject({
+        ok: false,
+        confirmed: false,
+        sinkConfirmed: true,
+        forwardConfirmed: false,
+      })
+      expect(bg1Delivery?.error).toContain('HTTP 503')
+      expect(bgStore.size).toBe(0)
+
+      const bg2 = await recordServerConversion({
+        projectId: 'p005-bg',
+        env: 'production',
+        eventName: 'checkout_completed',
+        actorKey: 'user:u2',
+        idempotencyKey: 'order_bg_503',
+        dedupStore: bgStore,
+        sink: (ev) => {
+          bgSinkEvents.push(ev)
+        },
+        forwarder: bgForwarder,
+        waitUntil: (p) => bgWaits.push(p),
+      })
+      expect(bg2.deduplicated).toBe(false)
+      const bg2Delivery = await bg2.deliveryPromise
+      expect(bg2Delivery).toMatchObject({
+        ok: true,
+        confirmed: true,
+        sinkConfirmed: true,
+        forwardConfirmed: true,
+      })
+      expect(bgFetchCalls).toBe(2)
+      expect(bgSinkEvents).toHaveLength(1)
+      expect(bgReceiver.size).toBe(1)
+      expect(bgStore.size).toBe(1)
+
+      const bg3 = await recordServerConversion({
+        projectId: 'p005-bg',
+        env: 'production',
+        eventName: 'checkout_completed',
+        actorKey: 'user:u2',
+        idempotencyKey: 'order_bg_503',
+        dedupStore: bgStore,
+        sink: (ev) => {
+          bgSinkEvents.push(ev)
+        },
+        forwarder: bgForwarder,
+        waitUntil: (p) => bgWaits.push(p),
+      })
+      expect(bg3.deduplicated).toBe(true)
+      expect(bgFetchCalls).toBe(2)
+      await Promise.all(bgWaits)
+
+      // 3. Concurrent calls with same idempotencyKey coalesce safely (1 fetch, 1 sink), then release lock on failure
+      const raceStore = new Set<string>()
+      let releaseFirst!: () => void
+      const gate = new Promise<void>((r) => {
+        releaseFirst = r
+      })
+      let raceFetches = 0
+      let raceSinks = 0
+      const raceForwarder = createDashboardEventForwarder({
+        baseUrl: 'https://dash.example.test',
+        projectId: 'p005-race',
+        env: 'production',
+        token: 'tok_race',
+        maxRetries: 0,
+        fetchImpl: async (_url, init) => {
+          raceFetches += 1
+          if (raceFetches === 1) {
+            await gate
+            return new Response('<html>502 proxy</html>', {
+              status: 200,
+              headers: { 'content-type': 'text/html' },
+            })
+          }
+          const parsed = JSON.parse(String(init?.body ?? '{}')) as { events: FirstPartyEvent[] }
+          return new Response(
+            JSON.stringify({ accepted: parsed.events.map((e) => e.event_id), duplicates: [], rejected: [] }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        },
+      })
+
+      const pA = recordServerConversion({
+        projectId: 'p005-race',
+        env: 'production',
+        eventName: 'paid',
+        actorKey: 'user:u3',
+        idempotencyKey: 'race_key_1',
+        dedupStore: raceStore,
+        sink: () => {
+          raceSinks += 1
+        },
+        forwarder: raceForwarder,
+      })
+      const pB = recordServerConversion({
+        projectId: 'p005-race',
+        env: 'production',
+        eventName: 'paid',
+        actorKey: 'user:u3',
+        idempotencyKey: 'race_key_1',
+        dedupStore: raceStore,
+        sink: () => {
+          raceSinks += 1
+        },
+        forwarder: raceForwarder,
+      })
+      releaseFirst()
+      const [resA, resB] = await Promise.all([pA, pB])
+      expect(resA.ok).toBe(false)
+      expect(resB.ok).toBe(false)
+      expect(resB.deduplicated).toBe(true) // coalesced onto in-flight attempt A
+      expect(raceFetches).toBe(1)
+      expect(raceSinks).toBe(1)
+
+      // After failed in-flight attempt settles, lock is released and retry succeeds cleanly
+      const resC = await recordServerConversion({
+        projectId: 'p005-race',
+        env: 'production',
+        eventName: 'paid',
+        actorKey: 'user:u3',
+        idempotencyKey: 'race_key_1',
+        dedupStore: raceStore,
+        sink: () => {
+          raceSinks += 1
+        },
+        forwarder: raceForwarder,
+      })
+      expect(resC.ok).toBe(true)
+      expect(resC.confirmed).toBe(true)
+      expect(raceFetches).toBe(2)
+      expect(raceSinks).toBe(1)
+
+      // 4. Post-accept timeout + simulated process restart (new dedupStore) -> receiver returns duplicates=[event_id] -> confirmed!
+      const timeoutReceiver = new Set<string>()
+      let timeoutCalls = 0
+      const timeoutForwarder = createDashboardEventForwarder({
+        baseUrl: 'https://dash.example.test',
+        projectId: 'p005-timeout',
+        env: 'production',
+        token: 'tok_timeout',
+        maxRetries: 0,
+        fetchImpl: async (_url, init) => {
+          timeoutCalls += 1
+          const parsed = JSON.parse(String(init?.body ?? '{}')) as { events: FirstPartyEvent[] }
+          const ev = parsed.events[0]!
+          if (timeoutCalls === 1) {
+            timeoutReceiver.add(ev.event_id) // Receiver persisted it, then response timed out!
+            throw new Error('AbortError: timeout after receiver persisted')
+          }
+          const already = timeoutReceiver.has(ev.event_id)
+          if (!already) timeoutReceiver.add(ev.event_id)
+          return new Response(
+            JSON.stringify({
+              accepted: already ? [] : [ev.event_id],
+              duplicates: already ? [ev.event_id] : [],
+              rejected: [],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        },
+      })
+
+      const t1 = await recordServerConversion({
+        projectId: 'p005-timeout',
+        env: 'production',
+        eventName: 'paid',
+        actorKey: 'user:u4',
+        idempotencyKey: 'timeout_key_1',
+        dedupStore: new Set<string>(),
+        forwarder: timeoutForwarder,
+      })
+      expect(t1.ok).toBe(false)
+      // Simulate process restart with a fresh empty dedupStore: deterministic event_id matches!
+      const restartedStore = new Set<string>()
+      const t2 = await recordServerConversion({
+        projectId: 'p005-timeout',
+        env: 'production',
+        eventName: 'paid',
+        actorKey: 'user:u4',
+        idempotencyKey: 'timeout_key_1',
+        dedupStore: restartedStore,
+        forwarder: timeoutForwarder,
+      })
+      expect(t2.ok).toBe(true)
+      expect(t2.confirmed).toBe(true)
+      expect(t2.forwardResult?.duplicates).toBe(1)
+      expect(timeoutReceiver.size).toBe(1)
+      expect(restartedStore.size).toBe(1)
     })
   })
 

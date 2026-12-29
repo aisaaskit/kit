@@ -1,9 +1,0 @@
-{
-  "plugin_id": "aisaas-plugin-game",
-  "version": "0.2.2",
-  "service": "game",
-  "cli_api": "^2.0.0",
-  "commands": "./commands.json",
-  "entry": "./dist/index.js",
-  "requires": ["project.verify", "qa.walkthrough"]
-}

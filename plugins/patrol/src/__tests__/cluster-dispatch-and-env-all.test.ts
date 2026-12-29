@@ -398,7 +398,7 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
 
     const prodActionItem: ControlActionItem = {
       item_id: 'act-prod-1',
-      project_id: 'shopguard',
+      project_id: 'dtcshield',
       env: 'production',
       kind: 'finding',
       title: 'Prod landing check',
@@ -408,11 +408,11 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
       status: 'open',
       dispatchable: true,
       ticket_id: 'TK-ac-prod-1',
-      payload: { action_kind: 'diagnose', smoke_url: 'https://shopguard.com' },
+      payload: { action_kind: 'diagnose', smoke_url: 'https://dtcshield.com' },
     }
     const sandboxActionItem: ControlActionItem = {
       item_id: 'act-sbx-1',
-      project_id: 'rankcraft',
+      project_id: 'listvaro',
       env: 'sandbox',
       kind: 'finding',
       title: 'Sandbox compare check',
@@ -422,12 +422,12 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
       status: 'open',
       dispatchable: true,
       ticket_id: 'TK-ac-sbx-1',
-      payload: { action_kind: 'diagnose', smoke_url: 'https://rankcraft.com' },
+      payload: { action_kind: 'diagnose', smoke_url: 'https://listvaro.com' },
     }
     const prodTicket = {
       ticket_id: 'TK-prod-1',
       type: 'bug' as const,
-      project_id: 'shopguard',
+      project_id: 'dtcshield',
       env: 'production' as const,
       title: 'Prod scanner header bug',
       status: 'ready',
@@ -436,7 +436,7 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
     const sandboxTicket = {
       ticket_id: 'TK-sbx-1',
       type: 'bug' as const,
-      project_id: 'rankcraft',
+      project_id: 'listvaro',
       env: 'sandbox' as const,
       title: 'Sandbox button alignment',
       status: 'ready',
@@ -455,7 +455,7 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
           dispatched: true,
           env: 'production',
           status: 'running',
-          selected_agent: { agent_id: 'cloud-runner-inspector', runner_id: 'runner-01' },
+          selected_agent: { agent_id: 'netcup-inspector', runner_id: 'netcup-01' },
         },
         'TK-ac-sbx-1': {
           dispatch_id: 'disp-ac-sbx-1',
@@ -463,7 +463,7 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
           dispatched: true,
           env: 'sandbox',
           status: 'running',
-          selected_agent: { agent_id: 'cloud-runner-inspector', runner_id: 'runner-01' },
+          selected_agent: { agent_id: 'netcup-inspector', runner_id: 'netcup-01' },
         },
         'TK-prod-1': {
           dispatch_id: 'disp-tk-prod-1',
@@ -471,7 +471,7 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
           dispatched: true,
           env: 'production',
           status: 'running',
-          selected_agent: { agent_id: 'cloud-runner-coder', runner_id: 'runner-01' },
+          selected_agent: { agent_id: 'netcup-coder', runner_id: 'netcup-01' },
         },
         'TK-sbx-1': {
           dispatch_id: 'disp-tk-sbx-1',
@@ -479,18 +479,18 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
           dispatched: true,
           env: 'sandbox',
           status: 'running',
-          selected_agent: { agent_id: 'cloud-runner-coder', runner_id: 'runner-01' },
+          selected_agent: { agent_id: 'netcup-coder', runner_id: 'netcup-01' },
         },
       },
     })
 
     const qaRunner = vi.fn(async (url: string) => ({
-      command_id: 'qa.smoke',
+      command_id: 'project.qa.smoke',
       ok: true,
       status: 'completed',
       verdict: 'passed' as const,
       duration_ms: 25,
-      command: `aisaaskit qa smoke --url ${url} --json`,
+      command: `aisaaskit project qa smoke --url ${url} --json`,
       data: {
         url,
         status_code: 200,
@@ -505,12 +505,12 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
       const client = new DashboardHttpClient({ baseUrl: mock.baseUrl, token: 'tok' })
       const summary = await runDaemonTick({
         client,
-        runnerId: 'runner-01',
-        smokeUrl: 'https://shopguard.com',
+        runnerId: 'netcup-01',
+        smokeUrl: 'https://dtcshield.com',
         autonomy: 'A2',
         executor: 'smoke',
         env: 'all',
-        projectId: 'shopguard',
+        projectId: 'dtcshield',
         maxItems: 10,
         inMemoryStore: true,
         qaRunner,
@@ -543,10 +543,10 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
       expect(
         mock.state.clusterDispatchCalls.map((c) => [c.ticket_id, c.env, c.runner_id, c.mark_running]),
       ).toEqual([
-        ['TK-ac-prod-1', 'production', 'runner-01', true],
-        ['TK-prod-1', 'production', 'runner-01', true],
-        ['TK-ac-sbx-1', 'sandbox', 'runner-01', true],
-        ['TK-sbx-1', 'sandbox', 'runner-01', true],
+        ['TK-ac-prod-1', 'production', 'netcup-01', true],
+        ['TK-prod-1', 'production', 'netcup-01', true],
+        ['TK-ac-sbx-1', 'sandbox', 'netcup-01', true],
+        ['TK-sbx-1', 'sandbox', 'netcup-01', true],
       ])
     } finally {
       await mock.close()
@@ -558,11 +558,11 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
       actionItems: [
         {
           item_id: 'act-stolen-by-mac',
-          project_id: 'shopguard',
+          project_id: 'dtcshield',
           env: 'production',
           kind: 'finding',
           title: 'Action item assigned to mac-01',
-          summary: 'Should not be stolen by runner-01',
+          summary: 'Should not be stolen by netcup-01',
           severity: 'P1',
           autonomy_level: 'A2',
           status: 'open',
@@ -575,7 +575,7 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
         {
           ticket_id: 'TK-other-runner-reason',
           type: 'bug',
-          project_id: 'shopguard',
+          project_id: 'dtcshield',
           env: 'production',
           title: 'Already dispatched to mac-01 (dispatched=false reason)',
           status: 'ready',
@@ -584,7 +584,7 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
         {
           ticket_id: 'TK-other-runner-agent',
           type: 'bug',
-          project_id: 'rankcraft',
+          project_id: 'listvaro',
           env: 'production',
           title: 'Selected agent belongs to mac-01',
           status: 'ready',
@@ -635,8 +635,8 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
       const directRes = await client.dispatchClusterTicket({
         ticket_id: 'TK-other-runner-reason',
         env: 'production',
-        actor: 'daemon:runner-01',
-        runner_id: 'runner-01',
+        actor: 'daemon:netcup-01',
+        runner_id: 'netcup-01',
         mark_running: true,
       })
       expect(directRes?.dispatched).toBe(false)
@@ -648,12 +648,12 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
 
       const summary = await runDaemonTick({
         client,
-        runnerId: 'runner-01',
-        smokeUrl: 'https://shopguard.com',
+        runnerId: 'netcup-01',
+        smokeUrl: 'https://dtcshield.com',
         autonomy: 'A2',
         executor: 'agy',
         env: 'production',
-        projectId: 'shopguard',
+        projectId: 'dtcshield',
         maxItems: 5,
         inMemoryStore: true,
         agyRunner,
@@ -674,7 +674,7 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
       }
 
       for (const call of mock.state.clusterDispatchCalls) {
-        expect(call.runner_id).toBe('runner-01')
+        expect(call.runner_id).toBe('netcup-01')
         expect(call.mark_running).toBe(true)
       }
     } finally {
@@ -684,28 +684,28 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
 
   it('P1 #6a: processActionItem consults cluster scheduler, injects skill & selected agent, clamps A1 mode, and reports completeClusterDispatch', async () => {
     const tmpRoot = makeTempDir()
-    const repoDir = join(tmpRoot, 'shopguard-repo')
+    const repoDir = join(tmpRoot, 'dtcshield-repo')
     mkdirSync(repoDir, { recursive: true })
     const appsJsonPath = join(tmpRoot, 'apps.json')
     writeFileSync(
       appsJsonPath,
-      JSON.stringify({ apps: { shopguard: { app_id: 'shopguard', local_dir: repoDir } } }),
+      JSON.stringify({ apps: { dtcshield: { app_id: 'dtcshield', local_dir: repoDir } } }),
       'utf8',
     )
     const agentsYamlPath = join(tmpRoot, 'agents.yaml')
     writeFileSync(
       agentsYamlPath,
       [
-        'runner_id: runner-01',
+        'runner_id: netcup-01',
         'model_profiles:',
         '  - model_profile_id: gemini-4-neon-high',
         '    cli_args: ["--model", "gemini-4-neon-high", "--effort", "high"]',
         '    tier: flagship',
         'instances:',
-        '  - agent_id: cloud-runner-neon-high',
+        '  - agent_id: netcup-neon-high',
         '    model_profile_id: gemini-4-neon-high',
         '    roles: [reviewer, diagnostician, repairer]',
-        '    quota_group_id: qg-cloud-runner',
+        '    quota_group_id: qg-netcup',
         '    slots: 1',
       ].join('\n'),
       'utf8',
@@ -724,7 +724,7 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
       actionItems: [
         {
           item_id: 'act-cluster-1',
-          project_id: 'shopguard',
+          project_id: 'dtcshield',
           env: 'production',
           kind: 'opportunity',
           title: 'Fix missing canonical on /pricing',
@@ -738,7 +738,7 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
         },
         {
           item_id: 'act-cluster-fail',
-          project_id: 'shopguard',
+          project_id: 'dtcshield',
           env: 'production',
           kind: 'finding',
           title: 'Trigger executor throw to verify finally failure reporting',
@@ -760,8 +760,8 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
           status: 'running',
           category: seoCategory,
           selected_agent: {
-            agent_id: 'cloud-runner-neon-high',
-            runner_id: 'runner-01',
+            agent_id: 'netcup-neon-high',
+            runner_id: 'netcup-01',
             model_profile_id: 'gemini-4-neon-high',
           },
         },
@@ -773,8 +773,8 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
           status: 'running',
           category: seoCategory,
           selected_agent: {
-            agent_id: 'cloud-runner-neon-high',
-            runner_id: 'runner-01',
+            agent_id: 'netcup-neon-high',
+            runner_id: 'netcup-01',
             model_profile_id: 'gemini-4-neon-high',
           },
         },
@@ -812,12 +812,12 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
       const client = new DashboardHttpClient({ baseUrl: mock.baseUrl, token: 'tok' })
       const summary = await runDaemonTick({
         client,
-        runnerId: 'runner-01',
-        smokeUrl: 'https://shopguard.com',
+        runnerId: 'netcup-01',
+        smokeUrl: 'https://dtcshield.com',
         autonomy: 'A2',
         executor: 'agy',
         env: 'production',
-        projectId: 'shopguard',
+        projectId: 'dtcshield',
         maxItems: 5,
         inMemoryStore: true,
         agentsConfigPath: agentsYamlPath,
@@ -836,13 +836,13 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
         category_id: 'seo_geo_audit',
         skill_id: 'site-seo-geo-audit',
         execution_mode: 'read_only_diagnose',
-        selected_agent_id: 'cloud-runner-neon-high',
+        selected_agent_id: 'netcup-neon-high',
         status: 'completed',
       })
 
       const firstInv = agyRunner.mock.calls[0]![0]
       expect(firstInv.mode).toBe('read_only_diagnose')
-      expect(firstInv.agent_id).toBe('cloud-runner-neon-high')
+      expect(firstInv.agent_id).toBe('netcup-neon-high')
       expect(firstInv.model).toBe('gemini-4-neon-high')
       expect(firstInv.prompt).toContain('ASSIGNED SKILL: site-seo-geo-audit')
       expect(firstInv.prompt).toContain(
@@ -884,7 +884,7 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
 
     const baseItem: ControlActionItem = {
       item_id: 'act-skill-1',
-      project_id: 'shopguard',
+      project_id: 'dtcshield',
       env: 'sandbox',
       kind: 'finding',
       title: 'Check skill injection',
@@ -932,7 +932,7 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
       tickets: [
         {
           ticket_id: ticketId,
-          project_id: 'adpulse',
+          project_id: 'anglecue',
           env: 'production',
           type: 'bug',
           priority: 'P1',
@@ -951,13 +951,13 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
             dispatch_id: 'dsp-cross-002',
             ticket_id: ticketId,
             status: 'running',
-            selected_agent_id: 'cloud-runner-agy-coder-carbon-01',
-            selected_runner_id: 'runner-01',
+            selected_agent_id: 'netcup-agy-coder-carbon-01',
+            selected_runner_id: 'netcup-01',
             selected_model_profile: 'gemini-4-carbon-high',
           },
           category: {
             category_key: 'bug',
-            skill_id: 'wf-saas-qa-repair',
+            skill_id: 'aisaaskit-loop-qa',
             skill_prompt: 'Isolate root cause and patch with regression tests.',
             execution_mode: 'scoped_repair',
             auto_close_on_pass: true,
@@ -1004,13 +1004,13 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
       ])
       mock.state.memories.set(ticketId, [
         {
-          memory_id: 'mem-adpulse-1',
+          memory_id: 'mem-anglecue-1',
           scope: 'project',
-          project_id: 'adpulse',
+          project_id: 'anglecue',
           ticket_id: ticketId,
           symptoms: ['web worker deploy order'],
           summary: 'Frontend changes require deploying web worker before both.',
-          evidence_refs: ['doc:adpulse-adpulse-web'],
+          evidence_refs: ['doc:anglecue-launch-lens'],
           effective_version: '1.0.0',
           status: 'active',
           created_at: '2026-12-20T00:00:00.000Z',
@@ -1046,10 +1046,10 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
 
       const tick = await runDaemonTick({
         client,
-        runnerId: 'runner-01',
-        projectId: 'adpulse',
+        runnerId: 'netcup-01',
+        projectId: 'anglecue',
         env: 'production',
-        smokeUrl: 'https://adpulse.app',
+        smokeUrl: 'https://anglecue.app',
         autonomy: 'A2',
         executor: 'agy',
         inMemoryStore: true,
@@ -1082,7 +1082,7 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
         kind: 'ticket_lease' as const,
         lease_id: String(input.lease_id ?? 'lease-1'),
         fencing_token: Number(input.fencing_token),
-        holder_runner_id: 'runner-01',
+        holder_runner_id: 'netcup-01',
         holder_agent_id: 'agent-1',
         expires_at: new Date(Date.now() + 300_000).toISOString(),
       },
@@ -1206,7 +1206,7 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
         {
           ticket_id: 'TK-research-dtc',
           type: 'research',
-          project_id: 'shopguard',
+          project_id: 'dtcshield',
           env: 'production',
           title: 'Competitor pricing teardown',
           status: 'ready',
@@ -1246,7 +1246,7 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
       const client = new DashboardHttpClient({ baseUrl: mock.baseUrl, token: 'tok' })
       const summary = await runDaemonTick({
         client,
-        runnerId: 'runner-01',
+        runnerId: 'netcup-01',
         smokeUrl: DEFAULT_SMOKE_URL,
         autonomy: 'A2',
         executor: 'agy',
@@ -1281,7 +1281,7 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
       actionItems: [
         {
           item_id: 'act-race-done',
-          project_id: 'shopguard',
+          project_id: 'dtcshield',
           env: 'production',
           kind: 'finding',
           title: 'Action item closed externally during agy run',
@@ -1298,7 +1298,7 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
         {
           ticket_id: 'TK-standalone-race-rejected',
           type: 'bug',
-          project_id: 'shopguard',
+          project_id: 'dtcshield',
           env: 'production',
           title: 'Standalone ticket rejected externally during agy run',
           status: 'ready',
@@ -1312,7 +1312,7 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
           dispatched: true,
           env: 'production',
           status: 'running',
-          selected_agent: { agent_id: 'cloud-runner-inspector', runner_id: 'runner-01' },
+          selected_agent: { agent_id: 'netcup-inspector', runner_id: 'netcup-01' },
         },
         'TK-standalone-race-rejected': {
           dispatch_id: 'disp-race-tk',
@@ -1320,7 +1320,7 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
           dispatched: true,
           env: 'production',
           status: 'running',
-          selected_agent: { agent_id: 'cloud-runner-coder', runner_id: 'runner-01' },
+          selected_agent: { agent_id: 'netcup-coder', runner_id: 'netcup-01' },
         },
       },
     })
@@ -1362,12 +1362,12 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
       const client = new DashboardHttpClient({ baseUrl: mock.baseUrl, token: 'tok' })
       const summary = await runDaemonTick({
         client,
-        runnerId: 'runner-01',
-        smokeUrl: 'https://shopguard.com',
+        runnerId: 'netcup-01',
+        smokeUrl: 'https://dtcshield.com',
         autonomy: 'A2',
         executor: 'agy',
         env: 'production',
-        projectId: 'shopguard',
+        projectId: 'dtcshield',
         maxItems: 5,
         inMemoryStore: true,
         agyRunner,

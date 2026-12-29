@@ -8,9 +8,9 @@ import {
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { runCli } from '../index.js'
-import { hasPositiveNumericGuardrail } from '../services/capabilities.js'
+import { hasPositiveNumericGuardrail } from '../services/project/capabilities/index.js'
 
 const REPO_ROOT = resolve(__dirname, '..', '..', '..', '..')
 const tempDirs: string[] = []
@@ -49,7 +49,7 @@ describe('v0.2.19 agent CLI & template fixes', () => {
   describe('TK-8beacf99f09e: hasPositiveNumericGuardrail supports constants, ternaries, and runtime expressions while rejecting invalid caps', () => {
     it('accepts positive numeric literals, local constants, ternary expressions, Math.min, and config member lookups', () => {
       const dynamicGuardrailsSrc = `
-import { createAgentLoop } from '@aisaaskit/kit/agent'
+import { createAgentLoop } from '@aisaaskit/agent'
 
 const MAX_STEPS = 8
 const MAX_COST_USD = { member: 0.25, guest: 0.08 } as const
@@ -187,7 +187,7 @@ createAgentLoop({
       expect(addRes.exitCode).toBe(EXIT_CODES.OK)
 
       const agentPath = join(appDir, 'server', 'agent.ts')
-      const baseSrc = `import { createAgentLoop } from '@aisaaskit/kit/agent'
+      const baseSrc = `import { createAgentLoop } from '@aisaaskit/agent'
 const MAX_STEPS = 8
 const MAX_COST_USD = { member: 0.25, guest: 0.08 } as const
 export function makeAgent(actor: { signedIn: boolean }, router: any) {
@@ -346,7 +346,7 @@ export function makeAgent(actor: { signedIn: boolean }, router: any) {
       expect(agentSrcModeA).toContain('createAgentHandlers')
       expect(agentSrcModeA).toContain("app.post('/api/agent/files'")
       expect(agentSrcModeA).toContain('handlers.handleFiles(c.req.raw)')
-      expect(agentSrcModeA).toContain('resolveWorkspaceFs: () => workspaceFs')
+      expect(agentSrcModeA).toContain('resolveWorkspaceFs: (actor) => getActorWorkspaceFs(actor.actorKey)')
       expect(agentSrcModeA).not.toContain('resolveSandbox')
       expect(agentSrcModeA).not.toContain('as never')
 
@@ -364,7 +364,7 @@ export function makeAgent(actor: { signedIn: boolean }, router: any) {
       const agentSrcModeB = readFileSync(join(appDir, 'server', 'agent.ts'), 'utf8')
       expect(agentSrcModeB).toContain("app.post('/api/agent/files'")
       expect(agentSrcModeB).toContain('handlers.handleFiles(c.req.raw)')
-      expect(agentSrcModeB).toContain('resolveWorkspaceFs: () => workspaceFs')
+      expect(agentSrcModeB).toContain('resolveWorkspaceFs: (actor) => getActorWorkspaceFs(actor.actorKey)')
       expect(agentSrcModeB).toContain('resolveSandbox: () => sandboxAdapter')
       expect(agentSrcModeB).not.toContain('as never')
     })

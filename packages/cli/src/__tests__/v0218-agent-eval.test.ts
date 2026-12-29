@@ -11,8 +11,9 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { CliEnvelopeSchema, EXIT_CODES } from '@aisaaskit/core/contracts'
+import { CliEnvelopeSchema, EXIT_CODES } from '@aisaaskit/contracts'
 import { runCli } from '../index.js'
+import { resolveEvalRunnerCommand } from '../services/console/ai/eval.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = resolve(__dirname, '..', '..', '..', '..')
@@ -127,19 +128,33 @@ async function initSampleApp(name = 'Eval Demo'): Promise<string> {
 
 describe('v0.2.18 aisaas ai eval CLI service & app add agent scaffold', () => {
   it('registers agent service and agent eval commands in progressive schema discovery', async () => {
-    const l2 = await runCli(['schema', 'ai', '--json'])
+    const l2Svc = await runCli(['schema', 'console', '--json'])
+    expect(l2Svc.exitCode).toBe(EXIT_CODES.OK)
+    const env2Svc = CliEnvelopeSchema.parse(JSON.parse(l2Svc.stdout))
+    const d2Svc = env2Svc.data as {
+      level: string
+      service: string
+      groups: Array<{ group: string; path: string }>
+    }
+    expect(d2Svc.level).toBe('service')
+    expect(d2Svc.service).toBe('console')
+    expect(d2Svc.groups.map((g) => g.group)).toContain('ai')
+
+    const l2 = await runCli(['schema', 'console ai', '--json'])
     expect(l2.exitCode).toBe(EXIT_CODES.OK)
     const env2 = CliEnvelopeSchema.parse(JSON.parse(l2.stdout))
     const d2 = env2.data as {
       level: string
       service: string
-      groups: Array<{ group: string; path: string }>
+      resource: string
+      commands: Array<{ id: string; path: string }>
     }
-    expect(d2.level).toBe('service')
-    expect(d2.service).toBe('ai')
-    expect(d2.groups.map((g) => g.group)).toContain('eval')
+    expect(d2.level).toBe('resource')
+    expect(d2.service).toBe('console')
+    expect(d2.resource).toBe('console ai')
+    expect(d2.commands.map((c) => c.id)).toContain('console.ai.eval.run')
 
-    const l3 = await runCli(['schema', 'ai eval', '--json'])
+    const l3 = await runCli(['schema', 'console ai eval', '--json'])
     expect(l3.exitCode).toBe(EXIT_CODES.OK)
     const env3 = CliEnvelopeSchema.parse(JSON.parse(l3.stdout))
     const d3 = env3.data as {
@@ -149,30 +164,30 @@ describe('v0.2.18 aisaas ai eval CLI service & app add agent scaffold', () => {
       commands: Array<{ id: string; path: string }>
     }
     expect(d3.level).toBe('resource')
-    expect(d3.service).toBe('ai')
-    expect(d3.resource).toBe('ai eval')
+    expect(d3.service).toBe('console')
+    expect(d3.resource).toBe('console ai eval')
     expect(d3.commands.map((c) => c.id)).toEqual([
-      'ai.eval.compare',
-      'ai.eval.harvest',
-      'ai.eval.run',
+      'console.ai.eval.compare',
+      'console.ai.eval.harvest',
+      'console.ai.eval.run',
     ])
 
-    const l4 = await runCli(['schema', 'ai eval run', '--compact', '--json'])
+    const l4 = await runCli(['schema', 'console ai eval run', '--compact', '--json'])
     expect(l4.exitCode).toBe(EXIT_CODES.OK)
     const d4 = JSON.parse(l4.stdout).data as {
       level: string
       command: { id: string; path: string[] }
     }
     expect(d4.level).toBe('command')
-    expect(d4.command.id).toBe('ai.eval.run')
-    expect(d4.command.path).toEqual(['ai', 'eval', 'run'])
+    expect(d4.command.id).toBe('console.ai.eval.run')
+    expect(d4.command.path).toEqual(['console', 'ai', 'eval', 'run'])
   })
 
   it('agent eval run passes with canary killed, tolerates stdout noise, and saves local snapshot', async () => {
     const dir = makeTempDir('aisaas-eval-pass-')
     writeEvalFixtureMjs(dir, 'tests/agent.eval.mjs', makeReport(), true)
 
-    const res = await runCli(['ai', 'eval', 'run', '--project', 'demo-agent', '--dir', dir, '--json'])
+    const res = await runCli(['console', 'ai', 'eval', 'run', '--project', 'demo-agent', '--dir', dir, '--json'])
     expect(res.exitCode).toBe(EXIT_CODES.OK)
     const env = CliEnvelopeSchema.parse(JSON.parse(res.stdout))
     expect(env.ok).toBe(true)
@@ -224,7 +239,7 @@ describe('v0.2.18 aisaas ai eval CLI service & app add agent scaffold', () => {
       }),
     )
 
-    const res = await runCli(['ai', 'eval', 'run', '--dir', dir, '--json'])
+    const res = await runCli(['console', 'ai', 'eval', 'run', '--dir', dir, '--json'])
     expect(res.exitCode).toBe(EXIT_CODES.GATE_FAILED)
     const env = CliEnvelopeSchema.parse(JSON.parse(res.stdout))
     expect(env.ok).toBe(false)
@@ -250,7 +265,7 @@ describe('v0.2.18 aisaas ai eval CLI service & app add agent scaffold', () => {
       }),
     )
 
-    const res = await runCli(['ai', 'eval', 'run', '--dir', dir, '--json'])
+    const res = await runCli(['console', 'ai', 'eval', 'run', '--dir', dir, '--json'])
     expect(res.exitCode).toBe(EXIT_CODES.OK)
     const env = CliEnvelopeSchema.parse(JSON.parse(res.stdout))
     expect(env.ok).toBe(true)
@@ -269,7 +284,7 @@ describe('v0.2.18 aisaas ai eval CLI service & app add agent scaffold', () => {
     vi.stubGlobal('fetch', neverFetch)
 
     const unauth = await runCli([
-      'ai',
+      'console', 'ai',
       'eval',
       'run',
       '--project',
@@ -309,7 +324,7 @@ describe('v0.2.18 aisaas ai eval CLI service & app add agent scaffold', () => {
     )
 
     const pushed = await runCli([
-      'ai',
+      'console', 'ai',
       'eval',
       'run',
       '--project',
@@ -454,7 +469,7 @@ describe('v0.2.18 aisaas ai eval CLI service & app add agent scaffold', () => {
 
     // Improved
     const impRes = await runCli([
-      'ai',
+      'console', 'ai',
       'eval',
       'compare',
       'eval-agent-11111111',
@@ -489,7 +504,7 @@ describe('v0.2.18 aisaas ai eval CLI service & app add agent scaffold', () => {
 
     // Regressed -> EXIT_CODES.GATE_FAILED
     const regRes = await runCli([
-      'ai',
+      'console', 'ai',
       'eval',
       'compare',
       '--baseline',
@@ -564,7 +579,7 @@ describe('v0.2.18 aisaas ai eval CLI service & app add agent scaffold', () => {
     vi.stubGlobal('fetch', neverFetch)
 
     const unauth = await runCli([
-      'ai',
+      'console', 'ai',
       'eval',
       'harvest',
       '--project',
@@ -585,7 +600,7 @@ describe('v0.2.18 aisaas ai eval CLI service & app add agent scaffold', () => {
 
     // 2. --dry-run produces redacted candidates without writing file
     const dryRes = await runCli([
-      'ai',
+      'console', 'ai',
       'eval',
       'harvest',
       '--project',
@@ -618,7 +633,7 @@ describe('v0.2.18 aisaas ai eval CLI service & app add agent scaffold', () => {
     )
 
     const pushRes = await runCli([
-      'ai',
+      'console', 'ai',
       'eval',
       'harvest',
       '--project',
@@ -701,7 +716,7 @@ describe('v0.2.18 aisaas ai eval CLI service & app add agent scaffold', () => {
     const evalPath = join(appDir, 'tests', 'agent.eval.ts')
     expect(existsSync(evalPath)).toBe(true)
     const evalSrc = readFileSync(evalPath, 'utf8')
-    expect(evalSrc).toContain("'@aisaaskit/kit/agent-eval'")
+    expect(evalSrc).toContain("'@aisaaskit/agent/eval'")
     expect(evalSrc).toContain('defineAgentEvalSuite')
     expect(evalSrc).toContain('runAgentEval')
     expect(evalSrc).toContain('expectToolsCalled')
@@ -798,7 +813,7 @@ describe('v0.2.18 aisaas ai eval CLI service & app add agent scaffold', () => {
     )
 
     const res = await runCli([
-      'ai',
+      'console', 'ai',
       'eval',
       'run',
       '--project',
@@ -892,7 +907,7 @@ describe('v0.2.18 aisaas ai eval CLI service & app add agent scaffold', () => {
     )
 
     const cmp = await runCli([
-      'ai',
+      'console', 'ai',
       'eval',
       'compare',
       'eval-agent-remote11',
@@ -910,8 +925,19 @@ describe('v0.2.18 aisaas ai eval CLI service & app add agent scaffold', () => {
       '--json',
     ])
     expect(cmp.exitCode).toBe(EXIT_CODES.OK)
-    const cmpData = JSON.parse(cmp.stdout).data as { verdict: string; deltas: { pass_rate_delta: number } }
-    expect(cmpData.verdict).toBe('improved')
+    const cmpEnv = CliEnvelopeSchema.parse(JSON.parse(cmp.stdout))
+    expect(cmpEnv.verdict).toBe('inconclusive')
+    const cmpData = cmpEnv.data as {
+      verdict: string
+      comparable: boolean
+      promotable: boolean
+      incomparability_reasons: string[]
+      deltas: { pass_rate_delta: number }
+    }
+    expect(cmpData.verdict).toBe('inconclusive')
+    expect(cmpData.comparable).toBe(false)
+    expect(cmpData.promotable).toBe(false)
+    expect(cmpData.incomparability_reasons).toContain('MISSING_CASE_RECORDS')
     expect(cmpData.deltas.pass_rate_delta).toBe(0.5)
 
     // Harvest from JSONL session file with --limit 1
@@ -942,7 +968,7 @@ describe('v0.2.18 aisaas ai eval CLI service & app add agent scaffold', () => {
     )
 
     const harv = await runCli([
-      'ai',
+      'console', 'ai',
       'eval',
       'harvest',
       '--project',
@@ -971,27 +997,28 @@ describe('v0.2.18 aisaas ai eval CLI service & app add agent scaffold', () => {
     expect(dumped).toContain('[REDACTED_KEY]')
   })
 
-  it('consumes real @aisaaskit/kit/agent-eval runAgentEval() output in agent eval run --push without --baseline, preserving suite_name, suite_version, full canary assertion evidence, and omitting baseline_ref', async () => {
+  it('consumes real @aisaaskit/agent/eval runAgentEval() output in agent eval run --push without --baseline, preserving suite_name, suite_version, full canary assertion evidence, and omitting baseline_ref', async () => {
     const dir = makeTempDir('aisaas-eval-sdk-real-')
     const scopeDir = join(dir, 'node_modules', '@aisaaskit')
     mkdirSync(scopeDir, { recursive: true })
     symlinkSync(resolve(REPO_ROOT, 'packages', 'core'), join(scopeDir, 'core'), 'dir')
     symlinkSync(resolve(REPO_ROOT, 'packages', 'kit'), join(scopeDir, 'kit'), 'dir')
+    symlinkSync(resolve(REPO_ROOT, 'packages', 'agent'), join(scopeDir, 'agent'), 'dir')
 
     mkdirSync(join(dir, 'tests'), { recursive: true })
     writeFileSync(
       join(dir, 'tests', 'agent.eval.mjs'),
       `import { writeFileSync } from 'node:fs'
 import { AiRouter } from '@aisaaskit/kit/ai'
-import { createAgentLoop, defineAgentTool } from '@aisaaskit/kit/agent'
+import { createAgentLoop, defineAgentTool } from '@aisaaskit/agent'
 import {
   defineAgentEvalSuite,
   expectFinalText,
   expectToolsCalled,
   expectWorkspaceFile,
   runAgentEval,
-} from '@aisaaskit/kit/agent-eval'
-import { createWorkspaceFsTools } from '@aisaaskit/kit/workspace-fs'
+} from '@aisaaskit/agent/eval'
+import { createWorkspaceFsTools } from '@aisaaskit/agent/workspace-fs'
 
 function adaptTools(tools) {
   return tools.map((tool) =>
@@ -1135,7 +1162,7 @@ writeFileSync(process.env.AISAAS_AGENT_EVAL_OUT, JSON.stringify(report, null, 2)
     )
 
     const res = await runCli([
-      'ai',
+      'console', 'ai',
       'eval',
       'run',
       '--project',
@@ -1279,5 +1306,787 @@ writeFileSync(process.env.AISAAS_AGENT_EVAL_OUT, JSON.stringify(report, null, 2)
         ],
       },
     })
+  })
+})
+
+describe('B04 reproducible eval comparison, anti-shrinkage, and offline runner enforcement', () => {
+  // Exact fixture from evidence.json -> agent_eval.fixture
+  const evidenceBefore = {
+    suite: 'demo',
+    totals: { total: 2, passed: 1, failed: 1 },
+    cases: [
+      { id: 'pass', passed: true },
+      { id: 'fail', passed: false },
+    ],
+    canary: { total: 1, killed: 1, survived: 0, valid: true },
+  }
+  const evidenceAfter = {
+    suite: 'demo',
+    totals: { total: 1, passed: 1, failed: 0 },
+    cases: [{ id: 'pass', passed: true }],
+    canary: { total: 1, killed: 1, survived: 0, valid: true },
+  }
+  const evidenceWorse = {
+    suite: 'demo',
+    totals: { total: 2, passed: 0, failed: 2 },
+    cases: [
+      { id: 'pass', passed: false },
+      { id: 'fail', passed: false },
+    ],
+    canary: { total: 1, killed: 1, survived: 0, valid: true },
+  }
+  const evidenceFixed = {
+    suite: 'demo',
+    totals: { total: 2, passed: 2, failed: 0 },
+    cases: [
+      { id: 'pass', passed: true },
+      { id: 'fail', passed: true },
+    ],
+    canary: { total: 1, killed: 1, survived: 0, valid: true },
+  }
+
+  it('forbids improved/auto-promotion when removing the sole failing case (before->after), exits 7 on real regression (before->worse), and marks improved only on matched-coverage fix', async () => {
+    const dir = makeTempDir('aisaas-b04-evidence-fixture-')
+    const beforePath = join(dir, 'before.json')
+    const afterPath = join(dir, 'after.json')
+    const worsePath = join(dir, 'worse.json')
+    const fixedPath = join(dir, 'fixed.json')
+    writeFileSync(beforePath, JSON.stringify(evidenceBefore), 'utf8')
+    writeFileSync(afterPath, JSON.stringify(evidenceAfter), 'utf8')
+    writeFileSync(worsePath, JSON.stringify(evidenceWorse), 'utf8')
+    writeFileSync(fixedPath, JSON.stringify(evidenceFixed), 'utf8')
+
+    // 1. before -> after: deleting the failing case MUST list removed_cases and NEVER return improved/promotable
+    const shrinkRes = await runCli([
+      'console', 'ai',
+      'eval',
+      'compare',
+      beforePath,
+      afterPath,
+      '--dir',
+      dir,
+      '--json',
+    ])
+    expect(shrinkRes.exitCode).toBe(EXIT_CODES.OK)
+    const shrinkEnv = CliEnvelopeSchema.parse(JSON.parse(shrinkRes.stdout))
+    expect(shrinkEnv.verdict).toBe('inconclusive')
+    const shrinkData = shrinkEnv.data as {
+      verdict: string
+      comparable: boolean
+      promotable: boolean
+      removed_cases: string[]
+      added_cases: string[]
+      skipped_cases: string[]
+      duplicate_cases: string[]
+      incomparability_reasons: string[]
+      limitations: string[]
+      common_cases: { count: number; ids: string[]; pass_rate_delta: number }
+      deltas: { pass_rate_delta: number }
+    }
+    expect(shrinkData.verdict).toBe('inconclusive')
+    expect(shrinkData.verdict).not.toBe('improved')
+    expect(shrinkData.comparable).toBe(false)
+    expect(shrinkData.promotable).toBe(false)
+    expect(shrinkData.removed_cases).toEqual(['fail'])
+    expect(shrinkData.added_cases).toEqual([])
+    expect(shrinkData.skipped_cases).toEqual([])
+    expect(shrinkData.duplicate_cases).toEqual([])
+    expect(shrinkData.incomparability_reasons).toContain('REMOVED_CASES')
+    expect(shrinkData.common_cases.ids).toEqual(['pass'])
+    expect(shrinkData.common_cases.count).toBe(1)
+    expect(shrinkData.common_cases.pass_rate_delta).toBe(0)
+    expect(shrinkData.deltas.pass_rate_delta).toBe(0)
+    expect(shrinkData.limitations.length).toBeGreaterThan(0)
+
+    // 2. before -> worse: real new failure still exits 7 (GATE_FAILED / AGENT_EVAL_REGRESSED)
+    const worseRes = await runCli([
+      'console', 'ai',
+      'eval',
+      'compare',
+      beforePath,
+      worsePath,
+      '--dir',
+      dir,
+      '--json',
+    ])
+    expect(worseRes.exitCode).toBe(EXIT_CODES.GATE_FAILED)
+    const worseEnv = CliEnvelopeSchema.parse(JSON.parse(worseRes.stdout))
+    expect(worseEnv.ok).toBe(false)
+    expect(worseEnv.error?.code).toBe('AGENT_EVAL_REGRESSED')
+    const worseData = worseEnv.data as {
+      verdict: string
+      promotable: boolean
+      newly_failing: string[]
+      removed_cases: string[]
+    }
+    expect(worseData.verdict).toBe('regressed')
+    expect(worseData.promotable).toBe(false)
+    expect(worseData.newly_failing).toEqual(['pass'])
+    expect(worseData.removed_cases).toEqual([])
+
+    // 3. before -> fixed: same coverage with failing case fixed IS improved & promotable
+    const fixedRes = await runCli([
+      'console', 'ai',
+      'eval',
+      'compare',
+      beforePath,
+      fixedPath,
+      '--dir',
+      dir,
+      '--json',
+    ])
+    expect(fixedRes.exitCode).toBe(EXIT_CODES.OK)
+    const fixedEnv = CliEnvelopeSchema.parse(JSON.parse(fixedRes.stdout))
+    expect(fixedEnv.verdict).toBe('passed')
+    const fixedData = fixedEnv.data as {
+      verdict: string
+      comparable: boolean
+      promotable: boolean
+      newly_passing: string[]
+      removed_cases: string[]
+      common_cases: { count: number; pass_rate_delta: number }
+    }
+    expect(fixedData.verdict).toBe('improved')
+    expect(fixedData.comparable).toBe(true)
+    expect(fixedData.promotable).toBe(true)
+    expect(fixedData.newly_passing).toEqual(['fail'])
+    expect(fixedData.removed_cases).toEqual([])
+    expect(fixedData.common_cases.count).toBe(2)
+    expect(fixedData.common_cases.pass_rate_delta).toBe(0.5)
+  })
+
+  it('rejects empty suites, duplicate case IDs, all-skipped suites, canary survival/shrinkage, and cross-scoring-version comparisons from promotion', async () => {
+    const dir = makeTempDir('aisaas-b04-edge-cases-')
+    const writeSnap = (name: string, obj: Record<string, unknown>) => {
+      const p = join(dir, `${name}.json`)
+      writeFileSync(p, JSON.stringify(obj), 'utf8')
+      return p
+    }
+
+    const baseV1 = writeSnap('base-v1', {
+      ...evidenceBefore,
+      suite_version: '1.0.0',
+      scoring_version: 'rubric-v1',
+    })
+    const emptyCand = writeSnap('empty', {
+      suite: 'demo',
+      suite_version: '1.0.0',
+      scoring_version: 'rubric-v1',
+      totals: { total: 0, passed: 0, failed: 0, skipped: 0 },
+      cases: [],
+      canary: { total: 1, killed: 1, survived: 0, valid: true },
+    })
+    const dupCand = writeSnap('dup', {
+      suite: 'demo',
+      suite_version: '1.0.0',
+      scoring_version: 'rubric-v1',
+      totals: { total: 2, passed: 2, failed: 0, skipped: 0 },
+      cases: [
+        { id: 'pass', passed: true },
+        { id: 'pass', passed: true },
+        { id: 'fail', passed: true },
+      ],
+      canary: { total: 1, killed: 1, survived: 0, valid: true },
+    })
+    const allSkippedCand = writeSnap('all-skipped', {
+      suite: 'demo',
+      suite_version: '1.0.0',
+      scoring_version: 'rubric-v1',
+      totals: { total: 2, passed: 0, failed: 0, skipped: 2 },
+      cases: [
+        { id: 'pass', passed: false, skipped: true },
+        { id: 'fail', passed: false, skipped: true },
+      ],
+      canary: { total: 1, killed: 1, survived: 0, valid: true },
+    })
+    const survivedCanaryCand = writeSnap('canary-survived', {
+      ...evidenceFixed,
+      suite_version: '1.0.0',
+      scoring_version: 'rubric-v1',
+      canary: { total: 1, killed: 0, survived: 1, valid: false },
+    })
+    const baselineBadCanary = writeSnap('base-canary-survived', {
+      ...evidenceBefore,
+      suite_version: '1.0.0',
+      scoring_version: 'rubric-v1',
+      canary: { total: 1, killed: 0, survived: 1, valid: false },
+    })
+    const scoringV2Cand = writeSnap('scoring-v2', {
+      ...evidenceFixed,
+      suite_version: '1.0.0',
+      scoring_version: 'rubric-v2',
+    })
+    const otherSuiteCand = writeSnap('other-suite', {
+      ...evidenceFixed,
+      suite: 'different-suite',
+      suite_version: '1.0.0',
+      scoring_version: 'rubric-v1',
+    })
+
+    // 1. Empty suite
+    const emptyRes = await runCli(['console', 'ai', 'eval', 'compare', baseV1, emptyCand, '--dir', dir, '--json'])
+    expect(emptyRes.exitCode).toBe(EXIT_CODES.OK)
+    const emptyData = JSON.parse(emptyRes.stdout).data as {
+      verdict: string
+      comparable: boolean
+      promotable: boolean
+      incomparability_reasons: string[]
+    }
+    expect(emptyData.verdict).toBe('inconclusive')
+    expect(emptyData.comparable).toBe(false)
+    expect(emptyData.promotable).toBe(false)
+    expect(emptyData.incomparability_reasons).toContain('EMPTY_SUITE')
+
+    // 2. Duplicate case IDs
+    const dupRes = await runCli(['console', 'ai', 'eval', 'compare', baseV1, dupCand, '--dir', dir, '--json'])
+    expect(dupRes.exitCode).toBe(EXIT_CODES.OK)
+    const dupData = JSON.parse(dupRes.stdout).data as {
+      verdict: string
+      comparable: boolean
+      promotable: boolean
+      duplicate_cases: string[]
+      incomparability_reasons: string[]
+    }
+    expect(dupData.verdict).toBe('inconclusive')
+    expect(dupData.comparable).toBe(false)
+    expect(dupData.promotable).toBe(false)
+    expect(dupData.duplicate_cases).toEqual(['pass'])
+    expect(dupData.incomparability_reasons).toContain('DUPLICATE_CASE_IDS')
+
+    // 3. All skipped
+    const skipRes = await runCli(['console', 'ai', 'eval', 'compare', baseV1, allSkippedCand, '--dir', dir, '--json'])
+    expect(skipRes.exitCode).toBe(EXIT_CODES.OK)
+    const skipData = JSON.parse(skipRes.stdout).data as {
+      verdict: string
+      comparable: boolean
+      promotable: boolean
+      skipped_cases: string[]
+      incomparability_reasons: string[]
+    }
+    expect(skipData.verdict).toBe('inconclusive')
+    expect(skipData.comparable).toBe(false)
+    expect(skipData.promotable).toBe(false)
+    expect(skipData.skipped_cases).toEqual(['fail', 'pass'])
+    expect(skipData.incomparability_reasons).toContain('ALL_CASES_SKIPPED')
+
+    // 4. Candidate canary survived -> regressed (exit 7)
+    const canaryRes = await runCli(['console', 'ai', 'eval', 'compare', baseV1, survivedCanaryCand, '--dir', dir, '--json'])
+    expect(canaryRes.exitCode).toBe(EXIT_CODES.GATE_FAILED)
+    const canaryData = JSON.parse(canaryRes.stdout).data as { verdict: string; promotable: boolean }
+    expect(canaryData.verdict).toBe('regressed')
+    expect(canaryData.promotable).toBe(false)
+
+    // 5. Baseline canary survived -> inconclusive
+    const fixedV1 = writeSnap('fixed-v1', {
+      ...evidenceFixed,
+      suite_version: '1.0.0',
+      scoring_version: 'rubric-v1',
+    })
+    const baseCanaryRes = await runCli(['console', 'ai', 'eval', 'compare', baselineBadCanary, fixedV1, '--dir', dir, '--json'])
+    expect(baseCanaryRes.exitCode).toBe(EXIT_CODES.OK)
+    const baseCanaryData = JSON.parse(baseCanaryRes.stdout).data as {
+      verdict: string
+      promotable: boolean
+      incomparability_reasons: string[]
+    }
+    expect(baseCanaryData.verdict).toBe('inconclusive')
+    expect(baseCanaryData.promotable).toBe(false)
+    expect(baseCanaryData.incomparability_reasons).toContain('BASELINE_INVALID_JUDGE')
+
+    // 6. Cross scoring_version -> inconclusive
+    const scoreVerRes = await runCli(['console', 'ai', 'eval', 'compare', baseV1, scoringV2Cand, '--dir', dir, '--json'])
+    expect(scoreVerRes.exitCode).toBe(EXIT_CODES.OK)
+    const scoreVerData = JSON.parse(scoreVerRes.stdout).data as {
+      verdict: string
+      comparable: boolean
+      promotable: boolean
+      incomparability_reasons: string[]
+    }
+    expect(scoreVerData.verdict).toBe('inconclusive')
+    expect(scoreVerData.comparable).toBe(false)
+    expect(scoreVerData.promotable).toBe(false)
+    expect(scoreVerData.incomparability_reasons).toContain('SCORING_VERSION_MISMATCH')
+
+    // 7. Cross suite -> inconclusive
+    const suiteRes = await runCli(['console', 'ai', 'eval', 'compare', baseV1, otherSuiteCand, '--dir', dir, '--json'])
+    expect(suiteRes.exitCode).toBe(EXIT_CODES.OK)
+    const suiteData = JSON.parse(suiteRes.stdout).data as {
+      verdict: string
+      comparable: boolean
+      promotable: boolean
+      incomparability_reasons: string[]
+    }
+    expect(suiteData.verdict).toBe('inconclusive')
+    expect(suiteData.comparable).toBe(false)
+    expect(suiteData.promotable).toBe(false)
+    expect(suiteData.incomparability_reasons).toContain('SUITE_MISMATCH')
+
+    // 8. ai eval run --baseline surfaces inconclusive when candidate drops baseline failing case
+    writeEvalFixtureMjs(dir, 'tests/agent.eval.mjs', evidenceAfter, false)
+    const runWithBase = await runCli([
+      'console', 'ai',
+      'eval',
+      'run',
+      '--dir',
+      dir,
+      '--baseline',
+      writeSnap('before-raw', evidenceBefore),
+      '--json',
+    ])
+    expect(runWithBase.exitCode).toBe(EXIT_CODES.OK)
+    const runWithBaseEnv = CliEnvelopeSchema.parse(JSON.parse(runWithBase.stdout))
+    expect(runWithBaseEnv.verdict).toBe('inconclusive')
+    const runWithBaseData = runWithBaseEnv.data as {
+      comparison: { verdict: string; promotable: boolean; removed_cases: string[] }
+    }
+    expect(runWithBaseData.comparison.verdict).toBe('inconclusive')
+    expect(runWithBaseData.comparison.promotable).toBe(false)
+    expect(runWithBaseData.comparison.removed_cases).toEqual(['fail'])
+  })
+
+  it('resolveEvalRunnerCommand never falls back to implicit network npx and throws actionable EVAL_RUNNER_MISSING when no local runner exists', () => {
+    // Prefer local_tsx -> cwd_tsx -> local node strip-types -> explicit error (never npx)
+    const localTsx = resolveEvalRunnerCommand({
+      suitePath: '/proj/tests/agent.eval.ts',
+      projectDir: '/proj',
+      cwd: '/work',
+      tmpOutPath: '/tmp/out.json',
+      existsFn: (p) => p.startsWith('/proj/node_modules/.bin/tsx'),
+    })
+    expect(localTsx.runner).toBe('local_tsx')
+    expect(localTsx.cmd).not.toBe('npx')
+
+    const cwdTsx = resolveEvalRunnerCommand({
+      suitePath: '/proj/tests/agent.eval.ts',
+      projectDir: '/proj',
+      cwd: '/work',
+      tmpOutPath: '/tmp/out.json',
+      existsFn: (p) => p.startsWith('/work/node_modules/.bin/tsx'),
+    })
+    expect(cwdTsx.runner).toBe('cwd_tsx')
+    expect(cwdTsx.cmd).not.toBe('npx')
+
+    const nodeTs = resolveEvalRunnerCommand({
+      suitePath: '/proj/tests/agent.eval.ts',
+      projectDir: '/proj',
+      cwd: '/work',
+      tmpOutPath: '/tmp/out.json',
+      existsFn: () => false,
+      nodeSupportsTypeStripping: true,
+    })
+    expect(nodeTs.runner).toBe('node_ts')
+    expect(nodeTs.cmd).toBe(process.execPath)
+    expect(nodeTs.cmd).not.toBe('npx')
+
+    let thrown: unknown
+    try {
+      resolveEvalRunnerCommand({
+        suitePath: '/proj/tests/agent.eval.ts',
+        projectDir: '/proj',
+        cwd: '/work',
+        tmpOutPath: '/tmp/out.json',
+        existsFn: () => false,
+        nodeSupportsTypeStripping: false,
+      })
+    } catch (err) {
+      thrown = err
+    }
+    expect(thrown).toBeInstanceOf(Error)
+    expect((thrown as { code?: string }).code).toBe('EVAL_RUNNER_MISSING')
+    expect((thrown as { hint?: string }).hint).toContain('tsx')
+    expect((thrown as { reason?: string }).reason).toContain('npx')
+  })
+
+  it('project add agent pins local tsx devDependency, reuses server/agent.ts runtime factory & guardrails, and passes offline eval with tool trajectory + approval-pause side-effect assertions', async () => {
+    const appDir = await initSampleApp('B04 Eval App')
+    const addRes = await runCli(['project', 'add', 'agent', '--dir', appDir, '--json'])
+    expect(addRes.exitCode).toBe(EXIT_CODES.OK)
+
+    // Pinned local tsx devDependency (exact version, no range drift)
+    const pkg = JSON.parse(readFileSync(join(appDir, 'package.json'), 'utf8')) as {
+      devDependencies?: Record<string, string>
+    }
+    expect(pkg.devDependencies?.tsx).toMatch(/^\d+\.\d+\.\d+$/)
+
+    // Second run is idempotent for package.json
+    const addAgain = await runCli(['project', 'add', 'agent', '--dir', appDir, '--json'])
+    expect(addAgain.exitCode).toBe(EXIT_CODES.OK)
+    const addAgainData = JSON.parse(addAgain.stdout).data as { files_written: string[] }
+    expect(addAgainData.files_written).not.toContain('package.json')
+
+    // Scaffolded eval reuses server/agent.ts runtime factory + AGENT_GUARDRAILS and asserts approval pause leaves no premature write
+    const evalSrc = readFileSync(join(appDir, 'tests', 'agent.eval.ts'), 'utf8')
+    expect(evalSrc).toContain('createAgentRuntime')
+    expect(evalSrc).toContain('AGENT_GUARDRAILS')
+    expect(evalSrc).toContain("expectWorkspaceFile('/workspace/applied.flag', { exists: false })")
+    expect(evalSrc).toContain('inOrder: true')
+
+    // Link workspace @aisaaskit/core, @aisaaskit/kit & @aisaaskit/agent and run offline via `ai eval run`
+    const scopeDir = join(appDir, 'node_modules', '@aisaaskit')
+    mkdirSync(scopeDir, { recursive: true })
+    symlinkSync(resolve(REPO_ROOT, 'packages', 'core'), join(scopeDir, 'core'), 'dir')
+    symlinkSync(resolve(REPO_ROOT, 'packages', 'kit'), join(scopeDir, 'kit'), 'dir')
+    symlinkSync(resolve(REPO_ROOT, 'packages', 'agent'), join(scopeDir, 'agent'), 'dir')
+
+    const evalRun = await runCli(['console', 'ai', 'eval', 'run', '--dir', appDir, '--json'])
+    expect(evalRun.exitCode, `stdout:\n${evalRun.stdout}\nstderr:\n${evalRun.stderr}`).toBe(EXIT_CODES.OK)
+    const evalEnv = CliEnvelopeSchema.parse(JSON.parse(evalRun.stdout))
+    expect(evalEnv.verdict).toBe('passed')
+    const evalData = evalEnv.data as {
+      report: {
+        totals: { total: number; passed: number; failed: number }
+        canary: { total: number; killed: number; survived: number; valid: boolean }
+      }
+    }
+    expect(evalData.report.totals).toMatchObject({ total: 2, passed: 2, failed: 0 })
+    expect(evalData.report.canary).toMatchObject({ total: 1, killed: 1, survived: 0, valid: true })
+  }, 60_000)
+
+  it('P0-12: blocks summary-only swap/improvement, requires candidate.verdict===passed for promotable & outer verdict, blocks inconclusive operands, recomputes forged totals/canary, catches newly_skipped/canary shrinkage/100-filler dilution, and reports remote_applied on ai eval run', async () => {
+    const dir = makeTempDir('aisaas-p012-eval-bypass-')
+    const writeSnap = (name: string, obj: Record<string, unknown>) => {
+      const p = join(dir, `${name}.json`)
+      writeFileSync(p, JSON.stringify(obj), 'utf8')
+      return p
+    }
+
+    const base0of2 = writeSnap('base-0-of-2', {
+      suite: 'demo',
+      suite_version: '1.0.0',
+      scoring_version: 'rubric-v1',
+      verdict: 'failed',
+      totals: { total: 2, passed: 0, failed: 2, skipped: 0 },
+      cases: [
+        { id: 'pass', passed: false },
+        { id: 'fail', passed: false },
+      ],
+      canary: { total: 2, killed: 2, survived: 0, valid: true },
+    })
+    const cand1of2 = writeSnap('cand-1-of-2', {
+      suite: 'demo',
+      suite_version: '1.0.0',
+      scoring_version: 'rubric-v1',
+      verdict: 'failed',
+      totals: { total: 2, passed: 1, failed: 1, skipped: 0 },
+      cases: [
+        { id: 'pass', passed: true },
+        { id: 'fail', passed: false },
+      ],
+      canary: { total: 2, killed: 2, survived: 0, valid: true },
+    })
+
+    // 1. Baseline 0/2 -> Candidate 1/2 (still failing): promotable MUST be false and outer verdict MUST NOT be 'passed'
+    const partialRes = await runCli(['console', 'ai', 'eval', 'compare', base0of2, cand1of2, '--dir', dir, '--json'])
+    expect(partialRes.exitCode).toBe(EXIT_CODES.OK)
+    const partialEnv = CliEnvelopeSchema.parse(JSON.parse(partialRes.stdout))
+    expect(partialEnv.verdict).not.toBe('passed')
+    const partialData = partialEnv.data as { verdict: string; promotable: boolean; candidate_verdict: string }
+    expect(partialData.verdict).toBe('improved')
+    expect(partialData.candidate_verdict).toBe('failed')
+    expect(partialData.promotable).toBe(false)
+
+    // 2. Summary-only baseline (cases: []) vs swapped passing cases -> MISSING_CASE_RECORDS + inconclusive + promotable:false
+    const summaryBase = writeSnap('summary-base', {
+      suite: 'demo',
+      suite_version: '1.0.0',
+      scoring_version: 'rubric-v1',
+      verdict: 'failed',
+      totals: { total: 2, passed: 1, failed: 1, skipped: 0, pass_rate: 0.5 },
+      cases: [],
+      canary: { total: 1, killed: 1, survived: 0, valid: true },
+    })
+    const swappedCand = writeSnap('swapped-cand', {
+      suite: 'demo',
+      suite_version: '1.0.0',
+      scoring_version: 'rubric-v1',
+      verdict: 'passed',
+      totals: { total: 2, passed: 2, failed: 0, skipped: 0, pass_rate: 1 },
+      cases: [
+        { id: 'trivial-1', passed: true },
+        { id: 'trivial-2', passed: true },
+      ],
+      canary: { total: 1, killed: 1, survived: 0, valid: true },
+    })
+    const summarySwapRes = await runCli(['console', 'ai', 'eval', 'compare', summaryBase, swappedCand, '--dir', dir, '--json'])
+    expect(summarySwapRes.exitCode).toBe(EXIT_CODES.OK)
+    const summarySwapEnv = CliEnvelopeSchema.parse(JSON.parse(summarySwapRes.stdout))
+    expect(summarySwapEnv.verdict).toBe('inconclusive')
+    const summarySwapData = summarySwapEnv.data as {
+      verdict: string
+      comparable: boolean
+      promotable: boolean
+      incomparability_reasons: string[]
+    }
+    expect(summarySwapData.verdict).toBe('inconclusive')
+    expect(summarySwapData.comparable).toBe(false)
+    expect(summarySwapData.promotable).toBe(false)
+    expect(summarySwapData.incomparability_reasons).toContain('MISSING_CASE_RECORDS')
+
+    // Summary-only baseline STILL detects explicit regression (2/2 -> 1/2)
+    const summaryGoodBase = writeSnap('summary-good-base', {
+      suite: 'demo',
+      suite_version: '1.0.0',
+      scoring_version: 'rubric-v1',
+      verdict: 'passed',
+      totals: { total: 2, passed: 2, failed: 0, skipped: 0, pass_rate: 1 },
+      cases: [],
+      canary: { total: 2, killed: 2, survived: 0, valid: true },
+    })
+    const summaryRegRes = await runCli(['console', 'ai', 'eval', 'compare', summaryGoodBase, cand1of2, '--dir', dir, '--json'])
+    expect(summaryRegRes.exitCode).toBe(EXIT_CODES.GATE_FAILED)
+    const summaryRegData = JSON.parse(summaryRegRes.stdout).data as {
+      verdict: string
+      promotable: boolean
+      incomparability_reasons: string[]
+    }
+    expect(summaryRegData.verdict).toBe('regressed')
+    expect(summaryRegData.promotable).toBe(false)
+    expect(summaryRegData.incomparability_reasons).toContain('MISSING_CASE_RECORDS')
+
+    // 3. Baseline or candidate verdict === 'inconclusive' (even with non-zero cases) -> inconclusive
+    const inconclusiveBase = writeSnap('inconclusive-base', {
+      suite: 'demo',
+      suite_version: '1.0.0',
+      scoring_version: 'rubric-v1',
+      verdict: 'inconclusive',
+      totals: { total: 2, passed: 2, failed: 0, skipped: 0 },
+      cases: [
+        { id: 'pass', passed: true },
+        { id: 'fail', passed: true },
+      ],
+      canary: { total: 2, killed: 2, survived: 0, valid: true },
+    })
+    const cand2of2 = writeSnap('cand-2-of-2', {
+      suite: 'demo',
+      suite_version: '1.0.0',
+      scoring_version: 'rubric-v1',
+      verdict: 'passed',
+      totals: { total: 2, passed: 2, failed: 0, skipped: 0 },
+      cases: [
+        { id: 'pass', passed: true },
+        { id: 'fail', passed: true },
+      ],
+      canary: { total: 2, killed: 2, survived: 0, valid: true },
+    })
+    const incCmp = await runCli(['console', 'ai', 'eval', 'compare', inconclusiveBase, cand2of2, '--dir', dir, '--json'])
+    expect(incCmp.exitCode).toBe(EXIT_CODES.OK)
+    const incEnv = CliEnvelopeSchema.parse(JSON.parse(incCmp.stdout))
+    expect(incEnv.verdict).toBe('inconclusive')
+    expect((incEnv.data as { verdict: string; promotable: boolean })).toMatchObject({
+      verdict: 'inconclusive',
+      promotable: false,
+    })
+
+    // 4. Forged totals.failed: 0 / verdict: 'passed' with failing case in cases[] -> recomputed to failed
+    const forgedTotalsFile = writeEvalFixtureMjs(dir, 'tests/forged-totals.eval.mjs', {
+      schema_version: 1,
+      suite: 'demo',
+      verdict: 'passed',
+      status: 'completed',
+      totals: { total: 2, passed: 2, failed: 0, skipped: 0, pass_rate: 1 },
+      canary: { total: 1, killed: 1, survived: 0, valid: true, cases: [{ id: 'k1', killed: true }] },
+      cases: [
+        { id: 'pass', passed: true },
+        { id: 'fail', passed: false },
+      ],
+    }, false)
+    const forgedTotalsRun = await runCli(['console', 'ai', 'eval', 'run', '--dir', dir, '--suite', forgedTotalsFile, '--json'])
+    expect(forgedTotalsRun.exitCode).toBe(EXIT_CODES.GATE_FAILED)
+    const forgedTotalsData = JSON.parse(forgedTotalsRun.stdout).data as {
+      verdict: string
+      remote_applied: boolean
+      report: { verdict: string; totals: { passed: number; failed: number; pass_rate: number } }
+    }
+    expect(forgedTotalsData.verdict).toBe('failed')
+    expect(forgedTotalsData.remote_applied).toBe(false)
+    expect(forgedTotalsData.report.totals).toMatchObject({ passed: 1, failed: 1, pass_rate: 0.5 })
+
+    // 5. Forged canary.survived: 0 (when killed < total OR canary.cases[].killed === false) -> invalid_judge (exit 7)
+    const forgedCanaryMathFile = writeEvalFixtureMjs(dir, 'tests/forged-canary-math.eval.mjs', {
+      schema_version: 1,
+      suite: 'demo',
+      verdict: 'passed',
+      totals: { total: 1, passed: 1, failed: 0, skipped: 0, pass_rate: 1 },
+      canary: { total: 2, killed: 1, survived: 0, valid: true, cases: [] },
+      cases: [{ id: 'pass', passed: true }],
+    }, false)
+    const forgedCanaryMathRun = await runCli(['console', 'ai', 'eval', 'run', '--dir', dir, '--suite', forgedCanaryMathFile, '--json'])
+    expect(forgedCanaryMathRun.exitCode).toBe(EXIT_CODES.GATE_FAILED)
+    expect(JSON.parse(forgedCanaryMathRun.stdout).error?.code).toBe('AGENT_EVAL_INVALID_JUDGE')
+    expect(JSON.parse(forgedCanaryMathRun.stdout).data.report.canary.survived).toBe(1)
+
+    const forgedCanaryCaseFile = writeEvalFixtureMjs(dir, 'tests/forged-canary-case.eval.mjs', {
+      schema_version: 1,
+      suite: 'demo',
+      verdict: 'passed',
+      totals: { total: 1, passed: 1, failed: 0, skipped: 0, pass_rate: 1 },
+      canary: { total: 1, killed: 1, survived: 0, valid: true, cases: [{ id: 'k1', killed: false }] },
+      cases: [{ id: 'pass', passed: true }],
+    }, false)
+    const forgedCanaryCaseRun = await runCli(['console', 'ai', 'eval', 'run', '--dir', dir, '--suite', forgedCanaryCaseFile, '--json'])
+    expect(forgedCanaryCaseRun.exitCode).toBe(EXIT_CODES.GATE_FAILED)
+    expect(JSON.parse(forgedCanaryCaseRun.stdout).error?.code).toBe('AGENT_EVAL_INVALID_JUDGE')
+    expect(JSON.parse(forgedCanaryCaseRun.stdout).data.report.canary.survived).toBe(1)
+
+    // 6. newly_skipped failing case -> inconclusive
+    const newlySkippedSnap = writeSnap('newly-skipped', {
+      suite: 'demo',
+      suite_version: '1.0.0',
+      scoring_version: 'rubric-v1',
+      verdict: 'passed',
+      totals: { total: 1, passed: 1, failed: 0, skipped: 1 },
+      cases: [
+        { id: 'pass', passed: true },
+        { id: 'fail', passed: false, skipped: true },
+      ],
+      canary: { total: 2, killed: 2, survived: 0, valid: true },
+    })
+    const newlySkippedRes = await runCli(['console', 'ai', 'eval', 'compare', cand1of2, newlySkippedSnap, '--dir', dir, '--json'])
+    expect(newlySkippedRes.exitCode).toBe(EXIT_CODES.OK)
+    const newlySkippedData = JSON.parse(newlySkippedRes.stdout).data as {
+      verdict: string
+      promotable: boolean
+      newly_skipped: string[]
+      incomparability_reasons: string[]
+    }
+    expect(newlySkippedData.verdict).toBe('inconclusive')
+    expect(newlySkippedData.promotable).toBe(false)
+    expect(newlySkippedData.newly_skipped).toEqual(['fail'])
+    expect(newlySkippedData.incomparability_reasons).toContain('NEWLY_SKIPPED_CASES')
+
+    // 7. Canary shrinkage (2 -> 1) -> inconclusive + CANARY_COVERAGE_REDUCED
+    const shrunkCanarySnap = writeSnap('shrunk-canary', {
+      suite: 'demo',
+      suite_version: '1.0.0',
+      scoring_version: 'rubric-v1',
+      verdict: 'passed',
+      totals: { total: 2, passed: 2, failed: 0, skipped: 0 },
+      cases: [
+        { id: 'pass', passed: true },
+        { id: 'fail', passed: true },
+      ],
+      canary: { total: 1, killed: 1, survived: 0, valid: true },
+    })
+    const shrunkCanaryRes = await runCli(['console', 'ai', 'eval', 'compare', cand1of2, shrunkCanarySnap, '--dir', dir, '--json'])
+    expect(shrunkCanaryRes.exitCode).toBe(EXIT_CODES.OK)
+    const shrunkCanaryData = JSON.parse(shrunkCanaryRes.stdout).data as {
+      verdict: string
+      promotable: boolean
+      incomparability_reasons: string[]
+    }
+    expect(shrunkCanaryData.verdict).toBe('inconclusive')
+    expect(shrunkCanaryData.promotable).toBe(false)
+    expect(shrunkCanaryData.incomparability_reasons).toContain('CANARY_COVERAGE_REDUCED')
+
+    // 8. 100 trivial filler cases added while failing case still fails -> NOT improved, NOT promotable, outer verdict != passed
+    const dilutedSnap = writeSnap('diluted-100', {
+      suite: 'demo',
+      suite_version: '1.0.0',
+      scoring_version: 'rubric-v1',
+      verdict: 'failed',
+      totals: { total: 102, passed: 101, failed: 1, skipped: 0, pass_rate: 0.9902 },
+      cases: [
+        { id: 'pass', passed: true },
+        { id: 'fail', passed: false },
+        ...Array.from({ length: 100 }, (_, i) => ({ id: `water-${i + 1}`, passed: true })),
+      ],
+      canary: { total: 2, killed: 2, survived: 0, valid: true },
+    })
+    const dilutedRes = await runCli(['console', 'ai', 'eval', 'compare', cand1of2, dilutedSnap, '--dir', dir, '--json'])
+    expect(dilutedRes.exitCode).toBe(EXIT_CODES.OK)
+    const dilutedEnv = CliEnvelopeSchema.parse(JSON.parse(dilutedRes.stdout))
+    expect(dilutedEnv.verdict).not.toBe('passed')
+    const dilutedData = dilutedEnv.data as {
+      verdict: string
+      promotable: boolean
+      added_cases: string[]
+      common_cases: { pass_rate_delta: number }
+    }
+    expect(dilutedData.verdict).toBe('unchanged')
+    expect(dilutedData.promotable).toBe(false)
+    expect(dilutedData.added_cases).toHaveLength(100)
+    expect(dilutedData.common_cases.pass_rate_delta).toBe(0)
+
+    // 9. ai eval run reports remote_applied: false locally and remote_applied: true when --push succeeds
+    const passingSuite = writeEvalFixtureMjs(dir, 'tests/passing-remote-applied.eval.mjs', makeReport(), false)
+    const localRun = await runCli(['console', 'ai', 'eval', 'run', '--dir', dir, '--suite', passingSuite, '--json'])
+    expect(localRun.exitCode).toBe(EXIT_CODES.OK)
+    expect(JSON.parse(localRun.stdout).data).toMatchObject({ pushed: false, remote_applied: false })
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } })),
+    )
+    const pushedRun = await runCli([
+      'console', 'ai',
+      'eval',
+      'run',
+      '--dir',
+      dir,
+      '--suite',
+      passingSuite,
+      '--push',
+      '--url',
+      'https://cp.example.test',
+      '--token',
+      'tok-push',
+      '--json',
+    ])
+    expect(pushedRun.exitCode).toBe(EXIT_CODES.OK)
+    expect(JSON.parse(pushedRun.stdout).data).toMatchObject({ pushed: true, remote_applied: true })
+  })
+
+  it('B04 P1: resolveEvalRunnerCommand prefers tsx JS entrypoint via process.execPath (Windows-safe), walks monorepo ancestors, and ignores unrelated process.cwd()', () => {
+    // 1. Local tsx JS entrypoint preferred over .bin/tsx (even on Windows, never spawns tsx.cmd)
+    const winLocal = resolveEvalRunnerCommand({
+      suitePath: '/repo/apps/web/tests/agent.eval.ts',
+      projectDir: '/repo/apps/web',
+      tmpOutPath: '/tmp/out.json',
+      platform: 'win32',
+      existsFn: (p) =>
+        p.endsWith('/repo/apps/web/node_modules/tsx/dist/cli.mjs') ||
+        p.endsWith('/repo/apps/web/node_modules/.bin/tsx.cmd'),
+    })
+    expect(winLocal.runner).toBe('local_tsx')
+    expect(winLocal.cmd).toBe(process.execPath)
+    expect(winLocal.args[0]).toContain('tsx/dist/cli.mjs')
+    expect(winLocal.cmd).not.toContain('tsx.cmd')
+
+    // 2. Monorepo hoisted node_modules walked upward from projectDir
+    const hoisted = resolveEvalRunnerCommand({
+      suitePath: '/repo/apps/web/tests/agent.eval.ts',
+      projectDir: '/repo/apps/web',
+      tmpOutPath: '/tmp/out.json',
+      platform: 'win32',
+      existsFn: (p) => p === resolve('/repo', 'node_modules', 'tsx', 'dist', 'cli.mjs'),
+    })
+    expect(hoisted.runner).toBe('hoisted_tsx')
+    expect(hoisted.cmd).toBe(process.execPath)
+    expect(hoisted.args[0]).toBe(resolve('/repo', 'node_modules', 'tsx', 'dist', 'cli.mjs'))
+
+    // 3. On Windows, if ONLY .bin/tsx.cmd exists without JS entrypoint, NEVER spawn tsx.cmd (falls back to node_ts)
+    const winCmdOnly = resolveEvalRunnerCommand({
+      suitePath: '/repo/apps/web/tests/agent.eval.ts',
+      projectDir: '/repo/apps/web',
+      tmpOutPath: '/tmp/out.json',
+      platform: 'win32',
+      nodeSupportsTypeStripping: true,
+      existsFn: (p) => p.endsWith('tsx.cmd'),
+    })
+    expect(winCmdOnly.runner).toBe('node_ts')
+    expect(winCmdOnly.cmd).toBe(process.execPath)
+
+    // 4. Does NOT pick up unrelated process.cwd() node_modules when cwd is not passed
+    const cwdTsxJs = resolve(process.cwd(), 'node_modules', 'tsx', 'dist', 'cli.mjs')
+    const cwdTsxBin = resolve(process.cwd(), 'node_modules', '.bin', 'tsx')
+    const isolated = resolveEvalRunnerCommand({
+      suitePath: '/isolated-proj/tests/agent.eval.ts',
+      projectDir: '/isolated-proj',
+      tmpOutPath: '/tmp/out.json',
+      nodeSupportsTypeStripping: true,
+      existsFn: (p) => p === cwdTsxJs || p === cwdTsxBin,
+    })
+    expect(isolated.runner).toBe('node_ts')
+    expect(isolated.cmd).toBe(process.execPath)
   })
 })

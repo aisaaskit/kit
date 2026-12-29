@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { runCli } from '../index.js'
 
 const tempDirs: string[] = []

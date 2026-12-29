@@ -2,9 +2,9 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { DEFAULT_SDK_VERSION_POLICY, EXIT_CODES } from '@aisaaskit/core/contracts'
+import { DEFAULT_SDK_VERSION_POLICY, EXIT_CODES } from '@aisaaskit/contracts'
 import { runCli } from '../index.js'
-import { auditSdkMainPathWiring } from '../services/app.js'
+import { auditSdkMainPathWiring } from '../services/project/index.js'
 
 const tempDirs: string[] = []
 function makeTempDir(prefix: string): string {

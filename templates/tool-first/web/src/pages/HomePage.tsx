@@ -35,7 +35,7 @@ export function HomePage() {
         </div>
         <a
           href="#faq"
-          className="shrink-0 text-xs font-semibold tracking-wide text-zinc-600 uppercase no-underline transition-colors hover:text-zinc-950"
+          className="inline-flex min-h-[36px] shrink-0 items-center text-xs font-semibold tracking-wide text-zinc-600 uppercase no-underline transition-colors hover:text-zinc-950 sm:min-h-0"
         >
           Scoring guide →
         </a>

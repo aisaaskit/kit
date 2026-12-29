@@ -1,5 +1,10 @@
 import { z } from 'zod'
-import type { FirstPartyEvent, TargetEnv } from '@aisaaskit/core'
+import {
+  MAX_SYSTEM_ENVELOPE_STRING_LENGTH,
+  SYSTEM_ENVELOPE_PROP_KEYS,
+  type FirstPartyEvent,
+  type TargetEnv,
+} from '@aisaaskit/core'
 import {
   classifyTrafficEvent,
   createDashboardEventForwarder,
@@ -217,7 +222,137 @@ export interface TrackingEnvBindings {
 /** Structural subset of a `defineTracking` event definition. */
 export interface TrackingEventDefinitionLike {
   source: 'client' | 'server' | 'both'
-  properties: { safeParse(value: unknown): { success: boolean } }
+  properties: { safeParse(value: unknown): { success: boolean; data?: unknown } }
+}
+
+const TRACKING_SYSTEM_CONTEXT_KEYS = new Set<string>([
+  ...SYSTEM_ENVELOPE_PROP_KEYS,
+  'utm_term',
+  'utm_content',
+])
+
+function isPlainRecord(val: unknown): val is Record<string, unknown> {
+  return val !== null && typeof val === 'object' && !Array.isArray(val)
+}
+
+function isValidSystemContextPrimitive(val: unknown): val is string | boolean | number {
+  return (
+    typeof val === 'string' ||
+    typeof val === 'boolean' ||
+    (typeof val === 'number' && Number.isFinite(val))
+  )
+}
+
+function normalizeSystemContextValue(val: string | boolean | number): string | boolean | number {
+  if (typeof val === 'string' && val.length > MAX_SYSTEM_ENVELOPE_STRING_LENGTH) {
+    return val.slice(0, MAX_SYSTEM_ENVELOPE_STRING_LENGTH)
+  }
+  return val
+}
+
+function extractDeclaredZodObjectKeys(
+  schema: unknown,
+  seen = new WeakSet<object>(),
+): Set<string> | null {
+  if (!schema || typeof schema !== 'object' || seen.has(schema)) return null
+  seen.add(schema)
+  const def = (schema as { _def?: Record<string, unknown> })._def
+  if (!def) return null
+  const typeName = def.typeName
+  if (typeName === 'ZodObject') {
+    const rawShape =
+      typeof def.shape === 'function'
+        ? (def.shape as () => Record<string, unknown>)()
+        : def.shape
+    return isPlainRecord(rawShape) ? new Set(Object.keys(rawShape)) : new Set()
+  }
+  if (typeName === 'ZodEffects' && def.schema && typeof def.schema === 'object') {
+    return extractDeclaredZodObjectKeys(def.schema, seen)
+  }
+  if (
+    (typeName === 'ZodOptional' ||
+      typeName === 'ZodNullable' ||
+      typeName === 'ZodDefault' ||
+      typeName === 'ZodReadonly' ||
+      typeName === 'ZodCatch' ||
+      typeName === 'ZodBranded') &&
+    (def.innerType || def.type)
+  ) {
+    return extractDeclaredZodObjectKeys(def.innerType ?? def.type, seen)
+  }
+  if (typeName === 'ZodPipeline' && def.in) {
+    return extractDeclaredZodObjectKeys(def.in, seen)
+  }
+  if (typeName === 'ZodIntersection' && def.left && def.right) {
+    const left = extractDeclaredZodObjectKeys(def.left, seen)
+    const right = extractDeclaredZodObjectKeys(def.right, seen)
+    if (!left && !right) return null
+    return new Set([...(left ?? []), ...(right ?? [])])
+  }
+  if (
+    (typeName === 'ZodUnion' || typeName === 'ZodDiscriminatedUnion') &&
+    Array.isArray(def.options)
+  ) {
+    const merged = new Set<string>()
+    let found = false
+    for (const opt of def.options) {
+      const sub = extractDeclaredZodObjectKeys(opt, seen)
+      if (sub) {
+        found = true
+        for (const k of sub) merged.add(k)
+      }
+    }
+    return found ? merged : null
+  }
+  return null
+}
+
+function parseTrackingEventPropsWithSystemContext(
+  propertiesSchema: TrackingEventDefinitionLike['properties'],
+  rawProps: Record<string, unknown>,
+): { ok: true; data: Record<string, unknown> } | { ok: false } {
+  const declaredKeys = extractDeclaredZodObjectKeys(propertiesSchema)
+  let inputForParse: Record<string, unknown> = rawProps
+  let extractedContext: Record<string, string | boolean | number> | null = null
+
+  if (declaredKeys !== null) {
+    const sanitizedInput: Record<string, unknown> = {}
+    for (const [key, val] of Object.entries(rawProps)) {
+      if (!declaredKeys.has(key) && TRACKING_SYSTEM_CONTEXT_KEYS.has(key)) {
+        if (isValidSystemContextPrimitive(val)) {
+          if (!extractedContext) extractedContext = {}
+          extractedContext[key] = normalizeSystemContextValue(val)
+        }
+        continue
+      }
+      sanitizedInput[key] = val
+    }
+    inputForParse = sanitizedInput
+  } else {
+    for (const key of TRACKING_SYSTEM_CONTEXT_KEYS) {
+      if (Object.hasOwn(rawProps, key) && isValidSystemContextPrimitive(rawProps[key])) {
+        if (!extractedContext) extractedContext = {}
+        extractedContext[key] = normalizeSystemContextValue(rawProps[key])
+      }
+    }
+  }
+
+  const parsed = propertiesSchema.safeParse(inputForParse)
+  if (!parsed.success) {
+    return { ok: false }
+  }
+
+  let cleaned: Record<string, unknown> = isPlainRecord(parsed.data)
+    ? { ...parsed.data }
+    : { ...inputForParse }
+  if (extractedContext) {
+    for (const [key, val] of Object.entries(extractedContext)) {
+      if (!Object.hasOwn(cleaned, key)) {
+        cleaned[key] = val
+      }
+    }
+  }
+  return { ok: true, data: cleaned }
 }
 
 export interface TrackingConfig {
@@ -317,13 +452,24 @@ export async function handleCollectEvents(
       rejected.push({ event_id: eventId, reason })
       continue
     }
-    if (def.source === 'server' || !def.properties.safeParse(item.props).success) {
+    if (def.source === 'server') {
       if (!parsed.isBatch) return json({ error: 'Invalid client event' }, 400)
       rejected.push({ event_id: eventId, reason: 'Invalid client event' })
       continue
     }
+    const validatedPropsResult = parseTrackingEventPropsWithSystemContext(def.properties, item.props)
+    if (!validatedPropsResult.ok) {
+      if (!parsed.isBatch) return json({ error: 'Invalid client event' }, 400)
+      rejected.push({ event_id: eventId, reason: 'Invalid client event' })
+      continue
+    }
+    const sanitizedProps = validatedPropsResult.data
 
-    const classification = classifyTraffic(request, item, config.trafficClassifier)
+    const classification = classifyTraffic(
+      request,
+      { ...item, props: sanitizedProps },
+      config.trafficClassifier,
+    )
     if (!firstClassification) firstClassification = classification
     const occurredAt = item.occurred_at ?? new Date().toISOString()
 
@@ -337,7 +483,7 @@ export async function handleCollectEvents(
       origin: request.headers.get('origin'),
       clientHeader: request.headers.get('x-aisaas-client'),
       isInternal: classification.is_internal,
-      props: item.props,
+      props: sanitizedProps,
     })
     const isInternal = classification.is_internal || resolvedChannel === 'internal'
     const traffic = isInternal ? 'internal' : classification.traffic
@@ -355,12 +501,12 @@ export async function handleCollectEvents(
     const effectiveUtmSource =
       rawUtmSource ?? (isFirstClassChannel ? resolvedChannel : undefined)
     const nonEmptyPropChannel =
-      typeof item.props.channel === 'string' && item.props.channel.trim().length > 0
-        ? item.props.channel.trim()
+      typeof sanitizedProps.channel === 'string' && sanitizedProps.channel.trim().length > 0
+        ? sanitizedProps.channel.trim()
         : undefined
     const normalizedItemChannel = normalizeAttributionChannel(item.channel)
     const eventProps: Record<string, unknown> = {
-      ...item.props,
+      ...sanitizedProps,
       ...(item.referrer ? { referrer: item.referrer } : {}),
     }
     if (resolvedChannel === 'internal') {

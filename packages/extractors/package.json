@@ -1,11 +1,17 @@
 {
   "name": "@aisaaskit/extractors",
-  "version": "0.1.2",
+  "version": "0.7.9",
+  "description": "Edge-compatible content, web, transcript, comment, DNS-over-HTTPS, PDF, and technical SEO site-audit extractors for AISaaS Kit",
   "type": "module",
+  "sideEffects": false,
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./types": {
+      "types": "./dist/types.d.ts",
+      "default": "./dist/types.js"
     },
     "./video": {
       "types": "./dist/video.d.ts",
@@ -26,27 +32,44 @@
     "./analyze": {
       "types": "./dist/analyze.d.ts",
       "default": "./dist/analyze.js"
+    },
+    "./site-audit": {
+      "types": "./dist/site-audit.d.ts",
+      "default": "./dist/site-audit.js"
+    },
+    "./dns-doh": {
+      "types": "./dist/dns-doh.d.ts",
+      "default": "./dist/dns-doh.js"
+    },
+    "./pdf-local": {
+      "types": "./dist/pdf-local.d.ts",
+      "default": "./dist/pdf-local.js"
     }
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "prepublishOnly": "pnpm run build && node ../../scripts/assert-clean-publish.mjs"
   },
   "dependencies": {
     "zod": "^3.24.2"
   },
   "files": [
-    "dist"
+    "dist",
+    "!dist/**/*.map"
   ],
   "license": "MIT",
   "publishConfig": {
     "access": "public"
   },
-  "homepage": "https://github.com/aisaaskit/kit",
+  "homepage": "https://aisaaskit.app",
   "repository": {
     "type": "git",
-    "url": "https://github.com/aisaaskit/kit.git",
+    "url": "git+https://github.com/aisaaskit/kit.git",
     "directory": "packages/extractors"
+  },
+  "bugs": {
+    "url": "https://github.com/aisaaskit/kit/issues"
   }
 }

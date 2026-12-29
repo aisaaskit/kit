@@ -25,7 +25,7 @@ export function ResponsivePicture({
   const resolvedWebp = webpSrcset ?? webpSrc
 
   return (
-    <figure className="mt-6 mb-0">
+    <figure className="mt-6 mb-0" style={{ marginInline: 0 }}>
       <picture>
         {avifSrcset && <source type="image/avif" srcSet={avifSrcset} />}
         {resolvedWebp && <source type="image/webp" srcSet={resolvedWebp} />}
@@ -37,6 +37,7 @@ export function ResponsivePicture({
           loading={priority ? 'eager' : 'lazy'}
           fetchPriority={priority ? 'high' : 'auto'}
           decoding="async"
+          style={{ maxWidth: '100%', height: 'auto' }}
           className="block h-auto max-w-full rounded-lg"
         />
       </picture>

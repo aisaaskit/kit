@@ -195,13 +195,13 @@ describe('@aisaaskit/kit/seo: Meta/JSON-LD and static build guards', () => {
   it('generates layered robots, hreflang, and JSON-LD schemas', () => {
     const prodMeta = buildPageHeadMeta({
       title: 'Store Compliance Scanner',
-      brandSuffix: ' | ShopGuard',
+      brandSuffix: ' | DTCShield',
       description: 'Audit your product pages',
-      canonicalUrl: 'https://shopguard.com/scanner',
+      canonicalUrl: 'https://dtcshield.com/scanner',
       env: 'production',
       indexTier: 'indexable',
-      alternates: [{ hreflang: 'en', href: 'https://shopguard.com/scanner' }],
-      defaultLocaleHref: 'https://shopguard.com/scanner',
+      alternates: [{ hreflang: 'en', href: 'https://dtcshield.com/scanner' }],
+      defaultLocaleHref: 'https://dtcshield.com/scanner',
     })
     expect(prodMeta.robots).toBe(
       'index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1',
@@ -212,7 +212,7 @@ describe('@aisaaskit/kit/seo: Meta/JSON-LD and static build guards', () => {
     const explicitNoindexMeta = buildPageHeadMeta({
       title: 'Private Report',
       description: 'Internal',
-      canonicalUrl: 'https://shopguard.com/private',
+      canonicalUrl: 'https://dtcshield.com/private',
       env: 'production',
       indexTier: 'indexable',
       noindex: true,
@@ -231,7 +231,7 @@ describe('@aisaaskit/kit/seo: Meta/JSON-LD and static build guards', () => {
     const sandboxMeta = buildPageHeadMeta({
       title: 'Scanner',
       description: 'Sandbox',
-      canonicalUrl: 'https://sandbox.shopguard.com/scanner',
+      canonicalUrl: 'https://sandbox.dtcshield.com/scanner',
       env: 'sandbox',
       indexTier: 'indexable',
     })
@@ -239,8 +239,8 @@ describe('@aisaaskit/kit/seo: Meta/JSON-LD and static build guards', () => {
 
     expect(
       buildWebApplicationJsonLd({
-        name: 'ShopGuard',
-        url: 'https://shopguard.com',
+        name: 'DTCShield',
+        url: 'https://dtcshield.com',
         description: 'Compliance scanner',
         applicationCategory: 'BusinessApplication',
       })['@type'],
@@ -248,7 +248,7 @@ describe('@aisaaskit/kit/seo: Meta/JSON-LD and static build guards', () => {
     expect(buildHowToJsonLd({ name: 'How to scan', steps: [{ name: 'Paste', text: 'Paste URL' }] })['@type']).toBe(
       'HowTo',
     )
-    expect(buildBreadcrumbListJsonLd([{ name: 'Home', url: 'https://shopguard.com' }])['@type']).toBe(
+    expect(buildBreadcrumbListJsonLd([{ name: 'Home', url: 'https://dtcshield.com' }])['@type']).toBe(
       'BreadcrumbList',
     )
   })
@@ -269,7 +269,7 @@ describe('@aisaaskit/kit/seo: Meta/JSON-LD and static build guards', () => {
     const validFaqLd = JSON.stringify(buildFaqPageJsonLd(faqs))
 
     const goodHtml = `<!doctype html><html><head>
-      <title>Store Scanner | ShopGuard</title>
+      <title>Store Scanner | DTCShield</title>
       <script type="application/ld+json">${validFaqLd}</script>
       <script type="module" src="/app.js?v=12"></script>
       <script type="module" src="/app.js?v=12"></script>
@@ -316,14 +316,14 @@ describe('@aisaaskit/kit/seo: Meta/JSON-LD and static build guards', () => {
     const meta = buildPageHeadMeta({
       title: 'A & B <Scanner> "Pro"',
       description: `Fast 'FTC' & <FDA> audit`,
-      canonicalUrl: 'https://shopguard.com/scan?a=1&b=2',
+      canonicalUrl: 'https://dtcshield.com/scan?a=1&b=2',
       env: 'production',
       indexTier: 'indexable',
       alternates: [
-        { hreflang: 'en', href: 'https://shopguard.com/scan' },
-        { hreflang: 'de', href: 'https://shopguard.com/de/scan' },
+        { hreflang: 'en', href: 'https://dtcshield.com/scan' },
+        { hreflang: 'de', href: 'https://dtcshield.com/de/scan' },
       ],
-      defaultLocaleHref: 'https://shopguard.com/scan',
+      defaultLocaleHref: 'https://dtcshield.com/scan',
     })
 
     const xssFaq = buildFaqPageJsonLd([
@@ -335,7 +335,7 @@ describe('@aisaaskit/kit/seo: Meta/JSON-LD and static build guards', () => {
 
     const headHtml = renderPageHeadHtml(meta, {
       ogType: 'website',
-      ogImage: 'https://shopguard.com/og.png?w=1200&h=630',
+      ogImage: 'https://dtcshield.com/og.png?w=1200&h=630',
       twitterCard: 'summary_large_image',
       jsonLd: [xssFaq],
     })
@@ -346,26 +346,26 @@ describe('@aisaaskit/kit/seo: Meta/JSON-LD and static build guards', () => {
       '<meta name="description" content="Fast &#39;FTC&#39; &amp; &lt;FDA&gt; audit" />',
     )
     expect(headHtml).toContain(
-      '<link rel="canonical" href="https://shopguard.com/scan?a=1&amp;b=2" />',
+      '<link rel="canonical" href="https://dtcshield.com/scan?a=1&amp;b=2" />',
     )
     expect(headHtml).toContain(
       '<meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1" />',
     )
     expect(headHtml).toContain(
-      '<link rel="alternate" hreflang="en" href="https://shopguard.com/scan" />',
+      '<link rel="alternate" hreflang="en" href="https://dtcshield.com/scan" />',
     )
     expect(headHtml).toContain(
-      '<link rel="alternate" hreflang="x-default" href="https://shopguard.com/scan" />',
+      '<link rel="alternate" hreflang="x-default" href="https://dtcshield.com/scan" />',
     )
 
     // OG & Twitter tags
     expect(headHtml).toContain('<meta property="og:type" content="website" />')
     expect(headHtml).toContain(
-      '<meta property="og:image" content="https://shopguard.com/og.png?w=1200&amp;h=630" />',
+      '<meta property="og:image" content="https://dtcshield.com/og.png?w=1200&amp;h=630" />',
     )
     expect(headHtml).toContain('<meta name="twitter:card" content="summary_large_image" />')
     expect(headHtml).toContain(
-      '<meta name="twitter:image" content="https://shopguard.com/og.png?w=1200&amp;h=630" />',
+      '<meta name="twitter:image" content="https://dtcshield.com/og.png?w=1200&amp;h=630" />',
     )
 
     // XSS-safe JSON-LD: no raw </script inside JSON payload, still valid JSON.parse
@@ -389,15 +389,15 @@ describe('@aisaaskit/kit/seo: Meta/JSON-LD and static build guards', () => {
     const meta = buildPageHeadMeta({
       title: 'Cursive Letter A Worksheet',
       description: 'Printable cursive letter A tracing worksheet with large preview.',
-      canonicalUrl: 'https://worksheetlab.com/cursive-letter-a',
+      canonicalUrl: 'https://nametracingsheets.com/cursive-letter-a',
       env: 'production',
       hreflangLinks: [
-        { hreflang: 'en', href: 'https://worksheetlab.com/cursive-letter-a' },
-        { hreflang: 'es', href: 'https://worksheetlab.com/es/cursive-letter-a' },
+        { hreflang: 'en', href: 'https://nametracingsheets.com/cursive-letter-a' },
+        { hreflang: 'es', href: 'https://nametracingsheets.com/es/cursive-letter-a' },
       ],
-      defaultLocaleHref: 'https://worksheetlab.com/cursive-letter-a',
+      defaultLocaleHref: 'https://nametracingsheets.com/cursive-letter-a',
       primaryImageOfPage: {
-        url: 'https://worksheetlab.com/samples/cursive-a.jpg',
+        url: 'https://nametracingsheets.com/samples/cursive-a.jpg',
         width: 600,
         height: 776,
         caption: 'Printable cursive letter A tracing worksheet sample',
@@ -411,7 +411,7 @@ describe('@aisaaskit/kit/seo: Meta/JSON-LD and static build guards', () => {
 
     const imgObj = buildImageObjectJsonLd(meta.primaryImageOfPage!)
     expect(imgObj['@type']).toBe('ImageObject')
-    expect(imgObj.contentUrl).toBe('https://worksheetlab.com/samples/cursive-a.jpg')
+    expect(imgObj.contentUrl).toBe('https://nametracingsheets.com/samples/cursive-a.jpg')
     expect(imgObj.width).toBe(600)
     expect(imgObj.height).toBe(776)
 
@@ -425,35 +425,35 @@ describe('@aisaaskit/kit/seo: Meta/JSON-LD and static build guards', () => {
 
     const headHtml = renderPageHeadHtml(meta, {
       hreflangLinks: [
-        { hreflang: 'en', href: 'https://worksheetlab.com/cursive-letter-a' }, // deduplicated
-        { hreflang: 'ru', href: 'https://worksheetlab.com/ru/cursive-letter-a' },
+        { hreflang: 'en', href: 'https://nametracingsheets.com/cursive-letter-a' }, // deduplicated
+        { hreflang: 'ru', href: 'https://nametracingsheets.com/ru/cursive-letter-a' },
       ],
     })
     expect(headHtml).toContain(
       '<meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1" />',
     )
     expect(headHtml).toContain(
-      '<link rel="alternate" hreflang="es" href="https://worksheetlab.com/es/cursive-letter-a" />',
+      '<link rel="alternate" hreflang="es" href="https://nametracingsheets.com/es/cursive-letter-a" />',
     )
     expect(headHtml).toContain(
-      '<link rel="alternate" hreflang="ru" href="https://worksheetlab.com/ru/cursive-letter-a" />',
+      '<link rel="alternate" hreflang="ru" href="https://nametracingsheets.com/ru/cursive-letter-a" />',
     )
     // Deduplicated en link appears only once
     expect(headHtml.match(/hreflang="en"/g)).toHaveLength(1)
     expect(headHtml).toContain(
-      '<meta property="og:image" content="https://worksheetlab.com/samples/cursive-a.jpg" />',
+      '<meta property="og:image" content="https://nametracingsheets.com/samples/cursive-a.jpg" />',
     )
     expect(headHtml).toContain('<meta property="og:image:width" content="600" />')
     expect(headHtml).toContain('<meta property="og:image:height" content="776" />')
     expect(headHtml).toContain(
-      '<meta name="twitter:image" content="https://worksheetlab.com/samples/cursive-a.jpg" />',
+      '<meta name="twitter:image" content="https://nametracingsheets.com/samples/cursive-a.jpg" />',
     )
     const blocks = extractJsonLdBlocks(headHtml)
     const webPageBlock = blocks.find((b) => b['@type'] === 'WebPage')
     expect(webPageBlock).toBeDefined()
     expect((webPageBlock?.primaryImageOfPage as Record<string, unknown>)?.['@type']).toBe('ImageObject')
     expect((webPageBlock?.primaryImageOfPage as Record<string, unknown>)?.url).toBe(
-      'https://worksheetlab.com/samples/cursive-a.jpg',
+      'https://nametracingsheets.com/samples/cursive-a.jpg',
     )
   })
 
@@ -514,29 +514,29 @@ describe('@aisaaskit/kit/seo: Meta/JSON-LD and static build guards', () => {
           items: [
             {
               label: 'Name Tracing Generator',
-              url: 'https://worksheetlab.com/',
+              url: 'https://nametracingsheets.com/',
               description: 'Create custom printable tracing sheets',
             },
             {
               label: 'Cursive Letter P',
-              url: 'https://worksheetlab.com/cursive-letter-p',
+              url: 'https://nametracingsheets.com/cursive-letter-p',
             },
           ],
         },
       ],
       notes: ['All worksheets print directly from the browser.'],
-      sitemapUrl: 'https://worksheetlab.com/sitemap.xml',
+      sitemapUrl: 'https://nametracingsheets.com/sitemap.xml',
     })
 
     expect(output).toContain('# Name Tracing Sheets\n')
     expect(output).toContain('> Free printable cursive and preschool name tracing worksheet generator.\n')
     expect(output).toContain('## Core Tools\n')
     expect(output).toContain(
-      '- [Name Tracing Generator](https://worksheetlab.com/): Create custom printable tracing sheets\n',
+      '- [Name Tracing Generator](https://nametracingsheets.com/): Create custom printable tracing sheets\n',
     )
-    expect(output).toContain('- [Cursive Letter P](https://worksheetlab.com/cursive-letter-p)\n')
+    expect(output).toContain('- [Cursive Letter P](https://nametracingsheets.com/cursive-letter-p)\n')
     expect(output).toContain('## Notes\n\n- All worksheets print directly from the browser.\n')
-    expect(output).toContain('## Discovery\n\n- [Sitemap](https://worksheetlab.com/sitemap.xml)\n')
+    expect(output).toContain('## Discovery\n\n- [Sitemap](https://nametracingsheets.com/sitemap.xml)\n')
     expect(output).not.toContain('undefined')
 
     expect(() =>

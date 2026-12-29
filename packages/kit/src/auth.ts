@@ -57,7 +57,11 @@ export interface VisitorCookieOptions {
   path?: string
 }
 
-export interface ResolveActorOptions extends VisitorCookieOptions {
+export interface ExtractClientIpOptions {
+  trustForwardedHeaders?: boolean
+}
+
+export interface ResolveActorOptions extends VisitorCookieOptions, ExtractClientIpOptions {
   cookieSecret: string
   sessionUser?: SessionUser | null
   nowSec?: number
@@ -67,25 +71,58 @@ export interface ResolveActorOptions extends VisitorCookieOptions {
 const DEFAULT_COOKIE_NAME = 'aisaas_vid'
 const DEFAULT_MAX_AGE_SEC = 60 * 60 * 24 * 180 // 180 days
 
+function parseCanonicalIpv4(candidate: string): string | null {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(candidate)
+  if (!m) return null
+  const octets = [
+    Number.parseInt(m[1]!, 10),
+    Number.parseInt(m[2]!, 10),
+    Number.parseInt(m[3]!, 10),
+    Number.parseInt(m[4]!, 10),
+  ]
+  if (octets.some((o) => Number.isNaN(o) || o < 0 || o > 255)) {
+    return null
+  }
+  return `${octets[0]}.${octets[1]}.${octets[2]}.${octets[3]}`
+}
+
+function isValidIpLiteral(rawIp: string): boolean {
+  const cleaned = rawIp.trim().replace(/^\[|\]$/g, '').split('%')[0] ?? ''
+  if (!cleaned) return false
+  const v4Mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(cleaned)
+  if (v4Mapped) {
+    return parseCanonicalIpv4(v4Mapped[1]!) !== null
+  }
+  if (parseCanonicalIpv4(cleaned) !== null) {
+    return true
+  }
+  if (cleaned.includes(':')) {
+    return expandIpv6Groups(cleaned) !== null
+  }
+  return false
+}
+
 /**
  * Normalizes client IPs:
  * - IPv4-mapped IPv6 (`::ffff:1.2.3.4`) -> `1.2.3.4`
- * - IPv4 -> canonical dotted decimal
+ * - IPv4 -> canonical dotted decimal (each octet strictly `0..255`)
  * - IPv6 -> `/64` prefix (`xxxx:xxxx:xxxx:xxxx::/64`) so devices sharing a /64 subnet share quota buckets
+ * - Malformed / non-IP strings -> `'0.0.0.0/24'` so forged headers cannot mint unbounded buckets
  */
 export function normalizeIpPrefix(rawIp: string): string {
-  const trimmed = rawIp.trim().replace(/^\[|\]$/g, '').split('%')[0]
-  if (!trimmed) return '0.0.0.0'
+  const trimmed = rawIp.trim().replace(/^\[|\]$/g, '').split('%')[0] ?? ''
+  if (!trimmed) return '0.0.0.0/24'
 
   // IPv4-mapped IPv6
   const v4Mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(trimmed)
   if (v4Mapped) {
-    return v4Mapped[1]
+    return parseCanonicalIpv4(v4Mapped[1]!) ?? '0.0.0.0/24'
   }
 
-  // Plain IPv4
-  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(trimmed)) {
-    return trimmed
+  // Plain IPv4 (strictly 0..255 per octet)
+  const canonicalV4 = parseCanonicalIpv4(trimmed)
+  if (canonicalV4) {
+    return canonicalV4
   }
 
   // IPv6 expansion to 8 16-bit hextets
@@ -100,7 +137,7 @@ export function normalizeIpPrefix(rawIp: string): string {
     }
   }
 
-  return trimmed.toLowerCase()
+  return '0.0.0.0/24'
 }
 
 function expandIpv6Groups(ip: string): number[] | null {
@@ -215,11 +252,23 @@ export function parseCookies(cookieHeader: string | null): Record<string, string
   return result
 }
 
-export function extractClientIp(request: Request): string {
-  const cfIp = request.headers.get('cf-connecting-ip')
-  if (cfIp) return cfIp.trim()
-  const xff = request.headers.get('x-forwarded-for')
-  if (xff) return xff.split(',')[0].trim()
+export function extractClientIp(
+  request: Request,
+  options: ExtractClientIpOptions = {},
+): string {
+  const cfIp = request.headers.get('cf-connecting-ip')?.trim()
+  if (cfIp) {
+    return isValidIpLiteral(cfIp) ? cfIp : '0.0.0.0'
+  }
+  if (options.trustForwardedHeaders !== false) {
+    const xff = request.headers.get('x-forwarded-for')
+    if (xff) {
+      const firstHop = xff.split(',')[0]?.trim() ?? ''
+      if (firstHop && isValidIpLiteral(firstHop)) {
+        return firstHop
+      }
+    }
+  }
   return '0.0.0.0'
 }
 
@@ -230,7 +279,9 @@ export async function resolveActor(
   const cookieName = options.cookieName ?? DEFAULT_COOKIE_NAME
   const cookies = parseCookies(request.headers.get('cookie'))
   const rawCookie = cookies[cookieName]
-  const ipPrefix = normalizeIpPrefix(extractClientIp(request))
+  const ipPrefix = normalizeIpPrefix(
+    extractClientIp(request, { trustForwardedHeaders: options.trustForwardedHeaders }),
+  )
 
   let verifiedVisitorId: string | undefined
   if (rawCookie) {
@@ -284,7 +335,7 @@ export async function resolveActor(
       visitorId: newVisitorId,
       ipPrefix,
       plan: 'free',
-      cookieVerified: true,
+      cookieVerified: false,
     },
     setCookieHeader,
   }
@@ -1010,4 +1061,222 @@ export async function requireAuth(
       },
     ),
   }
+}
+
+// ---------------------------------------------------------------------------
+// OAuth Cross-Redirect Attribution & QA Passthrough (`oauth_utm` short cookie)
+// ---------------------------------------------------------------------------
+
+export const OAUTH_UTM_COOKIE_NAME = 'oauth_utm'
+export const DEFAULT_OAUTH_UTM_MAX_AGE_SEC = 600
+
+const OAUTH_QA_UTM_SOURCES = new Set([
+  'qa',
+  'internal',
+  'playwright',
+  'patrol',
+  'synthetic',
+  'smoke',
+  'e2e',
+  'test',
+])
+
+export interface OAuthAttributionPayload {
+  utm_source?: string
+  utm_medium?: string
+  utm_campaign?: string
+  first_touch_utm_source?: string
+  qa?: boolean
+}
+
+export interface OAuthUtmCookieOptions {
+  cookieName?: string
+  maxAgeSec?: number
+  secure?: boolean
+  sameSite?: 'Lax' | 'Strict' | 'None'
+  path?: string
+}
+
+function sanitizeUtmField(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const cleaned = raw.replace(/[\u0000-\u001f\u007f]/g, '').trim()
+  if (!cleaned) return undefined
+  return cleaned.slice(0, 128)
+}
+
+/**
+ * Extracts UTM attribution and QA isolation markers from an OAuth start request
+ * (checking direct query params, embedded `next` query params, `X-AISaaS-QA` header,
+ * and `aisaas_qa=1` cookie) so they survive the cross-origin OAuth redirect.
+ */
+export function extractOAuthAttributionFromRequest(
+  requestOrUrl: Request | { url: string; headers?: Headers },
+): OAuthAttributionPayload | null {
+  let parsedUrl: URL | null = null
+  try {
+    parsedUrl = new URL(requestOrUrl.url, 'https://oauth.internal')
+  } catch {
+    return null
+  }
+
+  let nextUrl: URL | null = null
+  const rawNext = parsedUrl.searchParams.get('next')
+  if (rawNext && rawNext.startsWith('/') && !rawNext.startsWith('//')) {
+    try {
+      nextUrl = new URL(rawNext, 'https://oauth.internal')
+    } catch {
+      nextUrl = null
+    }
+  }
+
+  const readParam = (key: string): string | undefined =>
+    sanitizeUtmField(parsedUrl?.searchParams.get(key)) ??
+    sanitizeUtmField(nextUrl?.searchParams.get(key))
+
+  const utmSource = readParam('utm_source')
+  const utmMedium = readParam('utm_medium')
+  const utmCampaign = readParam('utm_campaign')
+  const firstTouchUtmSource = readParam('first_touch_utm_source')
+
+  const headers = requestOrUrl instanceof Request ? requestOrUrl.headers : requestOrUrl.headers
+  const cookies = parseCookies(headers?.get('cookie') ?? null)
+  const qaHeader = headers?.get('x-aisaas-qa')?.trim().toLowerCase()
+  const qaParam = (readParam('qa') ?? '').toLowerCase()
+  const internalParam = (readParam('internal') ?? '').toLowerCase()
+
+  const isQa =
+    qaHeader === '1' ||
+    qaHeader === 'true' ||
+    cookies.aisaas_qa === '1' ||
+    cookies.aisaas_qa === 'true' ||
+    qaParam === '1' ||
+    qaParam === 'true' ||
+    internalParam === '1' ||
+    internalParam === 'true' ||
+    (utmSource !== undefined && OAUTH_QA_UTM_SOURCES.has(utmSource.toLowerCase())) ||
+    (firstTouchUtmSource !== undefined &&
+      OAUTH_QA_UTM_SOURCES.has(firstTouchUtmSource.toLowerCase()))
+
+  const payload: OAuthAttributionPayload = {
+    ...(utmSource ? { utm_source: utmSource } : {}),
+    ...(utmMedium ? { utm_medium: utmMedium } : {}),
+    ...(utmCampaign ? { utm_campaign: utmCampaign } : {}),
+    ...(firstTouchUtmSource ? { first_touch_utm_source: firstTouchUtmSource } : {}),
+    ...(isQa ? { qa: true } : {}),
+  }
+
+  return Object.keys(payload).length > 0 ? payload : null
+}
+
+export function serializeOAuthUtmCookieValue(payload: OAuthAttributionPayload): string {
+  const normalized: OAuthAttributionPayload = {
+    ...(sanitizeUtmField(payload.utm_source)
+      ? { utm_source: sanitizeUtmField(payload.utm_source) }
+      : {}),
+    ...(sanitizeUtmField(payload.utm_medium)
+      ? { utm_medium: sanitizeUtmField(payload.utm_medium) }
+      : {}),
+    ...(sanitizeUtmField(payload.utm_campaign)
+      ? { utm_campaign: sanitizeUtmField(payload.utm_campaign) }
+      : {}),
+    ...(sanitizeUtmField(payload.first_touch_utm_source)
+      ? { first_touch_utm_source: sanitizeUtmField(payload.first_touch_utm_source) }
+      : {}),
+    ...(payload.qa ? { qa: true } : {}),
+  }
+  return base64UrlEncodeString(JSON.stringify(normalized))
+}
+
+export function parseOAuthUtmCookieValue(rawValue: string | null | undefined): OAuthAttributionPayload | null {
+  if (!rawValue || typeof rawValue !== 'string') return null
+  const trimmed = rawValue.trim()
+  if (!trimmed || trimmed.length > 1024) return null
+  try {
+    const decoded = base64UrlDecodeToString(trimmed)
+    const parsed: unknown = JSON.parse(decoded)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+    const rec = parsed as Record<string, unknown>
+    const out: OAuthAttributionPayload = {
+      ...(sanitizeUtmField(rec.utm_source) ? { utm_source: sanitizeUtmField(rec.utm_source) } : {}),
+      ...(sanitizeUtmField(rec.utm_medium) ? { utm_medium: sanitizeUtmField(rec.utm_medium) } : {}),
+      ...(sanitizeUtmField(rec.utm_campaign)
+        ? { utm_campaign: sanitizeUtmField(rec.utm_campaign) }
+        : {}),
+      ...(sanitizeUtmField(rec.first_touch_utm_source)
+        ? { first_touch_utm_source: sanitizeUtmField(rec.first_touch_utm_source) }
+        : {}),
+      ...(rec.qa === true ? { qa: true } : {}),
+    }
+    return Object.keys(out).length > 0 ? out : null
+  } catch {
+    return null
+  }
+}
+
+export function parseOAuthUtmCookie(
+  requestOrHeader: Request | Headers | Record<string, string | undefined> | string | null | undefined,
+  cookieName = OAUTH_UTM_COOKIE_NAME,
+): OAuthAttributionPayload | null {
+  let cookieHeader: string | null = null
+  if (typeof requestOrHeader === 'string') {
+    cookieHeader = requestOrHeader
+  } else if (requestOrHeader instanceof Headers) {
+    cookieHeader = requestOrHeader.get('cookie')
+  } else if (requestOrHeader instanceof Request) {
+    cookieHeader = requestOrHeader.headers.get('cookie')
+  } else if (requestOrHeader && typeof requestOrHeader === 'object') {
+    const maybeHeaders = (requestOrHeader as { headers?: unknown }).headers
+    if (maybeHeaders instanceof Headers) {
+      cookieHeader = maybeHeaders.get('cookie')
+    } else {
+      for (const [k, v] of Object.entries(requestOrHeader)) {
+        if (k.toLowerCase() === 'cookie' && typeof v === 'string') {
+          cookieHeader = v
+          break
+        }
+      }
+    }
+  }
+  if (!cookieHeader) return null
+  const cookies = parseCookies(cookieHeader)
+  return parseOAuthUtmCookieValue(cookies[cookieName])
+}
+
+export function buildOAuthUtmSetCookieHeader(
+  payload: OAuthAttributionPayload,
+  options: OAuthUtmCookieOptions = {},
+): string {
+  const name = options.cookieName ?? OAUTH_UTM_COOKIE_NAME
+  const maxAge = options.maxAgeSec ?? DEFAULT_OAUTH_UTM_MAX_AGE_SEC
+  const path = options.path ?? '/'
+  const sameSite = options.sameSite ?? 'Lax'
+  const secure = options.secure ?? true
+  const value = serializeOAuthUtmCookieValue(payload)
+  const attrs = [
+    `${name}=${value}`,
+    `Path=${path}`,
+    `Max-Age=${maxAge}`,
+    'HttpOnly',
+    `SameSite=${sameSite}`,
+  ]
+  if (secure) attrs.push('Secure')
+  return attrs.join('; ')
+}
+
+export function buildClearOAuthUtmCookieHeader(
+  options: Omit<OAuthUtmCookieOptions, 'maxAgeSec'> = {},
+): string {
+  const name = options.cookieName ?? OAUTH_UTM_COOKIE_NAME
+  const path = options.path ?? '/'
+  const sameSite = options.sameSite ?? 'Lax'
+  const secure = options.secure ?? true
+  const attrs = [
+    `${name}=`,
+    `Path=${path}`,
+    'Max-Age=0',
+    'HttpOnly',
+    `SameSite=${sameSite}`,
+  ]
+  if (secure) attrs.push('Secure')
+  return attrs.join('; ')
 }

@@ -1,0 +1,65 @@
+{
+  "name": "@aisaaskit/agent",
+  "version": "0.7.9",
+  "description": "Edge-ready AI agent runtime for AISaaS Kit — tool loops, MCP client/server, D1/R2 virtual workspace filesystem, evaluation harness, and HTTP/Cloudflare/E2B sandbox adapters",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./eval": {
+      "types": "./dist/eval.d.ts",
+      "default": "./dist/eval.js"
+    },
+    "./skills": {
+      "types": "./dist/skills.d.ts",
+      "default": "./dist/skills.js"
+    },
+    "./sandbox": {
+      "types": "./dist/sandbox.d.ts",
+      "default": "./dist/sandbox.js"
+    },
+    "./workspace-fs": {
+      "types": "./dist/workspace-fs.d.ts",
+      "default": "./dist/workspace-fs.js"
+    },
+    "./mcp-client": {
+      "types": "./dist/mcp-client.d.ts",
+      "default": "./dist/mcp-client.js"
+    },
+    "./mcp-server": {
+      "types": "./dist/mcp-server.d.ts",
+      "default": "./dist/mcp-server.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "prepublishOnly": "pnpm run build && node ../../scripts/assert-clean-publish.mjs"
+  },
+  "dependencies": {
+    "@aisaaskit/core": "workspace:*",
+    "@aisaaskit/kit": "workspace:*",
+    "zod": "^3.24.2"
+  },
+  "files": [
+    "dist",
+    "!dist/**/*.map"
+  ],
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "homepage": "https://aisaaskit.app",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aisaaskit/kit.git",
+    "directory": "packages/agent"
+  },
+  "bugs": {
+    "url": "https://github.com/aisaaskit/kit/issues"
+  }
+}

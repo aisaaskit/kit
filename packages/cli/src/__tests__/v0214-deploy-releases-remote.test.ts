@@ -3,9 +3,9 @@ import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { runCli } from '../index.js'
-import { parseWranglerDeploymentsOutput } from '../services/deploy.js'
+import { parseWranglerDeploymentsOutput } from '../services/project/deploy/index.js'
 
 const tempDirs: string[] = []
 function makeTempDir(prefix: string): string {
@@ -55,7 +55,7 @@ async function withEnv<T>(overrides: Record<string, string | undefined>, fn: () 
 
 describe('v0.2.14: deploy releases --remote', () => {
   it('registers --remote and --limit flags in deploy.releases schema and documents --remote in --help output', async () => {
-    const schemaRes = await runCli(['schema', 'deploy', 'releases', '--json'])
+    const schemaRes = await runCli(['schema', 'project deploy', 'releases', '--json'])
     expect(schemaRes.exitCode).toBe(EXIT_CODES.OK)
     const spec = JSON.parse(schemaRes.stdout).data.command as {
       id: string
@@ -64,7 +64,7 @@ describe('v0.2.14: deploy releases --remote', () => {
       }
       examples: string[]
     }
-    expect(spec.id).toBe('deploy.releases')
+    expect(spec.id).toBe('project.deploy.releases')
     expect(spec.inputSchema.properties.remote).toMatchObject({
       type: 'boolean',
       default: false,
@@ -75,11 +75,11 @@ describe('v0.2.14: deploy releases --remote', () => {
     })
     expect(spec.examples.some((ex) => ex.includes('--remote'))).toBe(true)
 
-    const helpRes = await runCli(['deploy', 'releases', '--help'])
+    const helpRes = await runCli(['project', 'deploy', 'releases', '--help'])
     expect(helpRes.exitCode).toBe(EXIT_CODES.OK)
     expect(helpRes.stdout).toContain('--remote')
     expect(helpRes.stdout).toContain('--limit')
-    expect(helpRes.stdout).toContain('aisaaskit deploy releases --env sandbox --remote --json')
+    expect(helpRes.stdout).toContain('aisaaskit project deploy releases --env sandbox --remote --json')
   })
 
   it('keeps non-remote deploy releases 100% backward-compatible without invoking Wrangler', async () => {
@@ -103,7 +103,7 @@ describe('v0.2.14: deploy releases --remote', () => {
 
     const explodingWrangler = makeMockWrangler('echo "wrangler should not be called" >&2; exit 99')
     await withEnv({ AISAAS_WRANGLER_BIN: explodingWrangler }, async () => {
-      const res = await runCli(['deploy', 'releases', '--env', 'sandbox', '--dir', appDir, '--json'])
+      const res = await runCli(['project', 'deploy', 'releases', '--env', 'sandbox', '--dir', appDir, '--json'])
       expect(res.exitCode).toBe(EXIT_CODES.OK)
       const data = JSON.parse(res.stdout).data as Record<string, unknown>
       expect(data.source).toBe('local')
@@ -181,7 +181,7 @@ EOF
     await withEnv({ AISAAS_WRANGLER_BIN: mockWrangler }, async () => {
       // Omit --env to verify default is sandbox; pass --limit 2 to verify truncation
       const syncRes = await runCli([
-        'deploy',
+        'project', 'deploy',
         'releases',
         '--remote',
         '--limit',
@@ -265,7 +265,7 @@ EOF
       )
 
       const driftRes = await runCli([
-        'deploy',
+        'project', 'deploy',
         'releases',
         '--env',
         'sandbox',
@@ -308,7 +308,7 @@ EOF
         'utf8',
       )
       const unknownRes = await runCli([
-        'deploy',
+        'project', 'deploy',
         'releases',
         '--env',
         'sandbox',
@@ -365,7 +365,7 @@ EOF
     try {
       await withEnv({ AISAAS_WRANGLER_BIN: mockWrangler }, async () => {
         const res = await runCli([
-          'deploy',
+          'project', 'deploy',
           'releases',
           '--env',
           'production',
@@ -526,7 +526,7 @@ EOF
       },
       async () => {
         const res = await runCli([
-          'deploy',
+          'project', 'deploy',
           'releases',
           '--env',
           'sandbox',
@@ -573,7 +573,7 @@ echo '[]'
 `)
 
     await withEnv({ AISAAS_WRANGLER_BIN: mockWrangler }, async () => {
-      const localRes = await runCli(['deploy', 'releases', '--env', 'local', '--remote', '--dir', dir, '--json'])
+      const localRes = await runCli(['project', 'deploy', 'releases', '--env', 'local', '--remote', '--dir', dir, '--json'])
       expect(localRes.exitCode).toBe(EXIT_CODES.OK)
       const localData = JSON.parse(localRes.stdout).data as {
         env: string
@@ -590,7 +590,7 @@ echo '[]'
       expect(localData.drift_detected).toBe(false)
       expect(localData.executed_command).not.toContain('--env')
 
-      const prodRes = await runCli(['deploy', 'releases', '--env', 'production', '--remote', '--dir', dir, '--json'])
+      const prodRes = await runCli(['project', 'deploy', 'releases', '--env', 'production', '--remote', '--dir', dir, '--json'])
       expect(prodRes.exitCode).toBe(EXIT_CODES.OK)
       const prodData = JSON.parse(prodRes.stdout).data as {
         worker_name: string
@@ -617,7 +617,7 @@ exit 1
       },
       async () => {
         const res = await runCli([
-          'deploy',
+          'project', 'deploy',
           'releases',
           '--env',
           'production',

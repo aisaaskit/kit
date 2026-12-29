@@ -8,16 +8,16 @@ import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { resolveTemplatesDir } from '../core/constants.js'
 import { runCli } from '../index.js'
-import { auditTemplateMigrationDrift, extractSqlSchemaObjects } from '../services/app.js'
-import { compileAppGraph, diffAppGraphs } from '../services/graph.js'
+import { auditTemplateMigrationDrift, extractSqlSchemaObjects } from '../services/project/index.js'
+import { compileAppGraph, diffAppGraphs } from '../services/project/graph.js'
 import {
   runPlaywrightWalkthrough,
   sanitizeBeforeClickErrorReason,
   summarizeBeforeClickActions,
-} from '../services/qa.js'
+} from '../services/project/qa/index.js'
 
 interface TestStatement {
   bind(...values: unknown[]): TestStatement
@@ -817,7 +817,7 @@ CREATE INDEX IF NOT EXISTS idx_billing_orders_account_created ON billing_orders 
       })
 
       // 1. Configured PADDLE_MONTHLY_PRICE_ID only -> in_sync: true!
-      const monthlyRes = await runCli(['env', 'diff', '--env', 'sandbox', '--dir', dir, '--json'])
+      const monthlyRes = await runCli(['project', 'env', 'diff', '--env', 'sandbox', '--dir', dir, '--json'])
       expect(monthlyRes.exitCode).toBe(EXIT_CODES.OK)
       const monthlyOut = JSON.parse(monthlyRes.stdout) as {
         verdict: string
@@ -868,7 +868,7 @@ CREATE INDEX IF NOT EXISTS idx_billing_orders_account_created ON billing_orders 
         ].join('\n'),
         'utf8',
       )
-      const legacyRes = await runCli(['env', 'diff', '--env', 'sandbox', '--dir', dir, '--json'])
+      const legacyRes = await runCli(['project', 'env', 'diff', '--env', 'sandbox', '--dir', dir, '--json'])
       const legacyOut = JSON.parse(legacyRes.stdout) as typeof monthlyOut
       expect(legacyOut.data.in_sync).toBe(true)
       expect(legacyOut.data.missing_keys).toEqual([])
@@ -887,7 +887,7 @@ CREATE INDEX IF NOT EXISTS idx_billing_orders_account_created ON billing_orders 
         ].join('\n'),
         'utf8',
       )
-      const missingPrimaryRes = await runCli(['env', 'diff', '--env', 'sandbox', '--dir', dir, '--json'])
+      const missingPrimaryRes = await runCli(['project', 'env', 'diff', '--env', 'sandbox', '--dir', dir, '--json'])
       const missingPrimaryOut = JSON.parse(missingPrimaryRes.stdout) as typeof monthlyOut
       expect(missingPrimaryOut.verdict).toBe('failed')
       expect(missingPrimaryOut.data.in_sync).toBe(false)
@@ -1082,7 +1082,7 @@ module.exports = {
       try {
         await withEnv({ AISAAS_PLAYWRIGHT_PATH: mockPwFile }, async () => {
           const cliRes = await runCli([
-            'qa',
+            'project', 'qa',
             'walkthrough',
             '--dir',
             join(resolveTemplatesDir(), 'tool-first'),
@@ -1310,7 +1310,7 @@ module.exports = {
         await withEnv({ AISAAS_WRANGLER_BIN: mockWrangler }, async () => {
           // 1. Head matches (in_sync: true, drift_detected: false) while dep-2-manual is unrecorded -> window_drift_detected: true + warning notice
           const res = await runCli([
-            'deploy',
+            'project', 'deploy',
             'releases',
             '--env',
             'sandbox',
@@ -1400,7 +1400,7 @@ module.exports = {
             'utf8',
           )
           const cleanRes = await runCli([
-            'deploy',
+            'project', 'deploy',
             'releases',
             '--env',
             'sandbox',

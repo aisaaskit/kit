@@ -4,11 +4,11 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { DEFAULT_SDK_VERSION_POLICY, EXIT_CODES } from '@aisaaskit/core/contracts'
+import { DEFAULT_SDK_VERSION_POLICY, EXIT_CODES } from '@aisaaskit/contracts'
 import { resolveTrackingFilePath, resolveWranglerConfigPath } from '../core/project-paths.js'
 import { runCli } from '../index.js'
-import { auditProjectSeoGeo } from '../services/seo-audit.js'
-import { resolveProjectIdForSdkReport } from '../services/version-policy.js'
+import { auditProjectSeoGeo } from '../services/project/seo-audit.js'
+import { resolveProjectIdForSdkReport } from '../services/project/version-policy.js'
 
 const tempDirs: string[] = []
 function makeTempDir(prefix: string): string {
@@ -37,7 +37,7 @@ function createWorkerSsrFixture(opts?: {
     join(dir, 'package.json'),
     JSON.stringify(
       {
-        name: 'shopguard-worker-fixture',
+        name: 'dtcshield-worker-fixture',
         private: true,
         dependencies: {
           '@aisaaskit/core': `^${DEFAULT_SDK_VERSION_POLICY.packages['@aisaaskit/core'].recommended}`,
@@ -56,10 +56,10 @@ function createWorkerSsrFixture(opts?: {
   writeFileSync(
     join(dir, 'aisaas.config.ts'),
     `export default {
-  projectId: 'shopguard',
+  projectId: 'dtcshield',
   template: 'worker-ssr',
 ${configExtras}  domains: {
-    production: 'https://shopguard.example.com',
+    production: 'https://dtcshield.example.com',
   },
 } as const
 `,
@@ -68,7 +68,7 @@ ${configExtras}  domains: {
 
   writeFileSync(
     join(dir, '.aisaas', 'profile.yaml'),
-    `project_id: shopguard
+    `project_id: dtcshield
 template: worker-ssr
 autonomy: A2
 funnels:
@@ -86,18 +86,18 @@ funnels:
     join(dir, 'worker', 'wrangler.jsonc'),
     `{
   // Single-worker top-level bindings (no explicit env.sandbox / env.production)
-  "name": "shopguard-worker",
+  "name": "dtcshield-worker",
   "main": "src/index.ts",
   "compatibility_date": "2026-01-01",
   "d1_databases": [
     {
       "binding": "DB",
-      "database_name": "shopguard-db",
+      "database_name": "dtcshield-db",
       "database_id": "12345678-aaaa-bbbb-cccc-1234567890ab"
     }
   ],
   "vars": {
-    "SITE_URL": "https://shopguard.example.com"
+    "SITE_URL": "https://dtcshield.example.com"
   }
 }
 `,
@@ -125,17 +125,17 @@ export async function recordServerEvent(
   writeFileSync(
     join(dir, 'worker', 'src', 'seo_geo.ts'),
     `export const HOME_SEO = {
-  title: 'ShopGuard — Instant Store Compliance Scanner',
+  title: 'DTCShield — Instant Store Compliance Scanner',
   description: 'Audit your storefront product pages for FTC/FDA claims.',
-  canonical: 'https://shopguard.example.com/',
+  canonical: 'https://dtcshield.example.com/',
 }
 
 export function injectHead(html: string): string {
-  const jsonLd = JSON.stringify({ '@context': 'https://schema.org', '@type': 'WebApplication', name: 'ShopGuard' })
+  const jsonLd = JSON.stringify({ '@context': 'https://schema.org', '@type': 'WebApplication', name: 'DTCShield' })
   return html
     .replace('__SEO_TITLE__', HOME_SEO.title)
     .replace('__SEO_DESC__', HOME_SEO.description)
-    .replace('__SEO_CANONICAL__', '<link rel="canonical" href="https://shopguard.example.com/" />')
+    .replace('__SEO_CANONICAL__', '<link rel="canonical" href="https://dtcshield.example.com/" />')
     .replace('__SEO_JSONLD__', \`<script type="application/ld+json">\${jsonLd}</script>\`)
     .replace('__SEO_H1__', 'Instant Store Compliance Scanner')
 }
@@ -152,7 +152,7 @@ export default {
   async fetch(req: Request, env: unknown): Promise<Response> {
     const url = new URL(req.url)
     if (url.pathname === '/robots.txt') return new Response('User-agent: *\\nAllow: /\\n')
-    if (url.pathname === '/llms.txt') return new Response('# ShopGuard\\n')
+    if (url.pathname === '/llms.txt') return new Response('# DTCShield\\n')
     if (url.pathname === '/sitemap.xml') return new Response('<urlset></urlset>')
     if (url.pathname === '/e' && req.method === 'POST') return new Response('{"ok":true}')
     if (url.pathname === '/api/scan') {
@@ -194,7 +194,7 @@ cli_version: ${DEFAULT_SDK_VERSION_POLICY.packages['@aisaaskit/cli'].recommended
 sdk_version: ${DEFAULT_SDK_VERSION_POLICY.packages['@aisaaskit/core'].recommended}
 cli_api: 2.0.0
 template: adopted
-project_id: shopguard
+project_id: dtcshield
 `,
       'utf8',
     )
@@ -234,11 +234,11 @@ describe('Worker SSR path resolution, seo-audit fallback, app verify, app adopt 
     expect(resolveProjectIdForSdkReport(dir)).toBe('custom-worker')
   })
 
-  it('passes app verify, qa seo-audit, env list/check, and app inspect on a Cloudflare Worker SSR fixture (like shopguard)', async () => {
+  it('passes app verify, qa seo-audit, env list/check, and app inspect on a Cloudflare Worker SSR fixture (like dtcshield)', async () => {
     const dir = createWorkerSsrFixture({ withExplicitConfigPaths: true, withLockfile: true })
 
     // 1. qa seo passes in Worker SSR mode
-    const seoRes = await runCli(['qa', 'seo', '--dir', dir, '--json'])
+    const seoRes = await runCli(['project', 'qa', 'seo', '--dir', dir, '--json'])
     expect(seoRes.exitCode).toBe(EXIT_CODES.OK)
     const seoData = JSON.parse(seoRes.stdout).data as {
       passed: boolean
@@ -262,11 +262,11 @@ describe('Worker SSR path resolution, seo-audit fallback, app verify, app adopt 
     expect(verifyEnv.data.failed_count).toBe(0)
 
     // 3. env list & env check find worker/wrangler.jsonc cleanly
-    const envListRes = await runCli(['env', 'list', '--dir', dir, '--json'])
+    const envListRes = await runCli(['project', 'env', 'list', '--dir', dir, '--json'])
     expect(envListRes.exitCode).toBe(EXIT_CODES.OK)
     expect(JSON.parse(envListRes.stdout).data.config_path).toContain('worker/wrangler.jsonc')
 
-    const envCheckRes = await runCli(['env', 'check', '--env', 'sandbox', '--dir', dir, '--json'])
+    const envCheckRes = await runCli(['project', 'env', 'check', '--env', 'sandbox', '--dir', dir, '--json'])
     expect(envCheckRes.exitCode).toBe(EXIT_CODES.OK)
     const envCheckData = JSON.parse(envCheckRes.stdout).data as {
       passed: boolean
@@ -316,7 +316,7 @@ describe('Worker SSR path resolution, seo-audit fallback, app verify, app adopt 
     expect(adoptData.detected.wrangler_config).toBe('worker/wrangler.jsonc')
     expect(adoptData.detected.tracking_file).toBe('worker/src/analytics.ts')
     expect(existsSync(join(dir, 'aisaas.lock'))).toBe(true)
-    expect(readFileSync(join(dir, 'aisaas.lock'), 'utf8')).toContain('project_id: shopguard')
+    expect(readFileSync(join(dir, 'aisaas.lock'), 'utf8')).toContain('project_id: dtcshield')
 
     // Doctor now passes lockfile check and reports healthy=true
     const doctorRes = await runCli(['doctor', '--dir', dir, '--json'])
@@ -363,8 +363,8 @@ describe('Worker SSR path resolution, seo-audit fallback, app verify, app adopt 
               packages: {
                 ...DEFAULT_SDK_VERSION_POLICY.packages,
                 '@aisaaskit/kit': {
-                  latest: '0.4.0',
-                  recommended: '0.4.0',
+                  latest: '0.9.0',
+                  recommended: '0.9.0',
                   min_required: '0.1.0',
                   blocked_versions: [],
                 },
@@ -440,5 +440,112 @@ describe('Worker SSR path resolution, seo-audit fallback, app verify, app adopt 
       if (prevTimeout === undefined) delete process.env.AISAAS_SDK_POLICY_TIMEOUT_MS
       else process.env.AISAAS_SDK_POLICY_TIMEOUT_MS = prevTimeout
     }
+  })
+
+  it('passes qa seo --dir on Astro + Wrangler assets sites (wac/nts dist + site/pages/*.js routes and chaoschemy catch-all src/pages portal)', async () => {
+    const validIndexHtml = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Free Printable Tracing Sheets</title>
+  <meta name="description" content="Generate printable tracing worksheets in seconds." />
+  <link rel="canonical" href="https://example.com/" />
+  <link rel="icon" href="/favicon.svg" />
+  <meta name="robots" content="index, follow, max-image-preview:large" />
+  <meta property="og:image" content="https://example.com/og.png" />
+  <meta name="twitter:image" content="https://example.com/og.png" />
+  <script type="application/ld+json">{"@context":"https://schema.org","@type":"WebApplication","name":"Tracing Sheets"}</script>
+</head>
+<body>
+  <h1>Free Printable Tracing Sheets</h1>
+  <p class="answer-capsule">Short answer: print custom tracing sheets in one click.</p>
+</body>
+</html>`
+
+    // 1. WAC/NTS-style Astro site: srcDir=./site, public/ only has llms.txt, dist/ has built assets,
+    //    site/pages/ has sitemap.xml.js and robots.txt.js, wrangler.toml sets [assets] directory = "dist".
+    const wacDir = makeTempDir('aisaas-astro-wac-')
+    mkdirSync(join(wacDir, 'public'), { recursive: true })
+    mkdirSync(join(wacDir, 'dist'), { recursive: true })
+    mkdirSync(join(wacDir, 'site', 'pages'), { recursive: true })
+    mkdirSync(join(wacDir, 'src'), { recursive: true })
+    writeFileSync(
+      join(wacDir, 'wrangler.toml'),
+      'name = "wac-test"\nmain = "src/index.js"\n[assets]\ndirectory = "dist"\n',
+      'utf8',
+    )
+    writeFileSync(
+      join(wacDir, 'astro.config.mjs'),
+      "export default { srcDir: './site', publicDir: './public', outDir: './dist' }\n",
+      'utf8',
+    )
+    writeFileSync(join(wacDir, 'src', 'index.js'), 'export default { fetch() { return new Response("ok") } }\n', 'utf8')
+    writeFileSync(join(wacDir, 'public', 'llms.txt'), '# WAC Test\n\n- [Home](https://example.com/)\n', 'utf8')
+    writeFileSync(join(wacDir, 'site', 'pages', 'sitemap.xml.js'), 'export function GET() { return new Response("<urlset/>") }\n', 'utf8')
+    writeFileSync(join(wacDir, 'site', 'pages', 'robots.txt.js'), 'export function GET() { return new Response("User-agent: *\\nAllow: /\\n") }\n', 'utf8')
+    writeFileSync(join(wacDir, 'dist', 'index.html'), validIndexHtml, 'utf8')
+    writeFileSync(join(wacDir, 'dist', 'robots.txt'), 'User-agent: *\nAllow: /\nSitemap: https://example.com/sitemap.xml\n', 'utf8')
+    writeFileSync(join(wacDir, 'dist', 'sitemap.xml'), '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"></urlset>\n', 'utf8')
+    writeFileSync(join(wacDir, 'dist', 'llms.txt'), '# WAC Test\n\n- [Home](https://example.com/)\n', 'utf8')
+
+    const wacRes = await runCli(['project', 'qa', 'seo', '--dir', wacDir, '--json'])
+    expect(wacRes.exitCode).toBe(EXIT_CODES.OK)
+    const wacData = JSON.parse(wacRes.stdout).data as {
+      passed: boolean
+      failed_count: number
+      checks: Array<{ id: string; passed: boolean; details?: Record<string, unknown> }>
+    }
+    expect(wacData.passed).toBe(true)
+    expect(wacData.failed_count).toBe(0)
+    expect(wacData.checks.find((c) => c.id === 'geo.discovery_files')?.passed).toBe(true)
+
+    // Even if dist/sitemap.xml and dist/robots.txt are removed, Astro pages/*.js endpoints satisfy discovery_files
+    rmSync(join(wacDir, 'dist', 'sitemap.xml'))
+    rmSync(join(wacDir, 'dist', 'robots.txt'))
+    const wacRouteOnly = auditProjectSeoGeo(wacDir)
+    const wacRouteDiscovery = wacRouteOnly.checks.find((c) => c.id === 'geo.discovery_files')
+    expect(wacRouteDiscovery?.passed).toBe(true)
+    expect(wacRouteDiscovery?.details?.sitemap_source).toBe('astro_route')
+    expect(wacRouteDiscovery?.details?.robots_source).toBe('astro_route')
+
+    // 2. Chaoschemy-style Astro portal: src/pages/[...page].astro (catch-all, no Kit scaffold components),
+    //    infra/site-worker/wrangler.toml with [assets] directory = "../../dist", built HTML/discovery in dist/.
+    const chaosDir = makeTempDir('aisaas-astro-chaos-')
+    mkdirSync(join(chaosDir, 'src', 'pages'), { recursive: true })
+    mkdirSync(join(chaosDir, 'src', 'components'), { recursive: true })
+    mkdirSync(join(chaosDir, 'infra', 'site-worker'), { recursive: true })
+    mkdirSync(join(chaosDir, 'dist'), { recursive: true })
+    writeFileSync(
+      join(chaosDir, 'infra', 'site-worker', 'wrangler.toml'),
+      'name = "chaos-test"\nmain = "src/index.js"\n[assets]\ndirectory = "../../dist"\n',
+      'utf8',
+    )
+    writeFileSync(
+      join(chaosDir, 'astro.config.mjs'),
+      "export default { srcDir: './src', publicDir: './site', outDir: './dist' }\n",
+      'utf8',
+    )
+    writeFileSync(join(chaosDir, 'src', 'pages', '[...page].astro'), '---\nconst { html } = Astro.props\n---\n<Fragment set:html={html} />\n', 'utf8')
+    writeFileSync(join(chaosDir, 'src', 'components', 'AdBanner.astro'), '<div>Ad</div>\n', 'utf8')
+    writeFileSync(join(chaosDir, 'dist', 'index.html'), validIndexHtml, 'utf8')
+    writeFileSync(join(chaosDir, 'dist', 'robots.txt'), 'User-agent: *\nAllow: /\nSitemap: https://example.com/sitemap.xml\n', 'utf8')
+    writeFileSync(join(chaosDir, 'dist', 'llms.txt'), '# Chaos Test\n\n- [Home](https://example.com/)\n', 'utf8')
+    writeFileSync(join(chaosDir, 'dist', 'sitemap.xml'), '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"></urlset>\n', 'utf8')
+
+    const chaosRes = await runCli(['project', 'qa', 'seo', '--dir', chaosDir, '--json'])
+    expect(chaosRes.exitCode).toBe(EXIT_CODES.OK)
+    const chaosData = JSON.parse(chaosRes.stdout).data as {
+      passed: boolean
+      failed_count: number
+      checks: Array<{ id: string; passed: boolean }>
+    }
+    expect(chaosData.passed).toBe(true)
+    expect(chaosData.failed_count).toBe(0)
+
+    // Genuine regression in built dist/index.html (missing sitemap.xml) still fails
+    rmSync(join(chaosDir, 'dist', 'sitemap.xml'))
+    const chaosBroken = auditProjectSeoGeo(chaosDir)
+    expect(chaosBroken.passed).toBe(false)
+    expect(chaosBroken.checks.find((c) => c.id === 'geo.discovery_files')?.passed).toBe(false)
   })
 })

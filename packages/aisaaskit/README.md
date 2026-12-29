@@ -21,4 +21,3 @@ npm create aisaaskit@latest my-app
 ```
 
 Documentation: https://aisaaskit.app/docs
-Source: https://github.com/aisaaskit/kit

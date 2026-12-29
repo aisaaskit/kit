@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { writeFileAtomicSecure } from './atomic-fs.js'
 import { CliExecutionError } from './envelope.js'
 import { resolveConfigDir, resolveHomeDir } from './paths.js'
@@ -295,8 +295,13 @@ export function upsertContextProfile(
   const dashboard_url = assertSecureConsoleUrl(input.dashboard_url, {
     allowInsecureHttp: input.allowInsecureHttp,
   })
-  const default_env: ContextDefaultEnv = input.default_env ?? 'production'
-  const adapter: ControlPlaneAdapter = input.adapter ?? 'cloudflare'
+  const config = loadGlobalConfig(homeOverride)
+  const isFirstContext = Object.keys(config.contexts).length === 0
+  const existing = config.contexts[name]
+  const default_env: ContextDefaultEnv =
+    input.default_env ?? existing?.default_env ?? 'production'
+  const adapter: ControlPlaneAdapter =
+    input.adapter ?? existing?.adapter ?? 'cloudflare'
 
   if (!VALID_CONTEXT_ENVS.includes(default_env)) {
     throw new CliExecutionError({
@@ -315,9 +320,6 @@ export function upsertContextProfile(
     })
   }
 
-  const config = loadGlobalConfig(homeOverride)
-  const isFirstContext = Object.keys(config.contexts).length === 0
-  const existing = config.contexts[name]
   const workspace =
     input.workspace !== undefined
       ? input.workspace.trim() || undefined
@@ -515,6 +517,7 @@ export function applyContextProfileToEnv(
   }
   if (profile.workspace && !env.AISAAS_WORKSPACE) {
     env.AISAAS_WORKSPACE = profile.workspace
+    env.AISAAS_BOOTSTRAPPED_WORKSPACE = profile.workspace
   }
   if (profile.token) {
     if (!hadCallerToken) {
@@ -552,7 +555,17 @@ export interface SetActiveContextWorkspaceOptions {
   contextName?: string
   dashboardUrl?: string
   token?: string
+  defaultEnv?: ContextDefaultEnv
   allowInsecureHttp?: boolean
+}
+
+function isSameConsoleOrigin(a?: string, b?: string): boolean {
+  if (!a || !b) return false
+  try {
+    return new URL(a).origin === new URL(b).origin
+  } catch {
+    return false
+  }
 }
 
 /**
@@ -568,6 +581,8 @@ export function setActiveContextWorkspace(
   profile: AisaasContextProfile
   context_name: string
   created_default: boolean
+  persisted: boolean
+  skipped_reason?: 'cross_origin_url'
   config_path: string
 } {
   const workspace = workspaceIdOrSlug.trim()
@@ -584,10 +599,39 @@ export function setActiveContextWorkspace(
   const config = loadGlobalConfig(opts?.homeDir, env)
   const explicitContextName = opts?.contextName?.trim()
   const targetName = explicitContextName || env.AISAAS_CONTEXT?.trim() || config.active_context
+  const normalizedOptUrl = opts?.dashboardUrl?.trim()
+    ? assertSecureConsoleUrl(opts.dashboardUrl.trim(), {
+        allowInsecureHttp: opts?.allowInsecureHttp,
+      })
+    : undefined
+  const trimmedOptToken = opts?.token?.trim() || undefined
+
+  const canUpdateProfileToken = (existing: AisaasContextProfile): boolean => {
+    const sameOrigin = !normalizedOptUrl || isSameConsoleOrigin(existing.dashboard_url, normalizedOptUrl)
+    const envCompatible =
+      !opts?.defaultEnv || (existing.default_env ?? 'production') === opts.defaultEnv
+    return sameOrigin && envCompatible
+  }
 
   if (targetName && config.contexts[targetName]) {
+    const existing = config.contexts[targetName]
+    const sameOrigin =
+      !normalizedOptUrl || isSameConsoleOrigin(existing.dashboard_url, normalizedOptUrl)
+    if (!sameOrigin) {
+      return {
+        config,
+        profile: existing,
+        context_name: targetName,
+        created_default: false,
+        persisted: false,
+        skipped_reason: 'cross_origin_url',
+        config_path: resolveGlobalConfigPath(opts?.homeDir, env),
+      }
+    }
+    const allowCredUpdate = canUpdateProfileToken(existing)
     const updated: AisaasContextProfile = {
-      ...config.contexts[targetName],
+      ...existing,
+      ...(allowCredUpdate && trimmedOptToken ? { token: trimmedOptToken } : {}),
       workspace,
       updated_at: new Date().toISOString(),
     }
@@ -601,6 +645,7 @@ export function setActiveContextWorkspace(
       profile: updated,
       context_name: targetName,
       created_default: false,
+      persisted: true,
       config_path,
     }
   }
@@ -616,8 +661,24 @@ export function setActiveContextWorkspace(
   }
 
   if (config.contexts.default) {
+    const existing = config.contexts.default
+    const sameOrigin =
+      !normalizedOptUrl || isSameConsoleOrigin(existing.dashboard_url, normalizedOptUrl)
+    if (!sameOrigin) {
+      return {
+        config,
+        profile: existing,
+        context_name: 'default',
+        created_default: false,
+        persisted: false,
+        skipped_reason: 'cross_origin_url',
+        config_path: resolveGlobalConfigPath(opts?.homeDir, env),
+      }
+    }
+    const allowCredUpdate = canUpdateProfileToken(existing)
     const updated: AisaasContextProfile = {
-      ...config.contexts.default,
+      ...existing,
+      ...(allowCredUpdate && trimmedOptToken ? { token: trimmedOptToken } : {}),
       workspace,
       updated_at: new Date().toISOString(),
     }
@@ -629,12 +690,13 @@ export function setActiveContextWorkspace(
       profile: updated,
       context_name: 'default',
       created_default: false,
+      persisted: true,
       config_path,
     }
   }
 
   const fallbackUrl = (
-    opts?.dashboardUrl ??
+    normalizedOptUrl ??
     env.AISAAS_CONSOLE_URL ??
     env.AISAAS_CONTROL_URL ??
     env.AISAAS_DASHBOARD_URL ??
@@ -658,7 +720,7 @@ export function setActiveContextWorkspace(
     allowInsecureHttp: opts?.allowInsecureHttp,
   })
   const fallbackToken = (
-    opts?.token ??
+    trimmedOptToken ??
     env.AISAAS_CONSOLE_TOKEN ??
     env.AISAAS_CONTROL_TOKEN ??
     env.AISAAS_DASHBOARD_TOKEN ??
@@ -671,7 +733,7 @@ export function setActiveContextWorkspace(
     name: 'default',
     dashboard_url: normalizedUrl,
     workspace,
-    default_env: 'production',
+    default_env: opts?.defaultEnv ?? 'production',
     adapter: 'cloudflare',
     ...(fallbackToken ? { token: fallbackToken } : {}),
     updated_at: new Date().toISOString(),
@@ -684,6 +746,185 @@ export function setActiveContextWorkspace(
     profile,
     context_name: 'default',
     created_default: true,
+    persisted: true,
+    config_path,
+  }
+}
+
+export interface SyncActiveContextCredentialsOptions {
+  dashboardUrl: string
+  token: string
+  workspaceId?: string
+  defaultEnv?: ContextDefaultEnv
+  contextName?: string
+  homeDir?: string
+  env?: NodeJS.ProcessEnv
+  allowInsecureHttp?: boolean
+}
+
+/**
+ * Persist fresh login credentials (token, dashboard_url, optional workspace) into
+ * ~/.config/aisaas/config.json, always overwriting any stale token in the matching
+ * profile so re-login / token rotation never leaves a zombie token behind.
+ */
+export function syncActiveContextCredentials(
+  opts: SyncActiveContextCredentialsOptions,
+): {
+  config: AisaasGlobalConfig
+  profile: AisaasContextProfile
+  context_name: string
+  created: boolean
+  config_path: string
+} {
+  const env = opts.env ?? process.env
+  const config = loadGlobalConfig(opts.homeDir, env)
+  const normalizedUrl = assertSecureConsoleUrl(opts.dashboardUrl, {
+    allowInsecureHttp: opts.allowInsecureHttp,
+  })
+  const token = opts.token.trim()
+  const workspace = opts.workspaceId?.trim() || undefined
+  const targetEnv: ContextDefaultEnv = opts.defaultEnv ?? 'production'
+  const nowIso = new Date().toISOString()
+
+  const mergeExistingProfile = (
+    existing: AisaasContextProfile,
+    overrideEnv?: ContextDefaultEnv,
+  ): AisaasContextProfile => {
+    const originChanged = !isSameConsoleOrigin(existing.dashboard_url, normalizedUrl)
+    const next: AisaasContextProfile = {
+      ...existing,
+      dashboard_url: normalizedUrl,
+      token,
+      ...(overrideEnv ? { default_env: overrideEnv } : {}),
+      updated_at: nowIso,
+    }
+    if (workspace) {
+      next.workspace = workspace
+    } else if (originChanged) {
+      delete next.workspace
+    }
+    return next
+  }
+
+  const explicitParamContextName = opts.contextName?.trim()
+  const envContextName = !explicitParamContextName ? env.AISAAS_CONTEXT?.trim() : undefined
+  const envContextProfile = envContextName ? config.contexts[envContextName] : undefined
+  const useEnvContext =
+    Boolean(envContextName) &&
+    (!envContextProfile || (envContextProfile.default_env ?? 'production') === targetEnv)
+  const selectedContextName = explicitParamContextName || (useEnvContext ? envContextName : undefined)
+
+  if (selectedContextName) {
+    const existing = config.contexts[selectedContextName]
+    const updated: AisaasContextProfile = existing
+      ? mergeExistingProfile(existing)
+      : {
+          name: selectedContextName,
+          dashboard_url: normalizedUrl,
+          token,
+          ...(workspace ? { workspace } : {}),
+          default_env: targetEnv,
+          adapter: 'cloudflare',
+          updated_at: nowIso,
+        }
+    config.contexts[selectedContextName] = updated
+    if (!config.active_context) {
+      config.active_context = selectedContextName
+    }
+    const config_path = saveGlobalConfig(config, opts.homeDir, env)
+    return {
+      config,
+      profile: updated,
+      context_name: selectedContextName,
+      created: !existing,
+      config_path,
+    }
+  }
+
+  const activeName = config.active_context
+  const activeProfile = activeName ? config.contexts[activeName] : undefined
+  if (activeName && activeProfile) {
+    const activeEnv = activeProfile.default_env ?? 'production'
+    if (activeEnv === targetEnv) {
+      const updated = mergeExistingProfile(activeProfile)
+      config.contexts[activeName] = updated
+      const config_path = saveGlobalConfig(config, opts.homeDir, env)
+      return {
+        config,
+        profile: updated,
+        context_name: activeName,
+        created: false,
+        config_path,
+      }
+    }
+
+    // Active profile targets a different env (e.g. active is production, logging into sandbox):
+    // update or create a matching env profile without clobbering the active production profile.
+    const matchingName =
+      (config.contexts[targetEnv] ? targetEnv : undefined) ??
+      Object.values(config.contexts).find((p) => (p.default_env ?? 'production') === targetEnv)?.name ??
+      targetEnv
+    const existingMatching = config.contexts[matchingName]
+    const updated: AisaasContextProfile = existingMatching
+      ? mergeExistingProfile(existingMatching)
+      : {
+          name: matchingName,
+          dashboard_url: normalizedUrl,
+          token,
+          ...(workspace ? { workspace } : {}),
+          default_env: targetEnv,
+          adapter: 'cloudflare',
+          updated_at: nowIso,
+        }
+    config.contexts[matchingName] = updated
+    const config_path = saveGlobalConfig(config, opts.homeDir, env)
+    return {
+      config,
+      profile: updated,
+      context_name: matchingName,
+      created: !existingMatching,
+      config_path,
+    }
+  }
+
+  const defaultProfile = config.contexts.default
+  if (defaultProfile && (defaultProfile.default_env ?? 'production') === targetEnv) {
+    const updated = mergeExistingProfile(defaultProfile)
+    config.contexts.default = updated
+    config.active_context = 'default'
+    const config_path = saveGlobalConfig(config, opts.homeDir, env)
+    return {
+      config,
+      profile: updated,
+      context_name: 'default',
+      created: false,
+      config_path,
+    }
+  }
+
+  const newName = targetEnv === 'sandbox' ? 'sandbox' : 'default'
+  const existingTarget = config.contexts[newName]
+  const profile: AisaasContextProfile = existingTarget
+    ? mergeExistingProfile(existingTarget, targetEnv)
+    : {
+        name: newName,
+        dashboard_url: normalizedUrl,
+        token,
+        ...(workspace ? { workspace } : {}),
+        default_env: targetEnv,
+        adapter: 'cloudflare',
+        updated_at: nowIso,
+      }
+  config.contexts[newName] = profile
+  if (!config.active_context) {
+    config.active_context = newName
+  }
+  const config_path = saveGlobalConfig(config, opts.homeDir, env)
+  return {
+    config,
+    profile,
+    context_name: newName,
+    created: !existingTarget,
     config_path,
   }
 }
@@ -715,13 +956,21 @@ export function resolveActiveWorkspaceId(
     env,
     homeDir: opts?.homeDir,
   })
+  const fromEnv = env.AISAAS_WORKSPACE?.trim()
+  const bootstrappedWs = env.AISAAS_BOOTSTRAPPED_WORKSPACE?.trim()
+  const isBootstrappedWs = Boolean(fromEnv && bootstrappedWs && fromEnv === bootstrappedWs)
+
   if (resolved.source === 'flag') {
     const fromFlagContext = resolved.profile?.workspace?.trim()
     if (fromFlagContext) return fromFlagContext
+    return !isBootstrappedWs && fromEnv ? fromEnv : undefined
   }
-  const fromEnv = env.AISAAS_WORKSPACE?.trim()
-  if (fromEnv) return fromEnv
+
+  if (fromEnv && !isBootstrappedWs) return fromEnv
 
   const fromContext = resolved.profile?.workspace?.trim()
-  return fromContext || undefined
+  if (fromContext) return fromContext
+
+  if (resolved.source === 'none' && fromEnv) return fromEnv
+  return undefined
 }

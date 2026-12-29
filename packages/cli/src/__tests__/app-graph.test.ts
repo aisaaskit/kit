@@ -2,7 +2,7 @@ import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { AppGraphSchema, DEFAULT_SDK_VERSION_POLICY, EXIT_CODES, GraphDiffSchema } from '@aisaaskit/core/contracts'
+import { AppGraphSchema, DEFAULT_SDK_VERSION_POLICY, EXIT_CODES, GraphDiffSchema } from '@aisaaskit/contracts'
 import { runCli } from '../index.js'
 
 const tempDirs: string[] = []
@@ -116,12 +116,12 @@ describe('app init, AppGraph export/query/diff breaking gate, and app adopt --dr
     mkdirSync(join(fixtureDir, 'worker'), { recursive: true })
     writeFileSync(
       join(fixtureDir, 'package.json'),
-      JSON.stringify({ name: 'shopguard-fixture', dependencies: { astro: '^5.0.0' } }),
+      JSON.stringify({ name: 'dtcshield-fixture', dependencies: { astro: '^5.0.0' } }),
       'utf8',
     )
     writeFileSync(join(fixtureDir, 'src', 'pages', 'index.astro'), '<h1>DTC Fixture</h1>', 'utf8')
     writeFileSync(join(fixtureDir, 'worker', 'index.ts'), 'export default { fetch() {} }', 'utf8')
-    writeFileSync(join(fixtureDir, 'wrangler.toml'), 'name = "shopguard"\n[env.production]\nname = "shopguard-prod"\n', 'utf8')
+    writeFileSync(join(fixtureDir, 'wrangler.toml'), 'name = "dtcshield"\n[env.production]\nname = "dtcshield-prod"\n', 'utf8')
 
     const beforeEntries = readdirSync(fixtureDir).sort()
 

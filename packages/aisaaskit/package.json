@@ -1,6 +1,6 @@
 {
   "name": "aisaaskit",
-  "version": "0.3.33",
+  "version": "0.7.9",
   "description": "AISaaS Kit CLI — scaffold, verify, evaluate, and deploy Edge-first AI SaaS apps on Cloudflare Workers",
   "type": "module",
   "bin": {
@@ -14,8 +14,11 @@
   "homepage": "https://aisaaskit.app",
   "repository": {
     "type": "git",
-    "url": "https://github.com/aisaaskit/kit.git",
+    "url": "git+https://github.com/aisaaskit/kit.git",
     "directory": "packages/aisaaskit"
+  },
+  "bugs": {
+    "url": "https://github.com/aisaaskit/kit/issues"
   },
   "keywords": [
     "aisaaskit",
@@ -25,10 +28,14 @@
     "cli",
     "typescript"
   ],
+  "scripts": {
+    "prepublishOnly": "node ../../scripts/assert-clean-publish.mjs"
+  },
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=22.5.0"
   },
   "dependencies": {
-    "@aisaaskit/cli": "workspace:*"
+    "@aisaaskit/cli": "workspace:*",
+    "@aisaaskit/plugin-patrol": "workspace:*"
   }
 }

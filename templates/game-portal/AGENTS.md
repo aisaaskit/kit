@@ -12,6 +12,6 @@
    - Always drive visible FAQ `<details>` markup and `FAQPage` JSON-LD from the exact same data array (`@aisaaskit/kit/seo`).
    - Wrap dynamic slots (`ResultSpacer`) with `role="region"` and explicit `minHeight` to guarantee CLS = 0.
    - Maintain bidirectional `playNext` links in `content/games.json` (zero orphan islands).
-4. **Single Source of Truth for Tracking**: Declare all game and solver funnel events in `shared/tracking.ts`. Never delete funnel-referenced events without updating `.aisaas/profile.yaml` and passing `aisaas project graph diff`.
+4. **Single Source of Truth for Tracking**: Declare all game and solver funnel events in `shared/tracking.ts`. Never delete funnel-referenced events without updating `.aisaas/profile.yaml` and passing `aisaaskit project graph diff`.
 5. **QA Traffic Isolation**: Client (`web/src/lib/tracker.ts`) and server (`POST /e`) tracking MUST isolate `utm_source=qa`, `internal=1`, and `X-AISaaS-QA: 1` as `is_internal: true`.
-6. **Environment Isolation & Deploy Discipline**: Never share D1/R2/KV IDs between `sandbox` and `production`. Always run `aisaas project verify`, `aisaas env check --env <env>`, and `aisaas deploy plan --env <env>` before pushing.
+6. **Environment Isolation & Deploy Discipline**: Never share D1/R2/KV IDs between `sandbox` and `production`. Always run `aisaaskit project verify`, `aisaaskit project env check --env <env>`, and `aisaaskit project deploy plan --env <env>` before pushing.

@@ -4,7 +4,7 @@ import {
   TrackingDestinationSchema,
   TrackingSource,
   TrackingSourceSchema,
-} from './contracts/tracking.js'
+} from './tracking-schemas.js'
 import { AisaasError } from './errors.js'
 import { canonicalJson, sha256Hex } from './sha256.js'
 

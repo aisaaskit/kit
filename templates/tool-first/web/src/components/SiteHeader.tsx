@@ -9,7 +9,6 @@ import { openCommandPalette } from './ui/command-palette'
 export function SiteHeader() {
   const { pathname } = useRouter()
   const { ready, authenticated, pro, displayName } = useAuth()
-  const containerClass = pathname === '/' ? 'max-w-[1400px]' : 'max-w-6xl'
 
   const navLinkClass = (href: string) =>
     cn(
@@ -21,16 +20,11 @@ export function SiteHeader() {
 
   return (
     <header className="sticky top-0 z-40 h-[52px] border-b border-zinc-200 bg-white/90 backdrop-blur-md">
-      <div
-        className={cn(
-          'mx-auto flex h-full w-full items-center justify-between gap-2 px-4 sm:gap-4 sm:px-6',
-          containerClass,
-        )}
-      >
+      <div className="mx-auto flex h-full w-full max-w-[1280px] items-center justify-between gap-2 px-4 sm:gap-4 sm:px-6">
         <div className="flex min-w-0 items-center gap-3 sm:gap-6">
           <Link
             to="/"
-            className="inline-flex min-w-0 items-center gap-2 whitespace-nowrap text-sm font-bold tracking-tight text-zinc-950 no-underline sm:text-[15px]"
+            className="inline-flex h-9 min-h-[36px] min-w-[36px] max-w-full items-center gap-2 whitespace-nowrap text-sm font-bold tracking-tight text-zinc-950 no-underline sm:h-8 sm:min-h-0 sm:min-w-0 sm:text-[15px]"
           >
             <img
               src="/favicon.svg"
@@ -49,16 +43,13 @@ export function SiteHeader() {
             <Link to="/pricing" className={navLinkClass('/pricing')}>
               Pricing
             </Link>
-            <Link to="/billing" className={navLinkClass('/billing')}>
-              Billing
-            </Link>
           </nav>
         </div>
 
         <div className="flex shrink-0 items-center gap-2">
           <Link
             to="/pricing"
-            className="whitespace-nowrap rounded-md px-2 py-1 text-xs font-medium text-zinc-600 no-underline hover:bg-zinc-100 hover:text-zinc-950 sm:hidden"
+            className="inline-flex h-9 min-h-[36px] min-w-[36px] items-center justify-center whitespace-nowrap rounded-md px-2.5 text-xs font-medium text-zinc-600 no-underline hover:bg-zinc-100 hover:text-zinc-950 sm:hidden"
           >
             Pricing
           </Link>
@@ -87,7 +78,7 @@ export function SiteHeader() {
                 )}
                 <Link
                   to="/account"
-                  className="inline-flex h-8 max-w-[110px] shrink-0 items-center truncate rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 text-xs font-semibold text-zinc-900 no-underline hover:border-zinc-300 sm:max-w-[170px]"
+                  className="inline-flex h-9 min-h-[36px] min-w-[36px] max-w-[110px] shrink-0 items-center justify-center truncate rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 text-xs font-semibold text-zinc-900 no-underline hover:border-zinc-300 sm:h-8 sm:min-h-0 sm:max-w-[170px]"
                 >
                   <span id="nav-user-name" className="truncate">
                     {displayName}
@@ -107,7 +98,10 @@ export function SiteHeader() {
               </div>
             ) : (
               <div id="nav-auth-guest" className="inline-flex shrink-0 items-center gap-1.5 sm:gap-2">
-                <Link to="/login" className={buttonClasses('outline', 'sm')}>
+                <Link
+                  to="/login"
+                  className={buttonClasses('outline', 'sm', 'h-9 min-h-[36px] min-w-[36px] sm:h-8 sm:min-h-0')}
+                >
                   Sign In
                 </Link>
                 <span className="hidden sm:inline-flex">

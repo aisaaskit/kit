@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import {
   analyzePromotionGap,
   auditProjectSeoGeo,
@@ -32,64 +32,64 @@ const SAMPLE_EMAILS: InboundEmailInput[] = [
   {
     id: 'msg-refund',
     from: 'Renee Tian <customer@gmail.com>',
-    to: 'support@adpulse.app',
-    subject: 'Request for Full Refund – AdPulse Pro Subscription',
-    body: 'I recently purchased the AdPulse Pro subscription for $19/month but still hit the 5-video daily limit.',
+    to: 'support@anglecue.app',
+    subject: 'Request for Full Refund – AngleCue Pro Subscription',
+    body: 'I recently purchased the AngleCue Pro subscription for $19/month but still hit the 5-video daily limit.',
   },
   {
     id: 'msg-saashub-verify',
     from: 'SaaSHub Verifications <system@saashub.com>',
-    to: 'support@shopguard.com',
-    subject: 'ShopGuard verification @ SaaSHub',
-    body: 'Verify ShopGuard at https://www.saashub.com/verifications/abc/confirm',
+    to: 'support@dtcshield.com',
+    subject: 'DTCShield verification @ SaaSHub',
+    body: 'Verify DTCShield at https://www.saashub.com/verifications/abc/confirm',
   },
   {
     id: 'msg-mcptry',
     from: 'mcptry <hello@updates.mcptry.com>',
-    to: 'support@shopguard.com',
-    subject: 'ShopGuard is listed on mcptry (score 83/100)',
-    body: 'Listing: https://mcptry.com/servers/com.shopguard/compliance Claim it here: https://mcptry.com/claim/com.shopguard/compliance',
+    to: 'support@dtcshield.com',
+    subject: 'DTCShield is listed on mcptry (score 83/100)',
+    body: 'Listing: https://mcptry.com/servers/com.dtcshield/compliance Claim it here: https://mcptry.com/claim/com.dtcshield/compliance',
   },
   {
     id: 'msg-gsc-robots',
     from: 'Google Search Console Team <sc-noreply@google.com>',
-    to: 'opensource@aisaaskit.app',
-    subject: '新原因导致网站 adpulse.app 上的网页无法被编入索引',
+    to: 'convee.cn@gmail.com',
+    subject: '新原因导致网站 anglecue.app 上的网页无法被编入索引',
     body: '已被 robots.txt 屏蔽',
   },
   {
     id: 'msg-soldtrack',
     from: 'Junior | SoldTrack <contact@soldtrack.io>',
-    to: 'support@adpulse.app',
+    to: 'support@anglecue.app',
     subject: 'Re: SoldTrack for your list of TikTok Shop tools',
     body: 'Happy to send you a free Pro access to test it before deciding whether it fits your comparison. If you would rather not hear from me, reply "stop".',
   },
   {
     id: 'msg-paddle-test',
     from: 'Paddle <help@paddle.com>',
-    to: 'opensource@aisaaskit.app',
+    to: 'convee.cn@gmail.com',
     subject: '[TEST]-订阅已确认',
     body: 'Sandbox subscription test',
   },
   {
     id: 'msg-reddit',
     from: 'Reddit <noreply@redditmail.com>',
-    to: 'support@adpulse.app',
+    to: 'support@anglecue.app',
     subject: '"Absolutely terrified"',
-    body: 'Daily digest for u/AdPulseApp',
+    body: 'Daily digest for u/AngleCueApp',
   },
   {
     id: 'msg-cn-scam',
     from: 'Peter Wang <peter.wang@ygweb.com.cn>',
-    to: 'support@adpulse.app',
-    subject: 'adpulse',
-    body: 'Shangmao Holdings Ltd requested adpulse as their internet keyword and China (CN) domain names.',
+    to: 'support@anglecue.app',
+    subject: 'anglecue',
+    body: 'Shangmao Holdings Ltd requested anglecue as their internet keyword and China (CN) domain names.',
   },
   {
     id: 'msg-ph-pitch',
     from: 'Upvotes @ LaunchPact <ammar@launchpact.io>',
-    to: 'support@adpulse.app',
-    subject: '129 founders could upvote AdPulse today',
+    to: 'support@anglecue.app',
+    subject: '129 founders could upvote AngleCue today',
     body: 'Boost your Product Hunt upvotes now.',
   },
 ]
@@ -97,7 +97,7 @@ const SAMPLE_EMAILS: InboundEmailInput[] = [
 describe('ops inbox triage, expanded catalog, GitHub issue sync, and robots.txt policy guard', () => {
   it('classifies real-world inbound emails accurately across all 6 buckets and generates actionable recommendations', () => {
     const report = triageInboundEmails(SAMPLE_EMAILS, {
-      projectId: 'adpulse',
+      projectId: 'anglecue',
       source: 'file',
     })
 
@@ -145,7 +145,7 @@ describe('ops inbox triage, expanded catalog, GitHub issue sync, and robots.txt 
         method: 'tools/call',
         params: {
           name: 'aisaas_ops_inbox_triage',
-          arguments: { project: 'adpulse', source: 'file', file: emailsPath },
+          arguments: { project: 'anglecue', source: 'file', file: emailsPath },
         },
       },
       { cwd: dir, runCliFn: runCli },
@@ -176,7 +176,7 @@ describe('ops inbox triage, expanded catalog, GitHub issue sync, and robots.txt 
                   asset_id: 'dist-saashub-1',
                   title: 'SaaSHub',
                   status: 'live',
-                  url: 'https://www.saashub.com/adpulse',
+                  url: 'https://www.saashub.com/anglecue',
                 },
               ],
             }),
@@ -214,7 +214,7 @@ describe('ops inbox triage, expanded catalog, GitHub issue sync, and robots.txt 
         'inbox',
         'triage',
         '--project',
-        'adpulse',
+        'anglecue',
         '--source',
         'file',
         '--file',
@@ -351,7 +351,7 @@ describe('ops inbox triage, expanded catalog, GitHub issue sync, and robots.txt 
         'distribution',
         'sync-prs',
         '--project',
-        'adpulse',
+        'anglecue',
         '--env',
         'production',
         '--apply',

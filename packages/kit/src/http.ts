@@ -5,6 +5,7 @@ import {
   ActionTerminalResult,
   AisaasError,
   createTerminalHelpers,
+  executeActionWithParsedInput,
   isActionTerminalResult,
 } from '@aisaaskit/core'
 import { z } from 'zod'
@@ -448,7 +449,9 @@ export function createFetchActionHandler<
         try {
           let outcome: ActionExecutionResult<any>
           if (!customHandler) {
-            const directRes = await action.execute(
+            // Input was parsed once above; never re-parse (transforms must run exactly once).
+            const directRes = await executeActionWithParsedInput(
+              action,
               {
                 requestId,
                 operationId,

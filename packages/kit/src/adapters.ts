@@ -42,11 +42,20 @@ export interface KvNamespaceLike {
   delete(key: string): Promise<void>
 }
 
+export interface PostgresClientLike {
+  query<T = Record<string, unknown>>(
+    text: string,
+    values?: readonly unknown[],
+  ): Promise<{ rows: T[]; rowCount?: number | null }>
+  release?: (err?: unknown) => void
+}
+
 export interface PostgresPoolLike {
   query<T = Record<string, unknown>>(
     text: string,
     values?: readonly unknown[],
   ): Promise<{ rows: T[]; rowCount?: number | null }>
+  connect?: () => Promise<PostgresClientLike>
 }
 
 export interface MysqlResultSetHeaderLike {
@@ -58,9 +67,19 @@ export type MysqlExecuteResult =
   | readonly [unknown, unknown?]
   | { rows?: unknown[]; affectedRows?: number; rowsAffected?: number }
 
+export interface MysqlConnectionLike {
+  execute?(sql: string, values?: any): Promise<MysqlExecuteResult>
+  query?(sql: string, values?: any): Promise<MysqlExecuteResult>
+  beginTransaction?(): Promise<unknown>
+  commit?(): Promise<unknown>
+  rollback?(): Promise<unknown>
+  release?(): void
+}
+
 export interface MysqlPoolLike {
   execute?(sql: string, values?: any): Promise<MysqlExecuteResult>
   query?(sql: string, values?: any): Promise<MysqlExecuteResult>
+  getConnection?(): Promise<MysqlConnectionLike>
 }
 
 export interface RedisLike {
@@ -412,6 +431,51 @@ export function createPostgresAdapter(pool: PostgresPoolLike): SqlDatabaseAdapte
       const res = await pool.query(pgSql, params)
       return { changes: Number(res.rowCount ?? 0) }
     },
+    async batch(statements: readonly SqlBatchStatement[]): Promise<SqlRunResult[]> {
+      if (statements.length === 0) return []
+      if (typeof pool.connect === 'function') {
+        const client = await pool.connect()
+        try {
+          await client.query('BEGIN')
+          const out: SqlRunResult[] = []
+          for (const s of statements) {
+            const pgSql = convertQuestionMarksToPostgresParams(s.sql)
+            const res = await client.query(pgSql, s.params ?? [])
+            out.push({ changes: Number(res?.rowCount ?? 0) })
+          }
+          await client.query('COMMIT')
+          return out
+        } catch (err) {
+          try {
+            await client.query('ROLLBACK')
+          } catch {
+            // ignore rollback errors
+          }
+          throw err
+        } finally {
+          client.release?.()
+        }
+      }
+
+      await pool.query('BEGIN')
+      try {
+        const out: SqlRunResult[] = []
+        for (const s of statements) {
+          const pgSql = convertQuestionMarksToPostgresParams(s.sql)
+          const res = await pool.query(pgSql, s.params ?? [])
+          out.push({ changes: Number(res?.rowCount ?? 0) })
+        }
+        await pool.query('COMMIT')
+        return out
+      } catch (err) {
+        try {
+          await pool.query('ROLLBACK')
+        } catch {
+          // ignore rollback errors
+        }
+        throw err
+      }
+    },
   }
 }
 
@@ -450,19 +514,71 @@ function normalizeMysqlChanges(raw: MysqlExecuteResult): number {
  * `@planetscale/database` (`execute(sql, params) -> { rows, rowsAffected }`), and generic MySQL `query()` pools.
  */
 export function createMysqlAdapter(pool: MysqlPoolLike): SqlDatabaseAdapter {
-  if (typeof pool.execute !== 'function' && typeof pool.query !== 'function') {
+  if (
+    typeof pool.execute !== 'function' &&
+    typeof pool.query !== 'function' &&
+    typeof pool.getConnection !== 'function'
+  ) {
     throw new AisaasError(
       'VALIDATION_ERROR',
-      'MysqlPoolLike must provide an execute() or query() method',
+      'MysqlPoolLike must provide an execute(), query(), or getConnection() method',
     )
   }
 
-  const exec = (sql: string, params: readonly unknown[]): Promise<MysqlExecuteResult> => {
+  const execOn = (
+    target: MysqlConnectionLike | MysqlPoolLike,
+    sql: string,
+    params: readonly unknown[],
+  ): Promise<MysqlExecuteResult> => {
     const mutableParams = [...params]
-    if (typeof pool.execute === 'function') {
-      return pool.execute(sql, mutableParams)
+    if (typeof target.execute === 'function') {
+      return target.execute(sql, mutableParams)
     }
-    return pool.query!(sql, mutableParams)
+    if (typeof target.query === 'function') {
+      return target.query(sql, mutableParams)
+    }
+    throw new AisaasError(
+      'VALIDATION_ERROR',
+      'MySQL connection/pool must provide an execute() or query() method',
+    )
+  }
+
+  const runTxControl = async (
+    target: MysqlConnectionLike | MysqlPoolLike,
+    cmd: 'BEGIN' | 'COMMIT' | 'ROLLBACK',
+  ): Promise<void> => {
+    if (typeof target.query === 'function') {
+      await target.query(cmd)
+      return
+    }
+    const conn = target as MysqlConnectionLike
+    if (cmd === 'BEGIN' && typeof conn.beginTransaction === 'function') {
+      await conn.beginTransaction()
+      return
+    }
+    if (cmd === 'COMMIT' && typeof conn.commit === 'function') {
+      await conn.commit()
+      return
+    }
+    if (cmd === 'ROLLBACK' && typeof conn.rollback === 'function') {
+      await conn.rollback()
+      return
+    }
+    if (typeof target.execute === 'function') {
+      await target.execute(cmd, [])
+    }
+  }
+
+  const exec = async (sql: string, params: readonly unknown[]): Promise<MysqlExecuteResult> => {
+    if (typeof pool.execute === 'function' || typeof pool.query === 'function') {
+      return execOn(pool, sql, params)
+    }
+    const conn = await pool.getConnection!()
+    try {
+      return await execOn(conn, sql, params)
+    } finally {
+      conn.release?.()
+    }
   }
 
   return {
@@ -485,6 +601,49 @@ export function createMysqlAdapter(pool: MysqlPoolLike): SqlDatabaseAdapter {
     async run(sql: string, params: readonly unknown[] = []): Promise<SqlRunResult> {
       const raw = await exec(sql, params)
       return { changes: normalizeMysqlChanges(raw) }
+    },
+    async batch(statements: readonly SqlBatchStatement[]): Promise<SqlRunResult[]> {
+      if (statements.length === 0) return []
+      if (typeof pool.getConnection === 'function') {
+        const conn = await pool.getConnection()
+        try {
+          await runTxControl(conn, 'BEGIN')
+          const out: SqlRunResult[] = []
+          for (const s of statements) {
+            const raw = await execOn(conn, s.sql, s.params ?? [])
+            out.push({ changes: normalizeMysqlChanges(raw) })
+          }
+          await runTxControl(conn, 'COMMIT')
+          return out
+        } catch (err) {
+          try {
+            await runTxControl(conn, 'ROLLBACK')
+          } catch {
+            // ignore rollback errors
+          }
+          throw err
+        } finally {
+          conn.release?.()
+        }
+      }
+
+      await runTxControl(pool, 'BEGIN')
+      try {
+        const out: SqlRunResult[] = []
+        for (const s of statements) {
+          const raw = await execOn(pool, s.sql, s.params ?? [])
+          out.push({ changes: normalizeMysqlChanges(raw) })
+        }
+        await runTxControl(pool, 'COMMIT')
+        return out
+      } catch (err) {
+        try {
+          await runTxControl(pool, 'ROLLBACK')
+        } catch {
+          // ignore rollback errors
+        }
+        throw err
+      }
     },
   }
 }

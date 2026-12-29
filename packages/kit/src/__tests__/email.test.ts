@@ -197,7 +197,7 @@ describe('@aisaaskit/kit/email', () => {
 
       const handler = createEmailCaptureHandler({
         db: d1,
-        appName: 'AdPulse',
+        appName: 'AngleCue',
         now: () => times[Math.min(tick++, times.length - 1)],
         onSubscribed: (ctx) => {
           hookCalls.push(ctx)
@@ -206,7 +206,7 @@ describe('@aisaaskit/kit/email', () => {
 
       // 1. Fresh JSON subscribe
       const res1 = await handler.handleRequest(
-        new Request('https://adpulse.com/api/email/subscribe', {
+        new Request('https://anglecue.com/api/email/subscribe', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -236,7 +236,7 @@ describe('@aisaaskit/kit/email', () => {
 
       // 2. Duplicate subscribe while active -> idempotent, preserves id & token
       const res2 = await handler.handleSubscribe(
-        new Request('https://adpulse.com/api/email/subscribe', {
+        new Request('https://anglecue.com/api/email/subscribe', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -260,7 +260,7 @@ describe('@aisaaskit/kit/email', () => {
       // 3. RFC 8058 One-Click POST unsubscribe
       const unsubRes = await handler.handleRequest(
         new Request(
-          `https://adpulse.com/api/email/unsubscribe?token=${encodeURIComponent(originalToken)}`,
+          `https://anglecue.com/api/email/unsubscribe?token=${encodeURIComponent(originalToken)}`,
           {
             method: 'POST',
             headers: { 'content-type': 'application/x-www-form-urlencoded' },
@@ -285,7 +285,7 @@ describe('@aisaaskit/kit/email', () => {
 
       // 4. Unauthenticated POST /subscribe after unsubscribe requires confirmation token (202 confirmation_required)
       const unconfirmedResub = await handler.handleSubscribe(
-        new Request('https://adpulse.com/api/email/subscribe', {
+        new Request('https://anglecue.com/api/email/subscribe', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ email: 'alice@example.com' }),
@@ -298,7 +298,7 @@ describe('@aisaaskit/kit/email', () => {
 
       // 4b. Re-subscribe WITH confirmation token -> reactivates cleanly
       const res3 = await handler.handleSubscribe(
-        new Request('https://adpulse.com/api/email/subscribe', {
+        new Request('https://anglecue.com/api/email/subscribe', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ email: 'alice@example.com', confirm_token: originalToken }),
@@ -326,7 +326,7 @@ describe('@aisaaskit/kit/email', () => {
 
       // Honeypot `website` filled -> 200 OK, zero DB writes, zero hook calls
       const botRes1 = await handler.handleSubscribe(
-        new Request('https://rankcraft.com/api/email/subscribe', {
+        new Request('https://listvaro.com/api/email/subscribe', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ email: 'bot@spam.com', website: 'https://spam.example' }),
@@ -336,7 +336,7 @@ describe('@aisaaskit/kit/email', () => {
 
       // Honeypot `company_url` filled in form body -> 200 OK, zero DB writes
       const botRes2 = await handler.handleSubscribe(
-        new Request('https://rankcraft.com/api/email/subscribe', {
+        new Request('https://listvaro.com/api/email/subscribe', {
           method: 'POST',
           headers: { 'content-type': 'application/x-www-form-urlencoded' },
           body: 'email=bot2@spam.com&company_url=https://bot.example',
@@ -352,7 +352,7 @@ describe('@aisaaskit/kit/email', () => {
 
       // Valid form-urlencoded submission with UTM params in query string
       const formRes = await handler.handleSubscribe(
-        new Request('https://rankcraft.com/api/email/subscribe?utm_source=newsletter', {
+        new Request('https://listvaro.com/api/email/subscribe?utm_source=newsletter', {
           method: 'POST',
           headers: { 'content-type': 'application/x-www-form-urlencoded' },
           body: 'email=bob%40example.com&source=footer_form&utm_campaign=q4',
@@ -375,13 +375,13 @@ describe('@aisaaskit/kit/email', () => {
     it('handles GET HTML/JSON unsubscribe, validation errors, and routing status codes', async () => {
       const handler = createEmailCaptureHandler({
         db: d1,
-        appName: 'RankCraft',
+        appName: 'Listvaro',
         corsOrigin: '*',
       })
 
       // Invalid email
       const badEmailRes = await handler.handleSubscribe(
-        new Request('https://rankcraft.com/api/email/subscribe', {
+        new Request('https://listvaro.com/api/email/subscribe', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ email: 'bad-email' }),
@@ -391,7 +391,7 @@ describe('@aisaaskit/kit/email', () => {
 
       // Subscribe first
       await handler.handleSubscribe(
-        new Request('https://rankcraft.com/api/email/subscribe', {
+        new Request('https://listvaro.com/api/email/subscribe', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ email: 'carol@example.com' }),
@@ -404,7 +404,7 @@ describe('@aisaaskit/kit/email', () => {
       // GET unsubscribe returns safe HTML confirmation page WITHOUT mutating DB (link-scanner protection!)
       const getHtmlRes = await handler.handleUnsubscribe(
         new Request(
-          `https://rankcraft.com/api/email/unsubscribe?token=${encodeURIComponent(sub.unsubscribe_token)}`,
+          `https://listvaro.com/api/email/unsubscribe?token=${encodeURIComponent(sub.unsubscribe_token)}`,
           { method: 'GET', headers: { accept: 'text/html' } },
         ),
       )
@@ -412,7 +412,7 @@ describe('@aisaaskit/kit/email', () => {
       expect(getHtmlRes.headers.get('content-type')).toContain('text/html')
       const html = await getHtmlRes.text()
       expect(html).toContain('Confirm Unsubscribe')
-      expect(html).toContain('RankCraft')
+      expect(html).toContain('Listvaro')
       const statusAfterGet = sqliteDb
         .prepare('SELECT status FROM email_subscribers WHERE email = ?')
         .get('carol@example.com') as { status: string }
@@ -421,7 +421,7 @@ describe('@aisaaskit/kit/email', () => {
       // POST confirms unsubscribe and mutates DB
       const postConfirmRes = await handler.handleUnsubscribe(
         new Request(
-          `https://rankcraft.com/api/email/unsubscribe?token=${encodeURIComponent(sub.unsubscribe_token)}`,
+          `https://listvaro.com/api/email/unsubscribe?token=${encodeURIComponent(sub.unsubscribe_token)}`,
           {
             method: 'POST',
             headers: {
@@ -438,7 +438,7 @@ describe('@aisaaskit/kit/email', () => {
       // Repeat POST with Accept: application/json -> idempotent alreadyUnsubscribed: true
       const repeatJsonRes = await handler.handleUnsubscribe(
         new Request(
-          `https://rankcraft.com/api/email/unsubscribe?token=${encodeURIComponent(sub.unsubscribe_token)}`,
+          `https://listvaro.com/api/email/unsubscribe?token=${encodeURIComponent(sub.unsubscribe_token)}`,
           { method: 'POST', headers: { accept: 'application/json' } },
         ),
       )
@@ -452,7 +452,7 @@ describe('@aisaaskit/kit/email', () => {
 
       // Missing & unknown tokens
       const missingTok = await handler.handleUnsubscribe(
-        new Request('https://rankcraft.com/api/email/unsubscribe', {
+        new Request('https://listvaro.com/api/email/unsubscribe', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: '{}',
@@ -461,23 +461,23 @@ describe('@aisaaskit/kit/email', () => {
       expect(missingTok.status).toBe(400)
 
       const unknownTok = await handler.handleUnsubscribe(
-        new Request('https://rankcraft.com/api/email/unsubscribe?token=does_not_exist', {
+        new Request('https://listvaro.com/api/email/unsubscribe?token=does_not_exist', {
           method: 'POST',
         }),
       )
       expect(unknownTok.status).toBe(404)
 
       // Route 404, 405, and OPTIONS CORS preflight
-      const notFound = await handler.handleRequest(new Request('https://rankcraft.com/api/other'))
+      const notFound = await handler.handleRequest(new Request('https://listvaro.com/api/other'))
       expect(notFound.status).toBe(404)
 
       const wrongMethod = await handler.handleRequest(
-        new Request('https://rankcraft.com/api/email/subscribe', { method: 'GET' }),
+        new Request('https://listvaro.com/api/email/subscribe', { method: 'GET' }),
       )
       expect(wrongMethod.status).toBe(405)
 
       const preflight = await handler.handleRequest(
-        new Request('https://rankcraft.com/api/email/subscribe', { method: 'OPTIONS' }),
+        new Request('https://listvaro.com/api/email/subscribe', { method: 'OPTIONS' }),
       )
       expect(preflight.status).toBe(204)
       expect(preflight.headers.get('access-control-allow-origin')).toBe('*')
@@ -489,7 +489,7 @@ describe('@aisaaskit/kit/email', () => {
       const fetchSpy = vi.fn()
       const sender = createEmailSender({
         provider: 'dry_run',
-        from: 'AdPulse <hello@adpulse.com>',
+        from: 'AngleCue <hello@anglecue.com>',
         fetchImpl: fetchSpy as unknown as typeof fetch,
       })
 
@@ -498,7 +498,7 @@ describe('@aisaaskit/kit/email', () => {
         subject: 'Hello',
         html: '<p>Hi</p>',
         text: 'Hi',
-        unsubscribeUrl: 'https://adpulse.com/api/email/unsubscribe?token=abc',
+        unsubscribeUrl: 'https://anglecue.com/api/email/unsubscribe?token=abc',
       })
 
       expect(fetchSpy).not.toHaveBeenCalled()
@@ -507,7 +507,7 @@ describe('@aisaaskit/kit/email', () => {
       expect(res.status).toBe('dry_run')
       expect(res.messageId).toMatch(/^dry_run_/)
       expect(res.headers['List-Unsubscribe']).toBe(
-        '<https://adpulse.com/api/email/unsubscribe?token=abc>',
+        '<https://anglecue.com/api/email/unsubscribe?token=abc>',
       )
       expect(res.headers['List-Unsubscribe-Post']).toBe('List-Unsubscribe=One-Click')
     })
@@ -531,8 +531,8 @@ describe('@aisaaskit/kit/email', () => {
       const sender = createEmailSender({
         provider: 'resend',
         apiKey: 're_test_key',
-        from: 'ShopGuard <hello@shopguard.com>',
-        replyTo: 'support@shopguard.com',
+        from: 'DTCShield <hello@dtcshield.com>',
+        replyTo: 'support@dtcshield.com',
         fetchImpl: fetchMock,
       })
 
@@ -541,7 +541,7 @@ describe('@aisaaskit/kit/email', () => {
         subject: 'Welcome',
         html: '<p>Welcome</p>',
         text: 'Welcome',
-        unsubscribeUrl: 'https://shopguard.com/api/email/unsubscribe?token=tok1',
+        unsubscribeUrl: 'https://dtcshield.com/api/email/unsubscribe?token=tok1',
         idempotencyKey: 'day0:sub_1',
         tags: { step: 'day0' },
       })
@@ -556,9 +556,9 @@ describe('@aisaaskit/kit/email', () => {
 
       const reqBody = JSON.parse(String(requests[0].init.body)) as Record<string, unknown>
       expect(reqBody.to).toEqual(['owner@store.com'])
-      expect(reqBody.reply_to).toBe('support@shopguard.com')
+      expect(reqBody.reply_to).toBe('support@dtcshield.com')
       expect(reqBody.headers).toEqual({
-        'List-Unsubscribe': '<https://shopguard.com/api/email/unsubscribe?token=tok1>',
+        'List-Unsubscribe': '<https://dtcshield.com/api/email/unsubscribe?token=tok1>',
         'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
       })
       expect(reqBody.tags).toEqual([{ name: 'step', value: 'day0' }])
@@ -594,7 +594,7 @@ describe('@aisaaskit/kit/email', () => {
         provider: 'webhook',
         webhookUrl: 'https://hooks.example.com/email',
         apiKey: 'wh_secret',
-        from: 'NTS <hello@worksheetlab.com>',
+        from: 'NTS <hello@nametracingsheets.com>',
         fetchImpl: fetchMock,
       })
 
@@ -603,7 +603,7 @@ describe('@aisaaskit/kit/email', () => {
         subject: 'Your worksheet is ready',
         html: '<p>Ready</p>',
         text: 'Ready',
-        unsubscribeUrl: 'https://worksheetlab.com/api/email/unsubscribe?token=t9',
+        unsubscribeUrl: 'https://nametracingsheets.com/api/email/unsubscribe?token=t9',
       })
 
       expect(res.ok).toBe(true)
@@ -611,7 +611,7 @@ describe('@aisaaskit/kit/email', () => {
       expect(res.messageId).toBe('wh_999')
       expect(capturedAuth).toBe('Bearer wh_secret')
       expect(capturedBody?.headers).toEqual({
-        'List-Unsubscribe': '<https://worksheetlab.com/api/email/unsubscribe?token=t9>',
+        'List-Unsubscribe': '<https://nametracingsheets.com/api/email/unsubscribe?token=t9>',
         'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
       })
     })
@@ -628,18 +628,18 @@ describe('@aisaaskit/kit/email', () => {
     it.each(kinds)('renders %s template with standardized UTM parameters and unsubscribe links', (kind) => {
       const tpl = buildLifecycleEmailTemplate({
         kind,
-        appName: 'RankCraft',
-        baseUrl: 'https://rankcraft.com',
+        appName: 'Listvaro',
+        baseUrl: 'https://listvaro.com',
         ctaUrl: '/compare?preset=emails',
-        unsubscribeUrl: 'https://rankcraft.com/api/email/unsubscribe?token=abc123',
+        unsubscribeUrl: 'https://listvaro.com/api/email/unsubscribe?token=abc123',
         recipientName: 'Jordan',
         customNote: 'Tip: Try deduplicating <script>alert(1)</script> lists.',
       })
 
-      expect(tpl.subject).toContain('RankCraft')
+      expect(tpl.subject).toContain('Listvaro')
 
       const parsedUrl = new URL(tpl.trackedUrl)
-      expect(parsedUrl.origin).toBe('https://rankcraft.com')
+      expect(parsedUrl.origin).toBe('https://listvaro.com')
       expect(parsedUrl.pathname).toBe('/compare')
       expect(parsedUrl.searchParams.get('preset')).toBe('emails')
       expect(parsedUrl.searchParams.get('utm_source')).toBe('email')
@@ -650,21 +650,21 @@ describe('@aisaaskit/kit/email', () => {
       expect(tpl.html).toContain('Hi Jordan,')
       expect(tpl.html).toContain('&lt;script&gt;alert(1)&lt;/script&gt;')
       expect(tpl.html).not.toContain('<script>')
-      expect(tpl.html).toContain('https://rankcraft.com/api/email/unsubscribe?token=abc123')
+      expect(tpl.html).toContain('https://listvaro.com/api/email/unsubscribe?token=abc123')
       expect(tpl.html).toContain('utm_source=email')
 
       // Text contains tracked URL and unsubscribe link
       expect(tpl.text).toContain('Hi Jordan,')
       expect(tpl.text).toContain(tpl.trackedUrl)
-      expect(tpl.text).toContain('Unsubscribe: https://rankcraft.com/api/email/unsubscribe?token=abc123')
+      expect(tpl.text).toContain('Unsubscribe: https://listvaro.com/api/email/unsubscribe?token=abc123')
     })
 
     it('supports custom campaign and CTA label', () => {
       const tpl = buildLifecycleEmailTemplate({
         kind: 'welcome',
-        appName: 'AdPulse',
-        baseUrl: 'https://adpulse.com',
-        unsubscribeUrl: 'https://adpulse.com/api/email/unsubscribe?token=t1',
+        appName: 'AngleCue',
+        baseUrl: 'https://anglecue.com',
+        unsubscribeUrl: 'https://anglecue.com/api/email/unsubscribe?token=t1',
         campaign: 'spring_launch',
         ctaLabel: 'Analyze my first Reel',
       })
@@ -736,7 +736,7 @@ describe('@aisaaskit/kit/email', () => {
       const sender = createEmailSender({
         provider: 'resend',
         apiKey: 're_test',
-        from: 'AdPulse <hello@adpulse.com>',
+        from: 'AngleCue <hello@anglecue.com>',
         fetchImpl: async (_url, init = {}) => {
           const body = JSON.parse(String(init.body)) as {
             to: string[]
@@ -760,8 +760,8 @@ describe('@aisaaskit/kit/email', () => {
         sender,
         step: 'day0_welcome',
         kind: 'welcome',
-        appName: 'AdPulse',
-        baseUrl: 'https://adpulse.com',
+        appName: 'AngleCue',
+        baseUrl: 'https://anglecue.com',
         dryRun: true,
         now: fixedNow,
       })
@@ -773,7 +773,7 @@ describe('@aisaaskit/kit/email', () => {
       expect(sentPayloads).toHaveLength(0)
       expect(preview.items.map((i) => i.email)).toEqual(['alice@example.com', 'bob@example.com'])
       expect(preview.items[0].unsubscribeUrl).toBe(
-        'https://adpulse.com/api/email/unsubscribe?token=tok_alice',
+        'https://anglecue.com/api/email/unsubscribe?token=tok_alice',
       )
 
       const sendsAfterDryRun = sqliteDb.prepare('SELECT COUNT(*) AS cnt FROM email_sends').get()
@@ -785,8 +785,8 @@ describe('@aisaaskit/kit/email', () => {
         sender,
         step: 'day0_welcome',
         kind: 'welcome',
-        appName: 'AdPulse',
-        baseUrl: 'https://adpulse.com',
+        appName: 'AngleCue',
+        baseUrl: 'https://anglecue.com',
         now: fixedNow,
       })
 
@@ -796,7 +796,7 @@ describe('@aisaaskit/kit/email', () => {
       expect(run1.failedCount).toBe(0)
       expect(sentPayloads).toHaveLength(2)
       expect(sentPayloads[0].headers['List-Unsubscribe']).toBe(
-        '<https://adpulse.com/api/email/unsubscribe?token=tok_alice>',
+        '<https://anglecue.com/api/email/unsubscribe?token=tok_alice>',
       )
       expect(sentPayloads[0].headers['List-Unsubscribe-Post']).toBe('List-Unsubscribe=One-Click')
 
@@ -806,8 +806,8 @@ describe('@aisaaskit/kit/email', () => {
         sender,
         step: 'day0_welcome',
         kind: 'welcome',
-        appName: 'AdPulse',
-        baseUrl: 'https://adpulse.com',
+        appName: 'AngleCue',
+        baseUrl: 'https://anglecue.com',
         now: fixedNow,
       })
 
@@ -822,8 +822,8 @@ describe('@aisaaskit/kit/email', () => {
         sender,
         step: 'day2_activation',
         kind: 'activation_nudge',
-        appName: 'AdPulse',
-        baseUrl: 'https://adpulse.com',
+        appName: 'AngleCue',
+        baseUrl: 'https://anglecue.com',
         minAgeHours: 48,
         now: fixedNow,
       })
@@ -845,7 +845,7 @@ describe('@aisaaskit/kit/email', () => {
       const failingSender = createEmailSender({
         provider: 'webhook',
         webhookUrl: 'https://hooks.example.com/email',
-        from: 'AdPulse <hello@adpulse.com>',
+        from: 'AngleCue <hello@anglecue.com>',
         fetchImpl: async () => new Response('upstream unavailable', { status: 503 }),
       })
 
@@ -854,8 +854,8 @@ describe('@aisaaskit/kit/email', () => {
         sender: failingSender,
         step: 'day7_winback',
         kind: 'winback',
-        appName: 'AdPulse',
-        baseUrl: 'https://adpulse.com',
+        appName: 'AngleCue',
+        baseUrl: 'https://anglecue.com',
         retryBaseDelayMs: 0,
       })
 
@@ -873,6 +873,162 @@ describe('@aisaaskit/kit/email', () => {
         error: 'upstream unavailable',
         provider: 'webhook',
       })
+    })
+  })
+
+  // C03 — one campaign identity across text, HTML, tracked URL, preview and submitted payload
+  describe('lifecycle campaign attribution parity (C03)', () => {
+    const kinds: LifecycleEmailKind[] = ['welcome', 'activation_nudge', 'export_delivery', 'winback']
+    const campaigns = (s: string) => Array.from(s.matchAll(/utm_campaign=([A-Za-z0-9_-]+)/g)).map((m) => m[1])
+
+    it.each(kinds)('%s: text, HTML and trackedUrl carry the same utm_campaign; drip preview matches what is sent', async (kind) => {
+      const tpl = buildLifecycleEmailTemplate({
+        kind,
+        appName: 'Demo',
+        baseUrl: 'https://demo.example.com',
+        unsubscribeUrl: 'https://demo.example.com/api/email/unsubscribe?token=t',
+        campaign: 'demo-release',
+      })
+      expect(new URL(tpl.trackedUrl).searchParams.get('utm_campaign')).toBe('demo-release')
+      expect(new Set(campaigns(tpl.text))).toEqual(new Set(['demo-release']))
+      expect(new Set(campaigns(tpl.html))).toEqual(new Set(['demo-release']))
+
+      sqliteDb
+        .prepare(
+          `INSERT INTO email_subscribers (id, email, status, source, unsubscribe_token, metadata_json, subscribed_at, updated_at)
+           VALUES ('sub_c03', 'a@example.invalid', 'active', 'web', 'tok_c03', '{}', '2026-12-20T00:00:00.000Z', '2026-12-20T00:00:00.000Z')`,
+        )
+        .run()
+      const sent: Array<{ subject: string; html: string; text?: string }> = []
+      const stub = { provider: 'dry_run' as const, send: async (m: { subject: string; html: string; text?: string }) => {
+        sent.push(m)
+        return { ok: true, provider: 'dry_run' as const, status: 'dry_run' as const, messageId: 'stub', headers: {} }
+      } }
+      const opts = { db: d1, sender: stub as never, step: `c03_${kind}`, kind, appName: 'Demo', baseUrl: 'https://demo.example.com', campaign: 'demo-release' }
+      const preview = await runLifecycleDripBatch({ ...opts, dryRun: true })
+      expect(sent).toHaveLength(0)
+      const real = await runLifecycleDripBatch(opts)
+      expect(sent).toHaveLength(1)
+      expect(real.items[0].subject).toBe(preview.items[0].subject)
+      expect(real.items[0].trackedUrl).toBe(preview.items[0].trackedUrl)
+      expect(real.items[0].campaign).toBe('demo-release')
+      expect(preview.items[0].campaign).toBe('demo-release')
+      expect(preview.items[0].text).toBe(sent[0].text)
+      expect(preview.items[0].html).toBe(sent[0].html)
+      expect(new Set(campaigns(sent[0].html))).toEqual(new Set(['demo-release']))
+      expect(new Set(campaigns(sent[0].text ?? ''))).toEqual(new Set(['demo-release']))
+      expect(sent[0].text).toContain(preview.items[0].trackedUrl)
+    })
+
+    it('deduplicates repeated recipients and rejects invalid addresses with zero provider requests', async () => {
+      const fetchCalls: string[] = []
+      const sender = createEmailSender({
+        provider: 'resend',
+        apiKey: 're_stub',
+        from: 'hello@demo.example.com',
+        fetchImpl: async (url, init = {}) => {
+          fetchCalls.push(String(init.body ?? ''))
+          return new Response(JSON.stringify({ id: `stub_${fetchCalls.length}` }), { status: 200 })
+        },
+      })
+
+      const invalid = await sender.send({
+        to: ['a@example.invalid', 'not-an-email'],
+        subject: 'Demo',
+        html: '<p>Demo</p>',
+      })
+      expect(invalid.ok).toBe(false)
+      expect(fetchCalls).toHaveLength(0)
+
+      const dedup = await sender.send({
+        to: ['a@example.invalid', 'A@Example.invalid'],
+        subject: 'Demo',
+        html: '<p>Demo</p>',
+      })
+      expect(dedup.ok).toBe(true)
+      expect(fetchCalls).toHaveLength(1)
+      expect((JSON.parse(fetchCalls[0]) as { to: string[] }).to).toEqual(['a@example.invalid'])
+    })
+  })
+
+  describe('P0-5 email header safety, strict CR/LF/NUL validation & TS backwards compatibility', () => {
+    it('rejects CR, LF, and NUL characters in isValidEmail before trimming', () => {
+      expect(isValidEmail('alice@example.com\n')).toBe(false)
+      expect(isValidEmail('alice@example.com\r\n')).toBe(false)
+      expect(isValidEmail('\ralice@example.com')).toBe(false)
+      expect(isValidEmail('alice@example.com\0')).toBe(false)
+      expect(isValidEmail('alice\0@example.com')).toBe(false)
+    })
+
+    it('rejects CR/LF/NUL in createEmailSender().send() override from, replyTo, and subject before making any HTTP call', async () => {
+      const fetchSpy = vi.fn()
+      const sender = createEmailSender({
+        provider: 'resend',
+        apiKey: 're_stub',
+        from: 'hello@demo.example.com',
+        fetchImpl: fetchSpy as unknown as typeof fetch,
+      })
+
+      await expect(
+        sender.send({
+          to: 'alice@example.com',
+          from: 'Sender <a@example.com>\r\nBcc: evil@example.com',
+          subject: 'Hi',
+          html: '<p>Hi</p>',
+        }),
+      ).rejects.toThrow(/from|CR\/LF/i)
+
+      await expect(
+        sender.send({
+          to: 'alice@example.com',
+          replyTo: 'reply@example.com\nX-Injected: 1',
+          subject: 'Hi',
+          html: '<p>Hi</p>',
+        }),
+      ).rejects.toThrow(/replyTo|CR\/LF/i)
+
+      await expect(
+        sender.send({
+          to: 'alice@example.com',
+          subject: 'Hello\r\nBcc: evil@example.com',
+          html: '<p>Hi</p>',
+        }),
+      ).rejects.toThrow(/subject|CR\/LF/i)
+
+      expect(fetchSpy).not.toHaveBeenCalled()
+    })
+
+    it('keeps LifecycleEmailTemplateOutput.campaign optional for backwards-compatible custom renderTemplate callers', async () => {
+      sqliteDb
+        .prepare(
+          `INSERT INTO email_subscribers (id, email, status, source, unsubscribe_token, metadata_json, subscribed_at, updated_at)
+           VALUES ('sub_compat', 'compat@example.invalid', 'active', 'web', 'tok_compat', '{}', '2026-12-20T00:00:00.000Z', '2026-12-20T00:00:00.000Z')`,
+        )
+        .run()
+
+      const sender = createEmailSender({
+        provider: 'dry_run',
+        from: 'hello@demo.example.com',
+      })
+      const res = await runLifecycleDripBatch({
+        db: d1,
+        sender,
+        step: 'compat_step',
+        kind: 'welcome',
+        appName: 'Demo',
+        baseUrl: 'https://demo.example.com',
+        campaign: 'compat-camp',
+        dryRun: true,
+        // Custom legacy renderer omitting `campaign` must typecheck and default to batch campaign
+        renderTemplate: (_sub, unsubUrl) => ({
+          subject: 'Custom Subject',
+          html: `<p>Custom</p><a href="${unsubUrl}">Unsub</a>`,
+          text: `Custom\n${unsubUrl}`,
+          trackedUrl: 'https://demo.example.com/?utm_campaign=compat-camp',
+        }),
+      })
+      expect(res.items).toHaveLength(1)
+      expect(res.items[0]?.campaign).toBe('compat-camp')
     })
   })
 })

@@ -18,20 +18,38 @@ importers:
         specifier: ^3.1.1
         version: 3.2.7(@types/node@22.20.8)(jsdom@25.0.1)(yaml@2.9.1)
 
+  packages/agent:
+    dependencies:
+      '@aisaaskit/core':
+        specifier: workspace:*
+        version: link:../core
+      '@aisaaskit/kit':
+        specifier: workspace:*
+        version: link:../kit
+      zod:
+        specifier: ^3.24.2
+        version: 3.25.76
+
   packages/aisaaskit:
     dependencies:
       '@aisaaskit/cli':
         specifier: workspace:*
         version: link:../cli
+      '@aisaaskit/plugin-patrol':
+        specifier: workspace:*
+        version: link:../../plugins/patrol
 
   packages/cli:
     dependencies:
+      '@aisaaskit/contracts':
+        specifier: workspace:*
+        version: link:../contracts
       '@aisaaskit/core':
         specifier: workspace:*
         version: link:../core
-      sharp:
-        specifier: ^0.35.6
-        version: 0.35.6(@types/node@22.20.8)
+      '@aisaaskit/game-sdk':
+        specifier: workspace:*
+        version: link:../game-sdk
       zod:
         specifier: ^3.24.2
         version: 3.25.76
@@ -45,6 +63,29 @@ importers:
       jsdom:
         specifier: ^25.0.1
         version: 25.0.1
+    optionalDependencies:
+      sharp:
+        specifier: ^0.35.6
+        version: 0.35.6(@types/node@22.20.8)
+
+  packages/contracts:
+    dependencies:
+      '@aisaaskit/core':
+        specifier: workspace:*
+        version: link:../core
+      zod:
+        specifier: ^3.24.2
+        version: 3.25.76
+    devDependencies:
+      '@types/node':
+        specifier: ^22.12.0
+        version: 22.20.8
+      typescript:
+        specifier: ^5.8.2
+        version: 5.9.3
+      vitest:
+        specifier: ^3.1.1
+        version: 3.2.7(@types/node@22.20.8)(jsdom@25.0.1)(yaml@2.9.1)
 
   packages/core:
     dependencies:
@@ -64,20 +105,12 @@ importers:
         specifier: ^3.24.2
         version: 3.25.76
 
-  packages/kit:
+  packages/game-sdk:
     dependencies:
-      '@aisaaskit/core':
-        specifier: workspace:*
-        version: link:../core
       zod:
         specifier: ^3.24.2
         version: 3.25.76
-
-  packages/sandbox-runner:
     devDependencies:
-      '@aisaaskit/kit':
-        specifier: workspace:*
-        version: link:../kit
       '@types/node':
         specifier: ^22.12.0
         version: 22.20.8
@@ -88,32 +121,20 @@ importers:
         specifier: ^3.1.1
         version: 3.2.7(@types/node@22.20.8)(jsdom@25.0.1)(yaml@2.9.1)
 
-  plugins/game:
+  packages/kit:
     dependencies:
       '@aisaaskit/core':
         specifier: workspace:*
-        version: link:../../packages/core
-      zod:
-        specifier: ^3.24.2
-        version: 3.25.76
-
-  plugins/ml:
-    dependencies:
-      '@aisaaskit/core':
-        specifier: workspace:*
-        version: link:../../packages/core
-      '@aisaaskit/kit':
-        specifier: workspace:*
-        version: link:../../packages/kit
+        version: link:../core
       zod:
         specifier: ^3.24.2
         version: 3.25.76
 
   plugins/patrol:
     dependencies:
-      '@aisaaskit/core':
+      '@aisaaskit/contracts':
         specifier: workspace:*
-        version: link:../../packages/core
+        version: link:../../packages/contracts
       yaml:
         specifier: ^2.7.1
         version: 2.9.1
@@ -123,6 +144,24 @@ importers:
     devDependencies:
       '@types/node':
         specifier: ^22.13.4
+        version: 22.20.8
+      typescript:
+        specifier: ^5.8.2
+        version: 5.9.3
+      vitest:
+        specifier: ^3.1.1
+        version: 3.2.7(@types/node@22.20.8)(jsdom@25.0.1)(yaml@2.9.1)
+
+  services/sandbox-runner:
+    devDependencies:
+      '@aisaaskit/agent':
+        specifier: workspace:*
+        version: link:../../packages/agent
+      '@aisaaskit/kit':
+        specifier: workspace:*
+        version: link:../../packages/kit
+      '@types/node':
+        specifier: ^22.12.0
         version: 22.20.8
       typescript:
         specifier: ^5.8.2
@@ -1256,7 +1295,8 @@ snapshots:
   '@esbuild/win32-x64@0.28.2':
     optional: true
 
-  '@img/colour@1.1.0': {}
+  '@img/colour@1.1.0':
+    optional: true
 
   '@img/sharp-darwin-arm64@0.35.6':
     optionalDependencies:
@@ -1552,7 +1592,8 @@ snapshots:
 
   delayed-stream@1.0.0: {}
 
-  detect-libc@2.1.2: {}
+  detect-libc@2.1.2:
+    optional: true
 
   dunder-proto@1.0.1:
     dependencies:
@@ -1801,7 +1842,8 @@ snapshots:
     dependencies:
       xmlchars: 2.2.0
 
-  semver@7.8.6: {}
+  semver@7.8.6:
+    optional: true
 
   sharp@0.35.6(@types/node@22.20.8):
     dependencies:
@@ -1835,6 +1877,7 @@ snapshots:
       '@img/sharp-win32-ia32': 0.35.6
       '@img/sharp-win32-x64': 0.35.6
       '@types/node': 22.20.8
+    optional: true
 
   siginfo@2.0.0: {}
 

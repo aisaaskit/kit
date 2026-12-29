@@ -2,9 +2,9 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { runCli } from '../index.js'
-import { inspectProjectTelemetryReadiness, probeProjectTelemetry } from '../services/env.js'
+import { inspectProjectTelemetryReadiness, probeProjectTelemetry } from '../services/project/env/index.js'
 
 const tempDirs: string[] = []
 function makeTempDir(prefix: string): string {
@@ -50,7 +50,7 @@ afterEach(() => {
 })
 
 describe('TK-8bc2c0933845 CLI security & contract fixes', () => {
-  it('blocks growth cred exec when AISAAS_BLOCK_CRED_EXEC=1 or AISAAS_EXECUTION_MODE=read_only without calling Console API', async () => {
+  it('blocks console cred exec when AISAAS_BLOCK_CRED_EXEC=1 or AISAAS_EXECUTION_MODE=read_only without calling Console API', async () => {
     const fakeHome = makeTempDir('aisaas-cred-block-')
     process.env.AISAAS_HOME_DIR = fakeHome
     process.env.AISAAS_CONSOLE_URL = 'https://console.example.test'
@@ -59,7 +59,7 @@ describe('TK-8bc2c0933845 CLI security & contract fixes', () => {
 
     process.env.AISAAS_BLOCK_CRED_EXEC = '1'
     const res1 = await runCli([
-      'growth',
+      'console',
       'cred',
       'exec',
       '--keys',
@@ -77,7 +77,7 @@ describe('TK-8bc2c0933845 CLI security & contract fixes', () => {
     delete process.env.AISAAS_BLOCK_CRED_EXEC
     process.env.AISAAS_EXECUTION_MODE = 'read_only'
     const res2 = await runCli([
-      'growth',
+      'console',
       'cred',
       'exec',
       '--keys',
@@ -93,7 +93,7 @@ describe('TK-8bc2c0933845 CLI security & contract fixes', () => {
     expect(fetchSpy).not.toHaveBeenCalled()
   })
 
-  it('redacts nested payloads, multiline PEM keys, JSON-escaped values, and base64url encodings in growth cred exec output', async () => {
+  it('redacts nested payloads, multiline PEM keys, JSON-escaped values, and base64url encodings in console cred exec output', async () => {
     const fakeHome = makeTempDir('aisaas-cred-redact-')
     process.env.AISAAS_HOME_DIR = fakeHome
     process.env.AISAAS_CONSOLE_URL = 'https://console.example.test'
@@ -101,10 +101,10 @@ describe('TK-8bc2c0933845 CLI security & contract fixes', () => {
 
     const nestedSecret = 'nested"slash\\secret+value/123'
     const pemKey = [
-      '-----BEGIN ' + 'PRIVATE KEY-----',
+      '-----BEGIN PRIVATE KEY-----',
       'MIIBVQIBADANBgkqhkiG9w0BAQEFAASC',
       'AT8wggE7AgEAAkEAsuperSecretBody9',
-      '-----END ' + 'PRIVATE KEY-----',
+      '-----END PRIVATE KEY-----',
     ].join('\n')
 
     vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
@@ -146,7 +146,7 @@ describe('TK-8bc2c0933845 CLI security & contract fixes', () => {
     ].join('; ')
 
     const res = await runCli([
-      'growth',
+      'console',
       'cred',
       'exec',
       '--keys',

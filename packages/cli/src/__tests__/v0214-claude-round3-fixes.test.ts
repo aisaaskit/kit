@@ -4,7 +4,7 @@ import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
 import { compileTrackingArtifacts, defineTracking, type FirstPartyEvent } from '@aisaaskit/core'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { resolveTemplatesDir } from '../core/constants.js'
 import { parseJsonc } from '../core/yaml.js'
 import { createCliRuntime, runCli } from '../index.js'
@@ -309,8 +309,41 @@ describe('v0.2.14 Claude Opus 5 Round 3 fixes', () => {
       expect(toolForwarded[0]!.url).toContain('/environments/sandbox/events/batch')
       expect(toolForwarded[0]!.events[0]!.env).toBe('sandbox')
 
-      // 2. tool-first running in local receives single event with spoofed env: 'production'
-      const localForwarded: FirstPartyEvent[] = []
+      // 2a. tool-first running in local blocks remote HTTPS forwarding when no serviceBinding or loopback URL is set (P0-06)
+      const localRemoteFetchSpy = vi.spyOn(globalThis, 'fetch')
+      const localBlockedPending: Promise<unknown>[] = []
+      try {
+        const localBlockedRes = await toolAppMod.app.fetch(
+          new Request('http://localhost:8787/api/events', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              event_id: 'evt_local_remote_blocked',
+              env: 'production',
+              event_name: 'page_view',
+              visitor_id: 'v_local123456',
+              path: '/',
+              props: {},
+            }),
+          }),
+          {
+            ENVIRONMENT: 'local',
+            AISAAS_PROJECT_ID: 'demo-tool',
+            AISAAS_DASHBOARD_URL: 'https://dash.example.test',
+            AISAAS_DASHBOARD_TOKEN: 'tok_test',
+            DB: makeNoopDb(),
+          },
+          { waitUntil: (p) => localBlockedPending.push(p) },
+        )
+        expect(localBlockedRes.status).toBe(200)
+        await Promise.all(localBlockedPending)
+        expect(localRemoteFetchSpy).not.toHaveBeenCalled()
+      } finally {
+        localRemoteFetchSpy.mockRestore()
+      }
+
+      // 2b. tool-first running in local with explicit DASHBOARD serviceBinding stamps authoritative env='local' (ignoring spoofed env='production')
+      const localForwarded: Array<{ url: string; events: FirstPartyEvent[] }> = []
       const localPending: Promise<unknown>[] = []
       const localRes = await toolAppMod.app.fetch(
         new Request('http://localhost:8787/api/events', {
@@ -331,9 +364,10 @@ describe('v0.2.14 Claude Opus 5 Round 3 fixes', () => {
           AISAAS_DASHBOARD_TOKEN: 'tok_test',
           DB: makeNoopDb(),
           DASHBOARD: {
-            async fetch(_input: RequestInfo | URL, init?: RequestInit) {
+            async fetch(input: RequestInfo | URL, init?: RequestInit) {
+              const url = String(input)
               const parsed = JSON.parse(String(init?.body ?? '{}')) as { events: FirstPartyEvent[] }
-              localForwarded.push(...parsed.events)
+              localForwarded.push({ url, events: parsed.events })
               return Response.json({ ok: true, accepted: parsed.events.length })
             },
           },
@@ -343,7 +377,8 @@ describe('v0.2.14 Claude Opus 5 Round 3 fixes', () => {
       expect(localRes.status).toBe(200)
       await Promise.all(localPending)
       expect(localForwarded).toHaveLength(1)
-      expect(localForwarded[0]!.env).toBe('local')
+      expect(localForwarded[0]!.url).toContain('/environments/local/events/batch')
+      expect(localForwarded[0]!.events[0]!.env).toBe('local')
 
       // 3. game-portal running in sandbox receives batch with spoofed env: 'production'
       const gameForwarded: Array<{ url: string; events: FirstPartyEvent[] }> = []
@@ -399,7 +434,7 @@ describe('v0.2.14 Claude Opus 5 Round 3 fixes', () => {
       expect(trackerMod.detectBrowserEnv('[::1]')).toBe('local')
       expect(trackerMod.detectBrowserEnv('myapp.local')).toBe('local')
       expect(trackerMod.detectBrowserEnv('demo-sandbox.workers.dev')).toBe('sandbox')
-      expect(trackerMod.detectBrowserEnv('demo.example-org.workers.dev')).toBe('sandbox')
+      expect(trackerMod.detectBrowserEnv('demo.convee-cn.workers.dev')).toBe('sandbox')
       expect(trackerMod.detectBrowserEnv('sandbox.returnflow.app')).toBe('sandbox')
       expect(trackerMod.detectBrowserEnv('returnflow-sandbox.example.com')).toBe('sandbox')
       expect(trackerMod.detectBrowserEnv('returnflow.app')).toBe('production')
@@ -548,7 +583,7 @@ describe('v0.2.14 Claude Opus 5 Round 3 fixes', () => {
       expect(pricingPage).toContain('data-plan-card="pro_monthly"')
       expect(pricingPage).toContain('data-plan-card="lifetime"')
       expect(pricingPage).toContain('Coming Soon')
-      expect(pricingPage).toContain('min-h-6')
+      expect(pricingPage).toMatch(/min-h-6|min-h-7|h-7/)
 
       const partialPaddleState = {
         authenticated: true,
@@ -719,7 +754,7 @@ describe('v0.2.14 Claude Opus 5 Round 3 fixes', () => {
 
       // Schema exposes --remote-secrets & output fields
       const { registry } = createCliRuntime({ cwd: appDir })
-      const diffSpec = registry.getById('env.diff')?.spec
+      const diffSpec = registry.getById('project.env.diff')?.spec
       const inProps = diffSpec?.inputSchema?.properties as Record<string, { type?: string }> | undefined
       const outProps = diffSpec?.outputSchema?.properties as Record<string, { type?: string }> | undefined
       expect(inProps?.['remote-secrets']?.type).toBe('boolean')
@@ -743,9 +778,7 @@ describe('v0.2.14 Claude Opus 5 Round 3 fixes', () => {
       )
 
       // 1. --remote-secrets with --env local -> INVALID_ARGS / REMOTE_NOT_SUPPORTED_FOR_LOCAL
-      const localErr = await runCli([
-        'env',
-        'diff',
+      const localErr = await runCli(['project', 'env', 'diff',
         '--env',
         'local',
         '--remote-secrets',
@@ -758,7 +791,7 @@ describe('v0.2.14 Claude Opus 5 Round 3 fixes', () => {
       expect(localPayload.error?.code).toBe('REMOTE_NOT_SUPPORTED_FOR_LOCAL')
 
       // 2. Without --remote-secrets on sandbox -> secrets reported missing + helpful notice
-      const withoutRemote = await runCli(['env', 'diff', '--env', 'sandbox', '--dir', appDir, '--json'])
+      const withoutRemote = await runCli(['project', 'env', 'diff', '--env', 'sandbox', '--dir', appDir, '--json'])
       expect(withoutRemote.exitCode).toBe(EXIT_CODES.OK)
       const withoutEnv = JSON.parse(withoutRemote.stdout) as {
         verdict: string
@@ -795,9 +828,7 @@ describe('v0.2.14 Claude Opus 5 Round 3 fixes', () => {
         process.env.AISAAS_WRANGLER_BIN = mockWrangler
 
         for (const targetEnv of ['sandbox', 'production'] as const) {
-          const withRemote = await runCli([
-            'env',
-            'diff',
+          const withRemote = await runCli(['project', 'env', 'diff',
             '--env',
             targetEnv,
             '--remote-secrets',

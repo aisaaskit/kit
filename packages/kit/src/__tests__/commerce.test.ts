@@ -3,22 +3,30 @@ import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { DashboardPaymentFact } from '../analytics.js'
 import {
+  buildDashboardPaymentFact,
   compareEventTimestamps,
   createCommerce,
   createD1AccountStore,
+  deriveBillingIntervalInfo,
   escapeHtmlAttr,
   extractRefundAmountCents,
   extractWebhookPriceIds,
+  getCurrencyMinorUnitExponent,
+  ISO_CURRENCY_MINOR_UNITS,
   isPartialRefundWebhook,
   isSandboxRehearsalAllowed,
   isStaleSubscriptionTransition,
   isTrustedPaddleCheckoutUrl,
   isUnapprovedCheckoutDomainError,
+  minorUnitsToMajor,
+  minorUnitsToUsd,
+  normalizeCurrencyCode,
   normalizeEventTimestamp,
   parseSanitizedPaddleError,
   redactPaddleSecrets,
   registerCommerce,
   resolvePaddleEnv,
+  resolveRuntimeEnvironment,
   resolveSubscriptionStatus,
   resolveTargetEnv,
   safeHttpsCheckoutUrl,
@@ -74,6 +82,7 @@ class MiniApp implements CommerceApp {
       env,
       req: {
         url: req.url,
+        method: req.method,
         header: (name) => req.headers.get(name) ?? undefined,
         query: (name) => parsedUrl.searchParams.get(name) ?? undefined,
         text: () => req.text(),
@@ -252,21 +261,44 @@ describe('@aisaaskit/kit/commerce pure helpers', () => {
   it('sanitizes redirect next paths and rejects open redirects', () => {
     expect(sanitizeNextPath(undefined)).toBe('/account')
     expect(sanitizeNextPath('/billing?plan=lifetime')).toBe('/billing?plan=lifetime')
+    expect(sanitizeNextPath('  /billing?plan=lifetime  ')).toBe('/billing?plan=lifetime')
+    expect(sanitizeNextPath('/login-help')).toBe('/login-help')
     expect(sanitizeNextPath('//evil.example')).toBe('/account')
+    expect(sanitizeNextPath('///evil.example')).toBe('/account')
     expect(sanitizeNextPath('https://evil.example')).toBe('/account')
     expect(sanitizeNextPath('/foo\\bar')).toBe('/account')
+    expect(sanitizeNextPath('/\\evil.example')).toBe('/account')
     expect(sanitizeNextPath('/foo\r\nSet-Cookie: a=1')).toBe('/account')
+    expect(sanitizeNextPath('/\t/evil.example')).toBe('/account')
+    expect(sanitizeNextPath('\t//evil.example')).toBe('/account')
+    expect(sanitizeNextPath('/foo\u0000bar')).toBe('/account')
+    expect(sanitizeNextPath('/foo\u001fbar')).toBe('/account')
+    expect(sanitizeNextPath('/foo\u007fbar')).toBe('/account')
+    expect(sanitizeNextPath('/login')).toBe('/account')
+    expect(sanitizeNextPath('/LOGIN')).toBe('/account')
+    expect(sanitizeNextPath('/Login?next=%2Fbilling')).toBe('/account')
+    expect(sanitizeNextPath('/LOGIN/')).toBe('/account')
+    expect(sanitizeNextPath('/LOGIN#card')).toBe('/account')
+    expect(sanitizeNextPath('/./login')).toBe('/account')
   })
 
   it('resolves Paddle env, target env, sandbox rehearsal gate, and HTML escaping', () => {
     expect(resolvePaddleEnv({ PADDLE_ENV: 'sandbox', ENVIRONMENT: 'production' })).toBe('sandbox')
+    expect(resolvePaddleEnv({ PADDLE_ENV: ' SANDBOX ' })).toBe('sandbox')
     expect(resolvePaddleEnv({ PADDLE_ENV: 'live' })).toBe('production')
+    expect(resolvePaddleEnv({ PADDLE_ENV: ' LIVE ' })).toBe('production')
+    expect(resolvePaddleEnv({ PADDLE_ENV: 'production' })).toBe('production')
+    expect(resolvePaddleEnv({ PADDLE_ENV: ' PRODUCTION ' })).toBe('production')
     expect(resolvePaddleEnv({ ENVIRONMENT: 'production' })).toBe('production')
     expect(resolvePaddleEnv({ ENVIRONMENT: 'local' })).toBe('sandbox')
 
     expect(resolveTargetEnv(' SANDBOX ')).toBe('sandbox')
     expect(resolveTargetEnv('local')).toBe('local')
-    expect(resolveTargetEnv('unknown')).toBe('production')
+    expect(resolveTargetEnv('production')).toBe('production')
+    expect(resolveTargetEnv('unknown')).toBe('unknown')
+    expect(resolveTargetEnv('staging')).toBe('unknown')
+    expect(resolveTargetEnv('')).toBe('unknown')
+    expect(resolveTargetEnv(undefined)).toBe('unknown')
 
     expect(isSandboxRehearsalAllowed({ ENVIRONMENT: 'production' })).toBe(false)
     expect(isSandboxRehearsalAllowed({ ENVIRONMENT: 'sandbox' })).toBe(true)
@@ -1354,6 +1386,992 @@ describe('@aisaaskit/kit/commerce routes & lifecycle hooks', () => {
     } finally {
       strictDb.close()
       customSqlite.close()
+    }
+  })
+
+  it('returns HTTP 405 with Allow: POST for non-POST methods on /api/billing/checkout', async () => {
+    const app = new MiniApp()
+    registerCommerce(app, { plans: DEFAULT_PLANS })
+    for (const method of ['GET', 'PUT', 'DELETE', 'PATCH', 'HEAD']) {
+      const res = await app.request(`${origin}/api/billing/checkout`, { method }, {})
+      expect(res.status, `${method} /api/billing/checkout should return 405`).toBe(405)
+      expect(res.headers.get('allow')).toBe('POST')
+      if (method !== 'HEAD') {
+        const body = (await res.json()) as { error?: string; allowed?: string[] }
+        expect(body.error).toBe('method_not_allowed')
+        expect(body.allowed).toEqual(['POST'])
+      }
+    }
+  })
+
+  it('blocks Lifetime & non-repeatable one-time Pro holders from double-billing into subscriptions with HTTP 409 ALREADY_SUBSCRIBED while preserving upgrades & credit packs', async () => {
+    const { db, DB } = createSqliteCommerceDb()
+    try {
+      const plans: readonly PlanDefinition[] = [
+        ...DEFAULT_PLANS,
+        {
+          id: 'pro_annual',
+          label: 'Pro Annual',
+          mode: 'subscription',
+          interval: 'year',
+          amountCents: 19000,
+          priceEnvKey: 'PADDLE_ANNUAL_PRICE_ID',
+          stripePriceEnvKey: 'STRIPE_ANNUAL_PRICE_ID',
+          polarProductEnvKey: 'POLAR_ANNUAL_PRODUCT_ID',
+          creemProductEnvKey: 'CREEM_ANNUAL_PRODUCT_ID',
+        },
+        {
+          id: 'founder_pass',
+          label: 'Founder Pass',
+          mode: 'one_time',
+          amountCents: 9900,
+          priceEnvKey: 'PADDLE_FOUNDER_PRICE_ID',
+        },
+      ]
+      const app = new MiniApp()
+      registerCommerce(app, { plans })
+
+      const paddleEnv = {
+        DB,
+        ENVIRONMENT: 'sandbox',
+        PADDLE_ENV: 'sandbox',
+        PADDLE_API_KEY: 'pdl_sdbx_key',
+        PADDLE_WEBHOOK_SECRET: 'pdl_whsec_test',
+        PADDLE_CLIENT_TOKEN: 'test_client_tok',
+        PADDLE_MONTHLY_PRICE_ID: 'pri_monthly',
+        PADDLE_ANNUAL_PRICE_ID: 'pri_annual',
+        PADDLE_LIFETIME_PRICE_ID: 'pri_lifetime',
+        PADDLE_FOUNDER_PRICE_ID: 'pri_founder',
+        PADDLE_PACK200_PRICE_ID: 'pri_pack200',
+      }
+      const stripeEnv = {
+        DB,
+        ENVIRONMENT: 'sandbox',
+        STRIPE_SECRET_KEY: 'sk_test_123',
+        STRIPE_WEBHOOK_SECRET: 'whsec_test_123',
+        STRIPE_PRICE_ID: 'price_monthly',
+        STRIPE_ANNUAL_PRICE_ID: 'price_annual',
+      }
+      const polarEnv = {
+        DB,
+        ENVIRONMENT: 'sandbox',
+        POLAR_ENV: 'sandbox',
+        POLAR_ACCESS_TOKEN: 'polar_oat_sandbox_test',
+        POLAR_WEBHOOK_SECRET: 'polar_whsec_test',
+        POLAR_ANNUAL_PRODUCT_ID: 'prod_polar_annual',
+      }
+      const creemEnv = {
+        DB,
+        ENVIRONMENT: 'sandbox',
+        CREEM_ENV: 'sandbox',
+        CREEM_API_KEY: 'creem_test_key',
+        CREEM_WEBHOOK_SECRET: 'creem_whsec_test',
+        CREEM_ANNUAL_PRODUCT_ID: 'prod_creem_annual',
+      }
+
+      // 1. Lifetime holder via sandbox-activate
+      const lifeCookie = seedSession(db, 'acct_lifetime_guard', 0)
+      const actLife = await app.request(
+        `${origin}/api/billing/sandbox-activate`,
+        {
+          method: 'POST',
+          headers: { origin, cookie: lifeCookie, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ plan: 'lifetime' }),
+        },
+        paddleEnv,
+      )
+      expect(actLife.status).toBe(200)
+
+      // Blocked on Paddle for pro_monthly, pro_annual, and duplicate lifetime
+      for (const blockedPlan of ['pro_monthly', 'pro_annual', 'lifetime']) {
+        const res = await app.request(
+          `${origin}/api/billing/checkout`,
+          {
+            method: 'POST',
+            headers: { origin, cookie: lifeCookie, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ plan: blockedPlan }),
+          },
+          paddleEnv,
+        )
+        expect(res.status, `lifetime -> ${blockedPlan} on Paddle must 409`).toBe(409)
+        const body = (await res.json()) as { code?: string }
+        expect(body.code).toBe('ALREADY_SUBSCRIBED')
+      }
+
+      // Blocked on Stripe, Polar, and Creem for pro_annual subscription as well
+      for (const [provider, providerEnv] of [
+        ['stripe', stripeEnv],
+        ['polar', polarEnv],
+        ['creem', creemEnv],
+      ] as const) {
+        const providerBlocked = await app.request(
+          `${origin}/api/billing/checkout`,
+          {
+            method: 'POST',
+            headers: { origin, cookie: lifeCookie, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ provider, plan: 'pro_annual' }),
+          },
+          providerEnv,
+        )
+        expect(providerBlocked.status, `lifetime -> pro_annual on ${provider} must 409`).toBe(409)
+        expect(((await providerBlocked.json()) as { code?: string }).code).toBe(
+          'ALREADY_SUBSCRIBED',
+        )
+      }
+
+      // Credit pack (grantsPro: false) remains purchasable for Lifetime holders
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => Response.json({ data: { id: 'txn_lifepack1' } })),
+      )
+      const packRes = await app.request(
+        `${origin}/api/billing/checkout`,
+        {
+          method: 'POST',
+          headers: { origin, cookie: lifeCookie, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ plan: 'pack_200' }),
+        },
+        paddleEnv,
+      )
+      expect(packRes.status).toBe(200)
+
+      // 2. Non-repeatable custom one-time Pro plan (`founder_pass`) also blocks subscription checkout
+      const founderCookie = seedSession(db, 'acct_founder_guard', 0)
+      const actFounder = await app.request(
+        `${origin}/api/billing/sandbox-activate`,
+        {
+          method: 'POST',
+          headers: { origin, cookie: founderCookie, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ plan: 'founder_pass' }),
+        },
+        paddleEnv,
+      )
+      expect(actFounder.status).toBe(200)
+      const founderToMonthly = await app.request(
+        `${origin}/api/billing/checkout`,
+        {
+          method: 'POST',
+          headers: { origin, cookie: founderCookie, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ plan: 'pro_monthly' }),
+        },
+        paddleEnv,
+      )
+      expect(founderToMonthly.status).toBe(409)
+      expect(((await founderToMonthly.json()) as { code?: string }).code).toBe('ALREADY_SUBSCRIBED')
+
+      // 3. Monthly subscriber can STILL upgrade to pro_annual and lifetime, while duplicate pro_monthly returns 409
+      const monthlyCookie = seedSession(db, 'acct_monthly_upgrade', 0)
+      const actMonthly = await app.request(
+        `${origin}/api/billing/sandbox-activate`,
+        {
+          method: 'POST',
+          headers: { origin, cookie: monthlyCookie, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ plan: 'pro_monthly' }),
+        },
+        paddleEnv,
+      )
+      expect(actMonthly.status).toBe(200)
+
+      const dupMonthly = await app.request(
+        `${origin}/api/billing/checkout`,
+        {
+          method: 'POST',
+          headers: { origin, cookie: monthlyCookie, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ plan: 'pro_monthly' }),
+        },
+        paddleEnv,
+      )
+      expect(dupMonthly.status).toBe(409)
+
+      for (const upgradePlan of ['pro_annual', 'lifetime']) {
+        vi.stubGlobal(
+          'fetch',
+          vi.fn(async () =>
+            Response.json({ data: { id: `txn_upg${upgradePlan.replace(/_/g, '')}` } }),
+          ),
+        )
+        const upgRes = await app.request(
+          `${origin}/api/billing/checkout`,
+          {
+            method: 'POST',
+            headers: { origin, cookie: monthlyCookie, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ plan: upgradePlan }),
+          },
+          paddleEnv,
+        )
+        expect(upgRes.status, `pro_monthly -> ${upgradePlan} must succeed`).toBe(200)
+      }
+    } finally {
+      db.close()
+    }
+  })
+
+  it('P0-04: preserves exact integer minor units across 0/2/3-decimal currencies, withholds *_usd for non-USD, derives explicit billing_interval_months, and handles one-time $149 + full refund', async () => {
+    // 1. Unified ISO minor-unit exponent map (0-, 2-, 3-decimal & unknown precision)
+    for (const c0 of [
+      'JPY', 'KRW', 'VND', 'CLP', 'ISK', 'UGX', 'RWF', 'PYG',
+      'XOF', 'XAF', 'XPF', 'BIF', 'DJF', 'GNF', 'KMF', 'MGA', 'VUV',
+    ]) {
+      expect(ISO_CURRENCY_MINOR_UNITS[c0], `${c0} must be 0-decimal`).toBe(0)
+      expect(getCurrencyMinorUnitExponent(c0)).toBe(0)
+    }
+    for (const c3 of ['KWD', 'BHD', 'JOD', 'OMR', 'TND', 'IQD', 'LYD']) {
+      expect(ISO_CURRENCY_MINOR_UNITS[c3], `${c3} must be 3-decimal`).toBe(3)
+      expect(getCurrencyMinorUnitExponent(c3)).toBe(3)
+    }
+    for (const c2 of ['USD', 'EUR', 'GBP', 'CAD', 'AUD']) {
+      expect(getCurrencyMinorUnitExponent(c2)).toBe(2)
+    }
+    expect(normalizeCurrencyCode(' usd ')).toBe('USD')
+    expect(getCurrencyMinorUnitExponent('XYZ')).toBeNull()
+    expect(getCurrencyMinorUnitExponent('')).toBeNull()
+    expect(getCurrencyMinorUnitExponent(undefined)).toBeNull()
+
+    // 2. Minor-unit major & USD conversion guardrails
+    expect(minorUnitsToMajor(12000, 'USD')).toBe(120)
+    expect(minorUnitsToMajor(12000, 'JPY')).toBe(12000)
+    expect(minorUnitsToMajor(12000, 'KWD')).toBe(12)
+    expect(minorUnitsToMajor(12000, 'XYZ')).toBeUndefined()
+
+    expect(minorUnitsToUsd(12000, 'USD')).toBe(120)
+    expect(minorUnitsToUsd(12000, 'JPY')).toBeUndefined()
+    expect(minorUnitsToUsd(12000, 'KWD')).toBeUndefined()
+    expect(minorUnitsToUsd(12000, 'EUR')).toBeUndefined()
+    expect(minorUnitsToUsd(12000, undefined)).toBeUndefined()
+    expect(
+      minorUnitsToUsd(12000, 'JPY', {
+        rateToUsd: 0.0065,
+        source: 'ecb',
+        asOf: '2026-12-27T00:00:00Z',
+      }),
+    ).toBe(78)
+    expect(
+      minorUnitsToUsd(12000, 'KWD', {
+        rateToUsd: 3.25,
+        source: 'ecb',
+        asOf: '2026-12-27T00:00:00Z',
+      }),
+    ).toBe(39)
+
+    // 3. Explicit multi-month interval derivation
+    expect(
+      deriveBillingIntervalInfo({
+        isSubscription: true,
+        billingCycle: { interval: 'month', frequency: 3 },
+      }),
+    ).toEqual({ plan_mode: 'subscription', billing_interval: 'month', billing_interval_months: 3 })
+    expect(
+      deriveBillingIntervalInfo({
+        isSubscription: true,
+        billingCycle: { interval: 'month', frequency: 6 },
+      }),
+    ).toEqual({ plan_mode: 'subscription', billing_interval: 'month', billing_interval_months: 6 })
+    expect(
+      deriveBillingIntervalInfo({
+        isSubscription: true,
+        periodStartsAt: '2026-01-01T00:00:00Z',
+        periodEndsAt: '2027-01-01T00:00:00Z',
+      }),
+    ).toEqual({ plan_mode: 'subscription', billing_interval: 'year', billing_interval_months: 12 })
+    expect(
+      deriveBillingIntervalInfo({ isSubscription: false }),
+    ).toEqual({ plan_mode: 'one_time', billing_interval: 'one_time', billing_interval_months: null })
+
+    // 4. End-to-end Paddle webhooks for USD annual ($120), JPY 12,000, KWD 12,000, EUR 12,000,
+    //    missing currency, unknown currency, multi-month, and one-time $149 + full refund
+    const { db, DB } = createSqliteCommerceDb()
+    try {
+      const forwardedFacts: DashboardPaymentFact[] = []
+      const plans: readonly PlanDefinition[] = [
+        {
+          id: 'pro_monthly',
+          label: 'Pro Monthly',
+          mode: 'subscription',
+          interval: 'month',
+          amountCents: 1900,
+          priceEnvKey: 'PADDLE_MONTHLY_PRICE_ID',
+        },
+        {
+          id: 'pro_annual',
+          label: 'Pro Annual',
+          mode: 'subscription',
+          interval: 'year',
+          amountCents: 12000,
+          priceEnvKey: 'PADDLE_ANNUAL_PRICE_ID',
+        },
+        {
+          id: 'pro_quarterly',
+          label: 'Pro Quarterly',
+          mode: 'subscription',
+          billingIntervalMonths: 3,
+          amountCents: 4500,
+          priceEnvKey: 'PADDLE_QUARTERLY_PRICE_ID',
+        },
+        {
+          id: 'lifetime',
+          label: 'Lifetime Pass',
+          mode: 'one_time',
+          amountCents: 14900,
+          priceEnvKey: 'PADDLE_LIFETIME_PRICE_ID',
+        },
+      ]
+      const app = new MiniApp()
+      registerCommerce(app, {
+        plans,
+        paymentFactForwarder: () => ({
+          forwardInBackground: (_ctx, facts) => {
+            forwardedFacts.push(...facts)
+          },
+        }),
+      })
+
+      seedSession(db, 'acct_p004', 0)
+      const secret = 'whsec_p004_currency_test'
+      const env = {
+        DB,
+        ENVIRONMENT: 'sandbox',
+        PADDLE_ENV: 'sandbox',
+        PADDLE_API_KEY: 'pdl_sdbx_key',
+        PADDLE_WEBHOOK_SECRET: secret,
+        PADDLE_CLIENT_TOKEN: 'test_tok_p004',
+        PADDLE_MONTHLY_PRICE_ID: 'pri_monthly',
+        PADDLE_ANNUAL_PRICE_ID: 'pri_annual',
+        PADDLE_QUARTERLY_PRICE_ID: 'pri_quarterly',
+        PADDLE_LIFETIME_PRICE_ID: 'pri_lifetime',
+      }
+
+      const sendWh = async (
+        event_id: string,
+        event_type: string,
+        occurred_at: string,
+        data: Record<string, unknown>,
+      ) => {
+        const body = JSON.stringify({ event_id, event_type, occurred_at, data })
+        return app.request(
+          `${origin}/api/billing/webhook`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Paddle-Signature': signPaddle(body, secret) },
+            body,
+          },
+          env,
+        )
+      }
+
+      // Case A: USD $120 annual subscription (ONLY payment fact, no subscription snapshot; derived from billing_period)
+      expect(
+        (
+          await sendWh('evt_p004_usd_ann', 'transaction.completed', '2026-12-27T01:00:00.000Z', {
+            id: 'txn_p004_usd_ann',
+            subscription_id: 'sub_p004_ann',
+            status: 'completed',
+            currency_code: 'usd',
+            billing_period: { starts_at: '2026-12-27T01:00:00.000Z', ends_at: '2027-12-27T01:00:00.000Z' },
+            custom_data: { user_id: 'acct_p004' },
+            details: { totals: { total: '12000', fee: '400' } },
+            items: [{ price: { id: 'pri_monthly' } }], // even if price mapped to monthly, 1-year billing_period yields 12 months!
+          })
+        ).status,
+      ).toBe(200)
+      const usdAnnFact = forwardedFacts.find((f) => f.event_id === 'evt_p004_usd_ann')!
+      expect(usdAnnFact).toMatchObject({
+        currency: 'USD',
+        currency_minor_unit_exponent: 2,
+        gross_minor: 12000,
+        fee_minor: 400,
+        gross_usd: 120,
+        fee_usd: 4,
+        plan_mode: 'subscription',
+        billing_interval: 'year',
+        billing_interval_months: 12,
+        period_months: 12,
+      })
+
+      // Case B: Quarterly 3-month subscription
+      expect(
+        (
+          await sendWh('evt_p004_qtr', 'transaction.completed', '2026-12-27T01:01:00.000Z', {
+            id: 'txn_p004_qtr',
+            subscription_id: 'sub_p004_qtr',
+            status: 'completed',
+            currency_code: 'USD',
+            custom_data: { user_id: 'acct_p004', plan: 'pro_quarterly' },
+            details: { totals: { total: '4500' } },
+            items: [{ price: { id: 'pri_quarterly', billing_cycle: { interval: 'month', frequency: 3 } } }],
+          })
+        ).status,
+      ).toBe(200)
+      expect(forwardedFacts.find((f) => f.event_id === 'evt_p004_qtr')).toMatchObject({
+        gross_minor: 4500,
+        gross_usd: 45,
+        plan_mode: 'subscription',
+        billing_interval: 'month',
+        billing_interval_months: 3,
+        period_months: 3,
+      })
+
+      // Case C: JPY 12,000 (0-decimal) -> gross_minor: 12000 (NOT 120!), NO gross_usd / fee_usd!
+      expect(
+        (
+          await sendWh('evt_p004_jpy', 'transaction.completed', '2026-12-27T01:02:00.000Z', {
+            id: 'txn_p004_jpy',
+            status: 'completed',
+            currency_code: 'JPY',
+            custom_data: { user_id: 'acct_p004', plan: 'lifetime' },
+            details: { totals: { total: '12000', fee: '500' } },
+            items: [{ price: { id: 'pri_lifetime' } }],
+          })
+        ).status,
+      ).toBe(200)
+      const jpyFact = forwardedFacts.find((f) => f.event_id === 'evt_p004_jpy')!
+      expect(jpyFact).toMatchObject({
+        currency: 'JPY',
+        currency_minor_unit_exponent: 0,
+        gross_minor: 12000,
+        fee_minor: 500,
+        plan_mode: 'one_time',
+        billing_interval: 'one_time',
+      })
+      expect(jpyFact.gross_usd).toBeUndefined()
+      expect(jpyFact.fee_usd).toBeUndefined()
+      expect(jpyFact.billing_interval_months).toBeUndefined()
+      expect(jpyFact.period_months).toBeUndefined()
+      expect(
+        (db.prepare('SELECT amount_cents, currency FROM billing_orders WHERE id=?').get('txn_p004_jpy') as {
+          amount_cents: number
+          currency: string
+        }),
+      ).toEqual({ amount_cents: 12000, currency: 'JPY' })
+
+      // Case D: KWD 12,000 (3-decimal) -> gross_minor: 12000 (NOT 120,000!), NO gross_usd / fee_usd!
+      expect(
+        (
+          await sendWh('evt_p004_kwd', 'transaction.completed', '2026-12-27T01:03:00.000Z', {
+            id: 'txn_p004_kwd',
+            status: 'completed',
+            currency_code: 'KWD',
+            custom_data: { user_id: 'acct_p004', plan: 'lifetime' },
+            details: { totals: { total: '12000', fee: '300' } },
+            items: [{ price: { id: 'pri_lifetime' } }],
+          })
+        ).status,
+      ).toBe(200)
+      const kwdFact = forwardedFacts.find((f) => f.event_id === 'evt_p004_kwd')!
+      expect(kwdFact).toMatchObject({
+        currency: 'KWD',
+        currency_minor_unit_exponent: 3,
+        gross_minor: 12000,
+        fee_minor: 300,
+        plan_mode: 'one_time',
+      })
+      expect(kwdFact.gross_usd).toBeUndefined()
+      expect(kwdFact.fee_usd).toBeUndefined()
+
+      // Case E: Unknown currency precision & missing currency
+      expect(
+        (
+          await sendWh('evt_p004_xyz', 'transaction.completed', '2026-12-27T01:04:00.000Z', {
+            id: 'txn_p004_xyz',
+            status: 'completed',
+            currency_code: 'XYZ',
+            custom_data: { user_id: 'acct_p004', plan: 'lifetime' },
+            details: { totals: { total: '12000' } },
+            items: [{ price: { id: 'pri_lifetime' } }],
+          })
+        ).status,
+      ).toBe(200)
+      const xyzFact = forwardedFacts.find((f) => f.event_id === 'evt_p004_xyz')!
+      expect(xyzFact.gross_minor).toBe(12000)
+      expect(xyzFact.currency).toBe('XYZ')
+      expect(xyzFact.currency_minor_unit_exponent).toBeNull()
+      expect(xyzFact.gross_usd).toBeUndefined()
+      expect(xyzFact.diagnostics).toContain('unknown_currency_precision:XYZ')
+
+      expect(
+        (
+          await sendWh('evt_p004_nocur', 'transaction.completed', '2026-12-27T01:05:00.000Z', {
+            id: 'txn_p004_nocur',
+            status: 'completed',
+            custom_data: { user_id: 'acct_p004', plan: 'lifetime' },
+            details: { totals: { total: '5000' } },
+            items: [{ price: { id: 'pri_lifetime' } }],
+          })
+        ).status,
+      ).toBe(200)
+      const noCurFact = forwardedFacts.find((f) => f.event_id === 'evt_p004_nocur')!
+      expect(noCurFact.gross_minor).toBe(5000)
+      expect(noCurFact.currency).toBeUndefined()
+      expect(noCurFact.gross_usd).toBeUndefined()
+      expect(noCurFact.diagnostics).toContain('missing_currency')
+
+      // Case F: One-time $149 + full refund (gross_minor=14900, refund_minor=14900, fee_minor separate, plan_mode='one_time', MRR delta 0)
+      expect(
+        (
+          await sendWh('evt_p004_ot_pay', 'transaction.completed', '2026-12-27T02:00:00.000Z', {
+            id: 'txn_p004_ot149',
+            status: 'completed',
+            currency_code: 'USD',
+            custom_data: { user_id: 'acct_p004', plan: 'lifetime' },
+            details: { totals: { total: '14900', fee: '482' } },
+            items: [{ price: { id: 'pri_lifetime' } }],
+          })
+        ).status,
+      ).toBe(200)
+      expect(
+        (
+          await sendWh('evt_p004_ot_ref', 'adjustment.updated', '2026-12-27T02:10:00.000Z', {
+            id: 'adj_p004_ot149',
+            transaction_id: 'txn_p004_ot149',
+            status: 'approved',
+            action: 'refund',
+            type: 'full',
+            totals: { total: '14900', fee: '0' },
+          })
+        ).status,
+      ).toBe(200)
+
+      const otPayFact = forwardedFacts.find((f) => f.event_id === 'evt_p004_ot_pay')!
+      const otRefFact = forwardedFacts.find((f) => f.event_id === 'evt_p004_ot_ref')!
+      expect(otPayFact).toMatchObject({
+        fact_type: 'one_time_charge',
+        plan_mode: 'one_time',
+        billing_interval: 'one_time',
+        gross_minor: 14900,
+        gross_usd: 149,
+        fee_minor: 482,
+        fee_usd: 4.82,
+        currency: 'USD',
+        status: 'paid',
+      })
+      expect(otPayFact.billing_interval_months).toBeUndefined()
+      expect(otRefFact).toMatchObject({
+        fact_type: 'refund',
+        plan_mode: 'one_time',
+        billing_interval: 'one_time',
+        refund_minor: 14900,
+        refund_usd: 149,
+        fee_minor: 0,
+        fee_usd: 0,
+        currency: 'USD', // recovered from original order even though adjustment omitted currency_code!
+        status: 'refunded',
+      })
+      expect(otRefFact.billing_interval_months).toBeUndefined()
+      expect((otPayFact.gross_minor ?? 0) - (otRefFact.refund_minor ?? 0)).toBe(0)
+
+      // Direct helper also supports verified FX conversion cleanly
+      const fxFact = buildDashboardPaymentFact({
+        provider: 'stripe',
+        event_id: 'evt_eur_fx',
+        actor_key: 'user:acct_p004',
+        fact_type: 'subscription_charge',
+        billing_interval: 'year',
+        gross_minor: 12000,
+        currency: 'EUR',
+        fx: { rateToUsd: 1.1, source: 'ecb', asOf: '2026-12-27T00:00:00Z' },
+        occurred_at: '2026-12-27T02:20:00.000Z',
+      })
+      expect(fxFact).toMatchObject({
+        currency: 'EUR',
+        gross_minor: 12000,
+        gross_usd: 132,
+        fx_rate_to_usd: 1.1,
+        fx_source: 'ecb',
+        billing_interval_months: 12,
+        period_months: 12,
+      })
+    } finally {
+      db.close()
+    }
+  })
+
+  it('P0-06: unifies validated environment resolution and guarantees 0 formal writes for unknown/local/conflicting envs across two mock endpoints', async () => {
+    // 1. Matrix of resolveRuntimeEnvironment across missing, empty, local, sandbox, production, staging, and conflicts
+    expect(resolveRuntimeEnvironment({})).toMatchObject({
+      appEnv: 'unknown',
+      targetEnv: null,
+      providerEnv: 'sandbox',
+      remoteForwardingEnabled: false,
+      localSimulationAllowed: false,
+      hasConflict: false,
+    })
+    expect(resolveRuntimeEnvironment({ ENVIRONMENT: '' })).toMatchObject({
+      appEnv: 'unknown',
+      targetEnv: null,
+      remoteForwardingEnabled: false,
+    })
+    expect(resolveRuntimeEnvironment({ ENVIRONMENT: 'staging' })).toMatchObject({
+      appEnv: 'unknown',
+      targetEnv: null,
+      providerEnv: 'sandbox',
+      remoteForwardingEnabled: false,
+      localSimulationAllowed: false,
+    })
+    expect(resolveRuntimeEnvironment({ ENVIRONMENT: 'staging' }).diagnostics[0]).toContain(
+      'unrecognized_environment:staging',
+    )
+    expect(resolveRuntimeEnvironment({ ENVIRONMENT: 'local' })).toMatchObject({
+      appEnv: 'local',
+      targetEnv: 'local',
+      providerEnv: 'sandbox',
+      remoteForwardingEnabled: false,
+      localSimulationAllowed: true,
+      hasConflict: false,
+    })
+    expect(resolveRuntimeEnvironment({ ENVIRONMENT: 'sandbox', PADDLE_ENV: 'sandbox' })).toMatchObject({
+      appEnv: 'sandbox',
+      targetEnv: 'sandbox',
+      providerEnv: 'sandbox',
+      remoteForwardingEnabled: true,
+      localSimulationAllowed: true,
+      hasConflict: false,
+    })
+    expect(resolveRuntimeEnvironment({ ENVIRONMENT: 'production', PADDLE_ENV: 'production' })).toMatchObject({
+      appEnv: 'production',
+      targetEnv: 'production',
+      providerEnv: 'production',
+      remoteForwardingEnabled: true,
+      localSimulationAllowed: false,
+      hasConflict: false,
+    })
+
+    // Conflict: production site + sandbox payment provider
+    const prodSandboxConflict = resolveRuntimeEnvironment({
+      ENVIRONMENT: 'production',
+      PADDLE_ENV: 'sandbox',
+    })
+    expect(prodSandboxConflict).toMatchObject({
+      appEnv: 'production',
+      targetEnv: null,
+      providerEnv: 'sandbox',
+      remoteForwardingEnabled: false,
+      hasConflict: true,
+    })
+    expect(prodSandboxConflict.diagnostics[0]).toContain('provider_env_conflict')
+
+    // Conflict: sandbox site + production payment provider
+    const sbxProdConflict = resolveRuntimeEnvironment({
+      ENVIRONMENT: 'sandbox',
+      PADDLE_ENV: 'production',
+    })
+    expect(sbxProdConflict).toMatchObject({
+      appEnv: 'sandbox',
+      targetEnv: null,
+      providerEnv: 'production',
+      remoteForwardingEnabled: false,
+      hasConflict: true,
+    })
+
+    // 2. End-to-end two-endpoint routing test (mock sandbox endpoint + mock production endpoint)
+    const { db, DB } = createSqliteCommerceDb()
+    try {
+      const secret = 'whsec_p006_routing'
+      const app = new MiniApp()
+      registerCommerce(app, {
+        plans: DEFAULT_PLANS,
+        projectId: 'p006-site',
+      })
+      seedSession(db, 'acct_p006', 0)
+
+      const sandboxCalls: Array<{ url: string; body: unknown }> = []
+      const productionCalls: Array<{ url: string; body: unknown }> = []
+      const otherCalls: Array<{ url: string; body: unknown }> = []
+
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input)
+          const parsed = JSON.parse(String(init?.body ?? '{}')) as { facts?: DashboardPaymentFact[] }
+          if (url.includes('/environments/sandbox/billing/facts')) {
+            sandboxCalls.push({ url, body: parsed })
+          } else if (url.includes('/environments/production/billing/facts')) {
+            productionCalls.push({ url, body: parsed })
+          } else {
+            otherCalls.push({ url, body: parsed })
+          }
+          const ids = (parsed.facts ?? []).map((f) => f.event_id)
+          return new Response(
+            JSON.stringify({ accepted: ids, duplicates: [], rejected: [] }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        }),
+      )
+
+      const fireWebhook = async (
+        envOverrides: Record<string, unknown>,
+        suffix: string,
+      ) => {
+        const body = JSON.stringify({
+          event_id: `evt_p006_${suffix}`,
+          event_type: 'transaction.completed',
+          occurred_at: '2026-12-27T03:00:00.000Z',
+          data: {
+            id: `txn_p006_${suffix}`,
+            status: 'completed',
+            currency_code: 'USD',
+            custom_data: { user_id: 'acct_p006', plan: 'lifetime' },
+            details: { totals: { total: '4900' } },
+            items: [{ price: { id: 'pri_life_p006' } }],
+          },
+        })
+        const env: Record<string, unknown> = {
+          DB,
+          PADDLE_WEBHOOK_SECRET: secret,
+          PADDLE_LIFETIME_PRICE_ID: 'pri_life_p006',
+          AISAAS_DASHBOARD_URL: 'https://dash.mock.test',
+          AISAAS_DASHBOARD_TOKEN: 'tok_p006',
+          AISAAS_PROJECT_ID: 'p006-site',
+          ...envOverrides,
+        }
+        return app.request(
+          `${origin}/api/billing/webhook`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Paddle-Signature': signPaddle(body, secret),
+            },
+            body,
+          },
+          env,
+        )
+      }
+
+      // Missing & empty ENVIRONMENT -> local webhook simulation safe (200), yet ZERO remote Dashboard writes!
+      for (const [label, overrides] of [
+        ['missing', {}],
+        ['empty', { ENVIRONMENT: '' }],
+      ] as const) {
+        const res = await fireWebhook(overrides, label)
+        expect(res.status, `${label} keeps local processing safe`).toBe(200)
+      }
+      await new Promise((r) => setTimeout(r, 10))
+      expect(sandboxCalls).toHaveLength(0)
+      expect(productionCalls).toHaveLength(0)
+      expect(otherCalls).toHaveLength(0)
+
+      // Unrecognized non-empty ENVIRONMENT ('staging') -> 503 UNKNOWN_ENVIRONMENT + ZERO writes
+      const stagingRes = await fireWebhook({ ENVIRONMENT: 'staging' }, 'staging')
+      expect(stagingRes.status).toBe(503)
+      expect(((await stagingRes.json()) as { code?: string }).code).toBe('UNKNOWN_ENVIRONMENT')
+
+      // Prod site + sandbox Paddle conflict -> 503 ENV_CONFLICT + /api/billing/config exposes diagnostics + ZERO writes
+      const conflictEnv = { ENVIRONMENT: 'production', PADDLE_ENV: 'sandbox' }
+      const conflictWh = await fireWebhook(conflictEnv, 'conflict')
+      expect(conflictWh.status).toBe(503)
+      const conflictBody = (await conflictWh.json()) as { code?: string; diagnostics?: string[] }
+      expect(conflictBody.code).toBe('ENV_CONFLICT')
+      expect(conflictBody.diagnostics?.[0]).toContain('provider_env_conflict')
+
+      const conflictCfg = (await (
+        await app.request(`${origin}/api/billing/config`, {}, { DB, ...conflictEnv })
+      ).json()) as { env_conflict?: boolean; remote_forwarding_enabled?: boolean; env_diagnostics?: string[] }
+      expect(conflictCfg.env_conflict).toBe(true)
+      expect(conflictCfg.remote_forwarding_enabled).toBe(false)
+      expect(conflictCfg.env_diagnostics?.[0]).toContain('provider_env_conflict')
+
+      // Local env -> webhook works locally (200), yet ZERO remote writes to sandbox or production!
+      const localWh = await fireWebhook({ ENVIRONMENT: 'local', PADDLE_ENV: 'sandbox' }, 'local')
+      expect(localWh.status).toBe(200)
+      await new Promise((r) => setTimeout(r, 10))
+      expect(sandboxCalls).toHaveLength(0)
+      expect(productionCalls).toHaveLength(0)
+      expect(otherCalls).toHaveLength(0)
+
+      // Valid sandbox -> routes strictly to sandbox endpoint (1 sandbox, 0 production)
+      const sbxWh = await fireWebhook({ ENVIRONMENT: 'sandbox', PADDLE_ENV: 'sandbox' }, 'sandbox')
+      expect(sbxWh.status).toBe(200)
+      await new Promise((r) => setTimeout(r, 10))
+      expect(sandboxCalls).toHaveLength(1)
+      expect(productionCalls).toHaveLength(0)
+
+      // Valid production -> routes strictly to production endpoint (still 1 sandbox, now 1 production)
+      const prodWh = await fireWebhook({ ENVIRONMENT: 'production', PADDLE_ENV: 'production' }, 'prod')
+      expect(prodWh.status).toBe(200)
+      await new Promise((r) => setTimeout(r, 10))
+      expect(sandboxCalls).toHaveLength(1)
+      expect(productionCalls).toHaveLength(1)
+      expect(otherCalls).toHaveLength(0)
+    } finally {
+      db.close()
+    }
+  })
+
+  it('guards Paddle payout_totals fallback against cross-currency USD/EUR mismatches while allowing matching currency', async () => {
+    const { db, DB } = createSqliteCommerceDb()
+    try {
+      const app = new MiniApp()
+      const forwardedFacts: DashboardPaymentFact[] = []
+      registerCommerce(app, {
+        plans: [
+          {
+            id: 'lifetime',
+            label: 'Lifetime Pass',
+            mode: 'one_time',
+            interval: 'one_time',
+            amountCents: 2000,
+            priceIdEnvKeys: ['PADDLE_LIFETIME_PRICE_ID'],
+          },
+        ],
+        paymentFactForwarder: () => ({
+          forwardInBackground: (_ctx, facts) => {
+            forwardedFacts.push(...facts)
+          },
+        }),
+      })
+
+      const secret = 'whsec_payout_guard'
+      const env = {
+        DB,
+        ENVIRONMENT: 'sandbox',
+        PADDLE_ENV: 'sandbox',
+        PADDLE_WEBHOOK_SECRET: secret,
+        PADDLE_LIFETIME_PRICE_ID: 'pri_life_eur',
+      }
+      seedSession(db, 'acct_eur_guard', 0)
+
+      const sendWh = async (event_id: string, event_type: string, data: Record<string, unknown>) => {
+        const body = JSON.stringify({
+          event_id,
+          event_type,
+          occurred_at: '2026-12-27T04:00:00.000Z',
+          data,
+        })
+        return app.request(
+          `${origin}/api/billing/webhook`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Paddle-Signature': signPaddle(body, secret),
+            },
+            body,
+          },
+          env,
+        )
+      }
+
+      // Case 1: EUR transaction with details.totals.total only + USD payout_totals -> MUST NOT pull USD fee!
+      expect(
+        (
+          await sendWh('evt_eur_usd_fee', 'transaction.completed', {
+            id: 'txn_eur_usd_fee',
+            status: 'completed',
+            currency_code: 'EUR',
+            custom_data: { user_id: 'acct_eur_guard', plan: 'lifetime' },
+            details: { totals: { total: '2000' } },
+            payout_totals: { total: '2200', fee: '95', currency_code: 'USD' },
+            items: [{ price: { id: 'pri_life_eur' } }],
+          })
+        ).status,
+      ).toBe(200)
+      const fact1 = forwardedFacts.find((f) => f.event_id === 'evt_eur_usd_fee')!
+      expect(fact1).toMatchObject({
+        currency: 'EUR',
+        gross_minor: 2000,
+      })
+      expect(fact1.fee_minor).toBeUndefined()
+      expect(fact1.gross_usd).toBeUndefined()
+      expect(fact1.fee_usd).toBeUndefined()
+
+      // Case 2: EUR transaction with ONLY USD payout_totals -> MUST NOT pull USD total or fee!
+      expect(
+        (
+          await sendWh('evt_eur_usd_only', 'transaction.completed', {
+            id: 'txn_eur_usd_only',
+            status: 'completed',
+            currency_code: 'EUR',
+            custom_data: { user_id: 'acct_eur_guard', plan: 'lifetime' },
+            payout_totals: { total: '2200', fee: '95', currency_code: 'USD' },
+            items: [{ price: { id: 'pri_life_eur' } }],
+          })
+        ).status,
+      ).toBe(200)
+      const fact2 = forwardedFacts.find((f) => f.event_id === 'evt_eur_usd_only')!
+      expect(fact2).toMatchObject({
+        currency: 'EUR',
+        gross_minor: 0,
+      })
+      expect(fact2.fee_minor).toBeUndefined()
+      expect(
+        (
+          db.prepare('SELECT amount_cents, currency FROM billing_orders WHERE id=?').get('txn_eur_usd_only') as {
+            amount_cents: number
+            currency: string
+          }
+        ),
+      ).toEqual({ amount_cents: 0, currency: 'EUR' })
+
+      // Case 3: Matching-currency payout_totals (EUR -> EUR) STILL falls back cleanly
+      expect(
+        (
+          await sendWh('evt_eur_eur_payout', 'transaction.completed', {
+            id: 'txn_eur_eur_payout',
+            status: 'completed',
+            currency_code: 'EUR',
+            custom_data: { user_id: 'acct_eur_guard', plan: 'lifetime' },
+            payout_totals: { total: '2000', fee: '80', currency_code: 'eur' },
+            items: [{ price: { id: 'pri_life_eur' } }],
+          })
+        ).status,
+      ).toBe(200)
+      const fact3 = forwardedFacts.find((f) => f.event_id === 'evt_eur_eur_payout')!
+      expect(fact3).toMatchObject({
+        currency: 'EUR',
+        gross_minor: 2000,
+        fee_minor: 80,
+      })
+      expect(
+        (
+          db.prepare('SELECT amount_cents, currency FROM billing_orders WHERE id=?').get('txn_eur_eur_payout') as {
+            amount_cents: number
+            currency: string
+          }
+        ),
+      ).toEqual({ amount_cents: 2000, currency: 'EUR' })
+
+      // Case 4: Legacy payout_totals omitting currency_code STILL falls back cleanly
+      expect(
+        (
+          await sendWh('evt_eur_legacy_payout', 'transaction.completed', {
+            id: 'txn_eur_legacy_payout',
+            status: 'completed',
+            currency_code: 'EUR',
+            custom_data: { user_id: 'acct_eur_guard', plan: 'lifetime' },
+            payout_totals: { total: '2000', fee: '75' },
+            items: [{ price: { id: 'pri_life_eur' } }],
+          })
+        ).status,
+      ).toBe(200)
+      const fact4 = forwardedFacts.find((f) => f.event_id === 'evt_eur_legacy_payout')!
+      expect(fact4).toMatchObject({
+        currency: 'EUR',
+        gross_minor: 2000,
+        fee_minor: 75,
+      })
+
+      // Case 5: Direct refund extraction also refuses cross-currency payout_totals fallback
+      expect(
+        extractRefundAmountCents(
+          {
+            id: 'adj_eur_usd',
+            currency_code: 'EUR',
+            payout_totals: { total: '2200', currency_code: 'USD' },
+          },
+          'EUR',
+        ),
+      ).toBeNull()
+      expect(
+        extractRefundAmountCents(
+          {
+            id: 'adj_eur_eur',
+            currency_code: 'EUR',
+            payout_totals: { total: '2000', currency_code: 'EUR' },
+          },
+          'EUR',
+        ),
+      ).toBe(2000)
+    } finally {
+      db.close()
     }
   })
 })

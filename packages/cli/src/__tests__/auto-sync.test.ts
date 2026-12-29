@@ -6,10 +6,11 @@ import {
   EVOLUTION_LOOP_LOGS_CURSOR,
   EVOLUTION_LOOP_LOGS_FILE,
   flushLoopLogsOnce,
+  HELD_LOOP_LOGS_FILE,
 } from '../core/telemetry.js'
-import { tryRecordReleaseToDashboard } from '../services/deploy.js'
-import { buildSkillsHeartbeatPayload, loadAvailableSkills, postSkillsHeartbeat } from '../services/skill.js'
-import { detectProjectCapabilities, detectProjectPlugins } from '../services/version-policy.js'
+import { tryRecordReleaseToDashboard } from '../services/project/deploy/index.js'
+import { buildSkillsHeartbeatPayload, loadAvailableSkills, postSkillsHeartbeat } from '../services/essentials/skill.js'
+import { detectProjectCapabilities, detectProjectPlugins } from '../services/project/version-policy.js'
 
 const dirs: string[] = []
 function tmp(): string {
@@ -22,11 +23,11 @@ afterEach(() => {
 })
 
 describe('loop-log auto-sync cursor', () => {
-  function seed(n: number): string {
+  function seed(n: number, env: 'production' | 'sandbox' = 'production'): string {
     const dir = tmp()
     writeFileSync(
       join(dir, 'loop-logs.jsonl'),
-      Array.from({ length: n }, (_, i) => JSON.stringify({ log_id: `l${i}` })).join('\n') + '\n',
+      Array.from({ length: n }, (_, i) => JSON.stringify({ log_id: `l${i}`, env, project_id: 'demo' })).join('\n') + '\n',
     )
     return dir
   }
@@ -93,6 +94,173 @@ describe('loop-log auto-sync cursor', () => {
       cursorFileName: EVOLUTION_LOOP_LOGS_CURSOR,
     })
     expect(r2).toMatchObject({ sent: 0, advanced: false })
+  })
+
+  it('P0-02: isolates mixed legacy queue per destination, holds unattributable entries, survives 503/disconnect/restart without skipping or double-ACKing', async () => {
+    const dir = tmp()
+    writeFileSync(
+      join(dir, 'loop-logs.jsonl'),
+      [
+        JSON.stringify({ log_id: 'l-local-1', env: 'local', project_id: 'p1' }),
+        JSON.stringify({ log_id: 'l-sbx-1', env: 'sandbox', project_id: 'p1' }),
+        JSON.stringify({ log_id: 'l-prod-1', env: 'production', project_id: 'p1' }),
+        JSON.stringify({ log_id: 'l-orphan-1', project_id: 'p1' }),
+        JSON.stringify({ log_id: 'l-sbx-2', env: 'sandbox', project_id: 'p1' }),
+        JSON.stringify({ log_id: 'l-prod-2', env: 'production', project_id: 'p1' }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+
+    // 1. Legacy caller without `env` on mixed queue fails closed with 0 network calls
+    const neverFetch = vi.fn(async () => new Response('{}', { status: 200 }))
+    const ambiguous = await flushLoopLogsOnce({
+      stateDir: dir,
+      baseUrl: 'https://sbx-console.test',
+      token: 'sbx-tok',
+      fetchImpl: neverFetch as never,
+    })
+    expect(ambiguous.ambiguous_env).toBe(true)
+    expect(ambiguous.sent).toBe(0)
+    expect(ambiguous.advanced).toBe(false)
+    expect(neverFetch).not.toHaveBeenCalled()
+
+    // 2. Alternating flushes to sandbox and production with 503 + disconnect + retry
+    const sbxReceived: string[] = []
+    const prodReceived: string[] = []
+    let sbxAttempt = 0
+    let prodAttempt = 0
+
+    const sbxFetch = vi.fn(async (_u: unknown, init?: RequestInit) => {
+      sbxAttempt += 1
+      if (sbxAttempt === 1) return new Response('unavailable', { status: 503 })
+      const logs = JSON.parse(String(init?.body)).logs as Array<{ log_id: string; env: string }>
+      sbxReceived.push(...logs.map((l) => `${l.log_id}:${l.env}`))
+      return new Response('{}', { status: 200 })
+    })
+    const prodFetch = vi.fn(async (_u: unknown, init?: RequestInit) => {
+      prodAttempt += 1
+      if (prodAttempt === 1) throw new Error('ECONNRESET disconnected')
+      const logs = JSON.parse(String(init?.body)).logs as Array<{ log_id: string; env: string }>
+      prodReceived.push(...logs.map((l) => `${l.log_id}:${l.env}`))
+      return new Response('{}', { status: 200 })
+    })
+
+    // Sandbox flush #1 -> 503 (must NOT advance cursor!)
+    const s1 = await flushLoopLogsOnce({
+      stateDir: dir,
+      baseUrl: 'https://sbx-console.test',
+      token: 'sbx-tok',
+      env: 'sandbox',
+      fetchImpl: sbxFetch as never,
+    })
+    expect(s1.advanced).toBe(false)
+    expect(s1.status).toBe(503)
+    expect(sbxReceived).toEqual([])
+
+    // Production flush #1 -> disconnect error (must NOT advance cursor!)
+    const p1 = await flushLoopLogsOnce({
+      stateDir: dir,
+      baseUrl: 'https://prod-console.test',
+      token: 'prod-tok',
+      env: 'production',
+      fetchImpl: prodFetch as never,
+    })
+    expect(p1.advanced).toBe(false)
+    expect(p1.network_error).toContain('ECONNRESET')
+    expect(prodReceived).toEqual([])
+
+    // Sandbox retry (after restart) -> 200, receives ONLY sandbox records!
+    const s2 = await flushLoopLogsOnce({
+      stateDir: dir,
+      baseUrl: 'https://sbx-console.test',
+      token: 'sbx-tok',
+      env: 'sandbox',
+      fetchImpl: sbxFetch as never,
+    })
+    expect(s2.advanced).toBe(true)
+    expect(s2.sent).toBe(2)
+    expect(s2.skipped_local).toBe(1)
+    expect(s2.skipped_other_env).toBe(2)
+    expect(s2.held).toBe(1)
+    expect(sbxReceived).toEqual(['l-sbx-1:sandbox', 'l-sbx-2:sandbox'])
+
+    // Production retry -> 200, receives ONLY production records!
+    const p2 = await flushLoopLogsOnce({
+      stateDir: dir,
+      baseUrl: 'https://prod-console.test',
+      token: 'prod-tok',
+      env: 'production',
+      fetchImpl: prodFetch as never,
+    })
+    expect(p2.advanced).toBe(true)
+    expect(p2.sent).toBe(2)
+    expect(prodReceived).toEqual(['l-prod-1:production', 'l-prod-2:production'])
+
+    // Subsequent flushes after restart -> 0 duplicate sends / 0 double ACKs!
+    const s3 = await flushLoopLogsOnce({
+      stateDir: dir,
+      baseUrl: 'https://sbx-console.test',
+      token: 'sbx-tok',
+      env: 'sandbox',
+      fetchImpl: sbxFetch as never,
+    })
+    const p3 = await flushLoopLogsOnce({
+      stateDir: dir,
+      baseUrl: 'https://prod-console.test',
+      token: 'prod-tok',
+      env: 'production',
+      fetchImpl: prodFetch as never,
+    })
+    expect(s3.sent).toBe(0)
+    expect(p3.sent).toBe(0)
+
+    // Unattributable legacy entry was preserved in held file (deduplicated)
+    const heldPath = join(dir, HELD_LOOP_LOGS_FILE)
+    expect(existsSync(heldPath)).toBe(true)
+    const heldRecords = readFileSync(heldPath, 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l) as { log_id: string })
+    expect(heldRecords.map((h) => h.log_id)).toEqual(['l-orphan-1'])
+  })
+
+  it('P0-02: evolution mirror flush blocks routine passed L1/L3 sandbox events and local events from leaking into production', async () => {
+    const dir = tmp()
+    writeFileSync(
+      join(dir, EVOLUTION_LOOP_LOGS_FILE),
+      [
+        JSON.stringify({ log_id: 'evo-l1-ok', loop_id: 'L1_saas_qa_repair', outcome: 'completed', env: 'sandbox' }),
+        JSON.stringify({ log_id: 'evo-l3-ok', loop_id: 'L3_saas_growth_conversion', outcome: 'completed', env: 'sandbox' }),
+        JSON.stringify({ log_id: 'evo-local-fail', loop_id: 'L1_saas_qa_repair', outcome: 'failed', env: 'local' }),
+        JSON.stringify({ log_id: 'evo-l2-ok', loop_id: 'L2_sdk_cli_qa_repair', outcome: 'completed', env: 'sandbox' }),
+        JSON.stringify({ log_id: 'evo-l1-fail', loop_id: 'L1_saas_qa_repair', outcome: 'failed', env: 'sandbox' }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+
+    const prodReceived: string[] = []
+    const fetchImpl = vi.fn(async (_u: unknown, init?: RequestInit) => {
+      const logs = JSON.parse(String(init?.body)).logs as Array<{ log_id: string }>
+      prodReceived.push(...logs.map((l) => l.log_id))
+      return new Response('{}', { status: 200 })
+    })
+
+    const res = await flushLoopLogsOnce({
+      stateDir: dir,
+      baseUrl: 'https://prod-console.test',
+      token: 'prod-tok',
+      env: 'production',
+      fileName: EVOLUTION_LOOP_LOGS_FILE,
+      cursorFileName: EVOLUTION_LOOP_LOGS_CURSOR,
+      allowEvolutionMirror: true,
+      fetchImpl: fetchImpl as never,
+    })
+
+    expect(res.advanced).toBe(true)
+    expect(res.sent).toBe(2)
+    expect(res.skipped_evolution_policy).toBe(2)
+    expect(res.skipped_local).toBe(1)
+    expect(prodReceived).toEqual(['evo-l2-ok', 'evo-l1-fail'])
   })
 })
 

@@ -18,7 +18,7 @@ export function ResponsivePicture({
   priority = false,
 }: ResponsivePictureProps) {
   return (
-    <figure className="mt-5 mb-0">
+    <figure className="mt-5 mb-0" style={{ marginInline: 0 }}>
       <picture>
         {avifSrcset && <source type="image/avif" srcSet={avifSrcset} />}
         {webpSrcset && <source type="image/webp" srcSet={webpSrcset} />}
@@ -30,6 +30,7 @@ export function ResponsivePicture({
           loading={priority ? 'eager' : 'lazy'}
           fetchPriority={priority ? 'high' : 'auto'}
           decoding="async"
+          style={{ maxWidth: '100%', height: 'auto' }}
           className="block h-auto max-w-full rounded-xl"
         />
       </picture>

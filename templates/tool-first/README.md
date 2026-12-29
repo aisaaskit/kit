@@ -21,7 +21,7 @@ In a second terminal, use a local Chromium executable via `CHROME_BIN` or run `p
 
 ```sh
 aisaaskit project verify --url http://127.0.0.1:4321 --env local
-aisaaskit qa walkthrough --url http://127.0.0.1:4321 --browser --journey tests/business.mjs --json
+aisaaskit project qa walkthrough --url http://127.0.0.1:4321 --browser --journey tests/business.mjs --json
 aisaaskit growth sync run --local-events --env sandbox --dry-run
 ```
 
@@ -29,4 +29,4 @@ aisaaskit growth sync run --local-events --env sandbox --dry-run
 
 Replace the placeholder domain, D1 IDs, and R2 buckets with isolated Cloudflare resources. Set provider credentials as Worker secrets:
 - Google OAuth: `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, callback `/api/auth/google/callback`
-- Paddle Billing: `PADDLE_ENV` (`sandbox` or `live`), `PADDLE_API_KEY`, `PADDLE_CLIENT_TOKEN`, `PADDLE_WEBHOOK_SECRET`, `PADDLE_MONTHLY_PRICE_ID` (fallback `PADDLE_PRICE_ID`), optional `PADDLE_LIFETIME_PRICE_ID`
+- Paddle Billing: `PADDLE_ENV` (`sandbox` or `production`), `PADDLE_API_KEY`, `PADDLE_CLIENT_TOKEN`, `PADDLE_WEBHOOK_SECRET`, `PADDLE_MONTHLY_PRICE_ID` (fallback `PADDLE_PRICE_ID`), optional `PADDLE_LIFETIME_PRICE_ID`

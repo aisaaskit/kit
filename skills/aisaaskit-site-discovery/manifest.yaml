@@ -1,12 +1,19 @@
 id: aisaaskit-site-discovery
-version: 2.3.0
+version: 3.0.1
 layer: L1
+role_group: project_pipeline
+stage: S0
 kind: workflow
-summary: Pre-build market, Console Vault OpenSEO keyword metrics, DuckDuckGo-fallback suggest, community pain, SERP weakness, competitor monetization, multi-domain, and Wiki site/* de-duplication/writeback discovery workflow for new AISaaS sites
+work_order_type: idea
+default_autonomy: A2
+summary: Pre-build S0 commercial feasibility, Console Vault OpenSEO keyword cluster, SERP incumbent & paywall spy, domain availability, and read-only Wiki site/* dedup + Pre-Mortem brief workflow
 triggers:
-  categories: [discovery, research, ideation, niche, new_site, wiki_curate]
-  symptoms: [new_site_idea, keyword_research, competitor_analysis, domain_check, niche_selection, wiki_lint, knowledge_curation]
+  categories: [discovery, research, ideation, niche, new_site]
+  symptoms: [new_site_idea, keyword_research, competitor_analysis, domain_check, niche_selection]
 requires:
+  skills:
+    - aisaaskit-dev
+    - aisaaskit-platform-evolve
   commands:
     - base.whoami
     - base.login
@@ -18,17 +25,18 @@ requires:
     - discover.pain
     - discover.spy
     - discover.domain
-    - wiki.index
-    - wiki.read
-    - wiki.write
-    - wiki.query
-    - wiki.compile
-    - wiki.lint
-    - wiki.graduate
-    - wiki.sync
-    - wiki.topic.list
-    - wiki.topic.promote
+    - discover.wiki.index
+    - discover.wiki.read
+    - discover.wiki.write
+    - discover.wiki.query
+    - discover.wiki.lint
+    - discover.wiki.topic.list
     - game.policy.check
     - project.init
-  permissions: [network.read]
-outputs: [discovery_brief, keyword_matrix, competitor_monetization_report, domain_shortlist, go_no_go_recommendation]
+  permissions: [network.read, workspace.read, dashboard.read]
+  optional: [base.login, game.policy.check]
+  step_permissions:
+    discover.wiki.write: [dashboard.write]
+    discover.wiki.query: [dashboard.write]
+    discover.wiki.lint: [dashboard.write]
+    project.init: [workspace.write]

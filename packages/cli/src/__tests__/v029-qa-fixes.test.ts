@@ -13,7 +13,7 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { CliExecutionError } from '../core/envelope.js'
 import { runCli, runPlaywrightWalkthrough } from '../index.js'
 import {
@@ -22,7 +22,7 @@ import {
   ensureFreshDistForServe,
   extractJourneyFailureSnippet,
   MOBILE_CONTEXT_OPTIONS,
-} from '../services/qa.js'
+} from '../services/project/qa/index.js'
 
 const tempDirs: string[] = []
 function makeTempDir(prefix: string): string {
@@ -62,10 +62,10 @@ describe('v0.2.9 TK-587aaacbe933: detectStaleDist and auto-rebuild before qa --s
     const sharedFile = join(projDir, 'shared', 'archive.ts')
     const astroCfg = join(projDir, 'astro.config.mjs')
     const pkgFile = join(projDir, 'package.json')
-    writeFileSync(pageFile, '<h1>FeedPulse</h1>\n', 'utf8')
+    writeFileSync(pageFile, '<h1>FeedFinch</h1>\n', 'utf8')
     writeFileSync(sharedFile, 'export const ARCHIVE_PATH = "/api/archive/list"\n', 'utf8')
     writeFileSync(astroCfg, 'export default {}\n', 'utf8')
-    writeFileSync(pkgFile, JSON.stringify({ name: 'feedpulse', scripts: { build: 'astro build' } }), 'utf8')
+    writeFileSync(pkgFile, JSON.stringify({ name: 'feedfinch', scripts: { build: 'astro build' } }), 'utf8')
 
     const missingRes = detectStaleDist(projDir)
     expect(missingRes.stale).toBe(true)
@@ -193,6 +193,9 @@ describe('v0.2.9 TK-587aaacbe933: detectStaleDist and auto-rebuild before qa --s
       `import fs from 'node:fs'
 fs.mkdirSync('dist', { recursive: true })
 fs.writeFileSync('dist/index.html', ${JSON.stringify(freshHtml)}, 'utf8')
+if (fs.existsSync('public/llms.txt')) {
+  fs.copyFileSync('public/llms.txt', 'dist/llms.txt')
+}
 `,
       'utf8',
     )
@@ -244,7 +247,7 @@ if (args[0] === 'dev') {
     const prevBin = process.env.AISAAS_WRANGLER_BIN
     try {
       process.env.AISAAS_WRANGLER_BIN = fakeWrangler
-      const res = await runCli(['qa', 'walkthrough', '--dir', projectDir, '--serve', '--json'])
+      const res = await runCli(['project', 'qa', 'walkthrough', '--dir', projectDir, '--serve', '--json'])
       expect(res.exitCode).toBe(EXIT_CODES.OK)
       const data = JSON.parse(res.stdout).data as {
         stale_dist_detected?: boolean
@@ -577,7 +580,7 @@ module.exports = {
     try {
       process.env.AISAAS_PLAYWRIGHT_PATH = mockPwPath
       const res = await runCli([
-        'qa',
+        'project', 'qa',
         'walkthrough',
         '--dir',
         projectDir,

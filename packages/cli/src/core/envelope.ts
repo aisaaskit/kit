@@ -6,7 +6,7 @@ import {
   type CliStatus,
   type ExitCode,
   type Verdict,
-} from '@aisaaskit/core/contracts'
+} from '@aisaaskit/contracts'
 
 export class CliExecutionError extends Error {
   readonly code: string
@@ -69,6 +69,7 @@ export interface CommandResult<T = unknown> {
   exitCode: ExitCode
   envelope: CliEnvelope<T>
   jsonlItems?: unknown[]
+  suppressStdout?: boolean
 }
 
 export function okResult<T>(
@@ -130,6 +131,7 @@ export function errorResult<T = unknown>(
       data: (err.data as T | null) ?? null,
       error: err.toCliError(),
       notices: opts?.notices ?? [],
+      can_proceed: false,
     },
   }
 }
@@ -140,6 +142,7 @@ export function gateFailedResult<T>(
   reason: string,
   code = 'GATE_FAILED',
   hint?: string,
+  opts?: { notices?: string[] },
 ): CommandResult<T> {
   return errorResult<T>(
     commandId,
@@ -153,5 +156,62 @@ export function gateFailedResult<T>(
       data,
       verdict: 'failed',
     }),
+    opts,
   )
+}
+
+export type NormalizedCheckStatus = 'pass' | 'fail' | 'warn' | 'skip'
+
+export function normalizeCheckStatus(
+  check: {
+    passed: boolean
+    status?: string
+    severity?: string
+    skipped?: boolean
+    message?: string
+    details?: unknown
+  },
+  opts?: { treatPassedWarningAsWarn?: boolean },
+): NormalizedCheckStatus {
+  if (
+    check.status === 'pass' ||
+    check.status === 'fail' ||
+    check.status === 'warn' ||
+    check.status === 'skip'
+  ) {
+    return check.status
+  }
+  const detailsSkipped =
+    Boolean(check.details) &&
+    typeof check.details === 'object' &&
+    (check.details as Record<string, unknown>).skipped === true
+  if (check.skipped === true || detailsSkipped) {
+    return 'skip'
+  }
+  if (!check.passed) {
+    return check.severity === 'warning' ? 'warn' : 'fail'
+  }
+  if (opts?.treatPassedWarningAsWarn && check.severity === 'warning') {
+    return 'warn'
+  }
+  if (check.message && /^warning\b|\(warning[;)]/i.test(check.message)) {
+    return 'warn'
+  }
+  return 'pass'
+}
+
+export function withNormalizedCheckStatus<
+  T extends {
+    passed: boolean
+    status?: NormalizedCheckStatus
+    severity?: string
+    skipped?: boolean
+    message?: string
+    details?: unknown
+  },
+>(checks: T[], opts?: { treatPassedWarningAsWarn?: boolean }): Array<T & { status: NormalizedCheckStatus }> {
+  return checks.map((c) => ({
+    ...c,
+    status: normalizeCheckStatus(c, opts),
+  }))
 }

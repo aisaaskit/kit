@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { assertSecureConsoleUrl, runCli } from '../index.js'
 
 const tempDirs: string[] = []
@@ -115,7 +115,7 @@ describe('v0.2.24 security hardening — HTTPS-only console URL enforcement', ()
   it('rejects workspace list --url http://remote.example.com with INSECURE_HTTP_URL before any fetch()', async () => {
     const fetchMock = stubFetchNever()
     const res = await runCli(
-      ['workspace', 'list', '--url', 'http://remote.example.com', '--token', 'tok_secret', '--json'],
+      ['console', 'workspace', 'list', '--url', 'http://remote.example.com', '--token', 'tok_secret', '--json'],
       { cwd },
     )
     expect(res.exitCode).toBe(EXIT_CODES.INVALID_ARGS)
@@ -129,8 +129,8 @@ describe('v0.2.24 security hardening — HTTPS-only console URL enforcement', ()
 describe('v0.2.24 security hardening — mandatory pre-flight AUTH_REQUIRED guard on remote /v1/* calls', () => {
   const remoteCommandsWithoutToken: Array<{ name: string; argv: string[] }> = [
     {
-      name: 'workspace list',
-      argv: ['workspace', 'list', '--url', 'https://console.aisaaskit.app', '--json'],
+      name: 'platform workspace list',
+      argv: ['console', 'workspace', 'list', '--url', 'https://console.aisaaskit.app', '--json'],
     },
     {
       name: 'ops.ticket.list',
@@ -166,16 +166,16 @@ describe('v0.2.24 security hardening — mandatory pre-flight AUTH_REQUIRED guar
       argv: ['project', 'logs', '--project', 'demo-app', '--env', 'production', '--url', 'https://console.aisaaskit.app', '--json'],
     },
     {
-      name: 'deploy releases (explicit --url)',
-      argv: ['deploy', 'releases', '--project', 'demo-app', '--env', 'production', '--url', 'https://console.aisaaskit.app', '--json'],
+      name: 'project deploy releases (explicit --url)',
+      argv: ['project', 'deploy', 'releases', '--project', 'demo-app', '--env', 'production', '--url', 'https://console.aisaaskit.app', '--json'],
     },
     {
       name: 'growth.promote.roi',
       argv: ['growth', 'promote', 'roi', '--project', 'demo-app', '--env', 'production', '--url', 'https://console.aisaaskit.app', '--json'],
     },
     {
-      name: 'ai.routing show',
-      argv: ['ai', 'routing', 'show', '--project', 'demo-app', '--env', 'production', '--url', 'https://console.aisaaskit.app', '--json'],
+      name: 'platform.ai.routing show',
+      argv: ['console', 'ai', 'routing', 'show', '--project', 'demo-app', '--env', 'production', '--url', 'https://console.aisaaskit.app', '--json'],
     },
   ]
 
@@ -197,8 +197,8 @@ describe('v0.2.24 security hardening — mandatory pre-flight AUTH_REQUIRED guar
       ['ops', 'ticket', 'list', '--project', 'demo-app', '--env', 'production', '--url', 'http://evil.example.com', '--token', 'tok_123', '--json'],
       ['growth', 'audit', '--env', 'production', '--url', 'http://evil.example.com', '--token', 'tok_123', '--json'],
       ['project', 'freeze', '--project', 'demo-app', '--env', 'sandbox', '--until', '2099-01-01', '--yes', '--url', 'http://evil.example.com', '--token', 'tok_123', '--json'],
-      ['deploy', 'releases', '--project', 'demo-app', '--env', 'production', '--url', 'http://evil.example.com', '--token', 'tok_123', '--json'],
-      ['ai', 'routing', 'show', '--project', 'demo-app', '--env', 'production', '--url', 'http://evil.example.com', '--token', 'tok_123', '--json'],
+      ['project', 'deploy', 'releases', '--project', 'demo-app', '--env', 'production', '--url', 'http://evil.example.com', '--token', 'tok_123', '--json'],
+      ['console', 'ai', 'routing', 'show', '--project', 'demo-app', '--env', 'production', '--url', 'http://evil.example.com', '--token', 'tok_123', '--json'],
     ]
     for (const argv of commands) {
       const res = await runCli(argv, { cwd })

@@ -4,8 +4,13 @@ import { registerWorkspace, enabled, event } from './workspace'
 import { tracking } from '../shared/tracking'
 import { Hono } from 'hono'
 import type { ServiceBindingFetcher } from '@aisaaskit/kit/analytics'
-import { buildFaqPageJsonLd, buildWebApplicationJsonLd } from '@aisaaskit/kit/seo'
-import { AnalyzeInputSchema } from '../shared/schemas.js'
+import {
+  buildFaqPageJsonLd,
+  buildWebApplicationJsonLd,
+  createUtf8StaticTextMiddleware,
+  ensureUtf8TextContentType,
+} from '@aisaaskit/kit/seo'
+import { executeActionWithParsedInput } from '@aisaaskit/core'
 import { analyzeTool } from './actions/analyzeTool.js'
 import { classifyTraffic, createCollectHandler } from '@aisaaskit/kit/tracking'
 import { FAQ_ITEMS, LANDING_META, PRICING_FAQ_ITEMS } from '../web/src/data/landing.js'
@@ -29,6 +34,8 @@ export interface EnvBindings {
   ENVIRONMENT?: string
   ROBOTS_NOINDEX?: string
   AISAAS_PROJECT_ID?: string
+  AISAAS_CONSOLE_URL?: string
+  AISAAS_CONTROL_TOKEN?: string
   AISAAS_DASHBOARD_URL?: string
   AISAAS_DASHBOARD_TOKEN?: string
   DASHBOARD_API_TOKEN?: string
@@ -276,32 +283,11 @@ export function enrichHtmlForRoute(
 
 export const app = new Hono<{ Bindings: EnvBindings }>()
 
-const UTF8_TEXT_MEDIA_TYPES = new Set([
-  'text/plain',
-  'text/html',
-  'text/xml',
-  'text/css',
-  'application/xml',
-  'application/json',
-])
-
 export function ensureUtf8ContentType(res: Response): Response {
-  const ct = res.headers.get('content-type')
-  if (!ct || /;\s*charset\s*=/i.test(ct)) {
-    return new Response(res.body, res)
-  }
-  const mediaType = ct.split(';')[0]?.trim().toLowerCase() ?? ''
-  if (!UTF8_TEXT_MEDIA_TYPES.has(mediaType)) {
-    return new Response(res.body, res)
-  }
-  const headers = new Headers(res.headers)
-  headers.set('content-type', `${ct.trim().replace(/;+\s*$/, '')}; charset=utf-8`)
-  return new Response(res.body, {
-    status: res.status,
-    statusText: res.statusText,
-    headers,
-  })
+  return ensureUtf8TextContentType(res)
 }
+
+app.use('*', createUtf8StaticTextMiddleware())
 
 if (typeof app.onError === 'function') {
   app.onError((err, c) => {
@@ -379,7 +365,7 @@ app.get('/robots.txt', async (c) => {
 app.get('/api/qa/counts', async (c) => {
   if (
     c.env.ENVIRONMENT !== 'local' ||
-    !['127.0.0.1', 'localhost'].includes(new URL(c.req.url).hostname)
+    !['127.0.0.1', 'localhost', '[::1]', '::1'].includes(new URL(c.req.url).hostname)
   )
     return c.notFound()
   const visitor = c.req.header('x-visitor-id') ?? null
@@ -410,7 +396,9 @@ app.post('/api/tool/analyze', async (c) => {
     return c.json({ ok: false, error: 'Invalid JSON body' }, 400)
   }
 
-  const parsed = AnalyzeInputSchema.safeParse(rawBody)
+  // Parse once with the action's own schema, then run the parsed-input path so transforms
+  // (trim/default/...) are applied exactly once.
+  const parsed = analyzeTool.input.safeParse(rawBody)
   if (!parsed.success) {
     return c.json(
       {
@@ -423,7 +411,8 @@ app.post('/api/tool/analyze', async (c) => {
   }
 
   const operationId = `op-${crypto.randomUUID().slice(0, 12)}`
-  const execution = await analyzeTool.execute(
+  const execution = await executeActionWithParsedInput(
+    analyzeTool,
     {
       requestId: c.req.header('x-request-id') ?? crypto.randomUUID(),
       operationId,
@@ -485,10 +474,30 @@ const collectEvents = createCollectHandler({
 app.post('/e', collectEvents)
 app.post('/api/events', collectEvents)
 
+// Must match PRERENDER_ROUTES in web/src/entry-server.tsx (consumed by scripts/prerender.mjs).
+// Dynamic known routes (e.g. /p/:token, /portal/:token added to resolveRouteSeo) are NOT in this
+// set and therefore fetch /spa-shell.html so React mounts cleanly via createRoot() without #418.
+const PRERENDERED_STATIC_ROUTES = new Set<string>([
+  '/',
+  '/pricing',
+  '/billing',
+  '/account',
+  '/login',
+  '/about',
+  '/privacy',
+  '/terms',
+  '/refund-policy',
+])
+
 app.all('*', async (c) => {
+  const pathname = new URL(c.req.url).pathname
+  const cleanPath = pathname.length > 1 ? pathname.replace(/\/+$/, '') : '/'
+  const normalizedPath = cleanPath.toLowerCase()
+  if (normalizedPath === '/spa-shell.html' || normalizedPath === '/spa-shell') {
+    return c.text('Not Found', 404, { 'X-Robots-Tag': 'noindex, nofollow' })
+  }
+
   if (c.env?.ASSETS) {
-    const pathname = new URL(c.req.url).pathname
-    const cleanPath = pathname.length > 1 ? pathname.replace(/\/+$/, '') : '/'
     const isRouteNavigation =
       c.req.method === 'GET' &&
       !/^\/google[a-f0-9]+\.html$/i.test(pathname) &&
@@ -497,9 +506,13 @@ app.all('*', async (c) => {
     let assetRes: Response | null = null
     if (isRouteNavigation && cleanPath !== '/') {
       const known = isKnownAppRoute(cleanPath)
-      const prerenderPath = known ? `${cleanPath}/index.html` : '/404.html'
+      const targetAssetPath = !known
+        ? '/404.html'
+        : PRERENDERED_STATIC_ROUTES.has(cleanPath)
+          ? `${cleanPath}/index.html`
+          : '/spa-shell.html'
       const candidate = await c.env.ASSETS.fetch(
-        new Request(new URL(prerenderPath, c.req.url), c.req.raw),
+        new Request(new URL(targetAssetPath, c.req.url), c.req.raw),
       )
       if (candidate.ok && (candidate.headers.get('content-type') || '').includes('text/html')) {
         assetRes = candidate
@@ -538,17 +551,36 @@ app.all('*', async (c) => {
 })
 
 export async function scheduled(
-  _event: { cron?: string; scheduledTime?: number },
+  event: { cron?: string; scheduledTime?: number },
   env: EnvBindings,
   ctx?: { waitUntil(promise: Promise<unknown>): void },
 ): Promise<void> {
   if (!env?.DB || !enabled('credits')) return
   const run = (async () => {
     try {
-      const { createCreditsLedger } = await import('@aisaaskit/kit/credits')
-      const ledger = createCreditsLedger(env.DB)
-      await ledger.init()
-      await ledger.runMaintenance()
+      const [{ createCreditsLedger }, { runManagedCron }] = await Promise.all([
+        import('@aisaaskit/kit/credits'),
+        import('@aisaaskit/kit/jobs'),
+      ])
+      const projectId = env.AISAAS_PROJECT_ID?.trim() || '{{APP_SLUG}}'
+      await runManagedCron(
+        {
+          jobName: `${projectId}:credits-maintenance`,
+          projectId,
+          scheduleLabel: event?.cron || '0 * * * *',
+          consoleUrl: env.AISAAS_CONSOLE_URL || env.AISAAS_DASHBOARD_URL,
+          controlToken:
+            env.AISAAS_CONTROL_TOKEN || env.AISAAS_DASHBOARD_TOKEN || env.DASHBOARD_API_TOKEN,
+        },
+        async () => {
+          const ledger = createCreditsLedger(env.DB)
+          await ledger.init()
+          const result = await ledger.runMaintenance()
+          return {
+            summary: `reclaimed=${result.reclaimedReservations} expired_grants=${result.expiredGrants}`,
+          }
+        },
+      )
     } catch (err) {
       console.error('[scheduled-credits-maintenance]', err)
     }

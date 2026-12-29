@@ -1,0 +1,538 @@
+{
+ "source": "aisaaskit-cli-review-20261226/evidence.json#skills (v0.3.40)",
+ "total_refs": 233,
+ "skills": [
+  {
+   "id": "aisaaskit-app-walkthrough",
+   "requires": 20,
+   "missing_in_default": [],
+   "permission_name_differences": {
+    "base.login": [
+     "auth.login"
+    ],
+    "project.list": [
+     "dashboard.read",
+     "workspace.read"
+    ],
+    "project.link": [
+     "workspace.write"
+    ],
+    "project.graph.export": [
+     "workspace.write"
+    ],
+    "ops.ticket.create": [
+     "workspace.write"
+    ],
+    "ops.ticket.list": [
+     "dashboard.read",
+     "workspace.read"
+    ],
+    "ops.ticket.show": [
+     "dashboard.read",
+     "workspace.read"
+    ],
+    "ops.ticket.claim": [
+     "locks.acquire"
+    ],
+    "ops.ticket.comment": [
+     "workspace.write"
+    ],
+    "ops.ticket.update": [
+     "workspace.write"
+    ],
+    "ops.ticket.close": [
+     "workspace.write"
+    ],
+    "ops.loops": [
+     "dashboard.read"
+    ]
+   },
+   "baseline_permissions": [
+    "qa.run",
+    "qa.write",
+    "logs.read",
+    "dashboard.write"
+   ]
+  },
+  {
+   "id": "aisaaskit-dev",
+   "requires": 38,
+   "missing_in_default": [],
+   "permission_name_differences": {
+    "base.login": [
+     "auth.login"
+    ],
+    "discover.brief": [
+     "network.read"
+    ],
+    "discover.spy": [
+     "network.read"
+    ],
+    "project.list": [
+     "dashboard.read",
+     "workspace.read"
+    ],
+    "project.adopt": [
+     "workspace.read"
+    ],
+    "project.register": [
+     "dashboard.write"
+    ],
+    "project.freeze": [
+     "dashboard.write"
+    ],
+    "project.logs": [
+     "logs.read"
+    ],
+    "project.graph.push": [
+     "dashboard.write"
+    ],
+    "qa.walkthrough": [
+     "qa.run"
+    ],
+    "env.provision": [
+     "env.provision"
+    ],
+    "env.secrets": [
+     "env.read"
+    ],
+    "env.set": [
+     "env.secret.write"
+    ],
+    "db.migrate": [
+     "db.migrate"
+    ],
+    "deploy.push": [
+     "deploy.push"
+    ],
+    "deploy.verify": [
+     "deploy.read"
+    ],
+    "ops.ticket.create": [
+     "dashboard.write"
+    ],
+    "ops.loops": [
+     "dashboard.read"
+    ],
+    "wiki.query": [
+     "dashboard.write"
+    ]
+   },
+   "baseline_permissions": [
+    "workspace.write",
+    "db.read",
+    "deploy.plan"
+   ]
+  },
+  {
+   "id": "aisaaskit-game-release",
+   "requires": 12,
+   "missing_in_default": [
+    "game.add",
+    "game.build",
+    "game.pack",
+    "game.walkthrough",
+    "game.ads.audit",
+    "game.policy.sync",
+    "game.policy.check",
+    "game.publish"
+   ],
+   "permission_name_differences": {
+    "base.login": [
+     "auth.login"
+    ],
+    "growth.breakdown": [
+     "dashboard.read"
+    ],
+    "growth.distribution.add": [
+     "dashboard.write"
+    ]
+   },
+   "baseline_permissions": [
+    "workspace.write",
+    "workspace.read",
+    "policy.read",
+    "channel.publish"
+   ]
+  },
+  {
+   "id": "aisaaskit-intake-triage",
+   "requires": 12,
+   "missing_in_default": [],
+   "permission_name_differences": {
+    "ops.cluster.intake": [
+     "dashboard.write"
+    ],
+    "ops.cluster.status": [
+     "workspace.read"
+    ],
+    "ops.cluster.category.list": [
+     "workspace.read"
+    ],
+    "ops.cluster.dispatch": [
+     "dashboard.write"
+    ],
+    "ops.ticket.list": [
+     "workspace.read"
+    ],
+    "ops.ticket.create": [
+     "dashboard.write",
+     "workspace.write"
+    ],
+    "project.list": [
+     "workspace.read"
+    ]
+   },
+   "baseline_permissions": [
+    "dashboard.read",
+    "ops.write"
+   ]
+  },
+  {
+   "id": "aisaaskit-loop-growth",
+   "requires": 26,
+   "missing_in_default": [],
+   "permission_name_differences": {
+    "project.list": [
+     "workspace.read"
+    ],
+    "project.freeze": [
+     "dashboard.write"
+    ],
+    "growth.audit": [
+     "dashboard.write"
+    ],
+    "growth.sync.run": [
+     "dashboard.write",
+     "logs.read"
+    ],
+    "growth.economics": [
+     "usage.read"
+    ],
+    "growth.indexnow": [
+     "network.write"
+    ],
+    "growth.distribution.add": [
+     "dashboard.write"
+    ],
+    "growth.change.log": [
+     "dashboard.write"
+    ],
+    "growth.experiment.create": [
+     "dashboard.write"
+    ],
+    "growth.experiment.stop": [
+     "dashboard.write"
+    ],
+    "growth.promote.radar": [
+     "network.read"
+    ],
+    "growth.promote.gap": [
+     "network.read"
+    ]
+   },
+   "baseline_permissions": [
+    "dashboard.read",
+    "workspace.write",
+    "growth.write"
+   ]
+  },
+  {
+   "id": "aisaaskit-loop-qa",
+   "requires": 8,
+   "missing_in_default": [],
+   "permission_name_differences": {
+    "ops.ticket.list": [
+     "dashboard.read",
+     "workspace.read"
+    ],
+    "deploy.push": [
+     "deploy.push"
+    ],
+    "console.cred.exec": [
+     "dashboard.read"
+    ]
+   },
+   "baseline_permissions": [
+    "workspace.write",
+    "qa.run",
+    "deploy.plan"
+   ]
+  },
+  {
+   "id": "aisaaskit-loop-sdk",
+   "requires": 14,
+   "missing_in_default": [],
+   "permission_name_differences": {
+    "project.adopt": [
+     "workspace.read"
+    ],
+    "project.list": [
+     "dashboard.read",
+     "workspace.read"
+    ],
+    "wiki.query": [
+     "dashboard.write"
+    ],
+    "console.cred.exec": [
+     "dashboard.read"
+    ]
+   },
+   "baseline_permissions": [
+    "workspace.write",
+    "sdk.audit"
+   ]
+  },
+  {
+   "id": "aisaaskit-ml-loop",
+   "requires": 14,
+   "missing_in_default": [
+    "ml.provider.status",
+    "ml.dataset.export",
+    "ml.dataset.synth",
+    "ml.dataset.curate",
+    "ml.dataset.audit",
+    "ml.model.sync-spec",
+    "ml.model.train",
+    "ml.model.eval",
+    "ml.model.quantize",
+    "ml.model.deploy",
+    "ml.model.route"
+   ],
+   "permission_name_differences": {
+    "base.login": [
+     "auth.login"
+    ],
+    "growth.economics": [
+     "dashboard.read",
+     "usage.read"
+    ]
+   },
+   "baseline_permissions": [
+    "traces.read",
+    "workspace.write",
+    "ml.train",
+    "ml.eval",
+    "ml.quantize",
+    "ml.deploy",
+    "ml.route"
+   ]
+  },
+  {
+   "id": "aisaaskit-platform-evolve",
+   "requires": 21,
+   "missing_in_default": [],
+   "permission_name_differences": {
+    "ops.cluster.status": [
+     "workspace.read"
+    ],
+    "ops.cluster.breaker.list": [
+     "workspace.read"
+    ],
+    "ops.cron.list": [
+     "workspace.read"
+    ],
+    "ops.ticket.list": [
+     "workspace.read"
+    ],
+    "ops.lock.list": [
+     "workspace.read"
+    ],
+    "ai.eval.run": [
+     "agent.eval.run"
+    ],
+    "ai.eval.compare": [
+     "agent.eval.read"
+    ],
+    "ai.eval.harvest": [
+     "agent.eval.harvest"
+    ],
+    "console.policy.sync": [
+     "dashboard.write"
+    ],
+    "skill.publish": [
+     "dashboard.write"
+    ]
+   },
+   "baseline_permissions": [
+    "dashboard.read",
+    "workspace.write",
+    "sdk.audit",
+    "patrol.eval",
+    "evolution.propose"
+   ]
+  },
+  {
+   "id": "aisaaskit-project-lifecycle",
+   "requires": 24,
+   "missing_in_default": [],
+   "permission_name_differences": {
+    "base.login": [
+     "auth.login"
+    ],
+    "discover.brief": [
+     "network.read"
+    ],
+    "deploy.push": [
+     "deploy.push"
+    ],
+    "deploy.verify": [
+     "deploy.read"
+    ],
+    "growth.indexnow": [
+     "dashboard.read",
+     "network.write"
+    ],
+    "growth.promote.gap": [
+     "dashboard.read",
+     "network.read"
+    ],
+    "growth.promote.radar": [
+     "network.read"
+    ],
+    "growth.outreach.targets": [
+     "dashboard.read"
+    ],
+    "growth.diagnose": [
+     "dashboard.read"
+    ],
+    "growth.experiment.create": [
+     "dashboard.write"
+    ],
+    "growth.economics": [
+     "dashboard.read",
+     "usage.read"
+    ],
+    "growth.keyword.expand": [
+     "dashboard.read",
+     "dashboard.write",
+     "network.read",
+     "network.write"
+    ],
+    "growth.email.campaign": [
+     "dashboard.write",
+     "mail.send"
+    ]
+   },
+   "baseline_permissions": [
+    "workspace.read",
+    "workspace.write",
+    "qa.run",
+    "deploy.plan"
+   ]
+  },
+  {
+   "id": "aisaaskit-research",
+   "requires": 10,
+   "missing_in_default": [],
+   "permission_name_differences": {
+    "project.list": [
+     "workspace.read"
+    ],
+    "discover.serp": [
+     "workspace.read"
+    ]
+   },
+   "baseline_permissions": [
+    "dashboard.read",
+    "network.read"
+   ]
+  },
+  {
+   "id": "aisaaskit-seo-geo",
+   "requires": 8,
+   "missing_in_default": [],
+   "permission_name_differences": {
+    "project.graph.export": [
+     "workspace.write"
+    ],
+    "growth.indexnow": [
+     "network.write"
+    ]
+   },
+   "baseline_permissions": [
+    "workspace.read",
+    "qa.run",
+    "dashboard.read"
+   ]
+  },
+  {
+   "id": "aisaaskit-site-discovery",
+   "requires": 22,
+   "missing_in_default": [
+    "game.policy.check"
+   ],
+   "permission_name_differences": {
+    "base.login": [
+     "auth.login"
+    ],
+    "project.list": [
+     "dashboard.read",
+     "workspace.read"
+    ],
+    "discover.keywords": [
+     "workspace.read"
+    ],
+    "discover.serp": [
+     "workspace.read"
+    ],
+    "wiki.index": [
+     "dashboard.read",
+     "workspace.read"
+    ],
+    "wiki.read": [
+     "dashboard.read",
+     "workspace.read"
+    ],
+    "wiki.write": [
+     "dashboard.write"
+    ],
+    "wiki.query": [
+     "dashboard.write"
+    ],
+    "wiki.compile": [
+     "dashboard.write"
+    ],
+    "wiki.lint": [
+     "dashboard.write"
+    ],
+    "wiki.graduate": [
+     "dashboard.write"
+    ],
+    "wiki.sync": [
+     "dashboard.write"
+    ],
+    "wiki.topic.list": [
+     "dashboard.read",
+     "workspace.read"
+    ],
+    "wiki.topic.promote": [
+     "dashboard.write"
+    ],
+    "project.init": [
+     "workspace.write"
+    ]
+   },
+   "baseline_permissions": [
+    "network.read"
+   ]
+  },
+  {
+   "id": "aisaaskit-ui-craft",
+   "requires": 4,
+   "missing_in_default": [],
+   "permission_name_differences": {},
+   "baseline_permissions": [
+    "workspace.read",
+    "workspace.write",
+    "qa.run"
+   ]
+  }
+ ],
+ "command_id_migrations": {
+  "env.provision": "project.env.provision",
+  "env.secrets": "project.env.secrets",
+  "env.set": "project.env.set",
+  "db.migrate": "project.db.migrate"
+ }
+}

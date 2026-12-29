@@ -4,7 +4,7 @@ import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { runCli } from '../index.js'
 
 const tempDirs: string[] = []
@@ -76,7 +76,7 @@ describe('v0.2.9 P1 deploy, graph push, and app register fixes', () => {
           homeAttempts += 1
           res.statusCode = status
           res.setHeader('Content-Type', status === 200 ? 'text/html' : 'text/plain')
-          res.end(status === 200 ? '<!doctype html><h1>FeedPulse</h1>' : 'Propagating')
+          res.end(status === 200 ? '<!doctype html><h1>FeedFinch</h1>' : 'Propagating')
           return
         }
         res.statusCode = 404
@@ -86,7 +86,7 @@ describe('v0.2.9 P1 deploy, graph push, and app register fixes', () => {
       const port = (server.address() as { port: number }).port
       const mockBaseUrl = `http://127.0.0.1:${port}`
 
-      const appDir = await initTemplateApp('FeedPulse')
+      const appDir = await initTemplateApp('FeedFinch')
       const okBin = prepareDeployableGitRepo(appDir)
 
       const prevForce = process.env.AISAAS_DEPLOY_FORCE_EXEC
@@ -97,13 +97,13 @@ describe('v0.2.9 P1 deploy, graph push, and app register fixes', () => {
         process.env.AISAAS_DEPLOY_FORCE_EXEC = '1'
         process.env.AISAAS_VERIFY_MAX_ATTEMPTS = '4'
 
-        const planRes = await runCli(['deploy', 'plan', '--env', 'sandbox', '--dir', appDir, '--json'])
+        const planRes = await runCli(['project', 'deploy', 'plan', '--env', 'sandbox', '--dir', appDir, '--json'])
         expect(planRes.exitCode).toBe(EXIT_CODES.OK)
         const planId = (JSON.parse(planRes.stdout).data as { plan_id: string }).plan_id
 
         // 1. deploy push --verify waits through two 404s on / until attempt 3 returns 200
         const pushRes = await runCli([
-          'deploy',
+          'project', 'deploy',
           'push',
           '--env',
           'sandbox',
@@ -148,7 +148,7 @@ describe('v0.2.9 P1 deploy, graph push, and app register fixes', () => {
         homeAttempts = 0
         homeStatuses = [524, 200]
         const verify524 = await runCli([
-          'deploy',
+          'project', 'deploy',
           'verify',
           '--env',
           'sandbox',
@@ -176,7 +176,7 @@ describe('v0.2.9 P1 deploy, graph push, and app register fixes', () => {
         homeAttempts = 0
         homeStatuses = [404, 404, 404, 404]
         const verifyFail = await runCli([
-          'deploy',
+          'project', 'deploy',
           'verify',
           '--env',
           'sandbox',
@@ -240,7 +240,7 @@ describe('v0.2.9 P1 deploy, graph push, and app register fixes', () => {
       const appDir = await initTemplateApp('Unhealthy App')
       try {
         const res = await runCli([
-          'deploy',
+          'project', 'deploy',
           'verify',
           '--env',
           'sandbox',
@@ -598,7 +598,7 @@ describe('v0.2.9 P1 deploy, graph push, and app register fixes', () => {
 
     it('aligns data.site_type with canonical project.site_type, exposes requested_site_type & canonical_site_type, and emits mapping notice', async () => {
       const fakeHome = makeTempDir('aisaas-reg-home-canon-')
-      const appDir = await initTemplateApp('FeedPulse App', 'tool-first')
+      const appDir = await initTemplateApp('FeedFinch App', 'tool-first')
 
       // Mode 1: server maps saas -> workspace directly on 200; Mode 2: server rejects saas with 400 and accepts workspace
       let rejectSaasWith400 = false
@@ -674,7 +674,7 @@ describe('v0.2.9 P1 deploy, graph push, and app register fixes', () => {
         const appsJson = JSON.parse(readFileSync(env1.data.apps_file, 'utf8')) as {
           apps: Record<string, { site_type: string }>
         }
-        expect(appsJson.apps['feedpulse-app'].site_type).toBe('workspace')
+        expect(appsJson.apps['feedfinch-app'].site_type).toBe('workspace')
 
         // Case 2: Server returns 400 for saas and CLI compat-retries with workspace
         rejectSaasWith400 = true

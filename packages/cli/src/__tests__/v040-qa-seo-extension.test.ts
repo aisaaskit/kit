@@ -9,7 +9,7 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { CliEnvelopeSchema, EXIT_CODES } from '@aisaaskit/core/contracts'
+import { CliEnvelopeSchema, EXIT_CODES } from '@aisaaskit/contracts'
 import {
   addExtensionCapability,
   auditFontDisplayInSources,
@@ -21,8 +21,8 @@ import {
   runCli,
   verifyExtensionArchiveRoot,
 } from '../index.js'
-import { capabilityReport } from '../services/capabilities.js'
-import { evaluateOgImageCheck } from '../services/qa.js'
+import { capabilityReport } from '../services/project/capabilities/index.js'
+import { evaluateOgImageCheck } from '../services/project/qa/index.js'
 
 const tempDirs: string[] = []
 

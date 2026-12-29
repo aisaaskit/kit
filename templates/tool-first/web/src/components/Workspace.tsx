@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { useAuth } from '../lib/auth'
+import { Link } from '../lib/router'
 import { getTrackerRequestHeaders, tracker } from '../lib/tracker'
 import { Button, buttonClasses } from './ui/button'
 import { Input } from './ui/input'
@@ -81,7 +82,7 @@ export function Workspace({ lastAnalysis }: WorkspaceProps) {
           ? 'Local trial · Create an account to try CSV exports. No real payments.'
           : googleConfigured
             ? 'Sign in to access your reports.'
-            : 'Sign-in is not configured.'
+            : 'Upgrade to Pro for unlimited CSV report exports and saved account history.'
 
   return (
     <section
@@ -95,41 +96,77 @@ export function Workspace({ lastAnalysis }: WorkspaceProps) {
         {statusText}
       </p>
 
-      {!authenticated && localMode && (
-        <div id="guest" className="flex flex-wrap items-center gap-2">
-          <Button id="register" disabled={busy} onClick={() => void runAction('register')}>
-            Create test account
-          </Button>
-          <Input
-            id="key"
-            aria-label="Access key"
-            type="password"
-            placeholder="Existing access key"
-            autoComplete="off"
-            value={accessKey}
-            onChange={(e) => setAccessKey(e.target.value)}
-            className="max-w-xs"
-          />
-          <Button
-            id="login"
-            variant="outline"
-            disabled={busy}
-            onClick={() => void runAction('login')}
-          >
-            Sign in
-          </Button>
-        </div>
-      )}
+      <div className="flex min-h-[36px] flex-wrap items-center gap-2">
+        {!authenticated && localMode && (
+          <div id="guest" className="flex flex-wrap items-center gap-2">
+            <Button id="register" disabled={busy} onClick={() => void runAction('register')}>
+              Create test account
+            </Button>
+            <Input
+              id="key"
+              aria-label="Access key"
+              type="password"
+              placeholder="Existing access key"
+              autoComplete="off"
+              value={accessKey}
+              onChange={(e) => setAccessKey(e.target.value)}
+              className="max-w-xs"
+            />
+            <Button
+              id="login"
+              variant="outline"
+              disabled={busy}
+              onClick={() => void runAction('login')}
+            >
+              Sign in
+            </Button>
+          </div>
+        )}
 
-      {!authenticated && googleConfigured && (
-        <a
-          id="google"
-          href={`/api/auth/google?visitor=${encodeURIComponent(tracker.visitorId)}`}
-          className={buttonClasses('default', 'md', 'mt-2')}
-        >
-          Sign in with Google
-        </a>
-      )}
+        {!authenticated && googleConfigured && (
+          <a
+            id="google"
+            href={`/api/auth/google?visitor=${encodeURIComponent(tracker.visitorId)}`}
+            className={buttonClasses('default', 'md')}
+          >
+            Sign in with Google
+          </a>
+        )}
+
+        {!loading && !authenticated && !localMode && !googleConfigured && (
+          <Link to="/billing" className={buttonClasses('default', 'md')}>
+            View Pro Plans
+          </Link>
+        )}
+
+        {authenticated && (
+          <div id="member" className="flex flex-wrap items-center gap-2">
+            {billingEnabled && !pro && localMode && (
+              <Button id="upgrade" disabled={busy} onClick={() => void runAction('upgrade')}>
+                Simulate upgrade · no charge
+              </Button>
+            )}
+            {billingEnabled && !pro && paddleConfigured && !localMode && (
+              <Button id="checkout" disabled={busy} onClick={() => void runAction('checkout')}>
+                Open Paddle checkout
+              </Button>
+            )}
+            {billingEnabled && pro && (
+              <Button id="export" disabled={busy} onClick={() => void runAction('export')}>
+                Download CSV
+              </Button>
+            )}
+            <Button
+              id="logout"
+              variant="outline"
+              disabled={busy}
+              onClick={() => void runAction('logout')}
+            >
+              Sign out
+            </Button>
+          </div>
+        )}
+      </div>
 
       {issuedSecret && (
         <p id="key-message" className="mt-3 mb-0 text-sm text-zinc-800 break-all">
@@ -138,34 +175,6 @@ export function Workspace({ lastAnalysis }: WorkspaceProps) {
             {issuedSecret}
           </code>
         </p>
-      )}
-
-      {authenticated && (
-        <div id="member" className="flex flex-wrap items-center gap-2 mt-2">
-          {billingEnabled && !pro && localMode && (
-            <Button id="upgrade" disabled={busy} onClick={() => void runAction('upgrade')}>
-              Simulate upgrade · no charge
-            </Button>
-          )}
-          {billingEnabled && !pro && paddleConfigured && !localMode && (
-            <Button id="checkout" disabled={busy} onClick={() => void runAction('checkout')}>
-              Open Paddle checkout
-            </Button>
-          )}
-          {billingEnabled && pro && (
-            <Button id="export" disabled={busy} onClick={() => void runAction('export')}>
-              Download CSV
-            </Button>
-          )}
-          <Button
-            id="logout"
-            variant="outline"
-            disabled={busy}
-            onClick={() => void runAction('logout')}
-          >
-            Sign out
-          </Button>
-        </div>
       )}
 
       {error && (

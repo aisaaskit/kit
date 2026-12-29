@@ -1,0 +1,43 @@
+id: aisaaskit-seo-geo
+version: 3.0.1
+layer: L2
+role_group: specialist
+stage: S2-S4
+kind: guard
+summary: SEO and GEO engineering guard enforcing zero-JS SSR first paint, canonical/hreflang, FAQ JSON-LD parity, CLS guards, empirical GEO levers, and IndexNow feedback
+triggers:
+  categories: [seo, geo, cwv, frontend]
+  symptoms: [faq_mismatch, cls_regression, missing_h1, undefined_leak, login_wall_on_public_page, indexing_lag]
+requires:
+  skills:
+    - aisaaskit-intake-triage
+    - aisaaskit-platform-evolve
+  commands:
+    - discover.keywords
+    - discover.spy
+    - project.qa.seo
+    - project.qa.smoke
+    - project.qa.walkthrough
+    - project.verify
+    - project.graph.export
+    - growth.diagnose
+    - growth.economics
+    - growth.seo
+    - growth.seo.verify
+    - growth.seo.matrix
+    - growth.keyword.expand
+    - growth.indexnow
+    - growth.openseo.init
+    - growth.openseo.run
+    - growth.experiment.list
+    - console.cred.exec
+    - ops.memory.add
+  permissions: [workspace.read, qa.run, dashboard.read, network.read, usage.read]
+  step_permissions:
+    growth.seo.verify: [dashboard.write]
+    growth.keyword.expand: [dashboard.write, network.write]
+    growth.indexnow: [network.write]
+    growth.openseo.init: [network.write]
+    growth.openseo.run: [network.write]
+    ops.memory.add: [dashboard.write]
+    project.graph.export: [workspace.write]

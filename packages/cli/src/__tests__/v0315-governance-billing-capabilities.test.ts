@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { runCli } from '../index.js'
 
 const tempDirs: string[] = []
@@ -99,7 +99,7 @@ describe('v0.3.15 CLI Governance: ai capabilities show/set & ai sandbox costs', 
 
     try {
       const setRes = await runCli([
-        'ai',
+        'console', 'ai',
         'capabilities',
         'set',
         '--project',
@@ -118,7 +118,7 @@ describe('v0.3.15 CLI Governance: ai capabilities show/set & ai sandbox costs', 
       expect(JSON.parse(setRes.stdout).data.configured).toBe(true)
 
       const showRes = await runCli([
-        'ai',
+        'console', 'ai',
         'capabilities',
         'show',
         '--project',
@@ -136,7 +136,7 @@ describe('v0.3.15 CLI Governance: ai capabilities show/set & ai sandbox costs', 
       expect(showData.config.skills[0].id).toBe('seo-audit')
 
       const costsRes = await runCli([
-        'ai',
+        'console', 'ai',
         'sandbox',
         'costs',
         '--project',

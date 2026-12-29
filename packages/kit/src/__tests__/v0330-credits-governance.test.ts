@@ -371,7 +371,7 @@ describe('v0.3.30 Credits Governance, Intro-Window Auto-Unlock, NOT NULL metadat
 
   it('P0 regression: grant() and onAccountCreated welcomeCredits succeed when metadata_json is TEXT NOT NULL DEFAULT \'{}\'', async () => {
     const db = new DatabaseSync(':memory:')
-    // Downstream app schema (e.g. RankCraft 0006_credits_and_platform.sql) with NOT NULL metadata_json
+    // Downstream app schema (e.g. Listvaro 0006_credits_and_platform.sql) with NOT NULL metadata_json
     db.exec(`
       CREATE TABLE aisaas_credit_grants (
         grant_id TEXT PRIMARY KEY,

@@ -472,6 +472,12 @@ describe('billing-ui: pricing / nav / login / account', () => {
     expect(status.textContent).toContain('GOOGLE_CLIENT_ID')
     expect(sanitizeNextPath('/billing?x=1')).toBe('/billing?x=1')
     expect(sanitizeNextPath('https://evil')).toBe('/account')
+    expect(sanitizeNextPath('/\t/evil.example')).toBe('/account')
+    expect(sanitizeNextPath('/foo\u0000bar')).toBe('/account')
+    expect(sanitizeNextPath('/foo\u007fbar')).toBe('/account')
+    expect(sanitizeNextPath('/LOGIN?next=%2Fbilling')).toBe('/account')
+    expect(sanitizeNextPath('/./login')).toBe('/account')
+    expect(sanitizeNextPath('/login-help')).toBe('/login-help')
   })
 
   it('account page labels orders and plan badge from available_plans', async () => {

@@ -13,10 +13,10 @@ import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { resolveTemplatesDir } from '../core/constants.js'
 import { runCli } from '../index.js'
-import { detectManagedModules, planModuleAdoption } from '../services/managed-modules.js'
+import { detectManagedModules, planModuleAdoption } from '../services/project/managed-modules.js'
 
 const REPO_ROOT = resolve(resolveTemplatesDir(), '..')
 const tempDirs: string[] = []
@@ -48,19 +48,24 @@ async function importKitDist<T = Record<string, unknown>>(subfile: string): Prom
   return (await import(url)) as T
 }
 
+async function importAgentDist<T = Record<string, unknown>>(subfile: string): Promise<T> {
+  const url = pathToFileURL(resolve(REPO_ROOT, 'packages', 'agent', 'dist', subfile)).href
+  return (await import(url)) as T
+}
+
 describe('v0.2.17 finishing touches & E2E agent compile seam check', () => {
   // ---------------------------------------------------------------------------
-  // 1. createAgentLoop alias (packages/kit/src/agent.ts)
+  // 1. createAgentLoop alias (packages/agent/src/index.ts)
   // ---------------------------------------------------------------------------
-  it('exports createAgentLoop alias identical to createAgent from @aisaaskit/kit/agent and accepts single or array MCP clients', async () => {
-    const agentMod = await importKitDist<{
+  it('exports createAgentLoop alias identical to createAgent from @aisaaskit/agent and accepts single or array MCP clients', async () => {
+    const agentMod = await importAgentDist<{
       createAgent: (opts: unknown) => unknown
       createAgentLoop: (opts: unknown) => unknown
-    }>('agent.js')
+    }>('index.js')
     expect(typeof agentMod.createAgent).toBe('function')
     expect(agentMod.createAgentLoop).toBe(agentMod.createAgent)
 
-    const mcpMod = await importKitDist<{
+    const mcpMod = await importAgentDist<{
       createMcpAgentTools: (clients: unknown) => Promise<Array<{ name: string }>>
     }>('mcp-client.js')
     const fakeClient = {
@@ -555,7 +560,7 @@ export function registerCustomCommerce(app: any) {
       ])
       expect(addRes.exitCode).toBe(EXIT_CODES.OK)
 
-      // Link workspace @aisaaskit/kit, @aisaaskit/core, zod, @types, and provide structural hono d.ts
+      // Link workspace @aisaaskit/kit, @aisaaskit/core, @aisaaskit/agent, zod, @types, and provide structural hono d.ts
       mkdirSync(join(appDir, 'node_modules', '@aisaaskit'), { recursive: true })
       symlinkSync(
         resolve(REPO_ROOT, 'packages', 'kit'),
@@ -565,6 +570,11 @@ export function registerCustomCommerce(app: any) {
       symlinkSync(
         resolve(REPO_ROOT, 'packages', 'core'),
         join(appDir, 'node_modules', '@aisaaskit', 'core'),
+        'dir',
+      )
+      symlinkSync(
+        resolve(REPO_ROOT, 'packages', 'agent'),
+        join(appDir, 'node_modules', '@aisaaskit', 'agent'),
         'dir',
       )
       symlinkSync(

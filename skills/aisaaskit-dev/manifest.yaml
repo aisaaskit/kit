@@ -1,12 +1,20 @@
 id: aisaaskit-dev
-version: 2.0.4
+version: 3.0.1
 layer: L1
+role_group: project_pipeline
+stage: S1-S4
 kind: workflow
-summary: End-to-end single-site and multi-site workspace AISaaS development, capability wiring, SDK version governance, AppGraph verification, and gated deployment workflow
+work_order_type: feature
+default_autonomy: A2
+summary: End-to-end single-site and multi-site AISaaS development, capability wiring, SDK version governance, AppGraph verification, and gated deployment
 triggers:
   categories: [dev, scaffold, deploy, adopt, upgrade, workspace]
   symptoms: [new_app_init, existing_repo_adopt, pre_release_verify, sdk_version_drift]
 requires:
+  skills:
+    - aisaaskit-intake-triage
+    - aisaaskit-platform-evolve
+    - aisaaskit-ui-craft
   commands:
     - schema.query
     - base.whoami
@@ -26,25 +34,55 @@ requires:
     - project.logs
     - project.upgrade
     - project.verify
+    - project.assets.optimize
     - project.graph.export
     - project.graph.query
     - project.graph.push
     - project.graph.diff
-    - qa.walkthrough
-    - env.provision
-    - env.check
-    - env.secrets
-    - env.set
-    - db.status
-    - db.migrate
-    - deploy.plan
-    - deploy.push
-    - deploy.verify
+    - project.qa.walkthrough
+    - project.env.provision
+    - project.env.check
+    - project.env.secrets
+    - project.env.set
+    - project.db.status
+    - project.db.migrate
+    - project.deploy.plan
+    - project.deploy.push
+    - project.deploy.ship
+    - project.deploy.releases
+    - project.deploy.verify
+    - console.cred.set
+    - console.cred.exec
+    - ops.cron.list
+    - ops.cron.pause
+    - ops.cron.resume
+    - ops.cron.run
     - ops.ticket.create
+    - ops.ticket.close
     - ops.loops
     - skill.install
-    - wiki.query
+    - discover.wiki.query
     - mcp.config
     - mcp.serve
-  permissions: [workspace.write, db.read, deploy.plan]
-outputs: [app_graph, verification_report, deploy_plan, release_record]
+  permissions: [workspace.write, db.read, deploy.plan, network.read, dashboard.read, logs.read, qa.run, env.read, deploy.read]
+  optional: [base.login]
+  permission_map:
+    workspace.read: workspace.write
+    fs.read: workspace.write
+    fs.write: workspace.write
+  step_permissions:
+    project.register: [dashboard.write]
+    project.freeze: [dashboard.write]
+    project.graph.push: [dashboard.write]
+    project.env.provision: [env.provision]
+    project.env.set: [env.secret.write]
+    project.db.migrate: [db.migrate]
+    project.deploy.push: [deploy.push]
+    project.deploy.ship: [deploy.push]
+    console.cred.set: [dashboard.write]
+    ops.cron.pause: [dashboard.write]
+    ops.cron.resume: [dashboard.write]
+    ops.cron.run: [dashboard.write]
+    ops.ticket.create: [dashboard.write]
+    ops.ticket.close: [dashboard.write]
+    discover.wiki.query: [dashboard.write]

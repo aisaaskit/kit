@@ -2,7 +2,7 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { runCli } from '../index.js'
 import {
   isPlaceholderKvId,
@@ -10,7 +10,7 @@ import {
   parseWranglerKvListOutput,
   parseWranglerQueuesListOutput,
   patchWranglerKvNamespaceId,
-} from '../services/env.js'
+} from '../services/project/env/index.js'
 
 const tempDirs: string[] = []
 function makeTempDir(prefix: string): string {
@@ -235,9 +235,7 @@ id = "placeholder-prod"
     const initialContent = makeWranglerJsoncFixture()
     writeFileSync(wranglerPath, initialContent, 'utf8')
 
-    const dryRes = await runCli([
-      'env',
-      'provision',
+    const dryRes = await runCli(['project', 'env', 'provision',
       '--env',
       'sandbox',
       '--dry-run',
@@ -372,7 +370,7 @@ exit 9
       process.env.AISAAS_WRANGLER_BIN = mockWrangler
       process.env.CLOUDFLARE_API_TOKEN = 'stale-token-triggers-fallback'
 
-      const res = await runCli(['env', 'provision', '--env', 'sandbox', '--dir', dir, '--json'])
+      const res = await runCli(['project', 'env', 'provision', '--env', 'sandbox', '--dir', dir, '--json'])
       expect(res.exitCode).toBe(EXIT_CODES.OK)
 
       const envelope = JSON.parse(res.stdout) as {
@@ -463,16 +461,21 @@ exit 9
       // Verify exact wrangler CLI invocations (CACHE created with --env sandbox; SESSIONS NOT re-created)
       const calls = readFileSync(callsLog, 'utf8').trim().split('\n')
       expect(calls).toContain('kv namespace list')
-      expect(calls).toContain('kv namespace create CACHE --env sandbox')
+      expect(
+        calls.some(
+          (c) =>
+            c.startsWith('kv namespace create CACHE ') &&
+            c.includes('--env sandbox') &&
+            c.includes('--config'),
+        ),
+      ).toBe(true)
       expect(calls.some((c) => c.includes('kv namespace create SESSIONS'))).toBe(false)
       expect(calls).toContain('queues list')
       expect(calls).toContain('queues create acme-saas-sandbox-jobs')
       expect(calls.some((c) => c.includes('queues create acme-saas-sandbox-emails'))).toBe(false)
 
       // Subsequent dry-run sees zero KV namespaces left to create
-      const dryAfter = await runCli([
-        'env',
-        'provision',
+      const dryAfter = await runCli(['project', 'env', 'provision',
         '--env',
         'sandbox',
         '--dry-run',
@@ -504,7 +507,7 @@ exit 9
     const jsoncDir = makeTempDir('aisaas-v0212-list-jsonc-')
     writeFileSync(join(jsoncDir, 'wrangler.jsonc'), makeWranglerJsoncFixture(), 'utf8')
 
-    const jsoncListRes = await runCli(['env', 'list', '--dir', jsoncDir, '--json'])
+    const jsoncListRes = await runCli(['project', 'env', 'list', '--dir', jsoncDir, '--json'])
     expect(jsoncListRes.exitCode).toBe(EXIT_CODES.OK)
     const jsoncEnvs = JSON.parse(jsoncListRes.stdout).data.environments as Array<{
       env: string
@@ -607,7 +610,7 @@ max_batch_size = 15
       'utf8',
     )
 
-    const tomlListRes = await runCli(['env', 'list', '--dir', tomlDir, '--json'])
+    const tomlListRes = await runCli(['project', 'env', 'list', '--dir', tomlDir, '--json'])
     expect(tomlListRes.exitCode).toBe(EXIT_CODES.OK)
     const tomlEnvs = JSON.parse(tomlListRes.stdout).data.environments as typeof jsoncEnvs
     const tomlLocal = tomlEnvs.find((e) => e.env === 'local')
@@ -627,9 +630,7 @@ max_batch_size = 15
     })
 
     // Dry-run env provision also works cleanly against wrangler.toml
-    const tomlDryRes = await runCli([
-      'env',
-      'provision',
+    const tomlDryRes = await runCli(['project', 'env', 'provision',
       '--env',
       'sandbox',
       '--dry-run',
@@ -665,13 +666,13 @@ max_batch_size = 15
       join(dir, 'wrangler.jsonc'),
       JSON.stringify(
         {
-          name: 'returnflow',
+          name: 'ecommercereturn',
           vars: {
             ENVIRONMENT: 'local',
           },
           env: {
             sandbox: {
-              name: 'returnflow-sandbox',
+              name: 'ecommercereturn-sandbox',
               vars: {
                 ENVIRONMENT: 'sandbox',
               },
@@ -697,7 +698,7 @@ max_batch_size = 15
       'utf8',
     )
 
-    const fallbackRes = await runCli(['env', 'diff', '--env', 'sandbox', '--dir', dir, '--json'])
+    const fallbackRes = await runCli(['project', 'env', 'diff', '--env', 'sandbox', '--dir', dir, '--json'])
     expect(fallbackRes.exitCode).toBe(EXIT_CODES.OK)
     const fallbackData = JSON.parse(fallbackRes.stdout).data as {
       in_sync: boolean
@@ -725,7 +726,7 @@ max_batch_size = 15
       'PADDLE_API_KEY=pdl_sdbx_local\nGOOGLE_CLIENT_ID=gid-local\n',
       'utf8',
     )
-    const localInSyncRes = await runCli(['env', 'diff', '--env', 'local', '--dir', dir, '--json'])
+    const localInSyncRes = await runCli(['project', 'env', 'diff', '--env', 'local', '--dir', dir, '--json'])
     expect(localInSyncRes.exitCode).toBe(EXIT_CODES.OK)
     const localInSyncData = JSON.parse(localInSyncRes.stdout).data as typeof fallbackData
     expect(localInSyncData.sources.example_file).toBe('.dev.vars.example')
@@ -739,9 +740,7 @@ max_batch_size = 15
 
     // 3. When .env.example is ALSO present, .env.example takes precedence over .dev.vars.example
     writeFileSync(join(dir, '.env.example'), 'ENVIRONMENT=\nCUSTOM_ONLY_KEY=\n', 'utf8')
-    const preferDotEnvRes = await runCli([
-      'env',
-      'diff',
+    const preferDotEnvRes = await runCli(['project', 'env', 'diff',
       '--env',
       'sandbox',
       '--dir',

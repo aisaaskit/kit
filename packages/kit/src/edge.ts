@@ -5,7 +5,7 @@ export interface SafeFetchOptions {
   maxRedirects?: number
   allowedProtocols?: readonly string[]
   allowedHosts?: readonly string[]
-  /** Permits `http://` and private/loopback targets exclusively for explicit local dev/test opt-in. */
+  /** Permits `http://` for public targets (never permits private, loopback, or cloud metadata hosts). */
   allowInsecureHttp?: boolean
   /** Permits the initial URL's exact origin when local dev HTTP is used, while still blocking all redirects to private/loopback/metadata IPs. */
   allowInitialPrivateOrigin?: boolean
@@ -268,8 +268,19 @@ export async function assertSafeUrl(
   }
 
   const allowedProtocols =
-    options.allowedProtocols ?? (options.allowInsecureHttp ? ['http:', 'https:'] : ['http:', 'https:'])
-  if (!allowedProtocols.includes(parsed.protocol)) {
+    options.allowedProtocols ?? (options.allowInsecureHttp ? ['http:', 'https:'] : ['https:'])
+  const isExemptOrigin =
+    Boolean(options.exemptedOrigin) && parsed.origin === options.exemptedOrigin
+  const effectiveProtocols =
+    options.allowedProtocols ??
+    (options.allowInsecureHttp || isExemptOrigin ? ['http:', 'https:'] : ['https:'])
+
+  // Block non-HTTP(S) protocols before inspecting hostnames
+  if (
+    parsed.protocol !== 'http:' &&
+    parsed.protocol !== 'https:' &&
+    !allowedProtocols.includes(parsed.protocol)
+  ) {
     throw new AisaasError('SSRF_BLOCKED', `Blocked URL protocol "${parsed.protocol}"`)
   }
 
@@ -278,18 +289,15 @@ export async function assertSafeUrl(
     throw new AisaasError('SSRF_BLOCKED', 'Blocked empty URL hostname')
   }
 
-  // Cloud metadata targets are ALWAYS blocked (even for exempted local dev origins)
-  if (!options.allowInsecureHttp && isCloudMetadataTarget(hostname)) {
+  // Cloud metadata targets are ALWAYS blocked (even when allowInsecureHttp or allowInitialPrivateOrigin is set)
+  if (isCloudMetadataTarget(hostname)) {
     if (isPrivateOrReservedIp(hostname)) {
       throw new AisaasError('SSRF_BLOCKED', `Blocked private/loopback/metadata IP "${hostname}"`)
     }
     throw new AisaasError('SSRF_BLOCKED', `Blocked cloud metadata host "${hostname}"`)
   }
 
-  const isExemptOrigin =
-    Boolean(options.exemptedOrigin) && parsed.origin === options.exemptedOrigin
-
-  if (!options.allowInsecureHttp && !isExemptOrigin) {
+  if (!isExemptOrigin) {
     if (
       BLOCKED_HOSTNAMES.has(hostname) ||
       BLOCKED_HOSTNAME_SUFFIXES.some((suffix) => hostname.endsWith(suffix))
@@ -305,16 +313,20 @@ export async function assertSafeUrl(
     if (isPrivateOrReservedIp(hostname)) {
       throw new AisaasError('SSRF_BLOCKED', `Blocked private/loopback/metadata IP "${hostname}"`)
     }
+  }
 
-    if (options.resolveHost) {
-      const resolvedIps = await options.resolveHost(hostname)
-      for (const ip of resolvedIps) {
-        if (isPrivateOrReservedIp(ip)) {
-          throw new AisaasError(
-            'SSRF_BLOCKED',
-            `Hostname "${hostname}" resolved to blocked private/metadata IP "${ip}"`,
-          )
-        }
+  if (!effectiveProtocols.includes(parsed.protocol)) {
+    throw new AisaasError('SSRF_BLOCKED', `Blocked URL protocol "${parsed.protocol}"`)
+  }
+
+  if (!isExemptOrigin && options.resolveHost) {
+    const resolvedIps = await options.resolveHost(hostname)
+    for (const ip of resolvedIps) {
+      if (isPrivateOrReservedIp(ip)) {
+        throw new AisaasError(
+          'SSRF_BLOCKED',
+          `Hostname "${hostname}" resolved to blocked private/metadata IP "${ip}"`,
+        )
       }
     }
   }
@@ -463,6 +475,48 @@ export async function safeFetch(
   } finally {
     cleanup()
   }
+}
+
+export interface SafeFetchWithAllowlistOptions
+  extends Omit<
+    SafeFetchOptions,
+    'allowedHosts' | 'allowedProtocols' | 'allowInsecureHttp' | 'allowInitialPrivateOrigin'
+  > {
+  /** Required non-empty hostname allowlist (exact host, `.domain.com`, or `*.domain.com`). */
+  allowedHosts: readonly string[]
+}
+
+/**
+ * Fail-closed allowlisted outbound HTTPS fetch primitive for Cloudflare Workers & Node.
+ * - Forces `redirect: 'manual'` on every hop (compatible with CF Workers `<2026-12-22`).
+ * - Requires a non-empty `allowedHosts` list (throws `VALIDATION_ERROR` if empty).
+ * - Enforces `https:` only and validates initial URL + every redirect hop against `allowedHosts`
+ *   and the private/loopback/cloud-metadata IP blocklist (`169.254.169.254`, `127/8`, `10/8`,
+ *   `172.16/12`, `192.168/16`, `::1`, `fc00::/7`, etc.).
+ */
+export async function safeFetchWithAllowlist(
+  inputUrl: string | URL,
+  options: SafeFetchWithAllowlistOptions,
+  init: RequestInit = {},
+): Promise<Response> {
+  const normalizedAllowlist = (options?.allowedHosts ?? [])
+    .map((entry) => (typeof entry === 'string' ? entry.trim() : ''))
+    .filter((entry) => entry.length > 0)
+  if (normalizedAllowlist.length === 0) {
+    throw new AisaasError(
+      'VALIDATION_ERROR',
+      'safeFetchWithAllowlist requires a non-empty allowedHosts list',
+      { status: 400 },
+    )
+  }
+
+  return safeFetch(inputUrl, init, {
+    ...options,
+    allowedHosts: normalizedAllowlist,
+    allowedProtocols: ['https:'],
+    allowInsecureHttp: false,
+    allowInitialPrivateOrigin: false,
+  })
 }
 
 /**

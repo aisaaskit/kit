@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
-import { syncQAEvents } from '../services/events-sync.js'
+import { syncQAEvents } from '../services/ops/events-sync.js'
 
 const dirs: string[] = []
 afterEach(() => {

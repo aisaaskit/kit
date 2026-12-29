@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import {
   appendFileSync,
   closeSync,
@@ -19,7 +20,7 @@ import {
   type LoopId,
   type LoopLogEntry,
   type LoopPhase,
-} from '@aisaaskit/core/contracts'
+} from '@aisaaskit/contracts'
 import { getStringFlag, type FlagValue } from './argv.js'
 import { writeFileAtomicSecure } from './atomic-fs.js'
 import { resolveOptionalConsoleCredentials } from './console-client.js'
@@ -32,13 +33,9 @@ const SKIP_TELEMETRY_COMMANDS = new Set([
   'schema.query',
   'base.version',
   'project.logs',
-  'obs.logs',
-  'obs.errors',
-  'obs.loops',
-  'obs.loops.sync',
-  'obs.costs',
-  'obs.usage',
-  'obs.jobs',
+  'project.runtime',
+  'ops.loops',
+  'ops.patrol.loops',
 ])
 
 function inferLoopId(commandId: string): LoopId {
@@ -51,18 +48,15 @@ function inferLoopId(commandId: string): LoopId {
   }
   if (
     commandId.startsWith('discover.') ||
-    commandId.startsWith('research.') ||
     commandId.startsWith('growth.') ||
     commandId.startsWith('ml.')
   ) {
     return 'L3_saas_growth_conversion'
   }
   if (
-    commandId.startsWith('patrol.') ||
-    commandId.startsWith('pipeline.') ||
-    commandId.startsWith('eval.') ||
-    commandId.startsWith('evolution.') ||
-    commandId.startsWith('ai.')
+    commandId.startsWith('ops.patrol.') ||
+    commandId.startsWith('ops.meta.') ||
+    commandId.startsWith('console.ai.')
   ) {
     return 'L4_meta_evolve'
   }
@@ -130,7 +124,20 @@ function inferProjectId(projectDir: string): string {
   return '_platform'
 }
 
-function mapFailureCategory(rawCategory: string | undefined, exitCode: number): FailureCategory | null {
+const CLI_OR_TOOLCHAIN_GATE_CODES = new Set([
+  'CLI_VERSION_BLOCKED',
+  'DIRTY_WORKTREE',
+  'SDK_POLICY_DOCTOR_FAILED',
+  'DOCTOR_AUDIT_FAILED',
+  'SKILL_DOCTOR_FAILED',
+  'CONTRACT_AUDIT_FAILED',
+])
+
+export function mapFailureCategory(
+  rawCategory: string | undefined,
+  exitCode: number,
+  errorCode?: string | null,
+): FailureCategory | null {
   if (!rawCategory) return null
   if (exitCode === 4 || exitCode === 6 || exitCode === 8 || rawCategory === 'auth' || rawCategory === 'permission') {
     return 'permission_or_budget_blocked'
@@ -139,6 +146,9 @@ function mapFailureCategory(rawCategory: string | undefined, exitCode: number): 
     return 'env_or_browser_flaky'
   }
   if (rawCategory === 'gate') {
+    if (errorCode && CLI_OR_TOOLCHAIN_GATE_CODES.has(errorCode)) {
+      return 'tool_or_cli_error'
+    }
     return 'product_defect'
   }
   return 'tool_or_cli_error'
@@ -193,13 +203,147 @@ function resolveStateDir(
 
 export const EVOLUTION_LOOP_LOGS_FILE = 'evolution-loop-logs.jsonl'
 export const EVOLUTION_LOOP_LOGS_CURSOR = 'evolution-loop-logs.cursor'
+export const HELD_LOOP_LOGS_FILE = 'loop-logs.held.jsonl'
 
-export function shouldMirrorToEvolutionPlane(entry: LoopLogEntry): boolean {
+export interface TelemetryQueueScope {
+  env: 'local' | 'sandbox' | 'production'
+  destination?: string | null
+  workspaceId?: string | null
+  projectId?: string | null
+}
+
+function sanitizeQueueToken(raw: string | null | undefined, fallback: string): string {
+  const cleaned = (raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32)
+  return cleaned || fallback
+}
+
+export function normalizeDestinationOrigin(baseUrl: string | null | undefined): string {
+  if (!baseUrl || !baseUrl.trim()) return 'local'
+  try {
+    return new URL(baseUrl.trim()).origin.toLowerCase()
+  } catch {
+    return baseUrl.trim().replace(/\/+$/, '').toLowerCase()
+  }
+}
+
+export function buildScopedQueueFiles(scope: TelemetryQueueScope): {
+  queueKey: string
+  fileName: string
+  cursorFileName: string
+} {
+  const workspace = sanitizeQueueToken(scope.workspaceId, 'default')
+  const project = sanitizeQueueToken(scope.projectId, '_platform')
+  const destination = normalizeDestinationOrigin(scope.destination)
+  const env = scope.env
+  const digest = createHash('sha256')
+    .update(`${workspace}|${project}|${destination}|${env}`)
+    .digest('hex')
+    .slice(0, 12)
+  const queueKey = `${env}.${project}.${digest}`
+  return {
+    queueKey,
+    fileName: `loop-logs.${queueKey}.jsonl`,
+    cursorFileName: `loop-logs.${queueKey}.cursor`,
+  }
+}
+
+export function buildScopedCursorFileName(opts: {
+  baseFileName: string
+  env?: 'sandbox' | 'production'
+  destination: string
+  workspaceId?: string | null
+  projectId?: string | null
+}): string {
+  const stem = opts.baseFileName.replace(/\.jsonl$/i, '')
+  const workspace = sanitizeQueueToken(opts.workspaceId, 'default')
+  const project = sanitizeQueueToken(opts.projectId, 'any')
+  const destination = normalizeDestinationOrigin(opts.destination)
+  const env = opts.env ?? 'any'
+  const digest = createHash('sha256')
+    .update(`${stem}|${workspace}|${project}|${destination}|${env}`)
+    .digest('hex')
+    .slice(0, 12)
+  return `${stem}.${env}.${digest}.cursor`
+}
+
+export function shouldMirrorToEvolutionPlane(entry: Pick<LoopLogEntry, 'loop_id' | 'outcome'>): boolean {
   return (
     entry.loop_id === 'L2_sdk_cli_qa_repair' ||
     entry.loop_id === 'L4_meta_evolve' ||
     entry.outcome === 'failed'
   )
+}
+
+function readScopedAuthJsonCredentials(
+  envName: 'production' | 'sandbox',
+  env: NodeJS.ProcessEnv = process.env,
+): { dashboardUrl?: string; token?: string; workspaceId?: string } {
+  const authPath = join(resolveConfigDir({ env }), 'auth.json')
+  if (!existsSync(authPath)) return {}
+  try {
+    const parsed = JSON.parse(readFileSync(authPath, 'utf8')) as Record<string, unknown>
+    const profiles =
+      parsed.profiles && typeof parsed.profiles === 'object'
+        ? (parsed.profiles as Record<string, unknown>)
+        : undefined
+    const scoped =
+      (profiles?.[envName] && typeof profiles[envName] === 'object'
+        ? (profiles[envName] as Record<string, unknown>)
+        : undefined) ??
+      (parsed[envName] && typeof parsed[envName] === 'object'
+        ? (parsed[envName] as Record<string, unknown>)
+        : undefined)
+    if (!scoped) return {}
+    const pick = (keys: string[]): string | undefined => {
+      for (const k of keys) {
+        const val = scoped[k]
+        if (typeof val === 'string' && val.trim()) return val.trim()
+      }
+      return undefined
+    }
+    return {
+      dashboardUrl: pick(['console_url', 'dashboard_url', 'control_url', 'url', 'dashboardUrl']),
+      token: pick(['token', 'api_token', 'access_token', 'control_token', 'apiToken']),
+      workspaceId: pick(['workspace_id', 'workspaceId', 'workspace']),
+    }
+  } catch {
+    return {}
+  }
+}
+
+/**
+ * Strictly resolve telemetry destination credentials for `sandbox` or `production`.
+ * NEVER falls back from `sandbox` to `production` or resolves remote destinations for `local`.
+ */
+export function resolveStrictTelemetryConsoleCredentials(
+  envName: 'production' | 'sandbox',
+  opts?: { workspaceId?: string },
+): { dashboardUrl?: string; token?: string; workspaceId?: string } {
+  const primary = resolveOptionalConsoleCredentials(envName, {
+    consoleEnv: envName,
+    ...(opts?.workspaceId ? { workspaceId: opts.workspaceId } : {}),
+  })
+  const authJson = readScopedAuthJsonCredentials(envName)
+  if (primary.dashboardUrl && primary.token) {
+    return {
+      dashboardUrl: primary.dashboardUrl,
+      token: primary.token,
+      workspaceId: opts?.workspaceId ?? primary.workspaceId ?? authJson.workspaceId,
+    }
+  }
+  if (authJson.dashboardUrl && authJson.token) {
+    return {
+      dashboardUrl: authJson.dashboardUrl,
+      token: authJson.token,
+      workspaceId: opts?.workspaceId ?? authJson.workspaceId ?? primary.workspaceId,
+    }
+  }
+  return {}
 }
 
 export function getGlobalStateDir(env: NodeJS.ProcessEnv = process.env): string {
@@ -285,7 +429,12 @@ export function recordCliExecutionTelemetry(opts: {
     const globalStateDir = getGlobalStateDir()
 
     const nowIso = new Date().toISOString()
-    const envNameRaw = getStringFlag(opts.flags, 'env') ?? process.env.AISAAS_ENV
+    const envelopeTargetEnv =
+      typeof env.target?.env === 'string' && env.target.env.trim()
+        ? env.target.env.trim()
+        : undefined
+    const envNameRaw =
+      getStringFlag(opts.flags, 'env') ?? envelopeTargetEnv ?? process.env.AISAAS_ENV
     const targetEnv =
       envNameRaw === 'production' || envNameRaw === 'sandbox' || envNameRaw === 'local'
         ? envNameRaw
@@ -332,7 +481,11 @@ export function recordCliExecutionTelemetry(opts: {
       outcome,
       verdict: env.verdict ?? 'not_applicable',
       failure_code: env.error?.code ?? null,
-      failure_category: mapFailureCategory(env.error?.category, opts.result.exitCode),
+      failure_category: mapFailureCategory(
+        env.error?.category,
+        opts.result.exitCode,
+        env.error?.code,
+      ),
       graph_node_ids: extractGraphNodeIds(env.data),
       artifact_refs: extractArtifactRefs(env.data),
       tokens_in: 0,
@@ -365,17 +518,49 @@ export function recordCliExecutionTelemetry(opts: {
       appendFileSync(join(globalStateDir, 'logs.jsonl'), runtimeLine, 'utf8')
     }
 
-    if (!skipGlobal) {
-      spawnAutoSyncFlush(stateDir, targetEnv === 'sandbox' ? 'sandbox' : 'production')
+    // P0-02: `local` telemetry stays on the local machine by default — never enqueue or ship to Console.
+    if ((targetEnv === 'sandbox' || targetEnv === 'production') && !skipGlobal) {
+      const explicitWorkspace =
+        getStringFlag(opts.flags, 'workspace')?.trim() ||
+        process.env.AISAAS_WORKSPACE_ID?.trim() ||
+        undefined
+      const strictCreds = resolveStrictTelemetryConsoleCredentials(targetEnv, {
+        workspaceId: explicitWorkspace,
+      })
+      const scoped = buildScopedQueueFiles({
+        env: targetEnv,
+        destination: strictCreds.dashboardUrl ?? 'unconfigured',
+        workspaceId: strictCreds.workspaceId ?? explicitWorkspace ?? null,
+        projectId,
+      })
+      appendFileSync(join(stateDir, scoped.fileName), loopLine, 'utf8')
+
+      if (strictCreds.dashboardUrl && strictCreds.token) {
+        spawnAutoSyncFlush(stateDir, targetEnv, {
+          fileName: scoped.fileName,
+          cursorFileName: scoped.cursorFileName,
+          dashboardUrl: strictCreds.dashboardUrl,
+          token: strictCreds.token,
+          projectId,
+          workspaceId: strictCreds.workspaceId ?? explicitWorkspace,
+        })
+      }
     }
 
+    // Explicit evolution mirror policy: ONLY L2/L4 or failed sandbox events mirror to production evolution queue.
     if (targetEnv === 'sandbox' && shouldMirrorToEvolutionPlane(loopEntry) && !skipGlobal) {
       mkdirSync(globalStateDir, { recursive: true })
       appendFileSync(join(globalStateDir, EVOLUTION_LOOP_LOGS_FILE), loopLine, 'utf8')
-      spawnAutoSyncFlush(globalStateDir, 'production', {
-        fileName: EVOLUTION_LOOP_LOGS_FILE,
-        cursorFileName: EVOLUTION_LOOP_LOGS_CURSOR,
-      })
+      const prodCreds = resolveStrictTelemetryConsoleCredentials('production')
+      if (prodCreds.dashboardUrl && prodCreds.token) {
+        spawnAutoSyncFlush(globalStateDir, 'production', {
+          fileName: EVOLUTION_LOOP_LOGS_FILE,
+          dashboardUrl: prodCreds.dashboardUrl,
+          token: prodCreds.token,
+          workspaceId: prodCreds.workspaceId,
+          allowEvolutionMirror: true,
+        })
+      }
     }
   } catch {
     // Telemetry must NEVER break CLI execution
@@ -421,12 +606,119 @@ function releaseFlushLock(lockPath: string): void {
   }
 }
 
-/**
- * Pure cursor-based flush with exclusive lockfile: reads unsynced loop-log lines after
- * `loop-logs.cursor` (line index), POSTs up to `max` to /v1/control/loop-logs/batch,
- * and advances cursor atomically only on HTTP 200.
- */
-export async function flushLoopLogsOnce(opts: {
+export type LoopLogRecordDisposition =
+  | 'send'
+  | 'skip_local'
+  | 'skip_other_env'
+  | 'skip_other_scope'
+  | 'skip_evolution_policy'
+  | 'hold_unattributable'
+
+export function classifyLoopLogRecordForDestination(
+  record: Record<string, unknown>,
+  opts: {
+    env?: 'sandbox' | 'production'
+    projectId?: string
+    workspaceId?: string
+    allowEvolutionMirror?: boolean
+  },
+): LoopLogRecordDisposition {
+  const rawEnv = typeof record.env === 'string' ? record.env.trim().toLowerCase() : ''
+  const normEnv = rawEnv === 'prod' ? 'production' : rawEnv
+  if (normEnv === 'local') {
+    return 'skip_local'
+  }
+  if (normEnv !== 'sandbox' && normEnv !== 'production') {
+    return 'hold_unattributable'
+  }
+
+  if (opts.projectId) {
+    const recProject = typeof record.project_id === 'string' ? record.project_id.trim() : ''
+    if (!recProject) {
+      return 'hold_unattributable'
+    }
+    if (recProject !== opts.projectId) {
+      return 'skip_other_scope'
+    }
+  }
+
+  if (opts.workspaceId) {
+    const recWorkspace =
+      typeof record.workspace_id === 'string' && record.workspace_id.trim()
+        ? record.workspace_id.trim()
+        : null
+    if (recWorkspace && recWorkspace !== opts.workspaceId) {
+      return 'skip_other_scope'
+    }
+  }
+
+  if (opts.allowEvolutionMirror) {
+    if (normEnv !== 'sandbox') {
+      return opts.env && normEnv !== opts.env ? 'skip_other_env' : 'skip_evolution_policy'
+    }
+    const loopId = typeof record.loop_id === 'string' ? record.loop_id : ''
+    const outcome = typeof record.outcome === 'string' ? record.outcome : ''
+    const eligible =
+      loopId === 'L2_sdk_cli_qa_repair' ||
+      loopId === 'L4_meta_evolve' ||
+      outcome === 'failed'
+    return eligible ? 'send' : 'skip_evolution_policy'
+  }
+
+  if (opts.env && normEnv !== opts.env) {
+    return 'skip_other_env'
+  }
+
+  return 'send'
+}
+
+function recordHeldUnattributableEntries(
+  stateDir: string,
+  entries: Array<{ line_index: number; raw: string; log_id: string | null }>,
+): void {
+  if (entries.length === 0) return
+  try {
+    mkdirSync(stateDir, { recursive: true })
+    const heldPath = join(stateDir, HELD_LOOP_LOGS_FILE)
+    const existingKeys = new Set<string>()
+    if (existsSync(heldPath)) {
+      for (const line of readFileSync(heldPath, 'utf8').split('\n')) {
+        if (!line.trim()) continue
+        try {
+          const parsed = JSON.parse(line) as { dedupe_key?: string }
+          if (parsed.dedupe_key) existingKeys.add(parsed.dedupe_key)
+        } catch {
+          // ignore corrupt held line
+        }
+      }
+    }
+    const toAppend: string[] = []
+    for (const item of entries) {
+      const dedupeKey = item.log_id
+        ? `id:${item.log_id}`
+        : `sha:${createHash('sha256').update(item.raw).digest('hex').slice(0, 16)}`
+      if (existingKeys.has(dedupeKey)) continue
+      existingKeys.add(dedupeKey)
+      toAppend.push(
+        JSON.stringify({
+          dedupe_key: dedupeKey,
+          line_index: item.line_index,
+          log_id: item.log_id,
+          reason: 'unattributable_legacy_record',
+          held_at: new Date().toISOString(),
+          raw: item.raw,
+        }) + '\n',
+      )
+    }
+    if (toAppend.length > 0) {
+      appendFileSync(heldPath, toAppend.join(''), 'utf8')
+    }
+  } catch {
+    // never break flush on held-ledger write failure
+  }
+}
+
+export interface FlushLoopLogsOptions {
   stateDir: string
   baseUrl: string
   token: string
@@ -434,14 +726,67 @@ export async function flushLoopLogsOnce(opts: {
   max?: number
   fileName?: string
   cursorFileName?: string
-}): Promise<{ sent: number; advanced: boolean; status?: number; skipped_locked?: boolean }> {
-  const file = join(opts.stateDir, opts.fileName ?? 'loop-logs.jsonl')
-  const cursorFile = join(opts.stateDir, opts.cursorFileName ?? 'loop-logs.cursor')
-  if (!existsSync(file)) return { sent: 0, advanced: false }
+  /** Strict destination environment filter. Required for mixed legacy queues to prevent cross-env leaks. */
+  env?: 'sandbox' | 'production'
+  /** Optional project scope filter. */
+  projectId?: string
+  /** Optional workspace scope filter. */
+  workspaceId?: string
+  /** Explicitly authorize evolution mirror flush (only L2/L4/failed sandbox records -> production). */
+  allowEvolutionMirror?: boolean
+}
+
+export interface FlushLoopLogsResult {
+  sent: number
+  advanced: boolean
+  status?: number
+  skipped_locked?: boolean
+  held?: number
+  skipped_local?: number
+  skipped_other_env?: number
+  skipped_other_scope?: number
+  skipped_evolution_policy?: number
+  ambiguous_env?: boolean
+  network_error?: string
+  cursor_file?: string
+}
+
+/**
+ * Destination-isolated, per-record cursor flush with exclusive lockfile:
+ * - Reads unsynced loop-log lines after the destination-scoped cursor (line index).
+ * - Inspects each record's ownership individually (`local` stays local; missing-env legacy records
+ *   are held in `loop-logs.held.jsonl` instead of leaking; wrong-env/wrong-scope records are skipped
+ *   for this destination while remaining available to their own destination cursor).
+ * - Enforces evolution mirror eligibility when flushing `evolution-loop-logs.jsonl`.
+ * - Advances cursor atomically ONLY on HTTP 200 (never skips failed records on 503/disconnect/restart).
+ */
+export async function flushLoopLogsOnce(opts: FlushLoopLogsOptions): Promise<FlushLoopLogsResult> {
+  const fileName = opts.fileName ?? 'loop-logs.jsonl'
+  const file = join(opts.stateDir, fileName)
+  const allowEvolutionMirror =
+    opts.allowEvolutionMirror === true || fileName === EVOLUTION_LOOP_LOGS_FILE
+  const hasExplicitScope = Boolean(
+    opts.env || opts.workspaceId || opts.projectId || allowEvolutionMirror,
+  )
+  const cursorFileName =
+    opts.cursorFileName ??
+    (hasExplicitScope
+      ? buildScopedCursorFileName({
+          baseFileName: fileName,
+          env: opts.env,
+          destination: opts.baseUrl,
+          workspaceId: opts.workspaceId,
+          projectId: opts.projectId,
+        })
+      : fileName === 'loop-logs.jsonl'
+        ? 'loop-logs.cursor'
+        : `${fileName.replace(/\.jsonl$/i, '')}.cursor`)
+  const cursorFile = join(opts.stateDir, cursorFileName)
+  if (!existsSync(file)) return { sent: 0, advanced: false, cursor_file: cursorFileName }
 
   const lockPath = `${cursorFile}.lock`
   if (!acquireFlushLock(lockPath)) {
-    return { sent: 0, advanced: false, skipped_locked: true }
+    return { sent: 0, advanced: false, skipped_locked: true, cursor_file: cursorFileName }
   }
 
   try {
@@ -452,35 +797,138 @@ export async function flushLoopLogsOnce(opts: {
     }
     const lines = readFileSync(file, 'utf8').split('\n').filter((l) => l.trim().length > 0)
     if (cursor > lines.length) cursor = 0
-    const slice = lines.slice(cursor, cursor + (opts.max ?? AUTO_SYNC_BATCH_MAX))
-    if (slice.length === 0) return { sent: 0, advanced: false }
-    const logs: unknown[] = []
-    for (const l of slice) {
+    if (cursor >= lines.length) {
+      return { sent: 0, advanced: false, cursor_file: cursorFileName }
+    }
+
+    const maxBatch = Math.max(1, opts.max ?? AUTO_SYNC_BATCH_MAX)
+    const logs: Record<string, unknown>[] = []
+    const seenRemoteEnvs = new Set<string>()
+    const heldEntries: Array<{ line_index: number; raw: string; log_id: string | null }> = []
+    let skippedLocal = 0
+    let skippedOtherEnv = 0
+    let skippedOtherScope = 0
+    let skippedEvolutionPolicy = 0
+    let nextCursor = cursor
+
+    for (let idx = cursor; idx < lines.length; idx++) {
+      const rawLine = lines[idx]!
+      let parsed: unknown
       try {
-        logs.push(JSON.parse(l))
+        parsed = JSON.parse(rawLine)
       } catch {
-        // skip corrupt line but still advance past it
+        // Corrupt line: skip and advance past it only once batch completes
+        nextCursor = idx + 1
+        continue
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        heldEntries.push({ line_index: idx, raw: rawLine, log_id: null })
+        nextCursor = idx + 1
+        continue
+      }
+      const rec = parsed as Record<string, unknown>
+      const disposition = classifyLoopLogRecordForDestination(rec, {
+        env: opts.env,
+        projectId: opts.projectId,
+        workspaceId: opts.workspaceId,
+        allowEvolutionMirror,
+      })
+
+      if (disposition === 'send') {
+        const recEnv = String(rec.env ?? '').trim().toLowerCase()
+        const normEnv = recEnv === 'prod' ? 'production' : recEnv
+        if (!opts.env && !allowEvolutionMirror) {
+          seenRemoteEnvs.add(normEnv)
+          if (seenRemoteEnvs.size > 1) {
+            // Mixed remote envs in legacy queue without explicit destination env -> fail closed!
+            recordHeldUnattributableEntries(opts.stateDir, heldEntries)
+            return {
+              sent: 0,
+              advanced: false,
+              ambiguous_env: true,
+              held: heldEntries.length,
+              skipped_local: skippedLocal,
+              skipped_other_env: skippedOtherEnv,
+              skipped_other_scope: skippedOtherScope,
+              skipped_evolution_policy: skippedEvolutionPolicy,
+              cursor_file: cursorFileName,
+            }
+          }
+        }
+        logs.push(rec)
+        nextCursor = idx + 1
+        if (logs.length >= maxBatch) {
+          break
+        }
+      } else {
+        if (disposition === 'hold_unattributable') {
+          heldEntries.push({
+            line_index: idx,
+            raw: rawLine,
+            log_id: typeof rec.log_id === 'string' ? rec.log_id : null,
+          })
+        } else if (disposition === 'skip_local') {
+          skippedLocal += 1
+        } else if (disposition === 'skip_other_env') {
+          skippedOtherEnv += 1
+        } else if (disposition === 'skip_other_scope') {
+          skippedOtherScope += 1
+        } else if (disposition === 'skip_evolution_policy') {
+          skippedEvolutionPolicy += 1
+        }
+        nextCursor = idx + 1
       }
     }
-    if (logs.length === 0) {
-      writeFileAtomicSecure(cursorFile, String(cursor + slice.length), 0o600)
-      return { sent: 0, advanced: true }
+
+    if (heldEntries.length > 0) {
+      recordHeldUnattributableEntries(opts.stateDir, heldEntries)
     }
+
+    const stats = {
+      ...(heldEntries.length > 0 ? { held: heldEntries.length } : {}),
+      ...(skippedLocal > 0 ? { skipped_local: skippedLocal } : {}),
+      ...(skippedOtherEnv > 0 ? { skipped_other_env: skippedOtherEnv } : {}),
+      ...(skippedOtherScope > 0 ? { skipped_other_scope: skippedOtherScope } : {}),
+      ...(skippedEvolutionPolicy > 0 ? { skipped_evolution_policy: skippedEvolutionPolicy } : {}),
+      cursor_file: cursorFileName,
+    }
+
+    if (logs.length === 0) {
+      if (nextCursor > cursor) {
+        writeFileAtomicSecure(cursorFile, String(nextCursor), 0o600)
+        return { sent: 0, advanced: true, ...stats }
+      }
+      return { sent: 0, advanced: false, ...stats }
+    }
+
     const fetchFn = opts.fetchImpl ?? globalThis.fetch
-    const res = await fetchFn(`${opts.baseUrl.replace(/\/+$/, '')}/v1/control/loop-logs/batch`, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        accept: 'application/json',
-        authorization: `Bearer ${opts.token}`,
-      },
-      body: JSON.stringify({ logs }),
-      redirect: 'error',
-      signal: AbortSignal.timeout(5000),
-    })
-    if (res.status !== 200) return { sent: logs.length, advanced: false, status: res.status }
-    writeFileAtomicSecure(cursorFile, String(cursor + slice.length), 0o600)
-    return { sent: logs.length, advanced: true, status: 200 }
+    let res: Response
+    try {
+      res = await fetchFn(`${opts.baseUrl.replace(/\/+$/, '')}/v1/control/loop-logs/batch`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json',
+          authorization: `Bearer ${opts.token}`,
+        },
+        body: JSON.stringify({ logs }),
+        redirect: 'error',
+        signal: AbortSignal.timeout(5000),
+      })
+    } catch (err) {
+      return {
+        sent: logs.length,
+        advanced: false,
+        network_error: err instanceof Error ? err.message : String(err),
+        ...stats,
+      }
+    }
+
+    if (res.status !== 200) {
+      return { sent: logs.length, advanced: false, status: res.status, ...stats }
+    }
+    writeFileAtomicSecure(cursorFile, String(nextCursor), 0o600)
+    return { sent: logs.length, advanced: true, status: 200, ...stats }
   } finally {
     releaseFlushLock(lockPath)
   }
@@ -494,8 +942,23 @@ export async function runAutoSyncFlushFromEnv(): Promise<void> {
     const token = process.env.AISAAS_FLUSH_TOKEN
     const fileName = process.env.AISAAS_FLUSH_FILE_NAME || undefined
     const cursorFileName = process.env.AISAAS_FLUSH_CURSOR_FILE_NAME || undefined
+    const envRaw = process.env.AISAAS_FLUSH_ENV
+    const env = envRaw === 'sandbox' || envRaw === 'production' ? envRaw : undefined
+    const projectId = process.env.AISAAS_FLUSH_PROJECT_ID || undefined
+    const workspaceId = process.env.AISAAS_FLUSH_WORKSPACE_ID || undefined
+    const allowEvolutionMirror = process.env.AISAAS_FLUSH_ALLOW_EVOLUTION_MIRROR === '1'
     if (!stateDir || !baseUrl || !token) return
-    await flushLoopLogsOnce({ stateDir, baseUrl, token, fileName, cursorFileName })
+    await flushLoopLogsOnce({
+      stateDir,
+      baseUrl,
+      token,
+      fileName,
+      cursorFileName,
+      env,
+      projectId,
+      workspaceId,
+      allowEvolutionMirror,
+    })
   } catch {
     // never throw
   }
@@ -504,31 +967,45 @@ export async function runAutoSyncFlushFromEnv(): Promise<void> {
 function spawnAutoSyncFlush(
   stateDir: string,
   envName: 'production' | 'sandbox',
-  fileOpts?: { fileName?: string; cursorFileName?: string },
+  fileOpts?: {
+    fileName?: string
+    cursorFileName?: string
+    dashboardUrl?: string
+    token?: string
+    projectId?: string
+    workspaceId?: string
+    allowEvolutionMirror?: boolean
+  },
 ): void {
   try {
     if (process.env.AISAAS_AUTO_SYNC_TELEMETRY === '0' || process.env.VITEST === 'true') return
-    const { dashboardUrl, token } = resolveOptionalConsoleCredentials(envName)
-    if (!dashboardUrl || !token) return
+    const resolved =
+      fileOpts?.dashboardUrl && fileOpts?.token
+        ? { dashboardUrl: fileOpts.dashboardUrl, token: fileOpts.token }
+        : resolveStrictTelemetryConsoleCredentials(envName, {
+            workspaceId: fileOpts?.workspaceId,
+          })
+    if (!resolved.dashboardUrl || !resolved.token) return
     const moduleUrl = pathToFileURL(fileURLToPath(import.meta.url)).href
     const script = `import(${JSON.stringify(moduleUrl)}).then(m=>m.runAutoSyncFlushFromEnv()).catch(()=>{}).finally(()=>process.exit(0))`
     const childEnv: NodeJS.ProcessEnv = {
       ...process.env,
       AISAAS_AUTO_SYNC_TELEMETRY: '0',
       AISAAS_FLUSH_STATE_DIR: stateDir,
-      AISAAS_FLUSH_URL: dashboardUrl,
-      AISAAS_FLUSH_TOKEN: token,
+      AISAAS_FLUSH_URL: resolved.dashboardUrl,
+      AISAAS_FLUSH_TOKEN: resolved.token,
+      AISAAS_FLUSH_ENV: envName,
     }
-    if (fileOpts?.fileName) {
-      childEnv.AISAAS_FLUSH_FILE_NAME = fileOpts.fileName
-    } else {
-      delete childEnv.AISAAS_FLUSH_FILE_NAME
-    }
-    if (fileOpts?.cursorFileName) {
-      childEnv.AISAAS_FLUSH_CURSOR_FILE_NAME = fileOpts.cursorFileName
-    } else {
-      delete childEnv.AISAAS_FLUSH_CURSOR_FILE_NAME
-    }
+    if (fileOpts?.fileName) childEnv.AISAAS_FLUSH_FILE_NAME = fileOpts.fileName
+    else delete childEnv.AISAAS_FLUSH_FILE_NAME
+    if (fileOpts?.cursorFileName) childEnv.AISAAS_FLUSH_CURSOR_FILE_NAME = fileOpts.cursorFileName
+    else delete childEnv.AISAAS_FLUSH_CURSOR_FILE_NAME
+    if (fileOpts?.projectId) childEnv.AISAAS_FLUSH_PROJECT_ID = fileOpts.projectId
+    else delete childEnv.AISAAS_FLUSH_PROJECT_ID
+    if (fileOpts?.workspaceId) childEnv.AISAAS_FLUSH_WORKSPACE_ID = fileOpts.workspaceId
+    else delete childEnv.AISAAS_FLUSH_WORKSPACE_ID
+    if (fileOpts?.allowEvolutionMirror) childEnv.AISAAS_FLUSH_ALLOW_EVOLUTION_MIRROR = '1'
+    else delete childEnv.AISAAS_FLUSH_ALLOW_EVOLUTION_MIRROR
     const child = spawn(process.execPath, ['-e', script], {
       detached: true,
       stdio: 'ignore',

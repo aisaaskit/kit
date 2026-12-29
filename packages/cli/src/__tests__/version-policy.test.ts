@@ -9,10 +9,15 @@ import {
   evaluateSdkVersionCompliance,
   EXIT_CODES,
   type SdkVersionPolicy,
-} from '@aisaaskit/core/contracts'
+} from '@aisaaskit/contracts'
 import { CLI_VERSION } from '../core/constants.js'
 import { runCli } from '../index.js'
-import { tryReportProjectSdkHeartbeat } from '../services/version-policy.js'
+import {
+  detectProjectCapabilities,
+  isPreV040SemverSpec,
+  scanV040BreakingImports,
+  tryReportProjectSdkHeartbeat,
+} from '../services/project/version-policy.js'
 
 const tempDirs: string[] = []
 function makeTempDir(prefix: string): string {
@@ -182,8 +187,8 @@ describe('SDK Dual-Line Version Governance (recommended / min_required / blocked
       policyPath,
       JSON.stringify(
         makePolicy({
-          core: { latest: '0.4.0', recommended: '0.4.0', min_required: '0.1.0' },
-          kit: { latest: '0.4.0', recommended: '0.4.0', min_required: '0.1.0' },
+          core: { latest: '0.9.0', recommended: '0.9.0', min_required: '0.1.0' },
+          kit: { latest: '0.9.0', recommended: '0.9.0', min_required: '0.1.0' },
         }),
         null,
         2,
@@ -197,7 +202,7 @@ describe('SDK Dual-Line Version Governance (recommended / min_required / blocked
     expect(verifyWarnJson.data.sdk_version_status).toBe('warn_recommended')
     expect(verifyWarnJson.notices.length).toBeGreaterThan(0)
 
-    const planWarn = await runCli(['deploy', 'plan', '--env', 'local', '--dir', appDir, '--json'], {
+    const planWarn = await runCli(['project', 'deploy', 'plan', '--env', 'local', '--dir', appDir, '--json'], {
       cwd: workDir,
     })
     expect(planWarn.exitCode).toBe(EXIT_CODES.OK)
@@ -210,8 +215,8 @@ describe('SDK Dual-Line Version Governance (recommended / min_required / blocked
       policyPath,
       JSON.stringify(
         makePolicy({
-          core: { latest: '0.4.0', recommended: '0.4.0', min_required: '0.4.0' },
-          kit: { latest: '0.4.0', recommended: '0.4.0', min_required: '0.4.0' },
+          core: { latest: '0.9.0', recommended: '0.9.0', min_required: '0.9.0' },
+          kit: { latest: '0.9.0', recommended: '0.9.0', min_required: '0.9.0' },
         }),
         null,
         2,
@@ -227,7 +232,7 @@ describe('SDK Dual-Line Version Governance (recommended / min_required / blocked
     expect(verifyBlockedJson.error.code).toBe('SDK_VERSION_BELOW_MIN_REQUIRED')
 
     const planBlocked = await runCli(
-      ['deploy', 'plan', '--env', 'local', '--dir', appDir, '--json'],
+      ['project', 'deploy', 'plan', '--env', 'local', '--dir', appDir, '--json'],
       { cwd: workDir },
     )
     expect(planBlocked.exitCode).toBe(EXIT_CODES.GATE_FAILED)
@@ -241,7 +246,7 @@ describe('SDK Dual-Line Version Governance (recommended / min_required / blocked
     expect(dryUpgrade.exitCode).toBe(EXIT_CODES.OK)
     const dryUpgradeJson = JSON.parse(dryUpgrade.stdout)
     expect(dryUpgradeJson.data.applied).toBe(false)
-    expect(dryUpgradeJson.data.target_version).toBe('0.4.0')
+    expect(dryUpgradeJson.data.target_version).toBe('0.9.0')
     expect(JSON.parse(readFileSync(pkgPath, 'utf8')).dependencies['@aisaaskit/core']).toBe(`^${recCore}`)
 
     // 5. app upgrade --apply updates package.json & aisaas.lock, unblocking app verify
@@ -254,10 +259,10 @@ describe('SDK Dual-Line Version Governance (recommended / min_required / blocked
     expect(applyUpgradeJson.data.after.passed).toBe(true)
 
     const updatedPkg = JSON.parse(readFileSync(pkgPath, 'utf8'))
-    expect(updatedPkg.dependencies['@aisaaskit/core']).toBe('^0.4.0')
-    expect(updatedPkg.dependencies['@aisaaskit/kit']).toBe('^0.4.0')
+    expect(updatedPkg.dependencies['@aisaaskit/core']).toBe('^0.9.0')
+    expect(updatedPkg.dependencies['@aisaaskit/kit']).toBe('^0.9.0')
     const lockText = readFileSync(join(appDir, 'aisaas.lock'), 'utf8')
-    expect(lockText).toContain('sdk_version: 0.4.0')
+    expect(lockText).toContain('sdk_version: 0.9.0')
     expect(existsSync(join(appDir, 'aisaas.lock'))).toBe(true)
 
     const verifyAfterUpgrade = await runCli(['project', 'verify', '--dir', appDir, '--json'], {
@@ -391,7 +396,7 @@ describe('aisaas project sdk-policy show|set|sync-npm|report & non-blocking SDK 
             },
             sites: [
               {
-                project_id: 'shopguard',
+                project_id: 'dtcshield',
                 env: qEnv,
                 status: 'up_to_date',
                 cli_version: CLI_VERSION,
@@ -604,6 +609,34 @@ describe('aisaas project sdk-policy show|set|sync-npm|report & non-blocking SDK 
         min_required: '0.1.0',
         blocked_versions: [],
       },
+      {
+        package: '@aisaaskit/contracts',
+        latest: DEFAULT_SDK_VERSION_POLICY.packages['@aisaaskit/contracts']!.latest,
+        recommended: DEFAULT_SDK_VERSION_POLICY.packages['@aisaaskit/contracts']!.recommended,
+        min_required: '0.1.0',
+        blocked_versions: [],
+      },
+      {
+        package: '@aisaaskit/agent',
+        latest: DEFAULT_SDK_VERSION_POLICY.packages['@aisaaskit/agent']!.latest,
+        recommended: DEFAULT_SDK_VERSION_POLICY.packages['@aisaaskit/agent']!.recommended,
+        min_required: '0.1.0',
+        blocked_versions: [],
+      },
+      {
+        package: '@aisaaskit/extractors',
+        latest: DEFAULT_SDK_VERSION_POLICY.packages['@aisaaskit/extractors']!.latest,
+        recommended: DEFAULT_SDK_VERSION_POLICY.packages['@aisaaskit/extractors']!.recommended,
+        min_required: '0.1.0',
+        blocked_versions: [],
+      },
+      {
+        package: '@aisaaskit/game-sdk',
+        latest: DEFAULT_SDK_VERSION_POLICY.packages['@aisaaskit/game-sdk']!.latest,
+        recommended: DEFAULT_SDK_VERSION_POLICY.packages['@aisaaskit/game-sdk']!.recommended,
+        min_required: '0.1.0',
+        blocked_versions: [],
+      },
     ])
 
     const matrixRes = await runCli([
@@ -627,7 +660,7 @@ describe('aisaas project sdk-policy show|set|sync-npm|report & non-blocking SDK 
     expect(humanRes.stdout).toContain('SDK Package Lines')
     expect(humanRes.stdout).toContain('@aisaaskit/core')
     expect(humanRes.stdout).toContain('Fleet Summary')
-    expect(humanRes.stdout).toContain('shopguard')
+    expect(humanRes.stdout).toContain('dtcshield')
     expect(humanRes.stdout).toContain('Policy History')
   })
 
@@ -645,7 +678,7 @@ describe('aisaas project sdk-policy show|set|sync-npm|report & non-blocking SDK 
     expect(noEnv.exitCode).toBe(EXIT_CODES.INVALID_ARGS)
     expect(JSON.parse(noEnv.stdout).error.code).toBe('MISSING_REQUIRED_ENV')
 
-    // 2. Semver ordering violation: min_required (0.4.0) > recommended (0.3.0)
+    // 2. Semver ordering violation: min_required (0.9.0) > recommended
     const badOrder = await runCli([
       'console',
       'policy',
@@ -653,7 +686,7 @@ describe('aisaas project sdk-policy show|set|sync-npm|report & non-blocking SDK 
       '--env',
       'production',
       '--core-min',
-      '0.4.0',
+      '0.9.0',
       '--dry-run',
       '--json',
     ])
@@ -874,7 +907,7 @@ describe('aisaas project sdk-policy show|set|sync-npm|report & non-blocking SDK 
     expect(reportModern.exitCode).toBe(EXIT_CODES.OK)
     const modernData = JSON.parse(reportModern.stdout).data
     expect(modernData.project_id).toBe('modern-site')
-    expect(modernData.reported_versions).toEqual({
+    expect(modernData.reported_versions).toMatchObject({
       cli_version: CLI_VERSION,
       core_version: modRecCore,
       kit_version: modRecKit,
@@ -882,6 +915,9 @@ describe('aisaas project sdk-policy show|set|sync-npm|report & non-blocking SDK 
       lock_sdk_version: CLI_VERSION,
       source: 'cli_report',
     })
+    expect(modernData.reported_versions.capabilities).toEqual(
+      expect.arrayContaining(['analytics', 'billing', 'commerce', 'seo', 'tracking']),
+    )
     expect(modernData.compliance.status).toBe('up_to_date')
     expect(heartbeats).toHaveLength(1)
     expect(heartbeats[0].projectId).toBe('modern-site')
@@ -891,12 +927,12 @@ describe('aisaas project sdk-policy show|set|sync-npm|report & non-blocking SDK 
     mkdirSync(legacyDir, { recursive: true })
     writeFileSync(
       join(legacyDir, 'package.json'),
-      JSON.stringify({ name: '@aisaaskit/shopguard-web', dependencies: { astro: '^5.0.0' } }),
+      JSON.stringify({ name: '@convee/dtcshield-web', dependencies: { astro: '^5.0.0' } }),
       'utf8',
     )
     writeFileSync(
       join(legacyDir, 'wrangler.toml'),
-      'name = "shopguard"\ncompatibility_date = "2025-01-01"\n[env.production]\nname = "shopguard-prod"\n',
+      'name = "dtcshield"\ncompatibility_date = "2025-01-01"\n[env.production]\nname = "dtcshield-prod"\n',
       'utf8',
     )
 
@@ -912,7 +948,7 @@ describe('aisaas project sdk-policy show|set|sync-npm|report & non-blocking SDK 
     ])
     expect(reportLegacy.exitCode).toBe(EXIT_CODES.OK)
     const legacyData = JSON.parse(reportLegacy.stdout).data
-    expect(legacyData.project_id).toBe('shopguard')
+    expect(legacyData.project_id).toBe('dtcshield')
     expect(legacyData.reported_versions).toEqual({
       cli_version: CLI_VERSION,
       core_version: null,
@@ -923,7 +959,7 @@ describe('aisaas project sdk-policy show|set|sync-npm|report & non-blocking SDK 
     })
     expect(legacyData.compliance.passed).toBe(true)
     expect(heartbeats).toHaveLength(2)
-    expect(heartbeats[1].projectId).toBe('shopguard')
+    expect(heartbeats[1].projectId).toBe('dtcshield')
 
     // 3. Auto-heartbeat on `app graph push` (source: 'graph_push')
     const graphPushOk = await runCli([
@@ -1105,5 +1141,561 @@ describe('base.doctor --remote live Dashboard diagnostics', () => {
       else process.env.DASHBOARD_API_TOKEN = prevDashToken
       await new Promise<void>((r) => server.close(() => r()))
     }
+  })
+})
+
+describe('v0.4.1 P0-4 + P1-2: safe 0.3.x -> >=0.4.0 upgrade guard, --migrate codemod, multi-package upgrade & capability detection', () => {
+  it('scans all 11 removed v0.3 subpath rules, respects selective @aisaaskit/plugin-game/ads symbols, and ignores comments/strings', () => {
+    const dir = makeTempDir('aisaas-v040-scan-')
+    mkdirSync(join(dir, 'server'), { recursive: true })
+    mkdirSync(join(dir, 'web', 'src'), { recursive: true })
+    mkdirSync(join(dir, 'shared'), { recursive: true })
+    mkdirSync(join(dir, 'tests'), { recursive: true })
+    mkdirSync(join(dir, 'scripts'), { recursive: true })
+
+    writeFileSync(
+      join(dir, 'server', 'agent.ts'),
+      [
+        "// import { ignored } from '@aisaaskit/kit/agent'",
+        `const docExample = "import { x } from '@aisaaskit/kit/sandbox'"`,
+        `import { createAgentLoop } from '@aisaaskit/kit/agent'`,
+        `import { createAgentSkillRegistry } from '@aisaaskit/kit/agent-skills'`,
+        `import { createCloudflareSandboxAdapter } from '@aisaaskit/kit/sandbox'`,
+        `import { createR2WorkspaceFS } from '@aisaaskit/kit/workspace-fs'`,
+        `import { createMcpClientsFromEnv } from '@aisaaskit/kit/mcp-client'`,
+        `import { createMcpServerHandler } from '@aisaaskit/kit/mcp-server'`,
+      ].join('\n') + '\n',
+      'utf8',
+    )
+    writeFileSync(
+      join(dir, 'tests', 'agent.eval.ts'),
+      `import { runEval } from '@aisaaskit/kit/agent-eval'\n`,
+      'utf8',
+    )
+    writeFileSync(
+      join(dir, 'shared', 'contracts.ts'),
+      `import { EXIT_CODES } from '@aisaaskit/core/contracts'\n`,
+      'utf8',
+    )
+    writeFileSync(
+      join(dir, 'web', 'src', 'game.tsx'),
+      [
+        `import { createGameBridge } from '@aisaaskit/plugin-game/bridge'`,
+        `import type { AdProvider } from '@aisaaskit/plugin-game/types'`,
+        `import { generateAdSnippet, type AdSnippetConfig, runAdsLint } from '@aisaaskit/plugin-game/ads'`,
+      ].join('\n') + '\n',
+      'utf8',
+    )
+    writeFileSync(
+      join(dir, 'scripts', 'lint-ads.mjs'),
+      `import { runAdsLint } from '@aisaaskit/plugin-game/ads'\n`,
+      'utf8',
+    )
+
+    const scan = scanV040BreakingImports(dir)
+    expect(scan.has_breaking_imports).toBe(true)
+    expect(scan.affected_files).toEqual([
+      'server/agent.ts',
+      'shared/contracts.ts',
+      'tests/agent.eval.ts',
+      'web/src/game.tsx',
+    ])
+    expect(scan.affected_files).not.toContain('scripts/lint-ads.mjs')
+    expect(scan.rewrites).toHaveLength(11)
+    expect(scan.packages_to_add).toEqual([
+      '@aisaaskit/agent',
+      '@aisaaskit/contracts',
+      '@aisaaskit/game-sdk',
+    ])
+    const mappedPairs = scan.rewrites.map((r) => `${r.from} -> ${r.to}`)
+    expect(mappedPairs).toEqual(
+      expect.arrayContaining([
+        '@aisaaskit/kit/agent -> @aisaaskit/agent',
+        '@aisaaskit/kit/agent-eval -> @aisaaskit/agent/eval',
+        '@aisaaskit/kit/agent-skills -> @aisaaskit/agent/skills',
+        '@aisaaskit/kit/sandbox -> @aisaaskit/agent/sandbox',
+        '@aisaaskit/kit/workspace-fs -> @aisaaskit/agent/workspace-fs',
+        '@aisaaskit/kit/mcp-client -> @aisaaskit/agent/mcp-client',
+        '@aisaaskit/kit/mcp-server -> @aisaaskit/agent/mcp-server',
+        '@aisaaskit/core/contracts -> @aisaaskit/contracts',
+        '@aisaaskit/plugin-game/bridge -> @aisaaskit/game-sdk/bridge',
+        '@aisaaskit/plugin-game/types -> @aisaaskit/game-sdk/types',
+        '@aisaaskit/plugin-game/ads -> @aisaaskit/game-sdk/ads',
+      ]),
+    )
+  })
+
+  it('previews breaking migration in --dry-run, safely blocks --apply without --migrate, and migrates + upgrades all installed SDK packages with --apply --migrate', async () => {
+    const workDir = makeTempDir('aisaas-v040-upgrade-guard-')
+    const appDir = join(workDir, 'legacy-v03-app')
+    const initRes = await runCli(
+      ['project', 'init', 'Legacy V03', '--template', 'tool-first', '--dir', appDir, '--json'],
+      { cwd: workDir },
+    )
+    expect(initRes.exitCode).toBe(EXIT_CODES.OK)
+
+    // Simulate a v0.3.20 project with removed v0.3 imports + an optional installed @aisaaskit/extractors package
+    const pkgPath = join(appDir, 'package.json')
+    const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as {
+      dependencies: Record<string, string>
+    }
+    pkg.dependencies['@aisaaskit/core'] = '^0.3.20'
+    pkg.dependencies['@aisaaskit/kit'] = '^0.3.20'
+    pkg.dependencies['@aisaaskit/extractors'] = '^0.3.20'
+    delete pkg.dependencies['@aisaaskit/agent']
+    delete pkg.dependencies['@aisaaskit/contracts']
+    delete pkg.dependencies['@aisaaskit/game-sdk']
+    writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n', 'utf8')
+
+    const lockPath = join(appDir, 'aisaas.lock')
+    writeFileSync(
+      lockPath,
+      'lock_version: 1\ntemplate: tool-first\ncli_version: 0.3.20\ncli_api: 2.0.0\nsdk_version: 0.3.20\n',
+      'utf8',
+    )
+
+    const agentFile = join(appDir, 'server', 'agent.ts')
+    writeFileSync(
+      agentFile,
+      [
+        `import { createAgentLoop } from '@aisaaskit/kit/agent'`,
+        `import { createCloudflareSandboxAdapter } from '@aisaaskit/kit/sandbox'`,
+        `import { EXIT_CODES } from '@aisaaskit/core/contracts'`,
+        `export const refs = [createAgentLoop, createCloudflareSandboxAdapter, EXIT_CODES]`,
+      ].join('\n') + '\n',
+      'utf8',
+    )
+    const gameAdsFile = join(appDir, 'web', 'src', 'ads.ts')
+    writeFileSync(
+      gameAdsFile,
+      [
+        `import { generateAdSnippet, runAdsLint } from '@aisaaskit/plugin-game/ads';`,
+        `export const adRefs = [generateAdSnippet, runAdsLint];`,
+      ].join('\n') + '\n',
+      'utf8',
+    )
+
+    const pkgBefore = readFileSync(pkgPath, 'utf8')
+    const lockBefore = readFileSync(lockPath, 'utf8')
+    const agentBefore = readFileSync(agentFile, 'utf8')
+    const adsBefore = readFileSync(gameAdsFile, 'utf8')
+
+    // 1. --dry-run returns breaking_migration summary & notice recommending --apply --migrate (zero disk writes)
+    const dryRes = await runCli(
+      ['project', 'upgrade', '--dir', appDir, '--target', '0.4.0', '--dry-run', '--json'],
+      { cwd: workDir },
+    )
+    expect(dryRes.exitCode).toBe(EXIT_CODES.OK)
+    const dryEnv = JSON.parse(dryRes.stdout)
+    expect(dryEnv.data.applied).toBe(false)
+    expect(dryEnv.data.breaking_migration).toMatchObject({
+      affected_files: ['server/agent.ts', 'web/src/ads.ts'],
+      packages_to_add: ['@aisaaskit/agent', '@aisaaskit/contracts', '@aisaaskit/game-sdk'],
+    })
+    expect(dryEnv.notices.some((n: string) => n.includes('--apply --migrate'))).toBe(true)
+    expect(readFileSync(pkgPath, 'utf8')).toBe(pkgBefore)
+    expect(readFileSync(lockPath, 'utf8')).toBe(lockBefore)
+
+    // 2. --apply WITHOUT --migrate BLOCKS SAFELY with GATE_FAILED & SDK_BREAKING_MIGRATION_REQUIRED and ZERO mutations
+    const blockedRes = await runCli(
+      ['project', 'upgrade', '--dir', appDir, '--target', '0.4.0', '--apply', '--json'],
+      { cwd: workDir },
+    )
+    expect(blockedRes.exitCode).toBe(EXIT_CODES.GATE_FAILED)
+    const blockedEnv = JSON.parse(blockedRes.stdout)
+    expect(blockedEnv.ok).toBe(false)
+    expect(blockedEnv.error.code).toBe('SDK_BREAKING_MIGRATION_REQUIRED')
+    expect(blockedEnv.error.hint).toBe(
+      'Re-run with `aisaaskit project upgrade --apply --migrate --json` to automatically add new v0.4 packages and rewrite removed v0.3 subpath imports.',
+    )
+    expect(blockedEnv.data.affected_files).toEqual(['server/agent.ts', 'web/src/ads.ts'])
+    expect(blockedEnv.data.packages_to_add).toEqual([
+      '@aisaaskit/agent',
+      '@aisaaskit/contracts',
+      '@aisaaskit/game-sdk',
+    ])
+    expect(readFileSync(pkgPath, 'utf8')).toBe(pkgBefore)
+    expect(readFileSync(lockPath, 'utf8')).toBe(lockBefore)
+    expect(readFileSync(agentFile, 'utf8')).toBe(agentBefore)
+    expect(readFileSync(gameAdsFile, 'utf8')).toBe(adsBefore)
+
+    // 3. Staying within 0.3.x (--target 0.3.30) does NOT trigger v0.4 migration block
+    const minorStayRes = await runCli(
+      ['project', 'upgrade', '--dir', appDir, '--target', '0.3.30', '--dry-run', '--json'],
+      { cwd: workDir },
+    )
+    expect(minorStayRes.exitCode).toBe(EXIT_CODES.OK)
+    expect(JSON.parse(minorStayRes.stdout).data.breaking_migration).toBeUndefined()
+
+    // 4. --apply --migrate rewrites imports, adds required packages, bumps installed @aisaaskit/extractors too, and updates aisaas.lock
+    const migrateRes = await runCli(
+      ['project', 'upgrade', '--dir', appDir, '--target', '0.4.0', '--apply', '--migrate', '--json'],
+      { cwd: workDir },
+    )
+    expect(migrateRes.exitCode).toBe(EXIT_CODES.OK)
+    const migrateEnv = JSON.parse(migrateRes.stdout)
+    expect(migrateEnv.data.applied).toBe(true)
+    expect(migrateEnv.data.migration_applied).toMatchObject({
+      applied: true,
+      files_rewritten: ['server/agent.ts', 'web/src/ads.ts'],
+      rewrites_count: 4,
+      packages_added: [
+        { package: '@aisaaskit/agent', version: '^0.4.0' },
+        { package: '@aisaaskit/contracts', version: '^0.4.0' },
+        { package: '@aisaaskit/game-sdk', version: '^0.4.0' },
+      ],
+    })
+
+    const nextPkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as {
+      dependencies: Record<string, string>
+    }
+    expect(nextPkg.dependencies['@aisaaskit/core']).toBe('^0.4.0')
+    expect(nextPkg.dependencies['@aisaaskit/kit']).toBe('^0.4.0')
+    expect(nextPkg.dependencies['@aisaaskit/extractors']).toBe('^0.4.0')
+    expect(nextPkg.dependencies['@aisaaskit/agent']).toBe('^0.4.0')
+    expect(nextPkg.dependencies['@aisaaskit/contracts']).toBe('^0.4.0')
+    expect(nextPkg.dependencies['@aisaaskit/game-sdk']).toBe('^0.4.0')
+
+    const nextAgent = readFileSync(agentFile, 'utf8')
+    expect(nextAgent).toContain("from '@aisaaskit/agent'")
+    expect(nextAgent).toContain("from '@aisaaskit/agent/sandbox'")
+    expect(nextAgent).toContain("from '@aisaaskit/contracts'")
+    expect(nextAgent).not.toContain('@aisaaskit/kit/agent')
+    expect(nextAgent).not.toContain('@aisaaskit/core/contracts')
+
+    // Mixed @aisaaskit/plugin-game/ads import split cleanly while preserving runAdsLint on plugin-game/ads
+    const nextAds = readFileSync(gameAdsFile, 'utf8')
+    expect(nextAds).toContain("import { generateAdSnippet } from '@aisaaskit/game-sdk/ads';")
+    expect(nextAds).toContain("import { runAdsLint } from '@aisaaskit/plugin-game/ads';")
+
+    expect(readFileSync(lockPath, 'utf8')).toContain('sdk_version: 0.4.0')
+    expect(scanV040BreakingImports(appDir).has_breaking_imports).toBe(false)
+  })
+
+  it('upgrades only installed optional workspace packages and never adds unneeded optional packages', async () => {
+    const workDir = makeTempDir('aisaas-multi-pkg-upgrade-')
+    const appDir = join(workDir, 'multi-pkg')
+    const initRes = await runCli(
+      ['project', 'init', 'Multi Pkg', '--template', 'tool-first', '--dir', appDir, '--json'],
+      { cwd: workDir },
+    )
+    expect(initRes.exitCode).toBe(EXIT_CODES.OK)
+
+    const pkgPath = join(appDir, 'package.json')
+    const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as {
+      dependencies: Record<string, string>
+    }
+    pkg.dependencies['@aisaaskit/core'] = '^0.3.20'
+    pkg.dependencies['@aisaaskit/kit'] = '^0.3.20'
+    pkg.dependencies['@aisaaskit/agent'] = '^0.3.20'
+    pkg.dependencies['@aisaaskit/extractors'] = '^0.3.20'
+    writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n', 'utf8')
+
+    const res = await runCli(
+      ['project', 'upgrade', '--dir', appDir, '--target', '0.4.0', '--apply', '--json'],
+      { cwd: workDir },
+    )
+    expect(res.exitCode).toBe(EXIT_CODES.OK)
+
+    const nextPkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as {
+      dependencies: Record<string, string>
+    }
+    expect(nextPkg.dependencies['@aisaaskit/core']).toBe('^0.4.0')
+    expect(nextPkg.dependencies['@aisaaskit/kit']).toBe('^0.4.0')
+    expect(nextPkg.dependencies['@aisaaskit/agent']).toBe('^0.4.0')
+    expect(nextPkg.dependencies['@aisaaskit/extractors']).toBe('^0.4.0')
+    expect(nextPkg.dependencies['@aisaaskit/game-sdk']).toBeUndefined()
+    expect(nextPkg.dependencies['@aisaaskit/contracts']).toBeUndefined()
+  })
+
+  it('detectProjectCapabilities scans server/, shared/, web/src/, src/ and detects v0.4 agent/extractors/game-sdk alongside kit/*', () => {
+    const dir = makeTempDir('aisaas-detect-caps-v04-')
+    mkdirSync(join(dir, 'server'), { recursive: true })
+    mkdirSync(join(dir, 'shared'), { recursive: true })
+    mkdirSync(join(dir, 'web', 'src'), { recursive: true })
+    mkdirSync(join(dir, 'src'), { recursive: true })
+
+    writeFileSync(
+      join(dir, 'server', 'agent.ts'),
+      [
+        `import { createAgentLoop } from '@aisaaskit/agent'`,
+        `import { createAgentSkillRegistry } from '@aisaaskit/agent/skills'`,
+        `import { createCloudflareSandboxAdapter } from '@aisaaskit/agent/sandbox'`,
+        `import { createR2WorkspaceFS } from '@aisaaskit/agent/workspace-fs'`,
+        `import { createMcpClientsFromEnv } from '@aisaaskit/agent/mcp-client'`,
+        `import { createMcpServerHandler } from '@aisaaskit/agent/mcp-server'`,
+        `import { runEval } from '@aisaaskit/agent/eval'`,
+      ].join('\n') + '\n',
+      'utf8',
+    )
+    writeFileSync(
+      join(dir, 'server', 'extractors.ts'),
+      `import { createVideoExtractor } from '@aisaaskit/extractors/video'\n`,
+      'utf8',
+    )
+    writeFileSync(
+      join(dir, 'shared', 'tracking.ts'),
+      `import { defineTracking } from '@aisaaskit/kit/tracking'\n`,
+      'utf8',
+    )
+    writeFileSync(
+      join(dir, 'web', 'src', 'game.tsx'),
+      `import { createGameBridge } from '@aisaaskit/game-sdk/bridge'\n`,
+      'utf8',
+    )
+    writeFileSync(
+      join(dir, 'src', 'seo.ts'),
+      `import { buildPageHeadMeta } from '@aisaaskit/kit/seo'\n`,
+      'utf8',
+    )
+
+    expect(detectProjectCapabilities(dir)).toEqual([
+      'agent',
+      'agent-eval',
+      'agent-skills',
+      'extractors',
+      'game-sdk',
+      'mcp-client',
+      'mcp-server',
+      'sandbox',
+      'seo',
+      'tracking',
+      'workspace-fs',
+    ])
+  })
+
+  it('v0.4.2 P0-4 + P1-4: detects & splits root-barrel removed symbols, multiline/comment-interleaved/regex-preceded/non-named/legacy-alias imports across worker/, root files, .jsx and .astro', async () => {
+    const workDir = makeTempDir('aisaas-v042-root-barrel-')
+    const appDir = join(workDir, 'root-barrel-app')
+    const initRes = await runCli(
+      ['project', 'init', 'Root Barrel App', '--template', 'tool-first', '--dir', appDir, '--json'],
+      { cwd: workDir },
+    )
+    expect(initRes.exitCode).toBe(EXIT_CODES.OK)
+
+    // Already bumped package.json to ^0.4.0 (mixed deps + devDeps) to prove scanner is NOT bypassed!
+    const pkgPath = join(appDir, 'package.json')
+    const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as {
+      dependencies: Record<string, string>
+      devDependencies?: Record<string, string>
+    }
+    pkg.dependencies['@aisaaskit/core'] = '^0.4.0'
+    pkg.dependencies['@aisaaskit/kit'] = '^0.4.0'
+    pkg.devDependencies = {
+      ...(pkg.devDependencies ?? {}),
+      '@aisaaskit/core': '^0.3.20',
+      '@aisaaskit/kit': '^0.3.20',
+    }
+    delete pkg.dependencies['@aisaaskit/agent']
+    delete pkg.dependencies['@aisaaskit/contracts']
+    delete pkg.dependencies['@aisaaskit/game-sdk']
+    writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n', 'utf8')
+
+    mkdirSync(join(appDir, 'worker'), { recursive: true })
+    mkdirSync(join(appDir, 'web', 'src', 'pages'), { recursive: true })
+    mkdirSync(join(appDir, 'scripts'), { recursive: true })
+
+    // 1. Root-barrel splits + regex literal with backtick & /* before real imports + re-export
+    const serverFile = join(appDir, 'server', 'barrel-usage.ts')
+    writeFileSync(
+      serverFile,
+      [
+        'const trickyRegex = /`|\\/\\*/g;',
+        `import { createAgentLoop as startLoop, type AgentSession, agentSkills, createCommerce, type CommerceConfig } from '@aisaaskit/kit';`,
+        `import { EXIT_CODES as CODES, type CliEnvelope, AppGraphSchema } from '@aisaaskit/core';`,
+        `export { LoopLogEntrySchema } from '@aisaas/core';`,
+        `import { createMcpServerHandler }`,
+        `  from '@aisaas/kit/mcp-server';`,
+        `export const dyn = () => import(`,
+        `  /* @vite-ignore */`,
+        `  '@aisaas/kit/sandbox'`,
+        `);`,
+        `export const refs = [trickyRegex, startLoop, agentSkills, createCommerce, CODES, AppGraphSchema, createMcpServerHandler];`,
+      ].join('\n') + '\n',
+      'utf8',
+    )
+
+    // 2. Root-level source file (`worker.ts`) with legacy alias + non-named ads dynamic import
+    const rootWorkerFile = join(appDir, 'worker.ts')
+    writeFileSync(
+      rootWorkerFile,
+      [
+        `import { EXIT_CODES } from '@aisaas/core/contracts'`,
+        `export const loadAds = () => import('@aisaaskit/plugin-game/ads')`,
+        `export const c = EXIT_CODES`,
+      ].join('\n') + '\n',
+      'utf8',
+    )
+
+    // 3. `worker/` directory with non-named require + root plugin-game namespace import
+    const workerDirFile = join(appDir, 'worker', 'entry.ts')
+    writeFileSync(
+      workerDirFile,
+      [
+        `import * as gameSdk from '@aisaaskit/plugin-game'`,
+        `import * as adsMod from '@aisaaskit/plugin-game/ads'`,
+        `const reqAds = require(/* comment */ '@aisaaskit/plugin-game/ads')`,
+        `export const x = [gameSdk.GameBridge, adsMod.generateAdSnippet, reqAds]`,
+      ].join('\n') + '\n',
+      'utf8',
+    )
+
+    // 4. `.jsx` and `.astro` files (including HTML comment in `.astro` that must be ignored)
+    const jsxFile = join(appDir, 'web', 'src', 'Widget.jsx')
+    writeFileSync(
+      jsxFile,
+      [
+        `import { GameBridge, executeGameCommand } from '@aisaaskit/plugin-game'`,
+        `export const Widget = () => [GameBridge, executeGameCommand]`,
+      ].join('\n') + '\n',
+      'utf8',
+    )
+    const astroFile = join(appDir, 'web', 'src', 'pages', 'play.astro')
+    writeFileSync(
+      astroFile,
+      [
+        '---',
+        `import { createGameBridge } from '@aisaaskit/plugin-game/bridge'`,
+        '---',
+        `<!-- import { ignored } from '@aisaaskit/kit/agent' -->`,
+        '<div>{String(Boolean(createGameBridge))}</div>',
+      ].join('\n') + '\n',
+      'utf8',
+    )
+
+    // 5. Plugin-only namespace usage should NOT be falsely flagged
+    const safePluginScript = join(appDir, 'scripts', 'build-game.ts')
+    writeFileSync(
+      safePluginScript,
+      [
+        `import * as pluginGame from '@aisaaskit/plugin-game'`,
+        `import * as pluginAds from '@aisaaskit/plugin-game/ads'`,
+        `export const run = () => [pluginGame.executeGameCommand, pluginAds.runAdsLint]`,
+      ].join('\n') + '\n',
+      'utf8',
+    )
+
+    // Scan catches all 5 affected files and skips safePluginScript
+    const scan = scanV040BreakingImports(appDir)
+    expect(scan.has_breaking_imports).toBe(true)
+    expect(scan.affected_files).toEqual([
+      'server/barrel-usage.ts',
+      'web/src/pages/play.astro',
+      'web/src/Widget.jsx',
+      'worker.ts',
+      'worker/entry.ts',
+    ])
+    expect(scan.affected_files).not.toContain('scripts/build-game.ts')
+    expect(scan.packages_to_add).toEqual([
+      '@aisaaskit/agent',
+      '@aisaaskit/contracts',
+      '@aisaaskit/game-sdk',
+    ])
+
+    // Even though package.json already had ^0.4.0 in dependencies, `--apply` without `--migrate` MUST block!
+    const blocked = await runCli(
+      ['project', 'upgrade', '--dir', appDir, '--target', '0.4.1', '--apply', '--json'],
+      { cwd: workDir },
+    )
+    expect(blocked.exitCode).toBe(EXIT_CODES.GATE_FAILED)
+    expect(JSON.parse(blocked.stdout).error.code).toBe('SDK_BREAKING_MIGRATION_REQUIRED')
+
+    // `--apply --migrate` rewrites all 5 files, adds required packages, and bumps BOTH deps & devDeps
+    const migrated = await runCli(
+      ['project', 'upgrade', '--dir', appDir, '--target', '0.4.1', '--apply', '--migrate', '--json'],
+      { cwd: workDir },
+    )
+    expect(migrated.exitCode).toBe(EXIT_CODES.OK)
+
+    const nextServer = readFileSync(serverFile, 'utf8')
+    expect(nextServer).toContain(
+      `import { createAgentLoop as startLoop, type AgentSession, skills as agentSkills } from '@aisaaskit/agent';`,
+    )
+    expect(nextServer).toContain(
+      `import { createCommerce, type CommerceConfig } from '@aisaaskit/kit';`,
+    )
+    expect(nextServer).toContain(
+      `import { EXIT_CODES as CODES, type CliEnvelope } from '@aisaaskit/contracts';`,
+    )
+    expect(nextServer).toContain(`import { AppGraphSchema } from '@aisaaskit/core';`)
+    expect(nextServer).toContain(`export { LoopLogEntrySchema } from '@aisaaskit/contracts';`)
+    expect(nextServer).toContain(`from '@aisaaskit/agent/mcp-server';`)
+    // Inline /* @vite-ignore */ comment preserved in multiline dynamic import
+    expect(nextServer).toContain('/* @vite-ignore */')
+    expect(nextServer).toContain(`'@aisaaskit/agent/sandbox'`)
+
+    const nextRootWorker = readFileSync(rootWorkerFile, 'utf8')
+    expect(nextRootWorker).toContain(`from '@aisaaskit/contracts'`)
+    expect(nextRootWorker).toContain(`import('@aisaaskit/game-sdk/ads')`)
+
+    const nextWorkerDir = readFileSync(workerDirFile, 'utf8')
+    expect(nextWorkerDir).toContain(`import * as gameSdk from '@aisaaskit/game-sdk'`)
+    expect(nextWorkerDir).toContain(`import * as adsMod from '@aisaaskit/game-sdk/ads'`)
+    expect(nextWorkerDir).toContain(`require(/* comment */ '@aisaaskit/game-sdk/ads')`)
+
+    const nextJsx = readFileSync(jsxFile, 'utf8')
+    expect(nextJsx).toContain(`import { GameBridge } from '@aisaaskit/game-sdk'`)
+    expect(nextJsx).toContain(`import { executeGameCommand } from '@aisaaskit/plugin-game'`)
+
+    const nextAstro = readFileSync(astroFile, 'utf8')
+    expect(nextAstro).toContain(`from '@aisaaskit/game-sdk/bridge'`)
+    expect(nextAstro).toContain(`<!-- import { ignored } from '@aisaaskit/kit/agent' -->`)
+
+    // BOTH dependencies and devDependencies were upgraded to ^0.4.1, and new packages added
+    const nextPkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as {
+      dependencies: Record<string, string>
+      devDependencies: Record<string, string>
+    }
+    expect(nextPkg.dependencies['@aisaaskit/core']).toBe('^0.4.1')
+    expect(nextPkg.dependencies['@aisaaskit/kit']).toBe('^0.4.1')
+    expect(nextPkg.devDependencies['@aisaaskit/core']).toBe('^0.4.1')
+    expect(nextPkg.devDependencies['@aisaaskit/kit']).toBe('^0.4.1')
+    expect(nextPkg.dependencies['@aisaaskit/agent']).toBe('^0.4.1')
+    expect(nextPkg.dependencies['@aisaaskit/contracts']).toBe('^0.4.1')
+    expect(nextPkg.dependencies['@aisaaskit/game-sdk']).toBe('^0.4.1')
+
+    // Re-scanning after migration reports zero breaking imports
+    expect(scanV040BreakingImports(appDir).has_breaking_imports).toBe(false)
+  })
+
+  it('v0.4.2 P2: evaluates compound ranges in isPreV040SemverSpec and scans worker/, root files, .astro while stripping comments in detectProjectCapabilities', () => {
+    expect(isPreV040SemverSpec('>=0.3.0 <0.4.0')).toBe(true)
+    expect(isPreV040SemverSpec('^0.3.44 || ^0.3.45')).toBe(true)
+    expect(isPreV040SemverSpec('0.3.x')).toBe(true)
+    expect(isPreV040SemverSpec('~0.3.44')).toBe(true)
+    expect(isPreV040SemverSpec('0.4.0-rc.1')).toBe(false)
+    expect(isPreV040SemverSpec('^0.3.44 || ^0.4.1')).toBe(false)
+    expect(isPreV040SemverSpec('^0.4.0')).toBe(false)
+    expect(isPreV040SemverSpec('workspace:*')).toBe(false)
+
+    const dir = makeTempDir('aisaas-detect-caps-v042-')
+    mkdirSync(join(dir, 'worker'), { recursive: true })
+    mkdirSync(join(dir, 'web', 'src'), { recursive: true })
+    writeFileSync(
+      join(dir, 'worker', 'main.ts'),
+      [
+        "// import { ignored } from '@aisaaskit/kit/billing'",
+        "/* import { ignored2 } from '@aisaaskit/agent/sandbox' */",
+        `import { createVideoExtractor } from '@aisaaskit/extractors/video'`,
+      ].join('\n') + '\n',
+      'utf8',
+    )
+    writeFileSync(
+      join(dir, 'index.ts'),
+      `import { createAgentLoop } from '@aisaaskit/agent'\n`,
+      'utf8',
+    )
+    writeFileSync(
+      join(dir, 'web', 'src', 'index.astro'),
+      [
+        '---',
+        `import { createGameBridge } from '@aisaaskit/game-sdk/bridge'`,
+        '---',
+        `<!-- import { ignored3 } from '@aisaaskit/kit/credits' -->`,
+      ].join('\n') + '\n',
+      'utf8',
+    )
+
+    expect(detectProjectCapabilities(dir)).toEqual(['agent', 'extractors', 'game-sdk'])
   })
 })

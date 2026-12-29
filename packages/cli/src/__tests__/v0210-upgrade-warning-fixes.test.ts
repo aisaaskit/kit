@@ -11,14 +11,14 @@ import {
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import {
   buildPluginChildNodeOptions,
   installSqliteExperimentalWarningFilter,
   isSqliteExperimentalWarning,
 } from '../core/plugins.js'
 import { runCli } from '../index.js'
-import { auditTemplateMigrationDrift, extractSqlSchemaObjects } from '../services/app.js'
+import { auditTemplateMigrationDrift, extractSqlSchemaObjects } from '../services/project/index.js'
 
 const tempDirs: string[] = []
 function makeTempDir(prefix: string): string {
@@ -528,7 +528,7 @@ describe('v0.2.10 CLI P1/P2 fixes', () => {
 
     it('TK-4cd1b366300a: matches template migration content across renumbered custom files (0006_paddle_subscriptions.sql) and recognizes replaced starter analyses table', async () => {
       const root = makeTempDir('aisaas-upgrade-content-match-')
-      const appDir = join(root, 'returnflow-demo')
+      const appDir = join(root, 'ecommercereturn-demo')
 
       const initRes = await runCli(
         ['project', 'init', 'Ecommerce Return', '--template', 'tool-first', '--dir', appDir, '--json'],
@@ -890,7 +890,7 @@ export async function execute(commandId) {
       db.close()
 
       const res = await runCli(
-        ['db', 'query', 'SELECT id, name FROM items', '--env', 'local', '--db', dbPath, '--json'],
+        ['project', 'db', 'query', 'SELECT id, name FROM items', '--env', 'local', '--db', dbPath, '--json'],
         { cwd: root },
       )
       expect(res.exitCode).toBe(EXIT_CODES.OK)

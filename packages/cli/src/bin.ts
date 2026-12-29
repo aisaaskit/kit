@@ -1,9 +1,15 @@
 #!/usr/bin/env node
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
-import { delimiter, dirname, join, resolve } from 'node:path'
+import { existsSync, readFileSync } from 'node:fs'
+import { delimiter, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
-import { getArrayFlag, getBooleanFlag, parseArgv, resolveOutputFormat } from './core/argv.js'
+import { EXIT_CODES } from '@aisaaskit/contracts'
+import {
+  getArrayFlag,
+  getBooleanFlag,
+  normalizeFlags,
+  parseArgv,
+  resolveOutputFormat,
+} from './core/argv.js'
 import {
   applyContextProfileToEnv,
   resolveBootstrapContext,
@@ -11,8 +17,14 @@ import {
 import { CliExecutionError, errorResult } from './core/envelope.js'
 import { formatHuman } from './core/format.js'
 import { resolveConfigDir } from './core/paths.js'
-import { installSqliteExperimentalWarningFilter } from './core/plugins.js'
-import { evaluateGlobalCliPolicy, refreshGlobalCliPolicy } from './core/update-notifier.js'
+import {
+  discoverSiblingScopedPlugins,
+  installSqliteExperimentalWarningFilter,
+} from './core/plugins.js'
+import {
+  evaluateGlobalCliPolicy,
+  hasConfiguredConsoleCredentials,
+} from './core/update-notifier.js'
 import { runCli, runMcpStdioServer } from './index.js'
 
 installSqliteExperimentalWarningFilter()
@@ -25,23 +37,29 @@ process.stdout.on('error', (err: NodeJS.ErrnoException) => {
   throw err
 })
 
-function extractExplicitEnvFlag(argv: readonly string[]): string | undefined {
-  let found: string | undefined
+function extractExplicitEnvFlag(argv: readonly string[]): { value?: string; conflict?: string[] } {
+  const seen: string[] = []
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i]
     if (token === '--') break
     if (token === '--env' && argv[i + 1] && !argv[i + 1].startsWith('-')) {
-      found = argv[i + 1].trim()
+      const v = argv[i + 1].trim()
+      if (v) seen.push(v)
       i++
     } else if (token.startsWith('--env=')) {
-      found = token.slice('--env='.length).trim()
+      const v = token.slice('--env='.length).trim()
+      if (v) seen.push(v)
     }
   }
-  return found && found.length > 0 ? found : undefined
+  const distinct = Array.from(new Set(seen))
+  if (distinct.length > 1) return { conflict: distinct }
+  return { value: distinct[0] }
 }
 
-function extractExplicitConsoleEnvFlag(argv: readonly string[]): 'production' | 'sandbox' | undefined {
-  let found: string | undefined
+function extractExplicitConsoleEnvFlag(
+  argv: readonly string[],
+): { value?: 'production' | 'sandbox'; conflict?: string[] } {
+  const seen: string[] = []
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i]
     if (token === '--') break
@@ -50,16 +68,22 @@ function extractExplicitConsoleEnvFlag(argv: readonly string[]): 'production' | 
       argv[i + 1] &&
       !argv[i + 1].startsWith('-')
     ) {
-      found = argv[i + 1].trim()
+      const v = argv[i + 1].trim()
+      if (v) seen.push(v)
       i++
     } else if (token.startsWith('--console-env=')) {
-      found = token.slice('--console-env='.length).trim()
+      const v = token.slice('--console-env='.length).trim()
+      if (v) seen.push(v)
     } else if (token.startsWith('--console_env=')) {
-      found = token.slice('--console_env='.length).trim()
+      const v = token.slice('--console_env='.length).trim()
+      if (v) seen.push(v)
     }
   }
-  if (found === 'production' || found === 'sandbox') return found
-  return undefined
+  const distinct = Array.from(new Set(seen))
+  if (distinct.length > 1) return { conflict: distinct }
+  const found = distinct[0]
+  if (found === 'production' || found === 'sandbox') return { value: found }
+  return {}
 }
 
 function bootstrapGlobalCliEnv(argv: string[]): CliExecutionError | null {
@@ -82,9 +106,29 @@ function bootstrapGlobalCliEnv(argv: string[]): CliExecutionError | null {
     })
   }
 
-  const explicitEnvFlag = extractExplicitEnvFlag(argv)
+  const envCheck = extractExplicitEnvFlag(argv)
+  if (envCheck.conflict) {
+    return new CliExecutionError({
+      code: 'DUPLICATE_FLAG_CONFLICT',
+      category: 'args',
+      reason: `Flag --env was passed multiple times with different values: ${envCheck.conflict.map((v) => JSON.stringify(v)).join(', ')}.`,
+      exitCode: EXIT_CODES.INVALID_ARGS,
+      hint: 'Pass --env once; the CLI never picks the last value for target flags.',
+    })
+  }
+  const consoleEnvCheck = extractExplicitConsoleEnvFlag(argv)
+  if (consoleEnvCheck.conflict) {
+    return new CliExecutionError({
+      code: 'DUPLICATE_FLAG_CONFLICT',
+      category: 'args',
+      reason: `Flag --console-env was passed multiple times with different values: ${consoleEnvCheck.conflict.map((v) => JSON.stringify(v)).join(', ')}.`,
+      exitCode: EXIT_CODES.INVALID_ARGS,
+      hint: 'Pass --console-env once.',
+    })
+  }
+  const explicitEnvFlag = envCheck.value
   const explicitConsoleEnvRaw =
-    extractExplicitConsoleEnvFlag(argv) ??
+    consoleEnvCheck.value ??
     (process.env.AISAAS_CONSOLE_ENV === 'production' || process.env.AISAAS_CONSOLE_ENV === 'sandbox'
       ? process.env.AISAAS_CONSOLE_ENV
       : undefined)
@@ -199,22 +243,10 @@ function bootstrapGlobalCliEnv(argv: string[]): CliExecutionError | null {
     }
   }
 
-  // Auto-discover sibling @aisaaskit/plugin-* packages (e.g. npm install -g) and ~/.config/aisaas/plugins
+  // Auto-discover sibling @aisaaskit/plugin-* packages (e.g. npm install -g, including nested aisaaskit wrapper)
+  // and ~/.config/aisaas/plugins
   const here = dirname(fileURLToPath(import.meta.url))
-  const scopeDir = resolve(here, '..', '..')
-  const autoPluginDirs: string[] = []
-  try {
-    if (existsSync(scopeDir) && statSync(scopeDir).isDirectory()) {
-      for (const entry of readdirSync(scopeDir)) {
-        if (entry.startsWith('plugin-')) {
-          const candidate = resolve(scopeDir, entry)
-          if (statSync(candidate).isDirectory()) autoPluginDirs.push(candidate)
-        }
-      }
-    }
-  } catch {
-    // ignore
-  }
+  const autoPluginDirs = discoverSiblingScopedPlugins(here)
   const userPluginsDir = join(configRoot, 'plugins')
   if (existsSync(userPluginsDir)) {
     autoPluginDirs.push(userPluginsDir)
@@ -252,7 +284,15 @@ async function main(): Promise<void> {
   }
 
   const parsedMain = parseArgv(argv)
+  let mainFlagsNormalized = true
+  try {
+    normalizeFlags(parsedMain.flags)
+  } catch {
+    // Let runCli emit the canonical JSON/human error envelope without entering mcp serve.
+    mainFlagsNormalized = false
+  }
   if (
+    mainFlagsNormalized &&
     parsedMain.positionals[0] === 'mcp' &&
     parsedMain.positionals[1] === 'serve' &&
     !getBooleanFlag(parsedMain.flags, 'help') &&
@@ -269,7 +309,9 @@ async function main(): Promise<void> {
   const policyRefreshEnabled =
     !process.env.CI &&
     process.env.AISAAS_NO_UPDATE_CHECK !== '1' &&
-    process.env.NODE_ENV !== 'test'
+    process.env.NODE_ENV !== 'test' &&
+    !getBooleanFlag(parsedMain.flags, 'offline') &&
+    !getBooleanFlag(parsedMain.flags, 'dry-run')
   let resolvedFormat: 'human' | 'json' | 'jsonl' = 'human'
   try {
     resolvedFormat = resolveOutputFormat(parsedMain.flags)
@@ -278,24 +320,11 @@ async function main(): Promise<void> {
   }
   const isHumanOutput = resolvedFormat === 'human' && !argv.includes('--jsonl')
 
-  let policyEval = policyRefreshEnabled ? evaluateGlobalCliPolicy() : null
-  if (policyRefreshEnabled && policyEval?.stale) {
-    const refreshPromise = refreshGlobalCliPolicy({ timeoutMs: 2_000 })
-    // On first-ever run (no cache yet) or bare `aisaaskit` help, wait up to 500ms so the user
-    // sees live recommended / min_required lines immediately without blocking slow networks.
-    if (policyEval.source === 'none' || argv.length === 0) {
-      await Promise.race([
-        refreshPromise,
-        new Promise<void>((r) => {
-          const t = setTimeout(r, 500)
-          t.unref?.()
-        }),
-      ])
-      policyEval = evaluateGlobalCliPolicy()
-    } else {
-      void refreshPromise
-    }
-  }
+  const isHelpOrVersionInvocation =
+    argv.length === 0 ||
+    getBooleanFlag(parsedMain.flags, 'help') ||
+    getBooleanFlag(parsedMain.flags, 'version') ||
+    parsedMain.positionals[0] === 'version'
 
   const out = await runCli(argv, {
     cwd: process.cwd(),
@@ -307,10 +336,17 @@ async function main(): Promise<void> {
     process.stdout.write(out.stdout)
   }
   const isUpdateCommand = argv[0] === 'update'
+  const policyEval =
+    policyRefreshEnabled && !isHelpOrVersionInvocation && !isUpdateCommand
+      ? evaluateGlobalCliPolicy({
+          soloLocal: !hasConfiguredConsoleCredentials({ env: process.env }),
+        })
+      : null
   if (
     policyRefreshEnabled &&
     isHumanOutput &&
     !isUpdateCommand &&
+    !isHelpOrVersionInvocation &&
     Boolean(process.stderr?.isTTY) &&
     policyEval?.banner &&
     !out.stdout.includes('CLI_VERSION_BLOCKED') &&

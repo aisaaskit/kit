@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { runCli } from '../index.js'
 import { inspectGlobalDualPackageDrift } from '../core/update-notifier.js'
 
@@ -30,19 +30,21 @@ afterEach(() => {
   }
 })
 
-describe('TK-f2fe7221d7a3: CLI update global skills sync, legacy aisaas-* cleanup & dual-package drift', () => {
-  it('skill install --global prunes deprecated renamed aisaas-* skill dirs while preserving non-skill & third-party dirs', async () => {
+describe('TK-f2fe7221d7a3: CLI update global skills sync, replaced skill dir cleanup & dual-package drift', () => {
+  it('skill install --global prunes all 8 replaced/merged skill dirs while preserving non-skill & third-party dirs', async () => {
     const fakeHome = makeTempDir('aisaas-skill-global-prune-')
     const agentsSkillsDir = join(fakeHome, '.agents', 'skills')
     const codexSkillsDir = join(fakeHome, '.codex', 'skills')
 
-    const legacySiteDiscovery = seedLegacySkill(agentsSkillsDir, 'aisaas-site-discovery')
-    const legacyDev = seedLegacySkill(agentsSkillsDir, 'aisaas-dev')
-    const legacyGrowthOps = seedLegacySkill(codexSkillsDir, 'aisaas-growth-ops')
+    const oldSeo = seedLegacySkill(agentsSkillsDir, 'seo-geo-component-guard')
+    const oldLoopQa = seedLegacySkill(agentsSkillsDir, 'wf-saas-qa-repair')
+    const oldTopic = seedLegacySkill(agentsSkillsDir, 'aisaaskit-topic-research')
+    const oldLoopGrowth = seedLegacySkill(codexSkillsDir, 'wf-saas-growth-conversion')
+    const oldLoopEvolve = seedLegacySkill(codexSkillsDir, 'aisaaskit-loop-evolve')
 
     // Unrelated third-party skill and non-skill directory must NEVER be removed
     const thirdPartySkill = seedLegacySkill(agentsSkillsDir, 'lark-doc')
-    const userCustomDir = join(agentsSkillsDir, 'aisaas-my-notes')
+    const userCustomDir = join(agentsSkillsDir, 'seo-geo-my-notes')
     mkdirSync(userCustomDir, { recursive: true })
     writeFileSync(join(userCustomDir, 'README.md'), 'personal notes\n', 'utf8')
 
@@ -63,17 +65,21 @@ describe('TK-f2fe7221d7a3: CLI update global skills sync, legacy aisaas-* cleanu
       pruned_legacy_count: number
       pruned_legacy: Array<{ agent: string; legacy_skill_id: string; replaced_by: string; path: string }>
     }
-    expect(dryData.pruned_legacy_count).toBe(3)
+    expect(dryData.pruned_legacy_count).toBe(5)
     expect(dryData.pruned_legacy.map((p) => p.legacy_skill_id).sort()).toEqual([
-      'aisaas-dev',
-      'aisaas-growth-ops',
-      'aisaas-site-discovery',
+      'aisaaskit-loop-evolve',
+      'aisaaskit-topic-research',
+      'seo-geo-component-guard',
+      'wf-saas-growth-conversion',
+      'wf-saas-qa-repair',
     ])
-    expect(existsSync(legacySiteDiscovery)).toBe(true)
-    expect(existsSync(legacyDev)).toBe(true)
-    expect(existsSync(legacyGrowthOps)).toBe(true)
+    expect(existsSync(oldSeo)).toBe(true)
+    expect(existsSync(oldLoopQa)).toBe(true)
+    expect(existsSync(oldTopic)).toBe(true)
+    expect(existsSync(oldLoopGrowth)).toBe(true)
+    expect(existsSync(oldLoopEvolve)).toBe(true)
 
-    // 2. Real global install removes deprecated aisaas-* dirs and installs new aisaaskit-* dirs
+    // 2. Real global install removes replaced dirs and installs all 14 canonical aisaaskit-* dirs
     const applyRes = await runCli([
       'skill',
       'install',
@@ -90,22 +96,25 @@ describe('TK-f2fe7221d7a3: CLI update global skills sync, legacy aisaas-* cleanu
       installed_count: number
       pruned_legacy: Array<{ agent: string; legacy_skill_id: string; replaced_by: string; path: string }>
     }
-    expect(applyData.pruned_legacy_count).toBe(3)
-    expect(applyData.installed_count).toBeGreaterThanOrEqual(20)
-    expect(existsSync(legacySiteDiscovery)).toBe(false)
-    expect(existsSync(legacyDev)).toBe(false)
-    expect(existsSync(legacyGrowthOps)).toBe(false)
-    expect(existsSync(join(agentsSkillsDir, 'aisaaskit-site-discovery', 'SKILL.md'))).toBe(true)
-    expect(existsSync(join(agentsSkillsDir, 'aisaaskit-dev', 'SKILL.md'))).toBe(true)
+    expect(applyData.pruned_legacy_count).toBe(5)
+    expect(applyData.installed_count).toBe(28)
+    expect(existsSync(oldSeo)).toBe(false)
+    expect(existsSync(oldLoopQa)).toBe(false)
+    expect(existsSync(oldTopic)).toBe(false)
+    expect(existsSync(oldLoopGrowth)).toBe(false)
+    expect(existsSync(oldLoopEvolve)).toBe(false)
+    expect(existsSync(join(agentsSkillsDir, 'aisaaskit-seo-geo', 'SKILL.md'))).toBe(true)
+    expect(existsSync(join(agentsSkillsDir, 'aisaaskit-research', 'SKILL.md'))).toBe(true)
+    expect(existsSync(join(codexSkillsDir, 'aisaaskit-platform-evolve', 'SKILL.md'))).toBe(true)
     // Preserved dirs
     expect(existsSync(thirdPartySkill)).toBe(true)
     expect(existsSync(userCustomDir)).toBe(true)
   })
 
-  it('project-scoped skill install warns on legacy aisaas-* dirs by default and prunes with --force', async () => {
+  it('project-scoped skill install warns on replaced skill dirs by default and prunes with --force', async () => {
     const projectDir = makeTempDir('aisaas-skill-proj-prune-')
     const codexDir = join(projectDir, '.codex', 'skills')
-    const legacyDir = seedLegacySkill(codexDir, 'aisaas-site-discovery')
+    const legacyDir = seedLegacySkill(codexDir, 'seo-geo-component-guard')
 
     const conservativeRes = await runCli([
       'skill',
@@ -120,7 +129,7 @@ describe('TK-f2fe7221d7a3: CLI update global skills sync, legacy aisaas-* cleanu
     const conservativeJson = JSON.parse(conservativeRes.stdout)
     expect(conservativeJson.data.pruned_legacy_count).toBe(0)
     expect(conservativeJson.data.legacy_detected).toHaveLength(1)
-    expect(conservativeJson.data.legacy_detected[0].legacy_skill_id).toBe('aisaas-site-discovery')
+    expect(conservativeJson.data.legacy_detected[0].legacy_skill_id).toBe('seo-geo-component-guard')
     expect(existsSync(legacyDir)).toBe(true)
 
     const forceRes = await runCli([
@@ -139,10 +148,10 @@ describe('TK-f2fe7221d7a3: CLI update global skills sync, legacy aisaas-* cleanu
     expect(existsSync(legacyDir)).toBe(false)
   })
 
-  it('doctor --scope skills surfaces legacy aisaas-* directories in global_installs and warnings', async () => {
+  it('doctor --scope skills surfaces replaced skill directories in global_installs and warnings', async () => {
     const fakeHome = makeTempDir('aisaas-doctor-legacy-')
     const agentsSkillsDir = join(fakeHome, '.agents', 'skills')
-    seedLegacySkill(agentsSkillsDir, 'aisaas-site-discovery')
+    seedLegacySkill(agentsSkillsDir, 'wf-meta-skill-workflow-evolve')
 
     const prevHome = process.env.AISAAS_HOME_DIR
     process.env.AISAAS_HOME_DIR = fakeHome
@@ -154,15 +163,15 @@ describe('TK-f2fe7221d7a3: CLI update global skills sync, legacy aisaas-* cleanu
         global_installs: Array<{ agent: string; legacy_dirs: string[] }>
       }
       const agentsEntry = details.global_installs.find((g) => g.agent === 'agents')
-      expect(agentsEntry?.legacy_dirs).toContain('aisaas-site-discovery')
-      expect(details.warnings.some((w) => w.detail.includes('aisaas-site-discovery'))).toBe(true)
+      expect(agentsEntry?.legacy_dirs).toContain('wf-meta-skill-workflow-evolve')
+      expect(details.warnings.some((w) => w.detail.includes('wf-meta-skill-workflow-evolve'))).toBe(true)
     } finally {
       if (prevHome === undefined) delete process.env.AISAAS_HOME_DIR
       else process.env.AISAAS_HOME_DIR = prevHome
     }
   })
 
-  it('update --apply automatically syncs global skills and prunes legacy dirs unless --no-sync-skills is set', async () => {
+  it('update --apply automatically syncs global skills and prunes replaced dirs unless --no-sync-skills is set', async () => {
     const root = makeTempDir('aisaas-update-git-sync-')
     const bareRemote = join(root, 'remote.git')
     const localRepo = join(root, 'checkout')
@@ -178,8 +187,8 @@ describe('TK-f2fe7221d7a3: CLI update global skills sync, legacy aisaas-* cleanu
       cwd: localRepo,
     })
 
-    // Seed a legacy skill dir under fakeHome
-    const legacyDir = seedLegacySkill(join(fakeHome, '.agents', 'skills'), 'aisaas-site-discovery')
+    // Seed a replaced skill dir under fakeHome
+    const legacyDir = seedLegacySkill(join(fakeHome, '.agents', 'skills'), 'aisaaskit-competitor-research')
 
     const prevNoCheck = process.env.AISAAS_NO_UPDATE_CHECK
     process.env.AISAAS_NO_UPDATE_CHECK = '1'
@@ -236,7 +245,7 @@ describe('TK-f2fe7221d7a3: CLI update global skills sync, legacy aisaas-* cleanu
       expect(applyData.skills_sync.pruned_legacy_count).toBe(1)
       expect(existsSync(legacyDir)).toBe(false)
       expect(existsSync(join(fakeHome, '.agents', 'skills', 'aisaaskit-site-discovery', 'SKILL.md'))).toBe(true)
-      expect(existsSync(join(fakeHome, '.gemini', 'antigravity', 'skills', 'aisaaskit-dev', 'SKILL.md'))).toBe(true)
+      expect(existsSync(join(fakeHome, '.gemini', 'config', 'skills', 'aisaaskit-dev', 'SKILL.md'))).toBe(true)
     } finally {
       if (prevNoCheck === undefined) delete process.env.AISAAS_NO_UPDATE_CHECK
       else process.env.AISAAS_NO_UPDATE_CHECK = prevNoCheck
@@ -263,7 +272,7 @@ describe('TK-f2fe7221d7a3: CLI update global skills sync, legacy aisaas-* cleanu
       npmListJson: JSON.stringify({
         dependencies: {
           aisaaskit: { version: '0.3.7' },
-          '@aisaaskit/cli': { version: '0.3.26', resolved: 'file:../../workspace/aisaaskit/packages/cli' },
+          '@aisaaskit/cli': { version: '0.3.26', resolved: 'file:../../root/repos/aisaas/packages/cli' },
         },
       }),
     })

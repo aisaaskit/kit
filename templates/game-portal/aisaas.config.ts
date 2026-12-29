@@ -1,4 +1,6 @@
-export const aisaasConfig = {
+import { defineConfig } from '@aisaaskit/core'
+
+export const aisaasConfig = defineConfig({
   projectId: '{{APP_SLUG}}',
   name: '{{APP_NAME}}',
   template: 'game-portal',
@@ -9,7 +11,7 @@ export const aisaasConfig = {
   },
   channels: ['web'],
   capabilities: ['analytics', 'seo'],
-  plugins: ['aisaas-plugin-game'],
-} as const
+  plugins: [],
+})
 
 export default aisaasConfig

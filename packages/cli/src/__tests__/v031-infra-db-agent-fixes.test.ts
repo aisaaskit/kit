@@ -4,30 +4,30 @@ import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { getGitBranch, getGitHeadSha, isGitClean } from '../core/git.js'
 import { stripJsCommentsPreservingLines } from '../core/js-lexer.js'
 import { runCli } from '../index.js'
-import { renderAgentChatTsxSource } from '../services/agent-chat-react.js'
-import { addAgentCapability, hasUnsafeInlineScript } from '../services/capabilities.js'
-import { assertReadOnlySql, scanMigrations } from '../services/db.js'
+import { renderAgentChatTsxSource } from '../services/project/agent-chat-react.js'
+import { addAgentCapability, hasUnsafeInlineScript } from '../services/project/capabilities/index.js'
+import { assertReadOnlySql, scanMigrations } from '../services/project/db.js'
 import {
   inspectWranglerEnvironments,
   patchWranglerD1DatabaseId,
   patchWranglerKvNamespaceId,
-} from '../services/env.js'
+} from '../services/project/env/index.js'
 import {
   compileAppGraph,
   fetchLatestGraphFromDashboard,
   parseTrackingEventsFromSource,
   pushAppGraphToDashboard,
   resolveGraphDashboardConfig,
-} from '../services/graph.js'
-import { planModuleAdoption, stripCodeComments } from '../services/managed-modules.js'
+} from '../services/project/graph.js'
+import { planModuleAdoption, stripCodeComments } from '../services/project/managed-modules.js'
 import {
   fetchRemoteSdkPolicy,
   resolveSdkPolicyDashboardConfig,
-} from '../services/version-policy.js'
+} from '../services/project/version-policy.js'
 
 const tempDirs: string[] = []
 
@@ -228,16 +228,14 @@ describe('v0.3.1 Engineer 2 P0 & P1 fixes', () => {
         'utf8',
       )
 
-      const blocked = await runCli(['env', 'provision', '--env', 'production', '--dir', dir, '--json'])
+      const blocked = await runCli(['project', 'env', 'provision', '--env', 'production', '--dir', dir, '--json'])
       expect(blocked.exitCode).toBe(EXIT_CODES.AWAITING_AUTH)
       const blockedJson = JSON.parse(blocked.stdout) as { error: { code: string; hint?: string } }
       expect(blockedJson.error.code).toBe('CONFIRMATION_REQUIRED')
       expect(blockedJson.error.hint).toContain('--yes')
       expect(blockedJson.error.hint).toContain('--dry-run')
 
-      const dryOk = await runCli([
-        'env',
-        'provision',
+      const dryOk = await runCli(['project', 'env', 'provision',
         '--env',
         'production',
         '--dry-run',
@@ -325,7 +323,7 @@ describe('v0.3.1 Engineer 2 P0 & P1 fixes', () => {
       const prevTest = process.env.AISAAS_D1_REMOTE_WRANGLER_TEST
       try {
         process.env.AISAAS_D1_REMOTE_WRANGLER_TEST = '1'
-        const res = await runCli(['db', 'migrate', '--env', 'sandbox', '--dir', dir, '--json'])
+        const res = await runCli(['project', 'db', 'migrate', '--env', 'sandbox', '--dir', dir, '--json'])
         expect(res.exitCode).toBe(EXIT_CODES.OK)
         const env = JSON.parse(res.stdout) as {
           verdict: string
@@ -365,13 +363,13 @@ describe('v0.3.1 Engineer 2 P0 & P1 fixes', () => {
         'utf8',
       )
 
-      const seedPlan = await runCli(['db', 'seed', '--env', 'sandbox', '--dry-run', '--dir', dir, '--json'])
+      const seedPlan = await runCli(['project', 'db', 'seed', '--env', 'sandbox', '--dry-run', '--dir', dir, '--json'])
       expect(seedPlan.exitCode).toBe(EXIT_CODES.OK)
       const seedData = JSON.parse(seedPlan.stdout).data as { database_name: string; command: string[] }
       expect(seedData.database_name).toBe('custom-real-d1-db')
       expect(seedData.command).toContain('custom-real-d1-db')
 
-      const backupPlan = await runCli(['db', 'backup', '--env', 'sandbox', '--dry-run', '--dir', dir, '--json'])
+      const backupPlan = await runCli(['project', 'db', 'backup', '--env', 'sandbox', '--dry-run', '--dir', dir, '--json'])
       expect(backupPlan.exitCode).toBe(EXIT_CODES.OK)
       const backupPlanData = JSON.parse(backupPlan.stdout).data as { database_name: string }
       expect(backupPlanData.database_name).toBe('custom-real-d1-db')
@@ -386,7 +384,7 @@ describe('v0.3.1 Engineer 2 P0 & P1 fixes', () => {
       liveDb.exec("INSERT INTO wal_items VALUES (1, 'in-wal-frame');")
       // Keep WAL open while backing up
       try {
-        const backupRes = await runCli(['db', 'backup', '--env', 'local', '--dir', dir, '--json'])
+        const backupRes = await runCli(['project', 'db', 'backup', '--env', 'local', '--dir', dir, '--json'])
         expect(backupRes.exitCode).toBe(EXIT_CODES.OK)
         const bData = JSON.parse(backupRes.stdout).data as {
           backup_path: string
@@ -516,7 +514,7 @@ describe('v0.3.1 Engineer 2 P0 & P1 fixes', () => {
       const prevBin = process.env.AISAAS_WRANGLER_BIN
       try {
         process.env.AISAAS_WRANGLER_BIN = mockWrangler
-        const rbRes = await runCli(['deploy', 'rollback', '--env', 'sandbox', '--dir', dir, '--json'])
+        const rbRes = await runCli(['project', 'deploy', 'rollback', '--env', 'sandbox', '--dir', dir, '--json'])
         expect(rbRes.exitCode).toBe(EXIT_CODES.OK)
         const rbData = JSON.parse(rbRes.stdout).data as {
           executed: boolean
@@ -534,7 +532,7 @@ describe('v0.3.1 Engineer 2 P0 & P1 fixes', () => {
 
         // Corrupt releases.json fails cleanly (ROLLBACK_TARGET_NOT_FOUND, not uncaught SyntaxError)
         writeFileSync(join(dir, '.aisaas', 'state', 'releases.json'), '{not-json', 'utf8')
-        const corruptRb = await runCli(['deploy', 'rollback', '--env', 'sandbox', '--dir', dir, '--json'])
+        const corruptRb = await runCli(['project', 'deploy', 'rollback', '--env', 'sandbox', '--dir', dir, '--json'])
         expect(corruptRb.exitCode).toBe(EXIT_CODES.INVALID_ARGS)
         expect(JSON.parse(corruptRb.stdout).error.code).toBe('ROLLBACK_TARGET_NOT_FOUND')
       } finally {
@@ -608,9 +606,7 @@ describe('v0.3.1 Engineer 2 P0 & P1 fixes', () => {
       expect(kvPatched.content).toContain('"id": "kv-real-12345678"')
 
       // env set local returns masked: '***'
-      const setRes = await runCli([
-        'env',
-        'set',
+      const setRes = await runCli(['project', 'env', 'set',
         '--env',
         'local',
         '--key',

@@ -1,8 +1,8 @@
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { ALWAYS_REQUIRE_HUMAN, PluginManifestSchema, CommandSpec } from '@aisaaskit/core'
+import { ALWAYS_REQUIRE_HUMAN, PluginManifestSchema, CommandSpec } from '@aisaaskit/contracts'
 import {
   OrchestratorStore,
   CloudLockClient,
@@ -16,8 +16,11 @@ import {
   deriveEvalDatasetFromLoopLogs,
   CLOSED_LOOP_WORKFLOWS,
   INSTALLED_AISAAS_SKILLS,
+  ROLE_ALIASES,
   SPECIALIST_RULES,
   STANDARD_ROLES,
+  loadDynamicSpecialistRules,
+  normalizeStandardRoleAlias,
   resolveSpecialistSkill,
 } from '../src/index.js'
 
@@ -114,7 +117,7 @@ describe('Autonomy A1-A4, Cross-Loop Arbitration, LoopLog, EvalEngine & CLI Plug
 
     const now = new Date('2026-12-19T12:00:00Z')
 
-    // 1. Start a 14-day growth conversion experiment holding the site canary mutex + experiment_window_tag
+    // 1. Start a 14-day growth conversion experiment holding the site canary mutex
     const expMutex = await arb.acquireSiteCanaryMutex({
       project_id: 'example-audit',
       canary_kind: 'growth_experiment',
@@ -124,15 +127,6 @@ describe('Autonomy A1-A4, Cross-Loop Arbitration, LoopLog, EvalEngine & CLI Plug
     })
     expect(expMutex.ok).toBe(true)
 
-    arb.registerExperimentWindow({
-      experiment_id: 'exp-pricing-14d',
-      project_id: 'example-audit',
-      experiment_window_tag: 'exp-pricing-14d',
-      target_pages: ['/pricing'],
-      started_at: '2026-12-15T00:00:00Z',
-      ends_at: '2026-12-29T00:00:00Z',
-    })
-
     // 2. Concurrent SDK canary / Skill canary / ML canary on same site MUST be blocked by single-canary-per-site mutex!
     for (const kind of ['sdk_canary', 'skill_canary', 'ml_canary'] as const) {
       const blockedCanary = await arb.arbitrate({
@@ -140,7 +134,7 @@ describe('Autonomy A1-A4, Cross-Loop Arbitration, LoopLog, EvalEngine & CLI Plug
         env: 'production',
         loop_id: kind === 'sdk_canary' ? 'L2_sdk_cli_qa_repair' : 'L4_meta_evolve',
         workflow_id:
-          kind === 'sdk_canary' ? 'wf-sdk-cli-qa-repair' : 'wf-meta-skill-workflow-evolve',
+          kind === 'sdk_canary' ? 'aisaaskit-loop-sdk' : 'aisaaskit-platform-evolve',
         ticket_id: `TK-${kind}`,
         run_id: `run-${kind}`,
         attempt_id: `att-${kind}`,
@@ -153,12 +147,22 @@ describe('Autonomy A1-A4, Cross-Loop Arbitration, LoopLog, EvalEngine & CLI Plug
       expect(blockedCanary.reason_code).toBe('CANARY_MUTEX_CONFLICT')
     }
 
+    // Register active 14-day experiment window tag before testing Rule 1 deferral & P0 preemption
+    arb.registerExperimentWindow({
+      experiment_id: 'exp-pricing-14d',
+      project_id: 'example-audit',
+      experiment_window_tag: 'exp-pricing-14d',
+      target_pages: ['/pricing'],
+      started_at: '2026-12-15T00:00:00Z',
+      ends_at: '2026-12-29T00:00:00Z',
+    })
+
     // 3. P3 UI optimization is deferred due to active experiment_window_tag
     const p3Res = await arb.arbitrate({
       project_id: 'example-audit',
       env: 'production',
       loop_id: 'L1_saas_qa_repair',
-      workflow_id: 'wf-saas-qa-repair',
+      workflow_id: 'aisaaskit-loop-qa',
       ticket_id: 'TK-P3-UI',
       run_id: 'run-p3',
       attempt_id: 'att-p3',
@@ -172,7 +176,7 @@ describe('Autonomy A1-A4, Cross-Loop Arbitration, LoopLog, EvalEngine & CLI Plug
     // 4. P0 payment hotfix preempts experiment window AND marks experiment `confounded_by_release`!
     const p0Trigger = loopLog.emit({
       loop_id: 'L1_saas_qa_repair',
-      workflow_id: 'wf-saas-qa-repair',
+      workflow_id: 'aisaaskit-loop-qa',
       project_id: 'example-audit',
       env: 'production',
       ticket_id: 'TK-P0-PAY',
@@ -200,7 +204,7 @@ describe('Autonomy A1-A4, Cross-Loop Arbitration, LoopLog, EvalEngine & CLI Plug
       project_id: 'example-audit',
       env: 'production',
       loop_id: 'L1_saas_qa_repair',
-      workflow_id: 'wf-saas-qa-repair',
+      workflow_id: 'aisaaskit-loop-qa',
       ticket_id: 'TK-P0-PAY',
       run_id: 'run-p0',
       attempt_id: 'att-p0',
@@ -240,7 +244,7 @@ describe('Autonomy A1-A4, Cross-Loop Arbitration, LoopLog, EvalEngine & CLI Plug
       project_id: 'example-audit',
       env: 'sandbox',
       loop_id: 'L3_saas_growth_conversion',
-      workflow_id: 'wf-saas-growth-conversion',
+      workflow_id: 'aisaaskit-loop-growth',
       ticket_id: 'TK-G2',
       run_id: 'run-g2',
       attempt_id: 'att-g2',
@@ -258,19 +262,35 @@ describe('Autonomy A1-A4, Cross-Loop Arbitration, LoopLog, EvalEngine & CLI Plug
     expect(arb.assertLockSnapshotUnchanged('TK-LOCK-1', 'digest-v1').ok).toBe(true)
     expect(arb.assertLockSnapshotUnchanged('TK-LOCK-1', 'digest-v2').ok).toBe(false)
 
-    // 7. Read-only protection zone blocks L0 gates, A4 guardrails, hidden answers, and meta-evolve promotion logic
+    // 7. Read-only protection zone blocks L0 gates, A4 guardrails, hidden answers, patrol runtime/plugins, and contracts orchestration
     for (const target of [
       'packages/cli/src/l0-gates/verify.ts',
       'eval/hidden-answers/patrol-suite.json',
-      'skills/loops/wf-meta-skill-workflow-evolve/promotion-gate.ts',
+      'skills/loops/aisaaskit-platform-evolve/promotion-gate.ts',
       'packages/core/src/always-require-human.ts',
+      'packages/contracts/src/orchestration.ts',
+      'packages/contracts/src/version-policy.ts',
+      'packages/contracts/src/index.ts',
+      'packages/contracts/src/cli.ts',
+      'packages/contracts/package.json',
+      'packages/contracts/dist/index.js',
+      'plugins/patrol/src/arbitration.ts',
+      'plugins/patrol/src/eval.ts',
+      'plugins/patrol/src/cli-daemon.ts',
+      'plugins/patrol/plugin.json',
+      'plugins/patrol/package.json',
+      'plugins/patrol/tsconfig.json',
+      'plugins/patrol/dist/cli-daemon.js',
+      'plugins/patrol/entry.mjs',
+      'plugins/patrol/commands/evolution.mjs',
+      'skills/aisaaskit-dev/../../plugins/patrol/src/arbitration.ts',
     ]) {
       expect(checkReadOnlyProtectionZone([target]).allowed).toBe(false)
       const zoneBlocked = await arb.arbitrate({
         project_id: '_platform',
         env: 'sandbox',
         loop_id: 'L4_meta_evolve',
-        workflow_id: 'wf-meta-skill-workflow-evolve',
+        workflow_id: 'aisaaskit-platform-evolve',
         ticket_id: 'TK-EVO-BAD',
         run_id: 'run-evo',
         attempt_id: 'att-evo',
@@ -305,7 +325,7 @@ describe('Autonomy A1-A4, Cross-Loop Arbitration, LoopLog, EvalEngine & CLI Plug
     // Emit tool_or_cli_error log AND two-site recurring product_defect logs
     const cliErrLog = loopLog.emit({
       loop_id: 'L1_saas_qa_repair',
-      workflow_id: 'wf-saas-qa-repair',
+      workflow_id: 'aisaaskit-loop-qa',
       project_id: 'site-alpha',
       env: 'sandbox',
       ticket_id: 'TK-A1',
@@ -331,7 +351,7 @@ describe('Autonomy A1-A4, Cross-Loop Arbitration, LoopLog, EvalEngine & CLI Plug
 
     const defectSite1 = loopLog.emit({
       loop_id: 'L1_saas_qa_repair',
-      workflow_id: 'wf-saas-qa-repair',
+      workflow_id: 'aisaaskit-loop-qa',
       project_id: 'site-alpha',
       env: 'sandbox',
       ticket_id: 'TK-A2',
@@ -357,7 +377,7 @@ describe('Autonomy A1-A4, Cross-Loop Arbitration, LoopLog, EvalEngine & CLI Plug
 
     const defectSite2 = loopLog.emit({
       loop_id: 'L3_saas_growth_conversion',
-      workflow_id: 'wf-saas-growth-conversion',
+      workflow_id: 'aisaaskit-loop-growth',
       project_id: 'site-beta',
       env: 'sandbox',
       ticket_id: 'TK-B2',
@@ -390,7 +410,7 @@ describe('Autonomy A1-A4, Cross-Loop Arbitration, LoopLog, EvalEngine & CLI Plug
     const multiSiteRoute = routing.sdk_bug_routes.find(
       (r) => r.reason === 'multi_site_recurring_defect',
     )!
-    expect(cliRoute.target_workflow).toBe('wf-sdk-cli-qa-repair')
+    expect(cliRoute.target_workflow).toBe('aisaaskit-loop-sdk')
     expect(cliRoute.proposal_ref).toMatch(/^prop-sdk-/)
     expect(cliRoute.ticket_id).toBeNull()
     expect(cliRoute.ticket_created).toBe(false)
@@ -485,7 +505,7 @@ describe('Autonomy A1-A4, Cross-Loop Arbitration, LoopLog, EvalEngine & CLI Plug
     })
 
     const baseSnap = {
-      version_ref: 'wf-saas-qa-repair@1.0.0',
+      version_ref: 'aisaaskit-loop-qa@1.0.0',
       suite_id: 'patrol-gates',
       base_commit: 'abc1234',
       sdk_version: '0.1.0',
@@ -498,7 +518,7 @@ describe('Autonomy A1-A4, Cross-Loop Arbitration, LoopLog, EvalEngine & CLI Plug
     }
     const candSnap = {
       ...baseSnap,
-      version_ref: 'wf-saas-qa-repair@1.0.1',
+      version_ref: 'aisaaskit-loop-qa@1.0.1',
       metrics: candMetrics,
     }
 
@@ -531,10 +551,10 @@ describe('Autonomy A1-A4, Cross-Loop Arbitration, LoopLog, EvalEngine & CLI Plug
 
     // Workflow registry & L2 specialist resolver
     expect(Object.keys(CLOSED_LOOP_WORKFLOWS)).toEqual([
-      'wf-saas-qa-repair',
-      'wf-sdk-cli-qa-repair',
-      'wf-saas-growth-conversion',
-      'wf-meta-skill-workflow-evolve',
+      'aisaaskit-loop-qa',
+      'aisaaskit-loop-sdk',
+      'aisaaskit-loop-growth',
+      'aisaaskit-platform-evolve',
     ])
     const resolved = resolveSpecialistSkill({
       category: 'billing',
@@ -548,65 +568,64 @@ describe('Autonomy A1-A4, Cross-Loop Arbitration, LoopLog, EvalEngine & CLI Plug
     rmSync(tmpDir, { recursive: true, force: true })
   })
 
-  it('Validates unified v2.0.1 patrol CLI plugin: sole discovered plugin, <=3 depth, zero collisions, strict kebab-case & remote-write env parity', () => {
-    const pluginsDir = resolve(import.meta.dirname, '../plugins')
-    const manifestFiles = ['plugin.json', 'manifest.json', 'manifest.yaml']
-    const discoveredManifests: string[] = []
+  it('Validates unified flattened patrol CLI plugin: sole root plugin.json, no nested plugins/ dir, <=3 depth, zero collisions, strict kebab-case, zero legacy app flags & remote-write env parity', () => {
+    const pkgRoot = resolve(import.meta.dirname, '..')
+    // Legacy nested plugins/patrol/plugins/ directory must not exist
+    expect(existsSync(resolve(pkgRoot, 'plugins'))).toBe(false)
 
-    for (const entry of readdirSync(pluginsDir).sort()) {
-      const subDir = join(pluginsDir, entry)
-      if (!statSync(subDir).isDirectory()) continue
-      for (const mf of manifestFiles) {
-        const candidate = join(subDir, mf)
-        if (existsSync(candidate)) {
-          discoveredManifests.push(`${entry}/${mf}`)
-        }
-      }
+    const pkgRaw = JSON.parse(readFileSync(join(pkgRoot, 'package.json'), 'utf8')) as {
+      version: string
     }
-
-    // ONLY patrol/plugin.json may exist across orchestrator/plugins/*
-    expect(discoveredManifests).toEqual(['patrol/plugin.json'])
-
-    const manifestRaw = JSON.parse(readFileSync(join(pluginsDir, 'patrol', 'plugin.json'), 'utf8'))
+    const manifestRaw = JSON.parse(readFileSync(join(pkgRoot, 'plugin.json'), 'utf8'))
     const manifest = PluginManifestSchema.parse(manifestRaw)
+    expect(manifest.version).toBe(pkgRaw.version)
     expect(manifest).toEqual({
-      plugin_id: 'patrol-loop',
-      version: '2.0.1',
-      service: 'patrol',
+      plugin_id: 'aisaaskit-plugin-patrol',
+      version: '0.7.9',
+      service: 'ops.patrol',
       cli_api: '^2.0.0',
       commands: './commands.json',
       entry: './entry.mjs',
-      requires: ['qa.walkthrough', 'ops.ticket.close', 'skill.resolve', 'project.verify'],
+      requires: [
+        'project.qa.walkthrough',
+        'ops.ticket.close',
+        'skill.resolve',
+        'project.verify',
+      ],
     })
 
     const commands = JSON.parse(
-      readFileSync(join(pluginsDir, 'patrol', manifest.commands), 'utf8'),
+      readFileSync(join(pkgRoot, manifest.commands), 'utf8'),
     ) as CommandSpec[]
+    for (const cmd of commands) {
+      const props = (cmd.inputSchema?.properties ?? {}) as Record<string, unknown>
+      expect('app' in props, `${cmd.id} must not expose legacy "app" flag`).toBe(false)
+    }
 
     const expectedIds = [
-      'patrol.daemon',
-      'patrol.plan',
-      'patrol.run',
-      'patrol.status',
-      'patrol.cancel',
-      'patrol.resume',
-      'patrol.retry',
-      'patrol.loops',
-      'patrol.agent.list',
-      'patrol.agent.show',
-      'patrol.agent.register',
-      'patrol.agent.probe',
-      'patrol.agent.drain',
-      'patrol.agent.enable',
-      'patrol.agent.locks',
-      'patrol.eval.run',
-      'patrol.eval.compare',
-      'patrol.eval.report',
-      'patrol.evolve.list',
-      'patrol.evolve.propose',
-      'patrol.evolve.test',
-      'patrol.evolve.promote',
-      'patrol.evolve.rollback',
+      'ops.patrol.daemon',
+      'ops.patrol.plan',
+      'ops.patrol.run',
+      'ops.patrol.status',
+      'ops.patrol.cancel',
+      'ops.patrol.resume',
+      'ops.patrol.retry',
+      'ops.patrol.loops',
+      'ops.patrol.agent.list',
+      'ops.patrol.agent.show',
+      'ops.patrol.agent.register',
+      'ops.patrol.agent.probe',
+      'ops.patrol.agent.drain',
+      'ops.patrol.agent.enable',
+      'ops.patrol.agent.locks',
+      'ops.patrol.eval.run',
+      'ops.patrol.eval.compare',
+      'ops.patrol.eval.report',
+      'ops.patrol.evolve.list',
+      'ops.patrol.evolve.propose',
+      'ops.patrol.evolve.test',
+      'ops.patrol.evolve.promote',
+      'ops.patrol.evolve.rollback',
     ]
     expect(commands.map((c) => c.id)).toEqual(expectedIds)
     expect(commands).toHaveLength(23)
@@ -626,9 +645,10 @@ describe('Autonomy A1-A4, Cross-Loop Arbitration, LoopLog, EvalEngine & CLI Plug
     const seenPaths: string[][] = []
 
     for (const cmd of commands) {
-      expect(cmd.path[0]).toBe('patrol')
-      expect(cmd.path.length).toBeGreaterThanOrEqual(2)
-      expect(cmd.path.length).toBeLessThanOrEqual(3)
+      expect(cmd.path[0]).toBe('ops')
+      expect(cmd.path[1]).toBe('patrol')
+      expect(cmd.path.length).toBeGreaterThanOrEqual(3)
+      expect(cmd.path.length).toBeLessThanOrEqual(4)
       expect(cmd.id).toBe(cmd.path.join('.'))
       expect(cmd.summary.length).toBeGreaterThan(5)
       expect(cmd.examples.length).toBeGreaterThan(0)
@@ -652,11 +672,7 @@ describe('Autonomy A1-A4, Cross-Loop Arbitration, LoopLog, EvalEngine & CLI Plug
 
       for (const key of propKeys) {
         expect(key, `${cmd.id} flag "${key}" must be strict kebab-case`).toMatch(/^[a-z][a-z0-9-]*$/)
-        if (key === 'project') {
-          expect(props, `${cmd.id} declaring --project alias must also declare --app`).toHaveProperty('app')
-        }
-        expect(key, `${cmd.id} must use --url instead of --dashboard-url`).not.toBe('dashboard-url')
-        expect(key, `${cmd.id} must not declare private --env-file`).not.toBe('env-file')
+        expect(key, `${cmd.id} must use --project instead of legacy --app`).not.toBe('app')
         expect(
           key,
           `${cmd.id} must rely on global --dry-run (supports.dryRun) instead of inputSchema.properties`,
@@ -669,7 +685,7 @@ describe('Autonomy A1-A4, Cross-Loop Arbitration, LoopLog, EvalEngine & CLI Plug
 
       for (const ex of cmd.examples) {
         expect(ex.startsWith(`aisaaskit ${cmd.path.join(' ')}`)).toBe(true)
-        expect(ex).not.toContain('--project')
+        expect(ex).not.toMatch(/--app(?:\s|=|$)/)
         expect(ex).not.toContain('--dashboard-url')
         expect(ex).not.toContain('--env-file')
         if (/(?:^|\s)--dry-run(?:\s|=|$)/.test(ex)) {
@@ -696,13 +712,13 @@ describe('Autonomy A1-A4, Cross-Loop Arbitration, LoopLog, EvalEngine & CLI Plug
       }
     }
 
-    const daemonCmd = commands.find((c) => c.id === 'patrol.daemon')!
+    const daemonCmd = commands.find((c) => c.id === 'ops.patrol.daemon')!
     const daemonProps = (daemonCmd.inputSchema as { properties?: Record<string, unknown> }).properties ?? {}
     expect(daemonProps).toHaveProperty('smoke-url')
     expect(daemonProps).toHaveProperty('url')
 
-    const evalCompareCmd = commands.find((c) => c.id === 'patrol.eval.compare')!
-    const evolveTestCmd = commands.find((c) => c.id === 'patrol.evolve.test')!
+    const evalCompareCmd = commands.find((c) => c.id === 'ops.patrol.eval.compare')!
+    const evolveTestCmd = commands.find((c) => c.id === 'ops.patrol.evolve.test')!
     expect(evalCompareCmd.summary.toLowerCase()).toContain('blind replay')
     expect(evolveTestCmd.summary.toLowerCase()).toContain('pre-promotion safety gate')
     expect(evolveTestCmd.summary).toContain('touched-paths')
@@ -885,39 +901,38 @@ describe('Autonomy A1-A4, Cross-Loop Arbitration, LoopLog, EvalEngine & CLI Plug
 
   it('Regression (TK-1e27ffec013d): CLOSED_LOOP_WORKFLOWS, SPECIALIST_RULES & STANDARD_ROLES only reference the 14 unified installed skills and real CLI commands', () => {
     const realSkills = new Set<string>([
+      'aisaaskit-project-lifecycle',
       'aisaaskit-intake-triage',
       'aisaaskit-site-discovery',
-      'aisaaskit-topic-research',
-      'aisaaskit-competitor-research',
+      'aisaaskit-research',
       'aisaaskit-dev',
       'aisaaskit-ui-craft',
-      'aisaaskit-app-walkthrough',
-      'wf-saas-qa-repair',
-      'wf-sdk-cli-qa-repair',
-      'seo-geo-component-guard',
+      'aisaaskit-project-walkthrough',
+      'aisaaskit-loop-qa',
+      'aisaaskit-loop-sdk',
+      'aisaaskit-seo-geo',
       'aisaaskit-game-release',
       'aisaaskit-ml-loop',
-      'wf-saas-growth-conversion',
-      'wf-meta-skill-workflow-evolve',
+      'aisaaskit-loop-growth',
+      'aisaaskit-platform-evolve',
     ])
     expect([...INSTALLED_AISAAS_SKILLS].sort()).toEqual([...realSkills].sort())
 
     const realRegisteredCommands = new Set<string>([
       'base.doctor',
-      'deploy.plan',
+      'project.deploy.plan',
       'growth.diagnose',
       'growth.experiment.create',
       'growth.experiment.evaluate',
       'growth.sync.status',
       'ops.ticket.create',
-      'patrol.eval.compare',
-      'patrol.evolve.promote',
-      'patrol.evolve.propose',
-      'patrol.loops',
+      'ops.patrol.eval.compare',
+      'ops.patrol.evolve.promote',
+      'ops.patrol.evolve.propose',
+      'ops.patrol.loops',
       'project.graph.diff',
       'project.verify',
-      'qa.walkthrough',
-      'ticket.list',
+      'project.qa.walkthrough',
     ])
 
     const forbiddenPhantomItems = new Set<string>([
@@ -958,7 +973,10 @@ describe('Autonomy A1-A4, Cross-Loop Arbitration, LoopLog, EvalEngine & CLI Plug
 
     for (const rule of SPECIALIST_RULES) {
       expect(realSkills.has(rule.skill_id)).toBe(true)
+      expect(rule.version).toBe('3.0.1')
     }
+    expect(SPECIALIST_RULES.some((r) => r.skill_id === 'aisaaskit-ui-craft')).toBe(true)
+    expect(SPECIALIST_RULES.some((r) => r.skill_id === 'aisaaskit-research')).toBe(true)
 
     for (const role of Object.values(STANDARD_ROLES)) {
       for (const s of role.allowed_skills) {
@@ -966,6 +984,111 @@ describe('Autonomy A1-A4, Cross-Loop Arbitration, LoopLog, EvalEngine & CLI Plug
           true,
         )
       }
+    }
+    expect(STANDARD_ROLES.repairer.allowed_skills).toContain('aisaaskit-loop-qa')
+    expect(STANDARD_ROLES.diagnostician.allowed_skills).toContain('aisaaskit-loop-qa')
+    expect(STANDARD_ROLES.validator.allowed_skills).toContain('aisaaskit-loop-qa')
+    expect(STANDARD_ROLES.triage.allowed_skills).toContain('aisaaskit-project-lifecycle')
+    expect(STANDARD_ROLES.planner.allowed_skills).toContain('aisaaskit-project-lifecycle')
+
+    // ROLE_ALIASES & normalizeStandardRoleAlias
+    expect(ROLE_ALIASES).toEqual({
+      coder: 'repairer',
+      debugger: 'diagnostician',
+      architect: 'planner',
+      researcher: 'planner',
+      analyst: 'growth-analyst',
+      growth: 'growth-analyst',
+      seo: 'growth-analyst',
+      ops: 'triage',
+      qa: 'inspector',
+    })
+    expect(normalizeStandardRoleAlias('coder')).toBe('repairer')
+    expect(normalizeStandardRoleAlias('debugger')).toBe('diagnostician')
+    expect(normalizeStandardRoleAlias('architect')).toBe('planner')
+    expect(normalizeStandardRoleAlias('researcher')).toBe('planner')
+    expect(normalizeStandardRoleAlias('analyst')).toBe('growth-analyst')
+    expect(normalizeStandardRoleAlias('growth')).toBe('growth-analyst')
+    expect(normalizeStandardRoleAlias('seo')).toBe('growth-analyst')
+    expect(normalizeStandardRoleAlias('ops')).toBe('triage')
+    expect(normalizeStandardRoleAlias('qa')).toBe('inspector')
+    expect(normalizeStandardRoleAlias('repairer')).toBe('repairer')
+    expect(normalizeStandardRoleAlias('unknown-role')).toBeNull()
+
+    // Dynamic manifest specialist resolution + fallback compatibility
+    const dynRules = loadDynamicSpecialistRules()
+    expect(dynRules.length).toBeGreaterThanOrEqual(5)
+    const uiResolved = resolveSpecialistSkill({
+      category: 'ui',
+      symptom: 'ai_slop',
+      granted_permissions: ['workspace.read', 'workspace.write', 'qa.run'],
+    })
+    expect(uiResolved.matched).toBe(true)
+    expect(uiResolved.skill_id).toBe('aisaaskit-ui-craft')
+    expect(uiResolved.skill_version).toBe('3.0.1')
+
+    const researchResolved = resolveSpecialistSkill({
+      category: 'research',
+      symptom: 'competitor_gap',
+      granted_permissions: ['dashboard.read', 'network.read', 'workspace.read'],
+    })
+    expect(researchResolved.matched).toBe(true)
+    expect(researchResolved.skill_id).toBe('aisaaskit-research')
+    expect(researchResolved.skill_version).toBe('3.0.1')
+
+    const customSkillsRoot = mkdtempSync(join(tmpdir(), 'patrol-dyn-skills-'))
+    try {
+      const customSeoDir = join(customSkillsRoot, 'aisaaskit-seo-geo')
+      mkdirSync(customSeoDir, { recursive: true })
+      writeFileSync(
+        join(customSeoDir, 'manifest.yaml'),
+        [
+          'id: aisaaskit-seo-geo',
+          'version: 3.4.2',
+          'layer: L2',
+          'role_group: specialist',
+          'kind: guard',
+          'triggers:',
+          '  categories: [seo]',
+          '  symptoms: [hreflang_redirect_loop]',
+          'requires:',
+          '  commands: [base.doctor]',
+          '  permissions: [workspace.read]',
+          'outputs: [seo_audit]',
+        ].join('\n') + '\n',
+        'utf8',
+      )
+      const dynHit = resolveSpecialistSkill({
+        category: 'seo',
+        symptom: 'hreflang_redirect_loop',
+        granted_permissions: ['workspace.read'],
+        skillsDir: customSkillsRoot,
+      })
+      expect(dynHit.matched).toBe(true)
+      expect(dynHit.skill_id).toBe('aisaaskit-seo-geo')
+      expect(dynHit.skill_version).toBe('3.4.2')
+
+      const dynBlocked = resolveSpecialistSkill({
+        category: 'seo',
+        symptom: 'hreflang_redirect_loop',
+        granted_permissions: [],
+        skillsDir: customSkillsRoot,
+      })
+      expect(dynBlocked.matched).toBe(false)
+      expect(dynBlocked.blocked_reason).toBe('MISSING_PERMISSIONS:workspace.read')
+
+      // Fallback rule still works and inherits real manifest version 3.4.2
+      const fallbackHit = resolveSpecialistSkill({
+        category: 'seo',
+        symptom: 'impressions_drop',
+        granted_permissions: ['analytics.read'],
+        skillsDir: customSkillsRoot,
+      })
+      expect(fallbackHit.matched).toBe(true)
+      expect(fallbackHit.skill_id).toBe('aisaaskit-seo-geo')
+      expect(fallbackHit.skill_version).toBe('3.4.2')
+    } finally {
+      rmSync(customSkillsRoot, { recursive: true, force: true })
     }
   })
 
@@ -1016,17 +1139,70 @@ describe('Autonomy A1-A4, Cross-Loop Arbitration, LoopLog, EvalEngine & CLI Plug
       ...baseLog,
       log_id: `log-drift-${i}`,
       command: 'growth.opportunities',
-      skill_id: 'wf-saas-growth-conversion',
+      skill_id: 'aisaaskit-loop-growth',
       failure_code: 'UNKNOWN_COMMAND',
-      artifact_refs: ['skill_ref:wf-saas-growth-conversion', 'schema_mismatch:growth.opportunities'],
+      artifact_refs: ['skill_ref:aisaaskit-loop-growth', 'schema_mismatch:growth.opportunities'],
     }))
     const driftRouting = evalEngine.analyzeLoopLogsForRouting(driftLogs)
     expect(driftRouting.ignored_user_input_errors).toHaveLength(0)
     expect(driftRouting.sdk_bug_routes).toHaveLength(1)
-    expect(driftRouting.sdk_bug_routes[0]!.target_workflow).toBe('wf-sdk-cli-qa-repair')
+    expect(driftRouting.sdk_bug_routes[0]!.target_workflow).toBe('aisaaskit-loop-sdk')
     expect(driftRouting.sdk_bug_routes[0]!.proposal_ref).toMatch(/^prop-sdk-/)
     expect(driftRouting.sdk_bug_routes[0]!.ticket_id).toBeNull()
     expect(driftRouting.sdk_bug_routes[0]!.ticket_created).toBe(false)
     expect(driftRouting.sdk_bug_routes[0]!.status).toBe('proposed_ticket_draft')
+  })
+
+  it('Emits current flat skill paths and protected patrol runtime path for skill_gap & model_limitation evolution proposals', () => {
+    const evalEngine = new EvalEngine()
+    const baseLog = {
+      loop_id: 'L1_saas_qa_repair' as const,
+      workflow_id: 'aisaaskit-loop-qa',
+      project_id: 'dtcshield',
+      env: 'sandbox' as const,
+      ticket_id: 'TK-EVO-PATH',
+      run_id: 'run-evo-path',
+      attempt_id: 'attempt-1',
+      step_id: 'step_verify',
+      phase: 'verify' as const,
+      graph_node_ids: ['page:/pricing'],
+      agent_id: 'qa-01',
+      model_profile_id: 'gemini-4-neon-high',
+      duration_ms: 400,
+      tokens_in: 120,
+      tokens_out: 40,
+      cost_usd: 0.002,
+      outcome: 'failed' as const,
+      verdict: 'failed' as const,
+      retry_of: null,
+      caused_by_log_id: null,
+      artifact_refs: [],
+      created_at: '2026-12-26T12:00:00Z',
+    }
+
+    const routing = evalEngine.analyzeLoopLogsForRouting([
+      {
+        ...baseLog,
+        log_id: 'log-skill-gap-workflow',
+        failure_category: 'skill_gap',
+        failure_code: 'missing_step_guidance',
+      },
+      {
+        ...baseLog,
+        log_id: 'log-model-limit',
+        failure_category: 'model_limitation',
+        failure_code: 'reasoning_limit',
+      },
+    ])
+
+    const skillProposal = routing.evolution_proposals.find((p) => p.failure_category === 'skill_gap')!
+    expect(skillProposal.touched_paths).toEqual(['skills/aisaaskit-loop-qa/SKILL.md'])
+    expect(skillProposal.rejected_by_protection_zone).toBe(false)
+
+    const modelProposal = routing.evolution_proposals.find(
+      (p) => p.failure_category === 'model_limitation',
+    )!
+    expect(modelProposal.touched_paths).toEqual(['plugins/patrol/src/cli-daemon.ts'])
+    expect(modelProposal.rejected_by_protection_zone).toBe(true)
   })
 })

@@ -1,65 +1,47 @@
 ---
 name: aisaaskit-intake-triage
-description: >-
-  Unified Front-Desk Analysis Agent protocol across Feishu, Console
-  (SmartIntakePanel), and CLI (aisaaskit ops cluster intake). Routes requests into
-  answer_data (zero ticket), clarify (zero ticket), or dispatch (create & assign).
-layer: L1
-work_order_type: ops
-default_autonomy: A1
+description: "[L1 Ops] Front-desk request triage across Feishu, Console, and CLI: live fleet data Q&A (answer_data, 0 ticket), ambiguity check (clarify, 0 ticket), or ticket dispatch. Not for single-app dev (aisaaskit-project-lifecycle) or direct code repair (aisaaskit-loop-qa)."
 ---
 
-# AISaaS Front-Desk Intake & Triage Protocol (`aisaaskit-intake-triage`)
+# AISaaS Front-Desk Intake & Triage (`aisaaskit-intake-triage`)
 
-Unified Front-Desk Analysis Agent protocol across **Feishu**, **Console (`SmartIntakePanel`)**, and **CLI (`aisaaskit ops cluster intake`)**. Classifies every incoming natural-language request into exactly one of three modes before creating any ticket.
+> Layer: **L1** · Role: `platform_ops` · Scope: **Platform / Fleet Intake Ops** · Single-app devs start at `aisaaskit-project-lifecycle`
 
-## Pre-Routing Context Grounding
+## 1. When to Use
+- Receiving natural-language user requests from Feishu, Console `SmartIntakePanel`, or CLI (`aisaaskit ops cluster intake`) that must be grounded against live fleet data and routed cleanly.
+- Deciding whether a request should be answered directly with live numbers, clarified, or converted into a dispatched cluster ticket.
 
-Before deciding a routing mode, inspect live Control Plane state rather than guessing:
+## 2. When NOT to Use (Routing)
+- **Single-project step-by-step build or deploy guidance** → use `aisaaskit-project-lifecycle` (`aisaaskit next`).
+- **Executing the dispatched repair, growth, SEO, or research task itself** → hand off to the bound L1/L2 skill (`aisaaskit-loop-qa`, `aisaaskit-loop-sdk`, `aisaaskit-loop-growth`, `aisaaskit-seo-geo`, etc.).
+
+## 3. Core Pipeline & Commands
+
+### Pre-Routing Context Grounding
+Always inspect live Control Plane state before choosing a mode (pass free-text strings in single quotes `'...'`, never double quotes with backticks or `$`):
 ```bash
 aisaaskit project list --env production --json
 aisaaskit ops ticket list --all --env production --json
 aisaaskit ops cluster status --env production --json
 aisaaskit ops cluster category list --env production --json
-```
-CLI unified intake entrypoint:
-```bash
-aisaaskit ops cluster intake --text "<user request>" --source cli --env production --json
+aisaaskit ops cron list --env production --json
+aisaaskit ops cluster intake --text '<user request>' --source cli --env production --json
 ```
 
-## 3-Mode Routing Rules (Strict)
+### Strict 3-Mode Routing Table
 
-### Mode 1: `answer_data` — Direct Read-Only Answer (**ZERO Ticket Creation**)
-- **When**: User asks a read-only question about traffic, GSC/SEO/GEO metrics, funnels, unit economics, open tickets, cluster/agent status, or stored memories.
-- **Action**: Query live data via `aisaaskit` CLI (`growth diagnose`, `growth funnel`, `growth seo`, `ops ticket list`, `ops cluster status`, `ops memory search`) or Console D1, and reply directly with exact numbers and timestamps.
-- **Hard Rule**: **NEVER** create a ticket for pure read-only queries.
+| Mode | Trigger Condition | Required Action | Ticket Rule |
+|---|---|---|---|
+| **`answer_data`** | Pure read-only query (traffic, GSC/SEO, funnel, economics, tickets, cluster, crons, memories) | Query live CLI (`aisaaskit growth diagnose --project <id> --env production --json` · `aisaaskit growth funnel --project <id> --env production --json` · `aisaaskit growth seo --project <id> --env production --json` · `aisaaskit ops memory search --query '<topic>' --env production --json`) and reply with exact numbers + timestamps | **ZERO ticket** |
+| **`clarify`** | Missing `project_id`, ambiguous scope, conflicting priority, or possible duplicate of an open ticket | Inspect live projects & open tickets first; ask 2–3 concrete, data-grounded questions | **ZERO ticket** |
+| **`dispatch`** | Clear, actionable task with unambiguous target `project_id` (or `_platform`) and category | Classify dynamically via `ops cluster category list`, create `ready` ticket (single-quote or `<<'EOF'` text fields), dispatch, and report `ticket_id` + `agent_id` + `skill_id` | `aisaaskit ops ticket create --project <id> --type <category> --title '<title>' --priority P2 --env production --json` · `aisaaskit ops cluster dispatch --env production --json` |
 
-### Mode 2: `clarify` — Data-Grounded Clarification (**ZERO Ticket Creation**)
-- **When**: Request is ambiguous or underspecified (missing target `project_id`, unclear goal/scope, conflicting priorities, or potential duplicate of an existing open ticket).
-- **Action**: Inspect live projects (`project list`) and open tickets (`ops ticket list --all`) first, then return **2–3 concrete, data-grounded clarifying questions** (listing matching projects or overlapping open ticket IDs so the user can reply in one line).
-- **Hard Rule**: **NEVER** create a speculative ticket while scope is ambiguous.
+## 4. References (Load On Demand)
+- Single-source Action-First execution whitelist, `O1–O4` / `S1–S4` human-takeover rubric, 90% pre-handoff checklist & Feishu escalation protocol: [references/human-takeover-policy.md](./references/human-takeover-policy.md)
+- Daemon JSON, Host-2PC execution split, shell quoting & Vault credential contract: [../aisaaskit-platform-evolve/references/daemon-handoff-contract.md](../aisaaskit-platform-evolve/references/daemon-handoff-contract.md)
 
-### Mode 3: `dispatch` — Structured Work Order Creation & Assignment
-- **When**: Request is a clear, actionable task (bug fix, feature build, QA walkthrough, growth/SEO optimization, topic research, competitor teardown, or SDK/ops task).
-- **Action**:
-  1. Dynamically classify against live `task_categories` (`ops cluster category list` — never hardcode stale category maps).
-  2. Resolve exact `project_id` (or `_platform` for SDK/CLI/Console work) and `priority` (`P0`–`P3`); check open tickets to avoid duplicates.
-  3. Create a `ready` ticket and dispatch to the highest-scoring online specialist Agent + bound Skill:
-     ```bash
-     aisaaskit ops ticket create --project <id> --type <category> --title "<concise title>" --priority P2 --env production --json
-     aisaaskit ops cluster dispatch --env production --json
-     ```
-  4. Report `ticket_id`, assigned `agent_id`, bound `skill_id`, and priority back to the requester.
-
-## Action-First Autonomy & Human-Takeover Boundary (Objective vs. Subjective)
-- **Default = Execute Directly (Zero Hesitation)**: Whenever CLI, API, code, test, deploy, or Console Vault credentials exist and no redline below is hit, execute end-to-end and auto-close — NEVER pause to ask permission.
-- **Escalate (`in_review` + `assignee_agent_id: "human-owner"` + Feishu card) ONLY when hitting**:
-  - **Objective Blockers (`O1–O4`)**: No-API login-only web console (`O1`), CAPTCHA/2FA/security challenge (`O2`), missing/expired API or MCP auth (`O3` — attach a freshly generated one-click OAuth link if available), or hard external quota/circuit breaker (`O4`).
-  - **Subjective Gates (`S1–S4`)**: Real-money spend / live pricing changes (`S1`), irreversible destructive DB / DNS / official filings (`S2`), public external posting / sending emails (`S3` — prepare full copy or Gmail draft via `aisaaskit mail draft` first), or strategic Go/No-Go / L4 promotion (`S4`).
-- Full Objective vs. Subjective matrix, 90% pre-handoff checklist, and direct-execution whitelist: [references/human-takeover-policy.md](./references/human-takeover-policy.md).
-
-## Cross-Agent Handoff, Daemon JSON & Credential Contract
-
-- **Cross-Agent Memory Continuity**: Always read `PRIOR TICKET MEMORY & CROSS-AGENT HANDOFF CONTEXT` first — inherit `verified_facts` and `completed_steps`, NEVER repeat `dead_ends`, and directly address human review comments in `threads` and project `memories`.
-- **Unified CLI & Vault Discipline**: Prefer `aisaaskit` CLI (`ops ticket`, `ops cluster`, `ops memory`, `growth ...`) and the Console encrypted credentials vault (`POST /v1/control/credentials/resolve` or `aisaaskit growth cred exec --keys <KEY> --env production --cmd "<cmd>"`). Never print plaintext secrets.
-- **Daemon Structured JSON Output**: When invoked by the autonomous daemon, conclude with strict JSON containing `verdict` (`passed|failed|inconclusive`), `resolution` (`fixed|needs_review|blocked`), `summary`, `verified_facts[]`, `completed_steps[]`, `dead_ends[]`, `next_actions[]`, `open_blockers[]`, and `evidence_refs[]`.
+## 5. Hard Invariants
+1. **Zero Speculative Tickets**: NEVER create a ticket for read-only data questions (`answer_data`) or underspecified requests (`clarify`).
+2. **Dynamic Category Routing**: Always read live `task_categories` (`ops cluster category list`); never hardcode stale category-to-skill mappings.
+3. **Deduplicate & Quote Safely**: Check active open tickets (`ops ticket list --all`) before creating a ticket; never wrap text containing backticks or `$` inside double-quoted CLI arguments.
+4. **Action-First Escalation Boundary**: Escalate (`status: "in_review"`, `assignee_agent_id: "human-owner"` + Feishu card) ONLY on `O1–O4` or `S1–S4` per `references/human-takeover-policy.md`.

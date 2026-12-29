@@ -1,4 +1,6 @@
-export const aisaasConfig = {
+import { defineConfig } from '@aisaaskit/core'
+
+export const aisaasConfig = defineConfig({
   projectId: '{{APP_SLUG}}',
   name: '{{APP_NAME}}',
   template: 'tool-first',
@@ -10,6 +12,6 @@ export const aisaasConfig = {
   channels: ['web'],
   capabilities: ['analytics', 'seo', 'auth', 'billing'],
   plugins: [],
-} as const
+})
 
 export default aisaasConfig

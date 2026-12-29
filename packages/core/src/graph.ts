@@ -12,7 +12,7 @@ import {
   GraphNodeKind,
   GraphNodeSchema,
   SourceLocation,
-} from './contracts/graph.js'
+} from './graph-schemas.js'
 import { AisaasError } from './errors.js'
 import { canonicalJson, sha256Hex } from './sha256.js'
 

@@ -1,6 +1,12 @@
-import { FindingSeverity, TargetEnv } from '@aisaaskit/core'
+import { posix } from 'node:path'
+import { FindingSeverity, TargetEnv } from '@aisaaskit/contracts'
 import { OrchestratorStore } from './store.js'
-import { AgentInstanceRecord, AgentRegistry, StandardRoleId } from './registry.js'
+import {
+  AgentInstanceRecord,
+  AgentRegistry,
+  extractVendorModelFamily,
+  StandardRoleId,
+} from './registry.js'
 import {
   checkIndependenceGate,
   IsolationLevel,
@@ -57,23 +63,92 @@ export class DagValidationError extends Error {
   }
 }
 
-function normalizeScopePrefix(scope: string): string {
-  return scope
-    .replace(/\\/g, '/')
-    .replace(/^\.\//, '')
-    .replace(/\/\*\*$/, '')
-    .replace(/\/\*$/, '')
-    .replace(/\/+$/, '')
+function normalizeScopePath(raw: string): string {
+  const trimmed = raw.trim().replace(/\\/g, '/')
+  if (!trimmed) return ''
+  if (trimmed === '/' || trimmed === '.' || trimmed === './' || trimmed === '**' || trimmed === '**/*') {
+    return '**'
+  }
+  let norm = posix.normalize(trimmed)
+  norm = norm.replace(/^\/+/, '').replace(/\/+$/, '')
+  if (!norm || norm === '.') return '**'
+  if (norm === '*' || norm === '**' || norm === '**/*') return '**'
+  return norm
+}
+
+function hasGlobMeta(pattern: string): boolean {
+  return /[*?]/.test(pattern)
+}
+
+function segmentPatternsMayOverlap(a: string, b: string): boolean {
+  const memo = new Map<number, boolean>()
+  const m = a.length
+  const n = b.length
+  const solve = (i: number, j: number): boolean => {
+    const key = i * (n + 1) + j
+    const cached = memo.get(key)
+    if (cached !== undefined) return cached
+    let res = false
+    if (i === m && j === n) {
+      res = true
+    } else if (i < m && a[i] === '*') {
+      res = solve(i + 1, j) || (j < n && solve(i, j + 1))
+    } else if (j < n && b[j] === '*') {
+      res = solve(i, j + 1) || (i < m && solve(i + 1, j))
+    } else if (i < m && j < n && (a[i] === '?' || b[j] === '?' || a[i] === b[j])) {
+      res = solve(i + 1, j + 1)
+    }
+    memo.set(key, res)
+    return res
+  }
+  return solve(0, 0)
+}
+
+function normalizedScopesOverlap(a: string, b: string): boolean {
+  if (!a || !b) return false
+  if (a === '**' || b === '**' || a === b) return true
+
+  const segsA = a.split('/')
+  const segsB = b.split('/')
+  const aIsPrefixDir = !hasGlobMeta(a)
+  const bIsPrefixDir = !hasGlobMeta(b)
+
+  const matchSegs = (sa: string[], sb: string[]): boolean => {
+    const memo = new Map<number, boolean>()
+    const m = sa.length
+    const n = sb.length
+    const solve = (i: number, j: number): boolean => {
+      const key = i * (n + 1) + j
+      const cached = memo.get(key)
+      if (cached !== undefined) return cached
+      let res = false
+      if (i === m && j === n) {
+        res = true
+      } else if (i < m && sa[i] === '**') {
+        res = i === m - 1 || solve(i + 1, j) || (j < n && solve(i, j + 1))
+      } else if (j < n && sb[j] === '**') {
+        res = j === n - 1 || solve(i, j + 1) || (i < m && solve(i + 1, j))
+      } else if (i < m && j < n && segmentPatternsMayOverlap(sa[i]!, sb[j]!)) {
+        res = solve(i + 1, j + 1)
+      }
+      memo.set(key, res)
+      return res
+    }
+    return solve(0, 0)
+  }
+
+  if (matchSegs(segsA, segsB)) return true
+  if (aIsPrefixDir && matchSegs([...segsA, '**'], segsB)) return true
+  if (bIsPrefixDir && matchSegs(segsA, [...segsB, '**'])) return true
+  return false
 }
 
 export function writeScopesOverlap(scopesA: string[], scopesB: string[]): boolean {
   for (const rawA of scopesA) {
     for (const rawB of scopesB) {
-      const a = normalizeScopePrefix(rawA)
-      const b = normalizeScopePrefix(rawB)
-      if (!a || !b) continue
-      if (a === '*' || b === '*' || a === b) return true
-      if (a.startsWith(`${b}/`) || b.startsWith(`${a}/`)) return true
+      const a = normalizeScopePath(rawA)
+      const b = normalizeScopePath(rawB)
+      if (normalizedScopesOverlap(a, b)) return true
     }
   }
   return false
@@ -301,26 +376,106 @@ export class DagScheduler {
 
   /**
    * Unblocks pending tasks whose dependencies are all succeeded -> moves them to queued.
+   * Cascades pending tasks to blocked if any upstream dependency is failed/blocked/canceled.
+   * Also propagates upstream producer provenance to downstream verifier tasks.
    */
   public promoteReadyTasks(runId: string, actorId = 'scheduler'): TaskRecord[] {
     const promoted: TaskRecord[] = []
-    const tasks = this.stateMachine.listTasksForRun(runId)
-    const statusMap = new Map(tasks.map((t) => [t.task_id, t.status]))
+    let changed = true
+    while (changed) {
+      changed = false
+      const tasks = this.stateMachine.listTasksForRun(runId)
+      const taskMap = new Map(tasks.map((t) => [t.task_id, t]))
 
-    for (const task of tasks) {
-      if (task.status !== 'pending') continue
-      const allDepsDone = task.depends_on.every((d) => statusMap.get(d) === 'succeeded')
-      if (allDepsDone) {
-        const updated = this.stateMachine.transitionTask(
-          task.task_id,
-          'queued',
-          'dependencies_satisfied',
-          actorId,
-        )
-        promoted.push(updated)
+      for (const task of tasks) {
+        if (task.status !== 'pending') continue
+
+        const hasFailedOrBlockedDep = task.depends_on.some((d) => {
+          const dep = taskMap.get(d)
+          return (
+            dep !== undefined &&
+            (dep.status === 'failed' || dep.status === 'blocked' || dep.status === 'canceled')
+          )
+        })
+        if (hasFailedOrBlockedDep) {
+          this.stateMachine.transitionTask(
+            task.task_id,
+            'blocked',
+            'upstream_dependency_failed_or_blocked',
+            actorId,
+          )
+          changed = true
+          continue
+        }
+
+        const isVerifierRole =
+          task.role_id === 'validator' ||
+          task.role_id === 'reviewer' ||
+          task.role_id === 'evaluator'
+        const allDepsDone = task.depends_on.every((d) => {
+          const dep = taskMap.get(d)
+          if (!dep) return false
+          if (dep.status === 'succeeded') return true
+          return (
+            isVerifierRole &&
+            dep.status === 'verifying' &&
+            (dep.role_id === 'builder' || dep.role_id === 'repairer')
+          )
+        })
+        if (allDepsDone) {
+          if (isVerifierRole && !task.produced_by_agent_id) {
+            this.propagateProducerProvenance(task, taskMap)
+          }
+          const updated = this.stateMachine.transitionTask(
+            task.task_id,
+            'queued',
+            'dependencies_satisfied',
+            actorId,
+          )
+          promoted.push(updated)
+          changed = true
+        }
       }
     }
     return promoted
+  }
+
+  private propagateProducerProvenance(
+    verifierTask: TaskRecord,
+    taskMap: Map<string, TaskRecord>,
+  ): void {
+    const orderedDeps = [...verifierTask.depends_on].sort((a, b) => {
+      const ta = taskMap.get(a)
+      const tb = taskMap.get(b)
+      const rankA = ta && (ta.role_id === 'builder' || ta.role_id === 'repairer') ? 0 : 1
+      const rankB = tb && (tb.role_id === 'builder' || tb.role_id === 'repairer') ? 0 : 1
+      return rankA - rankB
+    })
+    for (const depId of orderedDeps) {
+      const attempts = this.stateMachine.listAttemptsForTask(depId)
+      const winningAttempt =
+        [...attempts].reverse().find((a) => a.status === 'succeeded') ??
+        attempts[attempts.length - 1]
+      if (!winningAttempt) continue
+      const profile = this.registry.getModelProfile(winningAttempt.model_profile_id)
+      const modelFamily =
+        profile?.model_family ??
+        extractVendorModelFamily(winningAttempt.actual_model ?? winningAttempt.model_profile_id)
+      this.store.db
+        .prepare(
+          `UPDATE tasks
+           SET produced_by_agent_id = ?, produced_by_session_id = ?, produced_by_model_family = ?, updated_at = ?
+           WHERE task_id = ?`,
+        )
+        .run(
+          winningAttempt.agent_id,
+          winningAttempt.session_id,
+          modelFamily,
+          new Date().toISOString(),
+          verifierTask.task_id,
+        )
+      break
+    }
   }
 
   /**
@@ -370,13 +525,62 @@ export class DagScheduler {
 
     const results: DispatchResult[] = []
     for (const task of sorted) {
-      const res = this.tryDispatchTask(task.task_id, now, actorId)
-      results.push(res)
+      try {
+        const res = this.tryDispatchTask(task.task_id, now, actorId)
+        results.push(res)
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        if (/Local lock conflict/i.test(msg)) {
+          const freshTask = this.stateMachine.getTask(task.task_id) ?? task
+          results.push({
+            task: freshTask,
+            routing: {
+              task_id: task.task_id,
+              selected_agent_id: null,
+              outcome: 'queued',
+              reason: msg,
+              rejected_candidates: [],
+              policy_version: this.policyVersion,
+            },
+          })
+          continue
+        }
+        throw err
+      }
     }
     return results
   }
 
   public tryDispatchTask(
+    taskId: string,
+    now = new Date(),
+    actorId = 'scheduler',
+  ): DispatchResult {
+    try {
+      return this.tryDispatchTaskInTransaction(taskId, now, actorId)
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      if (/Local lock conflict/i.test(msg)) {
+        const freshTask = this.stateMachine.getTask(taskId)
+        if (freshTask) {
+          return {
+            task: freshTask,
+            routing: {
+              task_id: taskId,
+              selected_agent_id: null,
+              outcome: 'queued',
+              reason: msg,
+              rejected_candidates: [],
+              policy_version: this.policyVersion,
+            },
+          }
+        }
+      }
+      throw err
+    }
+  }
+
+  private tryDispatchTaskInTransaction(
     taskId: string,
     now = new Date(),
     actorId = 'scheduler',
@@ -597,6 +801,7 @@ export class DagScheduler {
   /**
    * Releases slot, quota_group active_parallel, and local physical locks when an attempt finishes,
    * and completes graceful drain if the agent was draining.
+   * Uses CAS on task_attempts.resources_released so double-release / post-recovery calls never double-decrement.
    */
   public releaseAttemptResources(attemptId: string, now = new Date()): void {
     this.store.runInImmediateTransaction(() => {
@@ -604,6 +809,16 @@ export class DagScheduler {
       if (!attempt) return
 
       this.localLocks.releaseByAttempt(attemptId)
+      const casRelease = this.store.db
+        .prepare(
+          `UPDATE task_attempts
+           SET resources_released = 1, updated_at = ?
+           WHERE attempt_id = ? AND resources_released = 0 AND status != 'lost'`,
+        )
+        .run(now.toISOString(), attemptId)
+      if (Number(casRelease.changes) === 0) {
+        return
+      }
       this.store.db
         .prepare(
           `UPDATE agent_instances

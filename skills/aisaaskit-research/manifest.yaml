@@ -1,0 +1,27 @@
+id: aisaaskit-research
+version: 3.0.1
+layer: L2
+role_group: specialist
+stage: S0 / S5 (Research)
+kind: extension
+work_order_type: research
+default_autonomy: A2
+summary: Dual-mode read-only research extension covering deep topic/market/policy research (topic mode) and structured competitor teardowns (competitor mode)
+triggers:
+  categories: [research, competitor_research, analysis, competitor, teardown, market, policy, pricing]
+  symptoms: [topic_research, feasibility_study, tech_comparison, policy_review, competitor_gap, pricing_benchmark, ai_visibility_gap, serp_displacement]
+requires:
+  skills:
+    - aisaaskit-platform-evolve
+  commands:
+    - project.list
+    - ops.memory.search
+    - growth.diagnose
+    - growth.funnel
+    - growth.seo
+    - discover.brief
+    - discover.pain
+    - discover.spy
+    - discover.serp
+    - console.cred.exec
+  permissions: [dashboard.read, network.read, workspace.read]

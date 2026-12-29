@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { Check, Copy, FileText, RotateCcw, Sparkles } from 'lucide-react'
+import { createOAuthIntentManager, OAUTH_INTENT_PARAM } from '@aisaaskit/kit/oauth-intent'
+import type { WorkflowStepDefinition } from '@aisaaskit/kit/workflow-handoff'
 import { getTrackerRequestHeaders, tracker } from '../lib/tracker'
+import { NextWorkflowStep } from './NextWorkflowStep'
 import { ResultSpacer } from './ResultSpacer'
 import { Badge } from './ui/badge'
 import { Button } from './ui/button'
@@ -27,6 +30,9 @@ export interface AnalysisResultData {
 }
 
 export interface ToolWorkbenchProps {
+  toolId?: string
+  nextWorkflowSteps?: readonly WorkflowStepDefinition[]
+  allowedHandoffOrigins?: readonly string[]
   onAnalysisReady?: (payload: { input: string; mode: 'quick' | 'detailed' }) => void
 }
 
@@ -53,7 +59,12 @@ function classifyRecommendation(text: string): 'structure' | 'evidence' | 'depth
   return 'depth'
 }
 
-export function ToolWorkbench({ onAnalysisReady }: ToolWorkbenchProps) {
+export function ToolWorkbench({
+  toolId = 'core_tool',
+  nextWorkflowSteps,
+  allowedHandoffOrigins,
+  onAnalysisReady,
+}: ToolWorkbenchProps) {
   const [input, setInput] = useState('')
   const [mode, setMode] = useState<'quick' | 'detailed'>('quick')
   const [submitting, setSubmitting] = useState(false)
@@ -82,6 +93,36 @@ export function ToolWorkbench({ onAnalysisReady }: ToolWorkbenchProps) {
     window.addEventListener('scroll', onScroll, { passive: true })
     return () => window.removeEventListener('scroll', onScroll)
   }, [trackEngagement])
+
+  // Cross-OAuth draft recovery: restores in-progress input/mode seamlessly when returning with ?intent_resume=<id>
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.location.search.includes(OAUTH_INTENT_PARAM)) {
+      return
+    }
+    const intentManager = createOAuthIntentManager()
+    const { intent, cleanedUrl } = intentManager.consumeFromUrl<{
+      input?: string
+      mode?: 'quick' | 'detailed'
+    }>(window.location)
+
+    if (cleanedUrl && window.history?.replaceState) {
+      window.history.replaceState(null, '', cleanedUrl)
+    }
+
+    if (intent?.draft && typeof intent.draft === 'object') {
+      if (typeof intent.draft.input === 'string' && intent.draft.input.length > 0) {
+        setInput(intent.draft.input)
+      }
+      if (intent.draft.mode === 'quick' || intent.draft.mode === 'detailed') {
+        setMode(intent.draft.mode)
+      }
+      emitToast({
+        title: 'Draft restored',
+        description: 'Your in-progress draft was restored after sign-in.',
+        tone: 'success',
+      })
+    }
+  }, [])
 
   const handleSubmit = async (ev: FormEvent<HTMLFormElement>) => {
     ev.preventDefault()
@@ -221,12 +262,13 @@ export function ToolWorkbench({ onAnalysisReady }: ToolWorkbenchProps) {
             </>
           }
           right={
-            <div className="flex items-center gap-2">
+            <>
               {!input && (
                 <Button
                   type="button"
                   variant="ghost"
                   size="xs"
+                  className="min-h-[36px] sm:min-h-0"
                   onClick={() => setInput(SAMPLE_DRAFT)}
                 >
                   <FileText className="h-3.5 w-3.5" aria-hidden="true" />
@@ -242,7 +284,7 @@ export function ToolWorkbench({ onAnalysisReady }: ToolWorkbenchProps) {
                   { value: 'detailed', label: 'Detailed' },
                 ]}
               />
-            </div>
+            </>
           }
         />
 
@@ -306,6 +348,7 @@ export function ToolWorkbench({ onAnalysisReady }: ToolWorkbenchProps) {
                       type="button"
                       variant="ghost"
                       size="sm"
+                      className="min-h-[36px] sm:min-h-0"
                       onClick={() => {
                         setInput('')
                         setError(null)
@@ -335,6 +378,7 @@ export function ToolWorkbench({ onAnalysisReady }: ToolWorkbenchProps) {
                   id="copy-result-btn"
                   variant="outline"
                   size="xs"
+                  className="min-h-[36px] sm:min-h-0"
                   data-track="export_copied"
                   onClick={handleCopy}
                 >
@@ -417,6 +461,22 @@ export function ToolWorkbench({ onAnalysisReady }: ToolWorkbenchProps) {
                     emptyTitle="No checks in this category"
                     emptyDescription="Select All to review every recommendation from this run."
                   />
+
+                  {nextWorkflowSteps && nextWorkflowSteps.length > 0 && (
+                    <NextWorkflowStep
+                      steps={nextWorkflowSteps}
+                      allowedOrigins={allowedHandoffOrigins}
+                      context={{
+                        fromToolId: toolId,
+                        score: result.score,
+                        issuesCount: result.recommendations.length,
+                        inputs: {
+                          mode,
+                          draft: input.slice(0, 200),
+                        },
+                      }}
+                    />
+                  )}
                 </div>
               ) : (
                 <div className="flex flex-1 flex-col justify-between gap-6">

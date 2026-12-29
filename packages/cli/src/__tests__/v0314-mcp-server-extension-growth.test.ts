@@ -12,11 +12,11 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { CliEnvelopeSchema, EXIT_CODES } from '@aisaaskit/core/contracts'
-import { createMcpServerHandler } from '../../../kit/dist/mcp-server.js'
+import { CliEnvelopeSchema, EXIT_CODES } from '@aisaaskit/contracts'
+import { createMcpServerHandler } from '../../../agent/dist/mcp-server.js'
 import { runCli } from '../index.js'
-import { runMcpComplianceProbe } from '../services/qa.js'
-import { computeMcpFunnel, detectCwsBotInstallInflation } from '../services/growth.js'
+import { runMcpComplianceProbe } from '../services/project/qa/index.js'
+import { computeMcpFunnel, detectCwsBotInstallInflation } from '../services/growth/index.js'
 
 const tempDirs: string[] = []
 
@@ -53,7 +53,7 @@ async function initSampleApp(name = 'Platform Demo'): Promise<string> {
 
 describe('v0.3.14 project add mcp-server & capability.mcp_server verification', () => {
   it('supports --dry-run, scaffolds & wires server/mcp.ts idempotently, and verifies capability.mcp_server', async () => {
-    const appDir = await initSampleApp('AdPulse Demo')
+    const appDir = await initSampleApp('AngleCue Demo')
     const indexBefore = readFileSync(join(appDir, 'server', 'index.ts'), 'utf8')
     const cfgBefore = readFileSync(join(appDir, 'aisaas.config.ts'), 'utf8')
 
@@ -110,8 +110,12 @@ describe('v0.3.14 project add mcp-server & capability.mcp_server verification', 
       'registerMcpRoutes(app)',
     )
     expect(readFileSync(join(appDir, 'server', 'mcp.ts'), 'utf8')).toContain(
-      '@aisaaskit/kit/mcp-server',
+      '@aisaaskit/agent/mcp-server',
     )
+    const mcpPkg = JSON.parse(readFileSync(join(appDir, 'package.json'), 'utf8')) as {
+      dependencies?: Record<string, string>
+    }
+    expect(mcpPkg.dependencies?.['@aisaaskit/agent']).toBe('^0.7.9')
 
     // 3. Idempotent re-run
     const secondRes = await runCli(['project', 'add', 'mcp-server', '--dir', appDir, '--json'])
@@ -125,7 +129,7 @@ describe('v0.3.14 project add mcp-server & capability.mcp_server verification', 
     expect(secondData.files_written).toEqual([])
     expect(secondData.modified_files).toEqual([])
 
-    // 4. project verify passes capability.mcp_server & detects @aisaaskit/kit/mcp-server subpath
+    // 4. project verify passes capability.mcp_server & detects @aisaaskit/agent/mcp-server subpath
     const verifyRes = await runCli(['project', 'verify', '--dir', appDir, '--json'])
     expect(verifyRes.exitCode).toBe(EXIT_CODES.OK)
     const verifyData = JSON.parse(verifyRes.stdout).data as {
@@ -134,7 +138,7 @@ describe('v0.3.14 project add mcp-server & capability.mcp_server verification', 
     }
     const mcpCheck = verifyData.checks.find((c) => c.id === 'capability.mcp_server')
     expect(mcpCheck?.passed).toBe(true)
-    expect(verifyData.sdk_wiring.used_subpaths).toContain('@aisaaskit/kit/mcp-server')
+    expect(verifyData.sdk_wiring.used_subpaths).toContain('@aisaaskit/agent/mcp-server')
 
     // 5. Tampering with server/index.ts wiring fails capability.mcp_server
     const wiredIndex = readFileSync(join(appDir, 'server', 'index.ts'), 'utf8')
@@ -151,6 +155,24 @@ describe('v0.3.14 project add mcp-server & capability.mcp_server verification', 
     ).checks.find((c) => c.id === 'capability.mcp_server')
     expect(brokenCheck?.passed).toBe(false)
     expect(brokenCheck?.details?.missing).toContain('server/index.ts registerMcpRoutes(app)')
+
+    // 6. Removing @aisaaskit/agent dependency from package.json fails capability.mcp_server
+    writeFileSync(join(appDir, 'server', 'index.ts'), wiredIndex)
+    const pkgPath = join(appDir, 'package.json')
+    const origPkg = readFileSync(pkgPath, 'utf8')
+    const parsedPkg = JSON.parse(origPkg) as { dependencies?: Record<string, string> }
+    delete parsedPkg.dependencies?.['@aisaaskit/agent']
+    writeFileSync(pkgPath, JSON.stringify(parsedPkg, null, 2) + '\n')
+    const verifyNoDep = await runCli(['project', 'verify', '--dir', appDir, '--json'])
+    expect(verifyNoDep.exitCode).toBe(EXIT_CODES.GATE_FAILED)
+    const noDepCheck = (
+      JSON.parse(verifyNoDep.stdout).data as {
+        checks: Array<{ id: string; passed: boolean; details?: { missing?: string[] } }>
+      }
+    ).checks.find((c) => c.id === 'capability.mcp_server')
+    expect(noDepCheck?.passed).toBe(false)
+    expect(noDepCheck?.details?.missing).toContain('package.json @aisaaskit/agent dependency')
+    writeFileSync(pkgPath, origPkg)
   })
 
   it('createMcpServerHandler passes 100% of runMcpComplianceProbe (qa.mcp) checks', async () => {
@@ -185,7 +207,7 @@ describe('v0.3.14 project add mcp-server & capability.mcp_server verification', 
 
 describe('v0.3.14 project add extension & capability.extension verification', () => {
   it('scaffolds MV3 Side Panel extension + reproducible zip packer + strict origin guard and verifies all checks', async () => {
-    const appDir = await initSampleApp('ShopGuard Demo')
+    const appDir = await initSampleApp('DTCShield Demo')
 
     // 1. --dry-run preview
     const dryRes = await runCli([
@@ -349,7 +371,7 @@ describe('v0.3.14 growth breakdown --by mcp funnel & CWS bot install inflation d
       if (url.includes('/diagnose?')) {
         return new Response(
           JSON.stringify({
-            project_id: 'shopguard',
+            project_id: 'dtcshield',
             cws: {
               summary: {
                 installs: 45,
@@ -369,7 +391,7 @@ describe('v0.3.14 growth breakdown --by mcp funnel & CWS bot install inflation d
       'growth',
       'breakdown',
       '--project',
-      'shopguard',
+      'dtcshield',
       '--by',
       'mcp',
       '--days',
@@ -433,7 +455,7 @@ describe('v0.3.14 growth breakdown --by mcp funnel & CWS bot install inflation d
       'growth',
       'diagnose',
       '--project',
-      'shopguard',
+      'dtcshield',
       '--days',
       '7',
       '--env',
@@ -489,7 +511,7 @@ describe('v0.3.14 growth breakdown --by mcp funnel & CWS bot install inflation d
 
 describe("computeMcpFunnel live Console mcp_summary camelCase parity", () => {
   it("reads handshakeCalls, toolCalls, toolOk, toolErr, and toolAuthFail from payload.mcp_summary", async () => {
-    const { computeMcpFunnel } = await import("../services/growth.js")
+    const { computeMcpFunnel } = await import("../services/growth/index.js")
     const res = computeMcpFunnel(
       {
         mcp_summary: {
@@ -854,14 +876,14 @@ describe('v0.3.18 review fixes — non-destructive scaffold, multi-line Hono wir
             totals: { visitors: 120 },
             sites: [
               {
-                project_id: 'shopguard',
-                domain: 'shopguard.com',
+                project_id: 'dtcshield',
+                domain: 'dtcshield.com',
                 visitors: 80,
                 cws: { summary: { installs: 75, pageViews: 5, latestUsers7d: 3 } },
               },
               {
-                project_id: 'adpulse',
-                domain: 'adpulse.app',
+                project_id: 'anglecue',
+                domain: 'anglecue.app',
                 visitors: 40,
                 cws: { summary: { installs: 40, pageViews: 2, latestUsers7d: 1 } },
               },
@@ -880,7 +902,7 @@ describe('v0.3.18 review fixes — non-destructive scaffold, multi-line Hono wir
       if (url.includes('/diagnose?')) {
         return new Response(
           JSON.stringify({
-            project_id: 'shopguard',
+            project_id: 'dtcshield',
             mcp_summary: { handshakeCalls: 50, toolCalls: 10, toolOk: 8, toolErr: 2 },
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
@@ -910,8 +932,8 @@ describe('v0.3.18 review fixes — non-destructive scaffold, multi-line Hono wir
     }
     expect(auditData.alerts).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ code: 'cws_bot_install_inflation', project_id: 'shopguard' }),
-        expect.objectContaining({ code: 'cws_bot_install_inflation', project_id: 'adpulse' }),
+        expect.objectContaining({ code: 'cws_bot_install_inflation', project_id: 'dtcshield' }),
+        expect.objectContaining({ code: 'cws_bot_install_inflation', project_id: 'anglecue' }),
       ]),
     )
     expect(auditData.digest.summary_markdown).toContain('[P2 cws_bot_install_inflation]')
@@ -921,7 +943,7 @@ describe('v0.3.18 review fixes — non-destructive scaffold, multi-line Hono wir
       'growth',
       'diagnose',
       '--project',
-      'shopguard',
+      'dtcshield',
       '--days',
       '7',
       '--env',
@@ -951,5 +973,98 @@ describe('v0.3.18 review fixes — non-destructive scaffold, multi-line Hono wir
       handshake_to_call_pct: 20,
       tool_success_rate_pct: 80,
     })
+  })
+
+  it('v0.4.1 P0-5: passes project verify with a migration warning for legitimate legacy kit <0.4.0 mcp-server apps, while failing hard for kit >=0.4.0', async () => {
+    const appDir = await initSampleApp('Legacy MCP App')
+    const addRes = await runCli(['project', 'add', 'mcp-server', '--dir', appDir, '--json'])
+    expect(addRes.exitCode).toBe(EXIT_CODES.OK)
+
+    const pkgPath = join(appDir, 'package.json')
+    const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as {
+      dependencies: Record<string, string>
+    }
+    pkg.dependencies['@aisaaskit/core'] = '^0.3.25'
+    pkg.dependencies['@aisaaskit/kit'] = '^0.3.25'
+    delete pkg.dependencies['@aisaaskit/agent']
+    writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n', 'utf8')
+
+    const mcpPath = join(appDir, 'server', 'mcp.ts')
+    const v04McpSrc = readFileSync(mcpPath, 'utf8')
+    writeFileSync(
+      mcpPath,
+      v04McpSrc.replaceAll("'@aisaaskit/agent/mcp-server'", "'@aisaaskit/kit/mcp-server'"),
+      'utf8',
+    )
+
+    const legacyVerify = await runCli(['project', 'verify', '--dir', appDir, '--json'])
+    expect(legacyVerify.exitCode).toBe(EXIT_CODES.OK)
+    const legacyEnv = JSON.parse(legacyVerify.stdout) as {
+      notices: string[]
+      data: {
+        passed: boolean
+        checks: Array<{ id: string; passed: boolean; details?: { missing?: string[]; warnings?: string[] } }>
+      }
+    }
+    expect(legacyEnv.data.passed).toBe(true)
+    const mcpCheck = legacyEnv.data.checks.find((c) => c.id === 'capability.mcp_server')
+    expect(mcpCheck?.passed).toBe(true)
+    expect(mcpCheck?.details?.missing).toEqual([])
+    expect(
+      mcpCheck?.details?.warnings?.some((w) => w.includes('aisaaskit project upgrade --apply --migrate')),
+    ).toBe(true)
+    expect(
+      legacyEnv.notices.some((n) => n.includes('aisaaskit project upgrade --apply --migrate')),
+    ).toBe(true)
+
+    // For kit >= 0.4.0, legacy imports & missing @aisaaskit/agent MUST fail hard
+    pkg.dependencies['@aisaaskit/kit'] = '^0.4.0'
+    pkg.dependencies['@aisaaskit/core'] = '^0.4.0'
+    writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n', 'utf8')
+    const strictVerify = await runCli(['project', 'verify', '--dir', appDir, '--json'])
+    expect(strictVerify.exitCode).toBe(EXIT_CODES.GATE_FAILED)
+    const strictCheck = (
+      JSON.parse(strictVerify.stdout).data as {
+        checks: Array<{ id: string; passed: boolean; details?: { missing?: string[] } }>
+      }
+    ).checks.find((c) => c.id === 'capability.mcp_server')
+    expect(strictCheck?.passed).toBe(false)
+    expect(strictCheck?.details?.missing).toEqual(
+      expect.arrayContaining([
+        'package.json @aisaaskit/agent dependency',
+        'server/mcp.ts @aisaaskit/agent/mcp-server import',
+      ]),
+    )
+
+    // v0.4.2: compound range checks (`^0.3.44 || ^0.4.1`, `0.4.0-rc.1`, `0.3.x`, `@aisaas/kit`)
+    for (const nonLegacySpec of ['^0.3.44 || ^0.4.1', '0.4.0-rc.1']) {
+      pkg.dependencies['@aisaaskit/kit'] = nonLegacySpec
+      pkg.dependencies['@aisaaskit/core'] = '^0.4.0'
+      writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n', 'utf8')
+      const res = await runCli(['project', 'verify', '--dir', appDir, '--json'])
+      expect(res.exitCode, `spec=${nonLegacySpec}`).toBe(EXIT_CODES.GATE_FAILED)
+      const chk = (
+        JSON.parse(res.stdout).data as {
+          checks: Array<{ id: string; passed: boolean; details?: { missing?: string[] } }>
+        }
+      ).checks.find((c) => c.id === 'capability.mcp_server')
+      expect(chk?.passed, `spec=${nonLegacySpec}`).toBe(false)
+      expect(chk?.details?.missing).toContain('package.json @aisaaskit/agent dependency')
+    }
+
+    // `0.3.x` and legacy `@aisaas/kit` pass with migration warning
+    pkg.dependencies['@aisaaskit/kit'] = '0.3.x'
+    pkg.dependencies['@aisaaskit/core'] = '0.3.x'
+    writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n', 'utf8')
+    expect((await runCli(['project', 'verify', '--dir', appDir, '--json'])).exitCode).toBe(
+      EXIT_CODES.OK,
+    )
+
+    delete pkg.dependencies['@aisaaskit/kit']
+    pkg.dependencies['@aisaas/kit'] = '^0.3.25'
+    writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n', 'utf8')
+    expect((await runCli(['project', 'verify', '--dir', appDir, '--json'])).exitCode).toBe(
+      EXIT_CODES.OK,
+    )
   })
 })

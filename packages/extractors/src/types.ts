@@ -1,6 +1,14 @@
 export type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
 
-export type ExtractorModule = 'video' | 'transcript' | 'comments' | 'web' | 'analyze'
+export type ExtractorModule =
+  | 'video'
+  | 'transcript'
+  | 'comments'
+  | 'web'
+  | 'analyze'
+  | 'site-audit'
+  | 'dns-doh'
+  | 'pdf-local'
 
 export type VideoPlatform = 'tiktok' | 'instagram' | 'youtube' | 'x' | 'unknown'
 
@@ -241,13 +249,14 @@ export function generateOperationId(prefix = 'op'): string {
 }
 
 /**
- * Simple in-memory TTL cache implementing `ExtractorCache` (edge-safe, zero dependencies).
+ * Simple in-memory TTL + LRU capacity cache implementing `ExtractorCache` (edge-safe, zero dependencies).
  */
 export function createMemoryCache<T = unknown>(
-  options: { defaultTtlSeconds?: number; now?: () => number } = {},
+  options: { defaultTtlSeconds?: number; maxEntries?: number; now?: () => number } = {},
 ): ExtractorCache<T> {
   const store = new Map<string, { value: T; expiresAtMs: number | null }>()
   const defaultTtl = options.defaultTtlSeconds
+  const maxEntries = Math.max(1, Math.floor(options.maxEntries ?? 500))
   const now = options.now ?? (() => Date.now())
 
   return {
@@ -258,12 +267,31 @@ export function createMemoryCache<T = unknown>(
         store.delete(key)
         return null
       }
+      store.delete(key)
+      store.set(key, entry)
       return entry.value
     },
     set(key: string, value: T, ttlSeconds?: number): void {
+      const nowMs = now()
       const ttl = ttlSeconds ?? defaultTtl
       const expiresAtMs =
-        typeof ttl === 'number' && Number.isFinite(ttl) && ttl > 0 ? now() + ttl * 1000 : null
+        typeof ttl === 'number' && Number.isFinite(ttl) && ttl > 0 ? nowMs + ttl * 1000 : null
+      if (store.has(key)) {
+        store.delete(key)
+      }
+      if (store.size >= maxEntries) {
+        for (const [k, existing] of store) {
+          if (existing.expiresAtMs !== null && nowMs >= existing.expiresAtMs) {
+            store.delete(k)
+            if (store.size < maxEntries) break
+          }
+        }
+        while (store.size >= maxEntries) {
+          const oldestKey = store.keys().next().value
+          if (oldestKey === undefined) break
+          store.delete(oldestKey)
+        }
+      }
       store.set(key, { value, expiresAtMs })
     },
     delete(key: string): void {

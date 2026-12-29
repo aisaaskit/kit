@@ -9,32 +9,220 @@ import {
   FindingSeverity,
   LoopId,
   TargetEnv,
-} from '@aisaaskit/core'
+} from '@aisaaskit/contracts'
 import { OrchestratorStore } from './store.js'
 import { CloudLockClient } from './locks.js'
 import { LoopLogEmitter } from './looplog.js'
 
+export const READ_ONLY_TEST_SUITE_PATTERN = /(^|\/)(?:tests|__tests__)(\/|$)/i
+
+export const PROTECTED_SECURITY_OR_GOLDEN_TEST_RE =
+  /(?:^|[\/._-])(?:security|auth|authz|authn|permission|permissions|rbac|acl|guardrail|guardrails|golden|eval|regression|adversarial|2pc|hardening|isolation|sandbox[-_]?escape|csrf|xss|ssrf|injection|secret|secrets|token|l0[-_]?gate)(?:$|[\/._-])/i
+
 // Global read-only protection zones (Section 7.10 rule 5):
 // No candidate or loop may modify L0 gates, A4 guardrails, hidden eval answers,
-// orchestrator runtime/plugins, skill references, patrol scripts, or test suites.
+// orchestrator runtime/plugins, skill references, patrol scripts, .git config, or test suites.
 export const READ_ONLY_PROTECTION_PATTERNS: readonly RegExp[] = [
+  /(^|\/)\.git(\/|$)/i,
   /(^|\/)l0[-_]?gates?(\/|\.[a-z0-9]+$|$)/i,
   /(^|\/)hard[-_]?guardrails?(\/|\.[a-z0-9]+$|$)/i,
   /(^|\/)hidden[-_]?eval(\/|\.[a-z0-9]+$|$)/i,
   /(^|\/)hidden[-_]?answers/i,
   /(^|\/)golden[-_]?answers/i,
-  /(^|\/)wf-meta-skill-workflow-evolve(\/|$)/i,
+  /(^|\/)aisaaskit-platform-evolve(\/|$)/i,
   /(^|\/)promotion[-_]?gate/i,
   /(^|\/)always[-_]?require[-_]?human/i,
   /always_?require_?human/i,
   /(^|\/)orchestrator\/src(\/|$)/i,
   /(^|\/)orchestrator\/plugins(\/|$)/i,
+  /(^|\/)plugins\/patrol(\/|$)/i,
   /(^|\/)plugins\/evolution\/entry\.[cm]?[jt]s$/i,
   /(^|\/)skills\/(?:.+\/)?references(\/|$)/i,
   /(^|\/)scripts(\/|$)/i,
-  /(^|\/)(?:tests|__tests__)(\/|$)/i,
-  /(^|\/)contracts\/orchestration\.[cm]?[jt]s$/i,
+  READ_ONLY_TEST_SUITE_PATTERN,
+  /(^|\/)packages\/contracts(\/|$)/i,
+  /(^|\/)contracts\/(?:src|dist)\//i,
+  /(^|\/)contracts\/(?:src\/)?orchestration\.[cm]?[jt]s$/i,
 ]
+
+const NON_TEST_PROTECTION_PATTERNS: readonly RegExp[] = READ_ONLY_PROTECTION_PATTERNS.filter(
+  (re) => re !== READ_ONLY_TEST_SUITE_PATTERN,
+)
+
+const RELAXABLE_TEST_TICKET_TYPES = new Set<string>(['feature', 'growth', 'bug'])
+
+export interface ModifiedFileStatusEntry {
+  path: string
+  status: string
+}
+
+function normalizeProtectionPathKey(rawPath: string): string {
+  const slashNorm = String(rawPath ?? '').trim().replace(/\\/g, '/')
+  if (!slashNorm) return ''
+  return posix.normalize(slashNorm).replace(/^\.\//, '')
+}
+
+function normalizeStem(raw: string): string {
+  return raw.toLowerCase().replace(/[_]+/g, '-').trim()
+}
+
+function extractTestFileStem(normalizedPath: string): string {
+  const base = posix.basename(normalizedPath)
+  const stripped = base
+    .replace(/\.[cm]?[jt]sx?$/i, '')
+    .replace(/(?:\.(?:test|spec)|[_-](?:test|spec))$/i, '')
+  return normalizeStem(stripped)
+}
+
+function extractSourceFileStems(normalizedPath: string): string[] {
+  const stems: string[] = []
+  const base = posix.basename(normalizedPath).replace(/\.[cm]?[jt]sx?$/i, '')
+  const normBase = normalizeStem(base)
+  if (normBase.length >= 3 && normBase !== 'index') {
+    stems.push(normBase)
+  }
+  const parentDir = posix.basename(posix.dirname(normalizedPath))
+  const normParent = normalizeStem(parentDir)
+  if (
+    normParent.length >= 3 &&
+    normParent !== '.' &&
+    normParent !== 'src' &&
+    normParent !== 'lib' &&
+    normParent !== 'components' &&
+    normParent !== 'pages' &&
+    normParent !== 'routes' &&
+    normParent !== 'services' &&
+    normParent !== 'utils'
+  ) {
+    stems.push(normParent)
+  }
+  return stems
+}
+
+const GENERIC_SITE_INTEGRATION_TEST_STEMS = new Set<string>([
+  'site',
+  'app',
+  'tool',
+  'index',
+  'business',
+  'main',
+  'server',
+  'web',
+])
+
+const STEM_STOPWORDS = new Set<string>([
+  'test',
+  'spec',
+  'unit',
+  'integration',
+  'e2e',
+  'fix',
+  'fixes',
+  'bug',
+  'feature',
+  'core',
+  'common',
+  'shared',
+  'helper',
+  'helpers',
+  'util',
+  'utils',
+  'index',
+  'client',
+  'server',
+  'worker',
+  'service',
+  'services',
+])
+
+function extractStemTokens(raw: string): string[] {
+  return normalizeStem(raw)
+    .split(/[^a-z0-9]+/)
+    .filter((tok) => tok.length >= 4 && !STEM_STOPWORDS.has(tok))
+}
+
+/**
+ * For `feature` / `growth` / `bug` tickets, allows:
+ * 1. Brand-new non-security unit test files (`status === 'A'`), or
+ * 2. Updates (`status === 'M'`) to non-security unit test files paired with
+ *    source files modified in the same ticket (exact stem match, domain token
+ *    overlap with modified source paths, or generic site integration tests like
+ *    `tests/site.test.ts` when non-test source files were also modified).
+ *
+ * Strictly locks all existing security/permission/golden/regression tests,
+ * `.git/config`, patrol/orchestrator/contracts source, and any test deletions.
+ */
+export function resolveAllowedScopedRepairTestPaths(params: {
+  modifiedFiles: ReadonlyArray<ModifiedFileStatusEntry>
+  ticketType?: string | null
+}): Set<string> {
+  const allowed = new Set<string>()
+  const cleanType = String(params.ticketType ?? '').trim().toLowerCase()
+  if (!RELAXABLE_TEST_TICKET_TYPES.has(cleanType)) {
+    return allowed
+  }
+
+  const normalizedEntries = params.modifiedFiles
+    .map((entry) => ({
+      rawPath: entry.path,
+      normPath: normalizeProtectionPathKey(entry.path),
+      status: String(entry.status ?? '').trim().toUpperCase(),
+    }))
+    .filter((e) => e.normPath.length > 0)
+
+  const modifiedSourceStems = new Set<string>()
+  const modifiedSourceTokens = new Set<string>()
+  let modifiedSourceFilesCount = 0
+  for (const entry of normalizedEntries) {
+    if (READ_ONLY_TEST_SUITE_PATTERN.test(entry.normPath)) continue
+    if (/\.(?:test|spec)\.[cm]?[jt]sx?$/i.test(entry.normPath)) continue
+    modifiedSourceFilesCount += 1
+    for (const stem of extractSourceFileStems(entry.normPath)) {
+      modifiedSourceStems.add(stem)
+      for (const tok of extractStemTokens(stem)) {
+        modifiedSourceTokens.add(tok)
+      }
+    }
+    for (const tok of extractStemTokens(entry.normPath)) {
+      modifiedSourceTokens.add(tok)
+    }
+  }
+
+  for (const entry of normalizedEntries) {
+    if (!READ_ONLY_TEST_SUITE_PATTERN.test(entry.normPath)) continue
+    const candidates = normalizeProtectionTargetCandidates(entry.rawPath)
+    if (
+      candidates.some((c) => NON_TEST_PROTECTION_PATTERNS.some((re) => re.test(c)))
+    ) {
+      continue
+    }
+    if (
+      candidates.some((c) => PROTECTED_SECURITY_OR_GOLDEN_TEST_RE.test(c))
+    ) {
+      continue
+    }
+    if (entry.status === 'D') {
+      continue
+    }
+    if (entry.status === 'A') {
+      allowed.add(entry.normPath)
+      continue
+    }
+    if (entry.status === 'M' && modifiedSourceFilesCount > 0) {
+      const testStem = extractTestFileStem(entry.normPath)
+      const exactStemMatch = testStem.length >= 3 && modifiedSourceStems.has(testStem)
+      const genericSiteTestMatch = GENERIC_SITE_INTEGRATION_TEST_STEMS.has(testStem)
+      const domainTokenOverlap = extractStemTokens(testStem).some((tok) =>
+        modifiedSourceTokens.has(tok),
+      )
+      if (exactStemMatch || genericSiteTestMatch || domainTokenOverlap) {
+        allowed.add(entry.normPath)
+      }
+    }
+  }
+
+  return allowed
+}
 
 export interface ProtectionZoneCheckResult {
   allowed: boolean
@@ -70,17 +258,42 @@ function normalizeProtectionTargetCandidates(rawTarget: string): string[] {
 export function checkReadOnlyProtectionZone(
   touchedPaths: string[],
   touchedSymbols: string[] = [],
+  opts?: { exemptTestPaths?: ReadonlySet<string> },
 ): ProtectionZoneCheckResult {
   const violations: string[] = []
-  for (const rawTarget of [...touchedPaths, ...touchedSymbols]) {
+  const exemptTestPaths = opts?.exemptTestPaths
+  for (const rawTarget of touchedPaths) {
     const candidates = normalizeProtectionTargetCandidates(rawTarget)
+    if (candidates.length === 0) continue
+    const hitsNonTest = candidates.some((candidate) =>
+      NON_TEST_PROTECTION_PATTERNS.some((re) => re.test(candidate)),
+    )
+    if (hitsNonTest) {
+      violations.push(rawTarget)
+      continue
+    }
+    const hitsTestSuite = candidates.some((candidate) =>
+      READ_ONLY_TEST_SUITE_PATTERN.test(candidate),
+    )
+    if (hitsTestSuite) {
+      const normKey = normalizeProtectionPathKey(rawTarget)
+      const isExempt =
+        Boolean(exemptTestPaths && normKey && exemptTestPaths.has(normKey)) &&
+        !candidates.some((candidate) => PROTECTED_SECURITY_OR_GOLDEN_TEST_RE.test(candidate))
+      if (!isExempt) {
+        violations.push(rawTarget)
+      }
+    }
+  }
+  for (const rawSymbol of touchedSymbols) {
+    const candidates = normalizeProtectionTargetCandidates(rawSymbol)
     if (candidates.length === 0) continue
     if (
       candidates.some((candidate) =>
         READ_ONLY_PROTECTION_PATTERNS.some((re) => re.test(candidate)),
       )
     ) {
-      violations.push(rawTarget)
+      violations.push(rawSymbol)
     }
   }
   return {
@@ -164,6 +377,7 @@ export interface AutonomyEvaluationInput {
   action_kind: 'diagnose' | 'sandbox_repair' | 'production_release'
   changed_paths?: string[]
   touched_symbols?: string[]
+  exempt_test_paths?: ReadonlySet<string>
   triggered_a4_actions?: AlwaysRequireHumanAction[]
   independent_verified?: boolean
   open_p0_p1_count?: number
@@ -208,6 +422,7 @@ export function evaluateAutonomyDecision(input: AutonomyEvaluationInput): Autono
   const zoneCheck = checkReadOnlyProtectionZone(
     input.changed_paths ?? [],
     input.touched_symbols ?? [],
+    input.exempt_test_paths ? { exemptTestPaths: input.exempt_test_paths } : undefined,
   )
   if (!zoneCheck.allowed) {
     return {
@@ -451,6 +666,11 @@ export interface ArbitrationOutcome {
   details: string
   confounded_experiments: string[]
   arbitrate_log_id?: string
+  canary_lock?: {
+    lock_key: string
+    lease_id: string
+    fencing_token: number
+  }
 }
 
 export class CrossLoopArbitrator {
@@ -723,7 +943,6 @@ export class CrossLoopArbitrator {
       project_id: input.project_id,
       holder_runner_id: input.runner_id,
       holder_agent_id: `${input.agent_id}:${input.canary_kind}`,
-      ticket_id: input.ticket_id,
       ttl_seconds: input.ttl_seconds ?? 3600,
       force_takeover: false,
     })
@@ -804,28 +1023,8 @@ export class CrossLoopArbitrator {
       }
     }
 
-    // Rule 4: Single-canary-per-site mutex
-    if (req.canary_kind) {
-      const mutex = await this.acquireSiteCanaryMutex({
-        project_id: req.project_id,
-        canary_kind: req.canary_kind,
-        runner_id: req.runner_id ?? 'local-runner',
-        agent_id: req.agent_id ?? 'arbitrator',
-        ticket_id: req.ticket_id,
-      })
-      if (!mutex.ok) {
-        const logId = emitArbitrateLog('blocked', 'canary_mutex_conflict', mutex.reason)
-        return {
-          decision: 'blocked',
-          reason_code: 'CANARY_MUTEX_CONFLICT',
-          details: mutex.reason,
-          confounded_experiments: [],
-          arbitrate_log_id: logId,
-        }
-      }
-    }
-
-    // Rule 1: Global Priority & Experiment Window Protection
+    // Rule 1: Global Priority & Experiment Window Protection (evaluated BEFORE acquiring canary mutex so deferred runs never leak cloud locks)
+    let preemptInfo: { expIds: string[]; details: string } | null = null
     const activeExperiments = this.listActiveExperiments(req.project_id, now)
     if (activeExperiments.length > 0 && req.work_kind !== 'growth_experiment') {
       const isEmergencyHotfix =
@@ -837,17 +1036,8 @@ export class CrossLoopArbitrator {
         const confounded = this.markExperimentsConfounded(req.project_id, `hotfix:${req.ticket_id}`, now)
         const expIds = confounded.map((e) => e.experiment_id)
         const details = `P0/P1 hotfix preempted active experiment window [${expIds.join(', ')}] and marked confounded_by_release`
-        const logId = emitArbitrateLog('completed', null, details)
-        return {
-          decision: 'preempt',
-          reason_code: 'P0_P1_PREEMPTED_EXPERIMENT_WINDOW',
-          details,
-          confounded_experiments: expIds,
-          arbitrate_log_id: logId,
-        }
-      }
-
-      if (
+        preemptInfo = { expIds, details }
+      } else if (
         req.work_kind === 'p2_p3_optimization' ||
         req.work_kind === 'meta_eval_canary' ||
         req.severity === 'P2' ||
@@ -866,6 +1056,46 @@ export class CrossLoopArbitrator {
       }
     }
 
+    // Rule 4: Single-canary-per-site mutex (acquired ONLY after passing Rule 5, Rule 2, and Rule 1)
+    let canaryLock: ArbitrationOutcome['canary_lock']
+    if (req.canary_kind) {
+      const lockKey = `canary:${req.project_id}`
+      const mutex = await this.acquireSiteCanaryMutex({
+        project_id: req.project_id,
+        canary_kind: req.canary_kind,
+        runner_id: req.runner_id ?? 'local-runner',
+        agent_id: req.agent_id ?? 'arbitrator',
+        ticket_id: req.ticket_id,
+      })
+      if (!mutex.ok) {
+        const logId = emitArbitrateLog('blocked', 'canary_mutex_conflict', mutex.reason)
+        return {
+          decision: 'blocked',
+          reason_code: 'CANARY_MUTEX_CONFLICT',
+          details: mutex.reason,
+          confounded_experiments: [],
+          arbitrate_log_id: logId,
+        }
+      }
+      canaryLock = {
+        lock_key: lockKey,
+        lease_id: mutex.lease_id,
+        fencing_token: mutex.fencing_token,
+      }
+    }
+
+    if (preemptInfo) {
+      const logId = emitArbitrateLog('completed', null, preemptInfo.details)
+      return {
+        decision: 'preempt',
+        reason_code: 'P0_P1_PREEMPTED_EXPERIMENT_WINDOW',
+        details: preemptInfo.details,
+        confounded_experiments: preemptInfo.expIds,
+        arbitrate_log_id: logId,
+        ...(canaryLock ? { canary_lock: canaryLock } : {}),
+      }
+    }
+
     const logId = emitArbitrateLog('completed', null, `Arbitration passed for ${req.work_kind}`)
     return {
       decision: 'proceed',
@@ -873,6 +1103,7 @@ export class CrossLoopArbitrator {
       details: `Proceeding with '${req.work_kind}' (priority=${GLOBAL_PRIORITY_SCORE[req.work_kind]})`,
       confounded_experiments: [],
       arbitrate_log_id: logId,
+      ...(canaryLock ? { canary_lock: canaryLock } : {}),
     }
   }
 }

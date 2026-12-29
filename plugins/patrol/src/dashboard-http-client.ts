@@ -32,13 +32,14 @@ import {
   WorkOrderStatusSchema,
   WorkOrderType,
   WorkOrderTypeSchema,
-} from '@aisaaskit/core'
+} from '@aisaaskit/contracts'
 
-export const DAEMON_USER_AGENT = 'aisaas-patrol-daemon/0.1.0'
+export const DAEMON_USER_AGENT = 'aisaaskit-patrol-daemon/0.7.9'
 export const DEFAULT_HTTP_RETRY_DELAYS_MS: readonly number[] = [500, 1500, 3000]
 const RETRYABLE_HTTP_STATUSES = new Set<number>([500, 502, 503, 504])
 export const DEFAULT_SANDBOX_ENV_PATH = join(homedir(), '.config', 'aisaas', 'sandbox.env')
 export const DEFAULT_PROD_ENV_PATH = join(homedir(), '.config', 'aisaas', 'prod.env')
+export const DEFAULT_CONFIG_JSON_PATH = join(homedir(), '.config', 'aisaas', 'config.json')
 
 const SECRET_PATTERNS: readonly RegExp[] = [
   /(?<![a-zA-Z0-9])sk-[a-zA-Z0-9_-]{16,}/,
@@ -74,12 +75,17 @@ export class DashboardHttpError extends Error {
 export interface DashboardConfig {
   baseUrl: string
   token?: string
-  source: 'options' | 'env' | 'sandbox_env_file'
+  workspaceId?: string
+  source: 'options' | 'env' | 'config_json' | 'auth_json' | 'sandbox_env_file'
 }
 
 export interface LoadDashboardConfigOptions {
   baseUrl?: string
   token?: string
+  workspaceId?: string
+  contextName?: string
+  configJsonPath?: string
+  authJsonPath?: string
   env?: Record<string, string | undefined>
   envFilePath?: string
   targetEnv?: TargetEnv | string
@@ -106,23 +112,195 @@ export function parseDotEnv(content: string): Record<string, string> {
   return out
 }
 
+interface ConfigJsonContextProfile {
+  name?: string
+  dashboard_url?: string
+  token?: string
+  workspace?: string
+  default_env?: string
+}
+
+function resolvePatrolConfigDir(env: Record<string, string | undefined>): string {
+  const explicitConfigDir = env.AISAAS_CONFIG_DIR?.trim()
+  if (explicitConfigDir) return explicitConfigDir
+  const home = env.AISAAS_HOME_DIR?.trim() || env.HOME?.trim() || homedir()
+  return join(home, '.config', 'aisaas')
+}
+
+function readActiveConfigJsonProfile(
+  configJsonPath: string,
+  requestedContext?: string,
+): {
+  profile: ConfigJsonContextProfile | null
+  explicitContext: boolean
+} {
+  if (!existsSync(configJsonPath)) {
+    return { profile: null, explicitContext: Boolean(requestedContext) }
+  }
+  try {
+    const parsed = JSON.parse(readFileSync(configJsonPath, 'utf8')) as {
+      active_context?: unknown
+      contexts?: Record<string, ConfigJsonContextProfile>
+    }
+    const contexts =
+      parsed && typeof parsed === 'object' && parsed.contexts && typeof parsed.contexts === 'object'
+        ? parsed.contexts
+        : {}
+    const req = requestedContext?.trim()
+    if (req) {
+      return { profile: contexts[req] ?? null, explicitContext: true }
+    }
+    const activeName =
+      typeof parsed?.active_context === 'string' && parsed.active_context.trim()
+        ? parsed.active_context.trim()
+        : undefined
+    if (activeName && contexts[activeName]) {
+      return { profile: contexts[activeName] ?? null, explicitContext: false }
+    }
+    return { profile: null, explicitContext: false }
+  } catch {
+    return { profile: null, explicitContext: Boolean(requestedContext) }
+  }
+}
+
+function readAuthJsonProfile(
+  authJsonPath: string,
+  targetEnv?: TargetEnv | string,
+): { url?: string; token?: string; workspace?: string } {
+  if (!existsSync(authJsonPath)) return {}
+  try {
+    const parsed = JSON.parse(readFileSync(authJsonPath, 'utf8')) as Record<string, unknown>
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    const envName = targetEnv === 'sandbox' ? 'sandbox' : 'production'
+    const profiles =
+      parsed.profiles && typeof parsed.profiles === 'object' && !Array.isArray(parsed.profiles)
+        ? (parsed.profiles as Record<string, unknown>)
+        : undefined
+    const scoped =
+      (profiles?.[envName] && typeof profiles[envName] === 'object'
+        ? (profiles[envName] as Record<string, unknown>)
+        : undefined) ??
+      (parsed[envName] && typeof parsed[envName] === 'object'
+        ? (parsed[envName] as Record<string, unknown>)
+        : undefined)
+
+    const pickStr = (
+      obj: Record<string, unknown> | undefined,
+      keys: readonly string[],
+    ): string | undefined => {
+      if (!obj) return undefined
+      for (const k of keys) {
+        const val = obj[k]
+        if (typeof val === 'string' && val.trim().length > 0) return val.trim()
+      }
+      return undefined
+    }
+
+    const urlKeys = [
+      'console_url',
+      'dashboard_url',
+      'control_url',
+      'url',
+      'dashboardUrl',
+      'controlUrl',
+      'AISAAS_CONSOLE_URL',
+      'AISAAS_CONTROL_URL',
+      'AISAAS_DASHBOARD_URL',
+      'DASHBOARD_URL',
+    ] as const
+    const tokenKeys = [
+      'token',
+      'api_token',
+      'access_token',
+      'control_token',
+      'apiToken',
+      'AISAAS_CONSOLE_TOKEN',
+      'AISAAS_CONTROL_TOKEN',
+      'AISAAS_API_TOKEN',
+      'DASHBOARD_API_TOKEN',
+    ] as const
+    const workspaceKeys = ['workspace', 'workspace_id', 'workspaceId', 'AISAAS_WORKSPACE'] as const
+
+    // For sandbox targetEnv, prefer scoped sandbox profile; only fall back to top-level if no profiles map exists
+    const allowTopLevel = targetEnv !== 'sandbox' || !profiles
+    const url = pickStr(scoped, urlKeys) ?? (allowTopLevel ? pickStr(parsed, urlKeys) : undefined)
+    const token =
+      pickStr(scoped, tokenKeys) ?? (allowTopLevel ? pickStr(parsed, tokenKeys) : undefined)
+    const workspace =
+      pickStr(scoped, workspaceKeys) ?? (allowTopLevel ? pickStr(parsed, workspaceKeys) : undefined)
+    return { url, token, workspace }
+  } catch {
+    return {}
+  }
+}
+
+export function assertSafeDashboardUrl(baseUrl: string, allowInsecureHttp = false): void {
+  let parsed: URL
+  try {
+    parsed = new URL(baseUrl)
+  } catch {
+    throw new DashboardHttpError(
+      'INVALID_CONFIG',
+      `Invalid dashboard URL '${baseUrl}': must be a valid https:// URL`,
+    )
+  }
+  if (parsed.protocol === 'https:') {
+    return
+  }
+  if (parsed.protocol === 'http:') {
+    const host = parsed.hostname.toLowerCase()
+    const isLocalhost = host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]'
+    if (isLocalhost || allowInsecureHttp) {
+      return
+    }
+    throw new DashboardHttpError(
+      'INVALID_CONFIG',
+      `Insecure dashboard URL '${baseUrl}' rejected: https: is required (only localhost/127.0.0.1 or allowInsecureHttp: true may use http:)`,
+    )
+  }
+  throw new DashboardHttpError(
+    'INVALID_CONFIG',
+    `Unsupported dashboard URL protocol '${parsed.protocol}' in '${baseUrl}': only https: is allowed`,
+  )
+}
+
 /**
- * Loads Dashboard URL & Bearer token from:
- *   1. Explicit options
- *   2. Env vars (AISAAS_DASHBOARD_URL/TOKEN, then DASHBOARD_SANDBOX_URL/DASHBOARD_API_TOKEN)
- *   3. ~/.config/aisaas/sandbox.env (DASHBOARD_SANDBOX_URL, DASHBOARD_API_TOKEN)
+ * Loads Dashboard URL, Bearer token, and active Workspace ID from:
+ *   1. Explicit options (baseUrl / token / workspaceId)
+ *   2. Explicit envFilePath (when bootstrapped env is present) or env vars
+ *      (AISAAS_CONSOLE_URL/TOKEN, AISAAS_CONTROL_URL/TOKEN, AISAAS_DASHBOARD_URL/TOKEN,
+ *       DASHBOARD_SANDBOX_URL/DASHBOARD_API_TOKEN, AISAAS_WORKSPACE)
+ *   3. ~/.config/aisaas/config.json active context (dashboard_url, token, workspace)
+ *   4. ~/.config/aisaas/auth.json profile
+ *   5. ~/.config/aisaas/prod.env or sandbox.env (with automatic prod.env fallback when sandbox.env is absent)
  */
 export function loadDashboardConfig(opts: LoadDashboardConfigOptions = {}): DashboardConfig {
   const env = opts.env ?? process.env
   const explicitEnvFile = Boolean(opts.envFilePath && opts.envFilePath.trim())
+  const hasCustomEnvObject = opts.env !== undefined
+  const hasCustomHomeInEnv = Boolean(
+    env.AISAAS_CONFIG_DIR?.trim() || env.AISAAS_HOME_DIR?.trim() || env.HOME?.trim(),
+  )
+  const allowHostConfigLookup = !hasCustomEnvObject || hasCustomHomeInEnv
+  const configDir = resolvePatrolConfigDir(env)
+  const prodEnvPath = join(configDir, 'prod.env')
+  const sandboxEnvPath = join(configDir, 'sandbox.env')
   const defaultEnvFile =
-    opts.targetEnv === 'production' && existsSync(DEFAULT_PROD_ENV_PATH)
-      ? DEFAULT_PROD_ENV_PATH
-      : DEFAULT_SANDBOX_ENV_PATH
-  const envFilePath = explicitEnvFile ? opts.envFilePath!.trim() : defaultEnvFile
+    opts.targetEnv === 'production' && existsSync(prodEnvPath)
+      ? prodEnvPath
+      : existsSync(sandboxEnvPath)
+        ? sandboxEnvPath
+        : existsSync(prodEnvPath)
+          ? prodEnvPath
+          : sandboxEnvPath
+  const envFilePath = explicitEnvFile
+    ? opts.envFilePath!.trim()
+    : allowHostConfigLookup
+      ? defaultEnvFile
+      : ''
 
   let fileVars: Record<string, string> = {}
-  if (existsSync(envFilePath)) {
+  if (envFilePath && existsSync(envFilePath)) {
     try {
       fileVars = parseDotEnv(readFileSync(envFilePath, 'utf8'))
     } catch {
@@ -130,83 +308,156 @@ export function loadDashboardConfig(opts: LoadDashboardConfigOptions = {}): Dash
     }
   }
 
+  // Only read config.json when caller explicitly gave configJsonPath, or when using process.env,
+  // or when a custom opts.env explicitly provided HOME / AISAAS_HOME_DIR / AISAAS_CONFIG_DIR.
+  const shouldReadConfigJson = Boolean(opts.configJsonPath?.trim()) || allowHostConfigLookup
+  const configJsonPath = opts.configJsonPath?.trim() || join(configDir, 'config.json')
+  const requestedContext = opts.contextName?.trim() || env.AISAAS_CONTEXT?.trim() || undefined
+  const configJsonRes = shouldReadConfigJson
+    ? readActiveConfigJsonProfile(configJsonPath, requestedContext)
+    : { profile: null, explicitContext: false }
+  const cfgProfile = configJsonRes.profile
+  const cfgUrl = cfgProfile?.dashboard_url?.trim() || undefined
+  const cfgToken = cfgProfile?.token?.trim() || undefined
+  const cfgWorkspace = cfgProfile?.workspace?.trim() || undefined
+
+  const shouldReadAuthJson = Boolean(opts.authJsonPath?.trim()) || allowHostConfigLookup
+  const authJsonPath = opts.authJsonPath?.trim() || join(configDir, 'auth.json')
+  const authProfile = shouldReadAuthJson ? readAuthJsonProfile(authJsonPath, opts.targetEnv) : {}
+  const authUrl = authProfile.url
+  const authToken = authProfile.token
+  const authWorkspace = authProfile.workspace
+
   const optUrl = opts.baseUrl?.trim()
   const envUrl = (
     (opts.targetEnv === 'production'
-      ? env.DASHBOARD_PROD_URL ?? env.AISAAS_CONTROL_URL ?? env.AISAAS_DASHBOARD_URL
+      ? env.DASHBOARD_PROD_URL ??
+        env.AISAAS_CONSOLE_URL ??
+        env.AISAAS_CONTROL_URL ??
+        env.AISAAS_DASHBOARD_URL
       : opts.targetEnv === 'sandbox'
-        ? env.DASHBOARD_SANDBOX_URL ?? env.AISAAS_CONTROL_URL ?? env.AISAAS_DASHBOARD_URL
-        : env.AISAAS_CONTROL_URL ?? env.AISAAS_DASHBOARD_URL ?? env.DASHBOARD_SANDBOX_URL ?? env.DASHBOARD_PROD_URL)
+        ? env.DASHBOARD_SANDBOX_URL ??
+          env.AISAAS_CONSOLE_URL ??
+          env.AISAAS_CONTROL_URL ??
+          env.AISAAS_DASHBOARD_URL
+        : env.AISAAS_CONSOLE_URL ??
+          env.AISAAS_CONTROL_URL ??
+          env.AISAAS_DASHBOARD_URL ??
+          env.DASHBOARD_SANDBOX_URL ??
+          env.DASHBOARD_PROD_URL)
   )?.trim()
   const fileUrl = (
+    fileVars.AISAAS_CONSOLE_URL ??
     fileVars.AISAAS_CONTROL_URL ??
     fileVars.AISAAS_DASHBOARD_URL ??
     (opts.targetEnv === 'production'
       ? fileVars.DASHBOARD_PROD_URL ?? fileVars.DASHBOARD_SANDBOX_URL
       : fileVars.DASHBOARD_SANDBOX_URL ?? fileVars.DASHBOARD_PROD_URL)
   )?.trim()
-  const isBootstrappedEnv = env.AISAAS_BOOTSTRAPPED_TOKEN === '1' || Boolean(env.AISAAS_BOOTSTRAPPED_URL)
-  const preferExplicitFileOverEnv = explicitEnvFile && isBootstrappedEnv
-  const baseUrl = (
-    optUrl ||
-    (preferExplicitFileOverEnv ? fileUrl || envUrl : envUrl || fileUrl) ||
-    ''
-  ).replace(/\/+$/, '')
-
-  if (!baseUrl) {
-    throw new DashboardHttpError(
-      'INVALID_CONFIG',
-      'Dashboard URL not configured (set AISAAS_DASHBOARD_URL or ~/.config/aisaas/sandbox.env)',
-    )
-  }
-
-  const optToken = opts.token?.trim()
-  const envToken = (
-    env.AISAAS_CONTROL_TOKEN ??
-    env.AISAAS_DASHBOARD_TOKEN ??
-    env.DASHBOARD_API_TOKEN ??
-    env.AISAAS_API_TOKEN
-  )?.trim()
   const fileToken = (
+    fileVars.AISAAS_CONSOLE_TOKEN ??
     fileVars.AISAAS_CONTROL_TOKEN ??
     fileVars.AISAAS_DASHBOARD_TOKEN ??
     fileVars.DASHBOARD_API_TOKEN ??
     fileVars.AISAAS_API_TOKEN
   )?.trim()
 
-  let allowEnvToken = true
-  if (optUrl && !optToken && env.AISAAS_BOOTSTRAPPED_TOKEN === '1' && env.AISAAS_BOOTSTRAPPED_URL) {
+  const isBootstrappedEnv = env.AISAAS_BOOTSTRAPPED_TOKEN === '1' || Boolean(env.AISAAS_BOOTSTRAPPED_URL)
+  const preferExplicitFileOverEnv = explicitEnvFile && isBootstrappedEnv
+
+  // When targeting `--env sandbox` without an explicit contextName/AISAAS_CONTEXT and config.json's
+  // active profile is NOT sandbox (e.g. production), prefer a valid sandbox.env pair `(fileUrl, fileToken)`
+  // over config.json so sandbox daemon runs do not silently connect to production!
+  // Only fall back to production config.json when sandbox.env is absent or lacks a valid token.
+  const sandboxEnvPreferredOverCfg =
+    !explicitEnvFile &&
+    opts.targetEnv === 'sandbox' &&
+    !configJsonRes.explicitContext &&
+    Boolean(cfgProfile) &&
+    (cfgProfile?.default_env ?? 'production') !== 'sandbox' &&
+    Boolean(fileUrl && fileToken)
+
+  const baseUrl = (
+    optUrl ||
+    (preferExplicitFileOverEnv
+      ? fileUrl || envUrl || cfgUrl || authUrl
+      : explicitEnvFile
+        ? envUrl || fileUrl || cfgUrl || authUrl
+        : sandboxEnvPreferredOverCfg
+          ? envUrl || fileUrl || cfgUrl || authUrl
+          : envUrl || cfgUrl || authUrl || fileUrl) ||
+    ''
+  ).replace(/\/+$/, '')
+
+  if (!baseUrl) {
+    throw new DashboardHttpError(
+      'INVALID_CONFIG',
+      'Dashboard URL not configured (set AISAAS_DASHBOARD_URL, ~/.config/aisaas/config.json, ~/.config/aisaas/auth.json, or ~/.config/aisaas/sandbox.env)',
+    )
+  }
+
+  const optToken = opts.token?.trim()
+  const envToken = (
+    env.AISAAS_CONSOLE_TOKEN ??
+    env.AISAAS_CONTROL_TOKEN ??
+    env.AISAAS_DASHBOARD_TOKEN ??
+    env.DASHBOARD_API_TOKEN ??
+    env.AISAAS_API_TOKEN
+  )?.trim()
+
+  // Strict origin gate against the FINAL resolved `baseUrl`: never attach tokens or workspaces
+  // from a config.json, auth.json, env-file, or env source whose URL origin differs from `baseUrl`.
+  const sameOriginAs = (candidateUrl?: string): boolean => {
+    if (!candidateUrl) return false
     try {
-      const targetOrigin = new URL(optUrl).origin
-      const bootstrappedOrigin = new URL(env.AISAAS_BOOTSTRAPPED_URL).origin
-      if (targetOrigin !== bootstrappedOrigin) {
-        allowEnvToken = false
-      }
+      return new URL(baseUrl).origin === new URL(candidateUrl).origin
     } catch {
-      allowEnvToken = false
+      return false
     }
   }
 
-  let allowFileToken = true
-  if (optUrl && !optToken && !explicitEnvFile && fileToken) {
-    if (!fileUrl) {
-      allowFileToken = false
-    } else {
-      try {
-        allowFileToken = new URL(optUrl).origin === new URL(fileUrl).origin
-      } catch {
-        allowFileToken = false
-      }
-    }
+  let allowEnvToken = true
+  if (env.AISAAS_BOOTSTRAPPED_TOKEN === '1' && env.AISAAS_BOOTSTRAPPED_URL) {
+    allowEnvToken = sameOriginAs(env.AISAAS_BOOTSTRAPPED_URL)
+  } else if (envUrl) {
+    allowEnvToken = sameOriginAs(envUrl)
   }
+
+  const allowEnvWorkspace =
+    env.AISAAS_BOOTSTRAPPED_URL && !envUrl
+      ? sameOriginAs(env.AISAAS_BOOTSTRAPPED_URL)
+      : !envUrl || sameOriginAs(envUrl)
+
+  const allowFileCreds = Boolean(fileUrl) && sameOriginAs(fileUrl)
+  const allowCfgCreds = Boolean(cfgUrl) && sameOriginAs(cfgUrl)
+  const allowAuthCreds = Boolean(authUrl) && sameOriginAs(authUrl)
 
   const effectiveEnvToken = allowEnvToken ? envToken : undefined
-  const effectiveFileToken = allowFileToken ? fileToken : undefined
+  const effectiveFileToken = allowFileCreds ? fileToken : undefined
+  const effectiveCfgToken = allowCfgCreds ? cfgToken : undefined
+  const effectiveAuthToken = allowAuthCreds ? authToken : undefined
   const token =
     optToken ||
     (preferExplicitFileOverEnv
-      ? effectiveFileToken || effectiveEnvToken
-      : effectiveEnvToken || effectiveFileToken) ||
+      ? effectiveFileToken || effectiveEnvToken || effectiveCfgToken || effectiveAuthToken
+      : explicitEnvFile
+        ? effectiveEnvToken || effectiveFileToken || effectiveCfgToken || effectiveAuthToken
+        : sandboxEnvPreferredOverCfg
+          ? effectiveEnvToken || effectiveFileToken || effectiveCfgToken || effectiveAuthToken
+          : effectiveEnvToken || effectiveCfgToken || effectiveAuthToken || effectiveFileToken) ||
+    undefined
+
+  const optWorkspace = opts.workspaceId?.trim()
+  const envWorkspace = allowEnvWorkspace ? env.AISAAS_WORKSPACE?.trim() : undefined
+  const effectiveCfgWorkspace = allowCfgCreds ? cfgWorkspace : undefined
+  const effectiveAuthWorkspace = allowAuthCreds ? authWorkspace : undefined
+  const effectiveFileWorkspace = allowFileCreds ? fileVars.AISAAS_WORKSPACE?.trim() : undefined
+  const workspaceId =
+    optWorkspace ||
+    envWorkspace ||
+    effectiveCfgWorkspace ||
+    effectiveAuthWorkspace ||
+    effectiveFileWorkspace ||
     undefined
 
   const source: DashboardConfig['source'] = optUrl
@@ -215,9 +466,17 @@ export function loadDashboardConfig(opts: LoadDashboardConfigOptions = {}): Dash
       ? 'sandbox_env_file'
       : envUrl
         ? 'env'
-        : 'sandbox_env_file'
+        : explicitEnvFile && fileUrl
+          ? 'sandbox_env_file'
+          : sandboxEnvPreferredOverCfg && fileUrl
+            ? 'sandbox_env_file'
+            : cfgUrl
+              ? 'config_json'
+              : authUrl
+                ? 'auth_json'
+                : 'sandbox_env_file'
 
-  return { baseUrl, token, source }
+  return { baseUrl, token, ...(workspaceId ? { workspaceId } : {}), source }
 }
 
 // --- Wire schemas matching aisaas-dashboard /v1/control/* ---
@@ -390,6 +649,14 @@ export interface OpportunityWikiQueryPage {
   match_score?: number
 }
 
+export interface OpportunityWikiQueryResult {
+  pages: OpportunityWikiQueryPage[]
+  timedOut: boolean
+  latencyMs: number
+  ok: boolean
+  statusCode?: number
+}
+
 export interface RunnerSkillHeartbeatItem {
   id: string
   skill_id?: string
@@ -491,6 +758,8 @@ export interface UpdateTicketInput {
   fencing_token?: number
   lease_id?: string
   reason?: string
+  in_review_reason?: string
+  notify_feishu?: boolean
   note?: string
   author?: string
   author_id?: string
@@ -522,6 +791,8 @@ export interface ControlProjectSummary {
   project_id: string
   name?: string
   domain?: string | null
+  repo_url?: string | null
+  github_repo?: string | null
   autonomy_level?: AutonomyLevel
   sandbox_url?: string | null
   production_url?: string | null
@@ -529,6 +800,34 @@ export interface ControlProjectSummary {
   freeze_reason?: string | null
   is_frozen?: boolean
 }
+
+export type GitHubTokenPermissions = Partial<
+  Record<'contents' | 'pull_requests' | 'issues' | 'checks' | 'statuses' | 'metadata', 'read' | 'write'>
+>
+
+export interface MintGitHubTokenInput {
+  repo: string
+  workspace_id?: string
+  ticket_id?: string
+  permissions?: GitHubTokenPermissions
+}
+
+export type MintGitHubTokenResult =
+  | {
+      ok: true
+      workspace_id: string
+      installation_id: number
+      repo: string
+      token: string
+      expires_at: string
+      permissions: Record<string, string>
+    }
+  | {
+      ok: false
+      status: number
+      error: string
+      message: string
+    }
 
 export interface ClaimTicketInput {
   agent_id?: string
@@ -622,7 +921,11 @@ export interface LoopLogsBatchResult {
   duplicates: string[]
 }
 
-export type ClusterExecutionMode = 'research_analysis' | 'scoped_repair' | 'read_only_diagnose'
+export type ClusterExecutionMode =
+  | 'research_analysis'
+  | 'scoped_repair'
+  | 'read_only_diagnose'
+  | 'remote_api_ops'
 
 export interface ClusterCategoryConfig {
   category_id: string
@@ -684,6 +987,11 @@ export interface CompleteClusterDispatchInput {
 export interface DashboardHttpClientOptions {
   baseUrl?: string
   token?: string
+  workspaceId?: string
+  allowInsecureHttp?: boolean
+  contextName?: string
+  configJsonPath?: string
+  authJsonPath?: string
   env?: Record<string, string | undefined>
   envFilePath?: string
   targetEnv?: TargetEnv | string
@@ -696,9 +1004,24 @@ export interface DashboardHttpClientOptions {
   sleepFn?: (ms: number) => Promise<void>
 }
 
+export interface ConsoleSdkPackageVersionLine {
+  latest?: string
+  recommended?: string
+  min_required?: string
+  blocked_versions?: string[]
+}
+
+export interface ConsoleSdkPolicyResponse {
+  schema_version?: number
+  cli_api?: string
+  updated_at?: string
+  packages?: Record<string, ConsoleSdkPackageVersionLine | undefined>
+}
+
 export class DashboardHttpClient {
   public readonly baseUrl: string
   public readonly configSource: DashboardConfig['source']
+  public readonly workspaceId?: string
   private readonly token?: string
   private readonly fetchFn: typeof fetch
   private readonly timeoutMs: number
@@ -710,12 +1033,18 @@ export class DashboardHttpClient {
     const cfg = loadDashboardConfig({
       baseUrl: opts.baseUrl,
       token: opts.token,
+      workspaceId: opts.workspaceId,
+      contextName: opts.contextName,
+      configJsonPath: opts.configJsonPath,
+      authJsonPath: opts.authJsonPath,
       env: opts.env,
       envFilePath: opts.envFilePath,
       targetEnv: opts.targetEnv,
     })
+    assertSafeDashboardUrl(cfg.baseUrl, opts.allowInsecureHttp === true)
     this.baseUrl = cfg.baseUrl
     this.token = cfg.token
+    this.workspaceId = cfg.workspaceId
     this.configSource = cfg.source
     this.fetchFn = opts.fetchFn ?? fetch
     this.timeoutMs = opts.timeoutMs ?? 15_000
@@ -737,6 +1066,9 @@ export class DashboardHttpClient {
     if (this.token) {
       h['authorization'] = `Bearer ${this.token}`
     }
+    if (this.workspaceId) {
+      h['X-Workspace-Id'] = this.workspaceId
+    }
     return h
   }
 
@@ -753,12 +1085,14 @@ export class DashboardHttpClient {
   }
 
   private async request(
-    method: 'GET' | 'POST' | 'PATCH',
+    method: 'GET' | 'HEAD' | 'POST' | 'PATCH',
     path: string,
     body?: unknown,
+    opts?: { retryable?: boolean },
   ): Promise<Response> {
     const url = `${this.baseUrl}${path}`
-    const maxRetries = this.retryDelaysMs.length
+    const isRetryable = opts?.retryable ?? (method === 'GET' || method === 'HEAD')
+    const maxRetries = isRetryable ? this.retryDelaysMs.length : 0
     let lastError: DashboardHttpError | null = null
     let lastResponse: Response | null = null
 
@@ -768,6 +1102,7 @@ export class DashboardHttpClient {
           method,
           headers: this.headers(),
           body: body !== undefined ? JSON.stringify(body) : undefined,
+          redirect: 'error',
           signal: AbortSignal.timeout(this.timeoutMs),
         })
 
@@ -841,7 +1176,7 @@ export class DashboardHttpClient {
     const validated = AgentsSnapshotPayloadSchema.parse(payload)
     this.assertNoPlaintextSecrets(validated, 'AgentsSnapshot')
     const path = controlApiPath('/agents/snapshot')
-    const res = await this.request('POST', path, validated)
+    const res = await this.request('POST', path, validated, { retryable: true })
     const data = await this.readJsonSafe(res)
     if (!res.ok) {
       throw new DashboardHttpError(
@@ -958,7 +1293,7 @@ export class DashboardHttpClient {
   ): Promise<ClaimActionItemResult> {
     const validated = ActionCenterClaimSchema.parse(claim)
     const path = controlApiPath(`/action-center/${encodeURIComponent(itemId)}/claim`)
-    const res = await this.request('POST', path, validated)
+    const res = await this.request('POST', path, validated, { retryable: true })
     const data = await this.readJsonSafe(res)
 
     if (res.status === 404 || res.status === 409) {
@@ -995,13 +1330,21 @@ export class DashboardHttpClient {
     }
   }
 
-  public async acquireGlobalLock(input: GlobalLockAcquire): Promise<GlobalLockAcquireResult> {
-    const validated = GlobalLockAcquireSchema.parse(input)
+  public async acquireGlobalLock(
+    input: GlobalLockAcquire & { metadata?: Record<string, unknown> },
+  ): Promise<GlobalLockAcquireResult> {
+    const { metadata, ...lockInput } = input
+    const validated = GlobalLockAcquireSchema.parse(lockInput)
     const path = controlApiPath('/locks/acquire')
 
     let res: Response
     try {
-      res = await this.request('POST', path, validated)
+      res = await this.request('POST', path, {
+        ...validated,
+        resource_key: validated.lock_key,
+        holder_id: validated.holder_agent_id,
+        ...(metadata ? { metadata } : {}),
+      })
     } catch (err) {
       if (err instanceof DashboardHttpError && err.code === 'OFFLINE') {
         return { ok: false, code: 'CLOUD_UNREACHABLE', reason: err.message }
@@ -1011,11 +1354,20 @@ export class DashboardHttpClient {
 
     const data = await this.readJsonSafe(res)
     if (res.status === 409) {
-      const holder = (data.current_holder ?? data.holder) as Record<string, unknown> | undefined
+      const rawHolder = (data.current_holder ?? data.holder) as Record<string, unknown> | undefined
+      const normalizedHolder: Record<string, unknown> | undefined =
+        rawHolder ??
+        (data.holder_id || data.expires_at || data.metadata
+          ? {
+              ...(data.holder_id ? { holder_id: data.holder_id } : {}),
+              ...(data.expires_at ? { expires_at: data.expires_at } : {}),
+              ...(data.metadata ? { metadata: data.metadata } : {}),
+            }
+          : undefined)
       return {
         ok: false,
         code: 'LOCK_CONFLICT',
-        current_holder: holder,
+        current_holder: normalizedHolder,
         reason: String(data.error ?? `Lock '${validated.lock_key}' is currently held`),
       }
     }
@@ -1041,7 +1393,15 @@ export class DashboardHttpClient {
     const path = controlApiPath('/locks/renew')
     let res: Response
     try {
-      res = await this.request('POST', path, input)
+      res = await this.request(
+        'POST',
+        path,
+        {
+          ...input,
+          resource_key: input.lock_key,
+        },
+        { retryable: true },
+      )
     } catch (err) {
       return {
         ok: false,
@@ -1072,7 +1432,15 @@ export class DashboardHttpClient {
     const path = controlApiPath('/locks/release')
     let res: Response
     try {
-      res = await this.request('POST', path, input)
+      res = await this.request(
+        'POST',
+        path,
+        {
+          ...input,
+          resource_key: input.lock_key,
+        },
+        { retryable: true },
+      )
     } catch (err) {
       return { ok: false, reason: err instanceof Error ? err.message : String(err) }
     }
@@ -1088,6 +1456,87 @@ export class DashboardHttpClient {
       lock_key: String(data.lock_key ?? input.lock_key),
       fencing_token: Number(data.fencing_token ?? input.fencing_token),
       released_at: data.released_at ? String(data.released_at) : undefined,
+    }
+  }
+
+  public async listGlobalLocks(opts?: {
+    prefix?: string
+    project_id?: string
+    env?: TargetEnv
+    active_only?: boolean
+  }): Promise<Array<Record<string, unknown>>> {
+    const params = new URLSearchParams()
+    if (opts?.prefix) params.set('prefix', opts.prefix)
+    if (opts?.project_id) params.set('project_id', opts.project_id)
+    if (opts?.env) params.set('env', opts.env)
+    if (opts?.active_only === false) params.set('all', '1')
+    const qs = params.toString()
+    const path = `${controlApiPath('/locks')}${qs ? `?${qs}` : ''}`
+    const res = await this.request('GET', path)
+    if (res.status === 404 || res.status === 501) return []
+    const data = await this.readJsonSafe(res)
+    if (!res.ok) {
+      throw new DashboardHttpError(
+        'HTTP_ERROR',
+        `listGlobalLocks failed (${res.status}): ${String(data.error ?? res.statusText)}`,
+        res.status,
+        path,
+      )
+    }
+    return Array.isArray(data.locks)
+      ? data.locks.filter((l): l is Record<string, unknown> => Boolean(l && typeof l === 'object'))
+      : []
+  }
+
+  public async reportRepoBreakerFailure(
+    projectId: string,
+    input: {
+      ticket_id?: string
+      reason?: string
+      threshold?: number
+      notify_feishu?: boolean
+    } = {},
+  ): Promise<{
+    ok: boolean
+    breaker?: Record<string, unknown>
+    newly_tripped?: boolean
+    reason?: string
+  }> {
+    const cleanProjectId = projectId.trim()
+    if (!cleanProjectId) {
+      return { ok: false, reason: 'missing_project_id' }
+    }
+    const path = controlApiPath(
+      `/cluster/breakers/${encodeURIComponent(cleanProjectId)}/failure`,
+    )
+    const body: Record<string, unknown> = {
+      ...(input.ticket_id ? { ticket_id: input.ticket_id } : {}),
+      ...(input.reason ? { reason: input.reason.slice(0, 600) } : {}),
+      ...(input.threshold !== undefined ? { threshold: input.threshold } : {}),
+      ...(input.notify_feishu !== undefined ? { notify_feishu: input.notify_feishu } : {}),
+    }
+    try {
+      const res = await this.request('POST', path, body)
+      const data = await this.readJsonSafe(res)
+      if (!res.ok) {
+        return {
+          ok: false,
+          reason: `reportRepoBreakerFailure failed (${res.status}): ${String(data.error ?? res.statusText)}`,
+        }
+      }
+      return {
+        ok: true,
+        breaker:
+          data.breaker && typeof data.breaker === 'object'
+            ? (data.breaker as Record<string, unknown>)
+            : undefined,
+        newly_tripped: Boolean(data.newly_tripped),
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        reason: err instanceof Error ? err.message : String(err),
+      }
     }
   }
 
@@ -1190,6 +1639,8 @@ export class DashboardHttpClient {
           project_id: String(p.project_id),
           name: typeof p.name === 'string' ? p.name : undefined,
           domain: typeof p.domain === 'string' ? p.domain : null,
+          repo_url: typeof p.repo_url === 'string' ? p.repo_url : null,
+          github_repo: typeof p.github_repo === 'string' ? p.github_repo : null,
           autonomy_level: parsedAutonomy.success ? parsedAutonomy.data : undefined,
           sandbox_url: typeof p.sandbox_url === 'string' ? p.sandbox_url : null,
           production_url: typeof p.production_url === 'string' ? p.production_url : null,
@@ -1468,7 +1919,7 @@ export class DashboardHttpClient {
   public async pushLoopLogsBatch(logs: LoopLogEntry[]): Promise<LoopLogsBatchResult> {
     const validated = LoopLogBatchSchema.parse({ logs })
     const path = controlApiPath('/loop-logs/batch')
-    const res = await this.request('POST', path, validated)
+    const res = await this.request('POST', path, validated, { retryable: true })
     const data = await this.readJsonSafe(res)
     if (!res.ok) {
       throw new DashboardHttpError(
@@ -1487,7 +1938,7 @@ export class DashboardHttpClient {
   public async upsertRun(payload: UpsertControlRunPayload): Promise<UpsertControlRunResult> {
     this.assertNoPlaintextSecrets(payload, 'ControlRunUpsert')
     const path = controlApiPath('/runs')
-    const res = await this.request('POST', path, payload)
+    const res = await this.request('POST', path, payload, { retryable: true })
     const data = await this.readJsonSafe(res)
 
     if (res.status === 409) {
@@ -1525,7 +1976,7 @@ export class DashboardHttpClient {
     const path = controlApiPath('/runners/skills-heartbeat')
     let res: Response
     try {
-      res = await this.request('POST', path, payload)
+      res = await this.request('POST', path, payload, { retryable: true })
     } catch (err) {
       if (err instanceof DashboardHttpError && err.code === 'OFFLINE') {
         return {
@@ -1567,7 +2018,8 @@ export class DashboardHttpClient {
     const executionMode: ClusterExecutionMode =
       rawMode === 'research_analysis' ||
       rawMode === 'scoped_repair' ||
-      rawMode === 'read_only_diagnose'
+      rawMode === 'read_only_diagnose' ||
+      rawMode === 'remote_api_ops'
         ? rawMode
         : 'scoped_repair'
 
@@ -1598,8 +2050,14 @@ export class DashboardHttpClient {
       skill_id: String(raw.skill_id ?? ''),
       skill_prompt: String(raw.skill_prompt ?? ''),
       execution_mode: executionMode,
-      auto_close_on_pass: toBool(raw.auto_close_on_pass, executionMode === 'scoped_repair'),
-      require_human_review: toBool(raw.require_human_review, executionMode !== 'scoped_repair'),
+      auto_close_on_pass: toBool(
+        raw.auto_close_on_pass,
+        executionMode === 'scoped_repair' || executionMode === 'remote_api_ops',
+      ),
+      require_human_review: toBool(
+        raw.require_human_review,
+        executionMode !== 'scoped_repair' && executionMode !== 'remote_api_ops',
+      ),
       ...(Array.isArray(raw.preferred_roles)
         ? { preferred_roles: raw.preferred_roles.map(String) }
         : {}),
@@ -1801,29 +2259,35 @@ export class DashboardHttpClient {
   }
 
   /**
-   * Best-effort Read-Before-Act query against the Console Opportunity Wiki KB.
-   * Calls POST /v1/control/opportunities/kb/wiki/query with a tight timeout (default 3000ms)
-   * and returns an empty array on any network/timeout/non-200 error (silent fallback).
+   * Best-effort Read-Before-Act query against the Console Opportunity Wiki KB
+   * with structured latency & timeout telemetry metadata.
    */
-  public async queryOpportunityWiki(params: {
+  public async queryOpportunityWikiWithMeta(params: {
     query: string
     limit?: number
     timeoutMs?: number
-  }): Promise<OpportunityWikiQueryPage[]> {
+  }): Promise<OpportunityWikiQueryResult> {
     const cleanQuery = params.query.trim()
-    if (!cleanQuery) return []
+    if (!cleanQuery) {
+      return { pages: [], timedOut: false, latencyMs: 0, ok: true }
+    }
     const limit = Math.min(Math.max(1, params.limit ?? 4), 10)
     const timeoutMs = Math.max(50, params.timeoutMs ?? 3000)
     const path = controlApiPath('/opportunities/kb/wiki/query')
     const url = `${this.baseUrl}${path}`
+    const startedAt = Date.now()
     try {
       const res = await this.fetchFn(url, {
         method: 'POST',
         headers: this.headers(),
         body: JSON.stringify({ query: cleanQuery, limit }),
+        redirect: 'error',
         signal: AbortSignal.timeout(timeoutMs),
       })
-      if (!res.ok) return []
+      const latencyMs = Math.max(0, Date.now() - startedAt)
+      if (!res.ok) {
+        return { pages: [], timedOut: false, latencyMs, ok: false, statusCode: res.status }
+      }
       const data = await this.readJsonSafe(res)
       const rawPages = Array.isArray(data.matched_pages)
         ? data.matched_pages
@@ -1832,7 +2296,7 @@ export class DashboardHttpClient {
           : Array.isArray(data.hits)
             ? data.hits
             : []
-      return rawPages
+      const pages = rawPages
         .filter((p): p is Record<string, unknown> => Boolean(p) && typeof p === 'object')
         .map((p) => ({
           slug: String(p.slug ?? ''),
@@ -1844,20 +2308,358 @@ export class DashboardHttpClient {
           match_score: typeof p.match_score === 'number' ? p.match_score : undefined,
         }))
         .filter((p) => p.slug || p.title)
-    } catch {
-      return []
+      return { pages, timedOut: false, latencyMs, ok: true, statusCode: res.status }
+    } catch (err) {
+      const latencyMs = Math.max(0, Date.now() - startedAt)
+      const errName = err instanceof Error ? err.name : ''
+      const errMsg = err instanceof Error ? err.message : String(err ?? '')
+      const timedOut =
+        errName === 'TimeoutError' ||
+        errName === 'AbortError' ||
+        /\b(timeout|timed out|aborted)\b/i.test(errMsg)
+      return { pages: [], timedOut, latencyMs, ok: false }
     }
   }
 
+  /**
+   * Best-effort Read-Before-Act query against the Console Opportunity Wiki KB.
+   * Calls POST /v1/control/opportunities/kb/wiki/query with a tight timeout (default 3000ms)
+   * and returns an empty array on any network/timeout/non-200 error (silent fallback).
+   */
+  public async queryOpportunityWiki(params: {
+    query: string
+    limit?: number
+    timeoutMs?: number
+  }): Promise<OpportunityWikiQueryPage[]> {
+    const result = await this.queryOpportunityWikiWithMeta(params)
+    return result.pages
+  }
+
+  public async getWikiEvalRun(
+    runId: string,
+    opts?: { timeoutMs?: number },
+  ): Promise<{
+    run_id: string
+    status: string
+    judged_at?: string | null
+    review_count?: number
+    raw: Record<string, unknown>
+  } | null> {
+    const cleanId = runId.trim()
+    if (!cleanId) return null
+    const path = controlApiPath(`/opportunities/kb/wiki/eval/runs/${encodeURIComponent(cleanId)}`)
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), opts?.timeoutMs ?? 8_000)
+    try {
+      const res = await this.fetchFn(`${this.baseUrl}${path}`, {
+        method: 'GET',
+        headers: this.headers(),
+        signal: controller.signal,
+      })
+      if (!res.ok) return null
+      const data = await this.readJsonSafe(res)
+      const runObj =
+        data.run && typeof data.run === 'object' && !Array.isArray(data.run)
+          ? (data.run as Record<string, unknown>)
+          : data
+      const status = typeof runObj.status === 'string' ? runObj.status.trim() : ''
+      if (!status) return null
+      const reviews = Array.isArray(data.reviews)
+        ? data.reviews.length
+        : Array.isArray(runObj.reviews)
+          ? runObj.reviews.length
+          : typeof runObj.review_count === 'number'
+            ? runObj.review_count
+            : undefined
+      return {
+        run_id: String(runObj.run_id ?? cleanId),
+        status,
+        judged_at: typeof runObj.judged_at === 'string' ? runObj.judged_at : null,
+        ...(reviews !== undefined ? { review_count: reviews } : {}),
+        raw: data,
+      }
+    } catch {
+      return null
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  public async listWikiEvalRuns(
+    limit = 5,
+    opts?: { timeoutMs?: number },
+  ): Promise<Array<{ run_id: string; status: string; updated_at?: string; judged_at?: string | null }>> {
+    const path = `${controlApiPath('/opportunities/kb/wiki/eval/runs')}?limit=${Math.max(1, Math.min(20, limit))}`
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), opts?.timeoutMs ?? 8_000)
+    try {
+      const res = await this.fetchFn(`${this.baseUrl}${path}`, {
+        method: 'GET',
+        headers: this.headers(),
+        signal: controller.signal,
+      })
+      if (!res.ok) return []
+      const data = await this.readJsonSafe(res)
+      const rawRuns = Array.isArray(data.runs) ? data.runs : []
+      return rawRuns
+        .filter((r): r is Record<string, unknown> => Boolean(r && typeof r === 'object'))
+        .map((r) => ({
+          run_id: String(r.run_id ?? ''),
+          status: String(r.status ?? ''),
+          ...(typeof r.updated_at === 'string' ? { updated_at: r.updated_at } : {}),
+          ...(typeof r.judged_at === 'string' ? { judged_at: r.judged_at } : {}),
+        }))
+        .filter((r) => r.run_id.length > 0)
+    } catch {
+      return []
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  public async lintOpportunityWiki(opts?: { timeoutMs?: number }): Promise<{
+    ok: boolean
+    healthy: boolean
+    issues_count: number
+    total_pages?: number
+    raw: Record<string, unknown>
+  } | null> {
+    const path = controlApiPath('/opportunities/kb/wiki/lint')
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), opts?.timeoutMs ?? 15_000)
+    try {
+      const res = await this.fetchFn(`${this.baseUrl}${path}`, {
+        method: 'POST',
+        headers: this.headers(),
+        body: JSON.stringify({ fix: false }),
+        signal: controller.signal,
+      })
+      if (!res.ok) return null
+      const data = await this.readJsonSafe(res)
+      const issuesArr = Array.isArray(data.issues) ? data.issues : []
+      const brokenLinks = Array.isArray(data.broken_links) ? data.broken_links.length : 0
+      const orphanPages = Array.isArray(data.orphan_pages) ? data.orphan_pages.length : 0
+      const issuesCount =
+        typeof data.issues_count === 'number'
+          ? data.issues_count
+          : issuesArr.length + brokenLinks + orphanPages
+      const healthy =
+        typeof data.healthy === 'boolean'
+          ? data.healthy
+          : Boolean(data.ok !== false && issuesCount === 0)
+      return {
+        ok: data.ok !== false,
+        healthy,
+        issues_count: issuesCount,
+        ...(typeof data.total_pages === 'number' ? { total_pages: data.total_pages } : {}),
+        raw: data,
+      }
+    } catch {
+      return null
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  public async getOpportunityWikiPage(
+    slug: string,
+    opts?: { timeoutMs?: number },
+  ): Promise<{
+    slug: string
+    title?: string
+    updated_at?: string
+    markdown?: string
+  } | null> {
+    const cleanSlug = slug.trim().replace(/^\/+/, '')
+    if (!cleanSlug) return null
+    const path = `${controlApiPath('/opportunities/kb/wiki/page')}?slug=${encodeURIComponent(cleanSlug)}`
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), opts?.timeoutMs ?? 8_000)
+    try {
+      const res = await this.fetchFn(`${this.baseUrl}${path}`, {
+        method: 'GET',
+        headers: this.headers(),
+        signal: controller.signal,
+      })
+      if (!res.ok) return null
+      const data = await this.readJsonSafe(res)
+      const pageObj =
+        data.page && typeof data.page === 'object' && !Array.isArray(data.page)
+          ? (data.page as Record<string, unknown>)
+          : data
+      const resolvedSlug = typeof pageObj.slug === 'string' ? pageObj.slug.trim() : ''
+      if (!resolvedSlug) return null
+      return {
+        slug: resolvedSlug,
+        ...(typeof pageObj.title === 'string' ? { title: pageObj.title } : {}),
+        ...(typeof pageObj.updated_at === 'string' ? { updated_at: pageObj.updated_at } : {}),
+        ...(typeof pageObj.markdown === 'string' ? { markdown: pageObj.markdown } : {}),
+      }
+    } catch {
+      return null
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  public async listOpportunityWikiPages(
+    limit = 30,
+    opts?: { timeoutMs?: number },
+  ): Promise<Array<{ slug: string; title?: string; updated_at?: string }>> {
+    const path = `${controlApiPath('/opportunities/kb/wiki/pages')}?limit=${Math.max(1, Math.min(200, limit))}`
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), opts?.timeoutMs ?? 8_000)
+    try {
+      const res = await this.fetchFn(`${this.baseUrl}${path}`, {
+        method: 'GET',
+        headers: this.headers(),
+        signal: controller.signal,
+      })
+      if (!res.ok) return []
+      const data = await this.readJsonSafe(res)
+      const rawPages = Array.isArray(data.pages) ? data.pages : []
+      return rawPages
+        .filter((p): p is Record<string, unknown> => Boolean(p && typeof p === 'object'))
+        .map((p) => ({
+          slug: String(p.slug ?? '').trim(),
+          ...(typeof p.title === 'string' ? { title: p.title } : {}),
+          ...(typeof p.updated_at === 'string' ? { updated_at: p.updated_at } : {}),
+        }))
+        .filter((p) => p.slug.length > 0)
+    } catch {
+      return []
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  public async mintGitHubInstallationToken(
+    input: MintGitHubTokenInput,
+  ): Promise<MintGitHubTokenResult> {
+    const cleanRepo = input.repo.trim()
+    if (!cleanRepo) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'invalid_repo',
+        message: 'repo is required in owner/repo format',
+      }
+    }
+    const path = controlApiPath('/github/token')
+    const url = `${this.baseUrl}${path}`
+    const payload: Record<string, unknown> = {
+      repo: cleanRepo,
+      ...(input.workspace_id?.trim() ? { workspace_id: input.workspace_id.trim() } : {}),
+      ...(input.ticket_id?.trim() ? { ticket_id: input.ticket_id.trim() } : {}),
+      ...(input.permissions ? { permissions: input.permissions } : {}),
+    }
+
+    let res: Response
+    try {
+      res = await this.fetchFn(url, {
+        method: 'POST',
+        headers: this.headers(),
+        body: JSON.stringify(payload),
+        redirect: 'error',
+        signal: AbortSignal.timeout(this.timeoutMs),
+      })
+    } catch (err) {
+      return {
+        ok: false,
+        status: 0,
+        error: 'offline',
+        message: `Dashboard control plane unreachable on POST ${path}: ${err instanceof Error ? err.message : String(err)}`,
+      }
+    }
+
+    const data = await this.readJsonSafe(res)
+    if (!res.ok) {
+      const errCode =
+        typeof data.error === 'string' && data.error.trim()
+          ? data.error.trim()
+          : res.status === 401
+            ? 'unauthorized'
+            : res.status === 403
+              ? 'forbidden'
+              : `http_${res.status}`
+      const msg =
+        typeof data.message === 'string' && data.message.trim()
+          ? data.message.trim()
+          : typeof data.detail === 'string' && data.detail.trim()
+            ? data.detail.trim()
+            : `POST ${path} failed (${res.status})`
+      return {
+        ok: false,
+        status: res.status,
+        error: errCode,
+        message: msg,
+      }
+    }
+
+    const token = typeof data.token === 'string' ? data.token.trim() : ''
+    if (!token) {
+      return {
+        ok: false,
+        status: 502,
+        error: 'invalid_token_response',
+        message: 'Console POST /v1/control/github/token returned ok without token',
+      }
+    }
+
+    return {
+      ok: true,
+      workspace_id: String(data.workspace_id ?? input.workspace_id ?? this.workspaceId ?? 'ws_default'),
+      installation_id: Number(data.installation_id ?? 0),
+      repo: String(data.repo ?? cleanRepo),
+      token,
+      expires_at: typeof data.expires_at === 'string' ? data.expires_at : '',
+      permissions:
+        data.permissions && typeof data.permissions === 'object' && !Array.isArray(data.permissions)
+          ? Object.fromEntries(
+              Object.entries(data.permissions as Record<string, unknown>).map(([k, v]) => [
+                k,
+                String(v),
+              ]),
+            )
+          : {},
+    }
+  }
+
+  public async getSdkPolicy(): Promise<ConsoleSdkPolicyResponse | null> {
+    const res = await this.request('GET', '/v1/sdk-policy', undefined, { retryable: false })
+    if (res.status === 404) {
+      return null
+    }
+    if (!res.ok) {
+      const data = await this.readJsonSafe(res)
+      throw new DashboardHttpError(
+        'HTTP_ERROR',
+        `Dashboard GET /v1/sdk-policy failed (${res.status}): ${String(data.detail ?? data.error ?? res.statusText)}`,
+        res.status,
+        '/v1/sdk-policy',
+      )
+    }
+    const raw = await this.readJsonSafe(res)
+    const candidate =
+      raw.policy && typeof raw.policy === 'object' && !Array.isArray(raw.policy)
+        ? (raw.policy as Record<string, unknown>)
+        : raw
+    if (!candidate.packages || typeof candidate.packages !== 'object' || Array.isArray(candidate.packages)) {
+      return null
+    }
+    return candidate as ConsoleSdkPolicyResponse
+  }
+
   public async requestJson<T = Record<string, unknown>>(
-    method: 'GET' | 'POST' | 'PATCH',
+    method: 'GET' | 'HEAD' | 'POST' | 'PATCH',
     path: string,
     body?: unknown,
+    opts?: { retryable?: boolean },
   ): Promise<T> {
     if (body !== undefined) {
       this.assertNoPlaintextSecrets(body, `${method} ${path}`)
     }
-    const res = await this.request(method, path, body)
+    const res = await this.request(method, path, body, opts)
     let rawText = ''
     try {
       rawText = await res.text()

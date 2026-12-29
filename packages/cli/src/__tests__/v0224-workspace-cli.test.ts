@@ -2,14 +2,14 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import {
   applyContextProfileToEnv,
   resolveActiveWorkspaceId,
   runCli,
   setActiveContextWorkspace,
 } from '../index.js'
-import { isTransientWranglerDeployError } from '../services/deploy.js'
+import { isTransientWranglerDeployError } from '../services/project/deploy/index.js'
 
 const tempDirs: string[] = []
 const ENV_KEYS = [
@@ -199,7 +199,7 @@ describe('v0.2.24 Workspace CLI, Context workspace binding & Wrangler auth-serve
         return jsonResponse({ workspaces: SAMPLE_WORKSPACES })
       })
 
-      const res = await runCli(['workspace', 'list', '--json'])
+      const res = await runCli(['console', 'workspace', 'list', '--json'])
       expect(res.exitCode).toBe(EXIT_CODES.OK)
       expect(res.stdout).not.toContain(SECRET_BEARER)
       expect(fetchMock).toHaveBeenCalledTimes(1)
@@ -237,7 +237,7 @@ describe('v0.2.24 Workspace CLI, Context workspace binding & Wrangler auth-serve
       })
 
       // Human-readable output renders workspace table cleanly
-      const human = await runCli(['workspace', 'list'])
+      const human = await runCli(['console', 'workspace', 'list'])
       expect(human.exitCode).toBe(EXIT_CODES.OK)
       expect(human.stdout).toContain('AISaaS Workspaces')
       expect(human.stdout).toContain('ws_acme')
@@ -254,7 +254,7 @@ describe('v0.2.24 Workspace CLI, Context workspace binding & Wrangler auth-serve
       })
 
       // Switch by slug ("beta-labs") -> saves workspace_id ("ws_beta")
-      const bySlug = await runCli(['workspace', 'use', 'beta-labs', '--json'])
+      const bySlug = await runCli(['console', 'workspace', 'use', 'beta-labs', '--json'])
       expect(bySlug.exitCode).toBe(EXIT_CODES.OK)
       expect(bySlug.stdout).not.toContain(SECRET_BEARER)
       const bySlugData = JSON.parse(bySlug.stdout).data as {
@@ -271,13 +271,13 @@ describe('v0.2.24 Workspace CLI, Context workspace binding & Wrangler auth-serve
       expect(resolveActiveWorkspaceId()).toBe('ws_beta')
 
       // Switch by workspace_id ("ws_acme")
-      const byId = await runCli(['workspace', 'use', 'ws_acme', '--json'])
+      const byId = await runCli(['console', 'workspace', 'use', 'ws_acme', '--json'])
       expect(byId.exitCode).toBe(EXIT_CODES.OK)
       expect(JSON.parse(byId.stdout).data.active_workspace).toBe('ws_acme')
       expect(resolveActiveWorkspaceId()).toBe('ws_acme')
 
       // Reject unknown workspace with WORKSPACE_NOT_FOUND
-      const missing = await runCli(['workspace', 'use', 'does-not-exist', '--json'])
+      const missing = await runCli(['console', 'workspace', 'use', 'does-not-exist', '--json'])
       expect(missing.exitCode).toBe(EXIT_CODES.INVALID_ARGS)
       const errBody = JSON.parse(missing.stdout) as { ok: boolean; error: { code: string } }
       expect(errBody.ok).toBe(false)
@@ -311,7 +311,7 @@ describe('v0.2.24 Workspace CLI, Context workspace binding & Wrangler auth-serve
       })
 
       // Without --use -> active workspace stays ws_acme
-      const c1 = await runCli(['workspace', 'create', 'Staging Org', '--slug', 'staging-org', '--json'])
+      const c1 = await runCli(['console', 'workspace', 'create', 'Staging Org', '--slug', 'staging-org', '--json'])
       expect(c1.exitCode).toBe(EXIT_CODES.OK)
       const d1 = JSON.parse(c1.stdout).data as {
         workspace: { workspace_id: string; slug: string; name: string }
@@ -326,7 +326,7 @@ describe('v0.2.24 Workspace CLI, Context workspace binding & Wrangler auth-serve
       expect(resolveActiveWorkspaceId()).toBe('ws_acme')
 
       // With --use -> updates active context workspace
-      const c2 = await runCli(['workspace', 'create', 'Gamma Labs', '--slug', 'gamma', '--use', '--json'])
+      const c2 = await runCli(['console', 'workspace', 'create', 'Gamma Labs', '--slug', 'gamma', '--use', '--json'])
       expect(c2.exitCode).toBe(EXIT_CODES.OK)
       expect(c2.stdout).not.toContain(SECRET_BEARER)
       const d2 = JSON.parse(c2.stdout).data as {
@@ -384,7 +384,7 @@ describe('v0.2.24 Workspace CLI, Context workspace binding & Wrangler auth-serve
       })
 
       // 1. Uses active context workspace (ws_acme)
-      const fromCtx = await runCli(['workspace', 'members', '--json'])
+      const fromCtx = await runCli(['console', 'workspace', 'members', '--json'])
       expect(fromCtx.exitCode).toBe(EXIT_CODES.OK)
       const dCtx = JSON.parse(fromCtx.stdout).data as {
         workspace_id: string
@@ -400,7 +400,7 @@ describe('v0.2.24 Workspace CLI, Context workspace binding & Wrangler auth-serve
       })
 
       // 2. Explicit --workspace overrides active context
-      const fromFlag = await runCli(['workspace', 'members', '--workspace', 'ws_beta', '--json'])
+      const fromFlag = await runCli(['console', 'workspace', 'members', '--workspace', 'ws_beta', '--json'])
       expect(fromFlag.exitCode).toBe(EXIT_CODES.OK)
       expect(JSON.parse(fromFlag.stdout).data.workspace_id).toBe('ws_beta')
 
@@ -417,13 +417,13 @@ describe('v0.2.24 Workspace CLI, Context workspace binding & Wrangler auth-serve
         '--use',
         '--json',
       ])
-      const fromFirst = await runCli(['workspace', 'members', '--json'])
+      const fromFirst = await runCli(['console', 'workspace', 'members', '--json'])
       expect(fromFirst.exitCode).toBe(EXIT_CODES.OK)
       expect(JSON.parse(fromFirst.stdout).data.workspace_id).toBe('ws_acme')
 
       // 4. Empty workspace list -> falls back to ws_default
       workspacesToReturn = []
-      const fromDefault = await runCli(['workspace', 'members', '--json'])
+      const fromDefault = await runCli(['console', 'workspace', 'members', '--json'])
       expect(fromDefault.exitCode).toBe(EXIT_CODES.OK)
       expect(JSON.parse(fromDefault.stdout).data.workspace_id).toBe('ws_default')
 
@@ -463,7 +463,7 @@ describe('v0.2.24 Workspace CLI, Context workspace binding & Wrangler auth-serve
       })
 
       // Default role = developer
-      const defInvite = await runCli(['workspace', 'invite', 'dev@acme.test', '--json'])
+      const defInvite = await runCli(['console', 'workspace', 'invite', '--env', 'production', 'dev@acme.test', '--json'])
       expect(defInvite.exitCode).toBe(EXIT_CODES.OK)
       expect(defInvite.stdout).not.toContain(SECRET_BEARER)
       const defData = JSON.parse(defInvite.stdout).data as {
@@ -485,8 +485,8 @@ describe('v0.2.24 Workspace CLI, Context workspace binding & Wrangler auth-serve
 
       // Explicit --role, --projects, --envs, --workspace
       const scopedInvite = await runCli([
-        'workspace',
-        'invite',
+        'console', 'workspace',
+        'invite', '--env', 'production',
         'ops@acme.test',
         '--role',
         'growth_operator',
@@ -503,8 +503,8 @@ describe('v0.2.24 Workspace CLI, Context workspace binding & Wrangler auth-serve
 
       // Wildcard --projects * --envs *
       const wildcardInvite = await runCli([
-        'workspace',
-        'invite',
+        'console', 'workspace',
+        'invite', '--env', 'production',
         'lead@acme.test',
         '--role',
         'maintainer',
@@ -546,8 +546,8 @@ describe('v0.2.24 Workspace CLI, Context workspace binding & Wrangler auth-serve
 
       // Invalid role rejected without network call
       const badRole = await runCli([
-        'workspace',
-        'invite',
+        'console', 'workspace',
+        'invite', '--env', 'production',
         'bad@acme.test',
         '--role',
         'superadmin',
@@ -558,8 +558,8 @@ describe('v0.2.24 Workspace CLI, Context workspace binding & Wrangler auth-serve
 
       // Invalid email rejected without network call
       const badEmail = await runCli([
-        'workspace',
-        'invite',
+        'console', 'workspace',
+        'invite', '--env', 'production',
         'not-an-email',
         '--role',
         'viewer',
@@ -572,25 +572,46 @@ describe('v0.2.24 Workspace CLI, Context workspace binding & Wrangler auth-serve
   })
 
   describe('6. Progressive discovery & help wiring', () => {
-    it('exposes workspace service and all 5 subcommands via schema & --help', async () => {
+    it('exposes console workspace resource and all 6 subcommands via schema & --help', async () => {
       const catalog = await runCli(['schema', '--json'])
       expect(catalog.exitCode).toBe(EXIT_CODES.OK)
-      const services = (
-        JSON.parse(catalog.stdout).data as { services: Array<{ service: string }> }
-      ).services.map((s) => s.service)
-      expect(services).toContain('workspace')
+      const catalogServices = (
+        JSON.parse(catalog.stdout).data as {
+          services: Array<{ service: string; groups: string[] }>
+        }
+      ).services
+      const services = catalogServices.map((s) => s.service)
+      expect(services).toContain('console')
+      expect(services).not.toContain('platform')
+      expect(services).not.toContain('workspace')
+      const consoleSvc = catalogServices.find((s) => s.service === 'console')
+      expect(consoleSvc?.groups).toContain('workspace')
 
-      const wsSchema = await runCli(['schema', 'workspace', '--json'])
+      const wsSchema = await runCli(['schema', 'console workspace', '--json'])
       expect(wsSchema.exitCode).toBe(EXIT_CODES.OK)
-      const groups = (
-        JSON.parse(wsSchema.stdout).data as { groups: Array<{ group: string }> }
-      ).groups.map((g) => g.group)
-      expect(groups).toEqual(['create', 'invite', 'list', 'members', 'use'])
+      const wsData = JSON.parse(wsSchema.stdout).data as {
+        level: string
+        service: string
+        resource: string
+        commands: Array<{ id: string; path: string }>
+      }
+      expect(wsData.level).toBe('resource')
+      expect(wsData.service).toBe('console')
+      expect(wsData.resource).toBe('console workspace')
+      expect(wsData.commands.map((c) => c.id)).toEqual([
+        'console.workspace.billing',
+        'console.workspace.create',
+        'console.workspace.invite',
+        'console.workspace.list',
+        'console.workspace.members',
+        'console.workspace.use',
+      ])
 
-      const helpOut = await runCli(['workspace', '--help'])
+      const helpOut = await runCli(['console', 'workspace', '--help'])
       expect(helpOut.exitCode).toBe(EXIT_CODES.OK)
-      expect(helpOut.stdout).toContain('workspace list')
-      expect(helpOut.stdout).toContain('workspace invite')
+      expect(helpOut.stdout).toContain('console workspace list')
+      expect(helpOut.stdout).toContain('console workspace invite')
+      expect(helpOut.stdout).toContain('console workspace billing')
     })
   })
 
@@ -712,7 +733,7 @@ describe('v0.2.24 Workspace CLI, Context workspace binding & Wrangler auth-serve
         return jsonResponse({ workspaces: SAMPLE_WORKSPACES })
       })
 
-      const wsRes = await runCli(['workspace', 'list', '--json'])
+      const wsRes = await runCli(['console', 'workspace', 'list', '--json'])
       expect(wsRes.exitCode).toBe(EXIT_CODES.OK)
       expect(wsRes.stdout).not.toContain(SECRET_BEARER)
       expect(fetchMock).toHaveBeenCalledTimes(1)

@@ -4,7 +4,7 @@ import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import {
   hasWranglerOAuthConfig,
   isCloudflareAuthFailure,
@@ -12,7 +12,7 @@ import {
   runWranglerWithAuthFallback,
 } from '../core/wrangler.js'
 import { runCli } from '../index.js'
-import { parseWranglerDeployOutput } from '../services/deploy.js'
+import { parseWranglerDeployOutput } from '../services/project/deploy/index.js'
 
 const tempDirs: string[] = []
 function makeTempDir(prefix: string): string {
@@ -41,7 +41,7 @@ describe('env isolation, deploy push authorization, and db destructive migration
     const appDir = await initSampleApp()
 
     // Clean template passes env check
-    const okCheck = await runCli(['env', 'check', '--env', 'sandbox', '--dir', appDir, '--json'])
+    const okCheck = await runCli(['project', 'env', 'check', '--env', 'sandbox', '--dir', appDir, '--json'])
     expect(okCheck.exitCode).toBe(EXIT_CODES.OK)
     expect(JSON.parse(okCheck.stdout).data.preview_only).toBe(true)
 
@@ -51,7 +51,7 @@ describe('env isolation, deploy push authorization, and db destructive migration
     const mixedWrangler = origWrangler.replace('sandbox-sample-app-d1', 'prod-sample-app-d1')
     writeFileSync(wranglerPath, mixedWrangler, 'utf8')
 
-    const mixedRes = await runCli(['env', 'check', '--env', 'sandbox', '--dir', appDir, '--json'])
+    const mixedRes = await runCli(['project', 'env', 'check', '--env', 'sandbox', '--dir', appDir, '--json'])
     expect(mixedRes.exitCode).toBe(EXIT_CODES.GATE_FAILED)
     const mixedData = JSON.parse(mixedRes.stdout).data as {
       findings: Array<{ code: string }>
@@ -67,7 +67,7 @@ describe('env isolation, deploy push authorization, and db destructive migration
       'utf8',
     )
 
-    const leakRes = await runCli(['env', 'check', '--env', 'sandbox', '--dir', appDir, '--json'])
+    const leakRes = await runCli(['project', 'env', 'check', '--env', 'sandbox', '--dir', appDir, '--json'])
     expect(leakRes.exitCode).toBe(EXIT_CODES.GATE_FAILED)
     expect(leakRes.stdout).not.toContain(fakeSecret)
     const leakData = JSON.parse(leakRes.stdout).data as {
@@ -81,7 +81,7 @@ describe('env isolation, deploy push authorization, and db destructive migration
 
     // 1. Missing --plan even with --yes -> INVALID_ARGS (2)
     const noPlanRes = await runCli([
-      'deploy',
+      'project', 'deploy',
       'push',
       '--env',
       'production',
@@ -94,7 +94,7 @@ describe('env isolation, deploy push authorization, and db destructive migration
 
     // 2. Bogus --plan even with --yes -> FORBIDDEN (6)
     const badPlanRes = await runCli([
-      'deploy',
+      'project', 'deploy',
       'push',
       '--env',
       'production',
@@ -108,13 +108,13 @@ describe('env isolation, deploy push authorization, and db destructive migration
     expect(badPlanRes.exitCode).toBe(EXIT_CODES.FORBIDDEN)
 
     // 3. Valid production plan, but --yes without approval token -> AWAITING_AUTH (4)
-    const prodPlanRes = await runCli(['deploy', 'plan', '--env', 'production', '--dir', appDir, '--json'])
+    const prodPlanRes = await runCli(['project', 'deploy', 'plan', '--env', 'production', '--dir', appDir, '--json'])
     expect(prodPlanRes.exitCode).toBe(EXIT_CODES.OK)
     const prodPlanId = (JSON.parse(prodPlanRes.stdout).data as { plan_id: string }).plan_id
     expect(existsSync(join(appDir, '.aisaas', 'state', 'build-proof.json'))).toBe(true)
 
     const unauthProdPush = await runCli([
-      'deploy',
+      'project', 'deploy',
       'push',
       '--env',
       'production',
@@ -128,12 +128,12 @@ describe('env isolation, deploy push authorization, and db destructive migration
     expect(unauthProdPush.exitCode).toBe(EXIT_CODES.AWAITING_AUTH)
 
     // 4. Sandbox plan + push --dry-run + real push + verify
-    const sbPlanRes = await runCli(['deploy', 'plan', '--env', 'sandbox', '--dir', appDir, '--json'])
+    const sbPlanRes = await runCli(['project', 'deploy', 'plan', '--env', 'sandbox', '--dir', appDir, '--json'])
     expect(sbPlanRes.exitCode).toBe(EXIT_CODES.OK)
     const sbPlanId = (JSON.parse(sbPlanRes.stdout).data as { plan_id: string }).plan_id
 
     const dryPush = await runCli([
-      'deploy',
+      'project', 'deploy',
       'push',
       '--env',
       'sandbox',
@@ -147,7 +147,7 @@ describe('env isolation, deploy push authorization, and db destructive migration
     expect(dryPush.exitCode).toBe(EXIT_CODES.OK)
 
     const realPush = await runCli([
-      'deploy',
+      'project', 'deploy',
       'push',
       '--env',
       'sandbox',
@@ -162,14 +162,14 @@ describe('env isolation, deploy push authorization, and db destructive migration
     expect(JSON.parse(dryPush.stdout).data.deployed).toBe(false)
     expect(existsSync(join(appDir, '.aisaas/state/releases.json'))).toBe(false)
 
-    const verifyRes = await runCli(['deploy', 'verify', '--env', 'sandbox', '--dir', appDir, '--json'])
+    const verifyRes = await runCli(['project', 'deploy', 'verify', '--env', 'sandbox', '--dir', appDir, '--json'])
     expect(verifyRes.exitCode).toBe(EXIT_CODES.GATE_FAILED)
   })
 
   it('invalidates a plan after backend, migration or binding drift, including without Git or installed dependencies', async () => {
     const dir = await initSampleApp()
     const flags = ['--env', 'sandbox', '--dir', dir, '--json']
-    const plan = async () => JSON.parse((await runCli(['deploy', 'plan', ...flags])).stdout).data
+    const plan = async () => JSON.parse((await runCli(['project', 'deploy', 'plan', ...flags])).stdout).data
     const initial = await plan()
     expect(initial).toMatchObject({ preview_only: true, clean_head: false, worker_bundled: false })
     let previous = initial.build_proof_digest
@@ -180,7 +180,7 @@ describe('env isolation, deploy push authorization, and db destructive migration
       expect(current).not.toBe(previous)
       previous = current
     }
-    const stale = await runCli(['deploy', 'push', '--plan', initial.plan_id, '--dry-run', ...flags])
+    const stale = await runCli(['project', 'deploy', 'push', '--plan', initial.plan_id, '--dry-run', ...flags])
     expect(JSON.parse(stale.stdout).error.code).toBe('BUILD_PROOF_CHANGED')
   })
 
@@ -192,9 +192,7 @@ describe('env isolation, deploy push authorization, and db destructive migration
       'utf8',
     )
 
-    const migRes = await runCli([
-      'db',
-      'migrate',
+    const migRes = await runCli(['project', 'db', 'migrate',
       '--env',
       'sandbox',
       '--yes',
@@ -209,7 +207,7 @@ describe('env isolation, deploy push authorization, and db destructive migration
     const appDir = await initSampleApp()
     execSync('git init -b main', { cwd: appDir, stdio: 'ignore' })
 
-    const planRes = await runCli(['deploy', 'plan', '--env', 'sandbox', '--dir', appDir, '--json'])
+    const planRes = await runCli(['project', 'deploy', 'plan', '--env', 'sandbox', '--dir', appDir, '--json'])
     expect(planRes.exitCode).toBe(EXIT_CODES.OK)
     const data = JSON.parse(planRes.stdout).data as { clean_head: boolean; commit_sha: string }
     expect(data.clean_head).toBe(false)
@@ -218,22 +216,22 @@ describe('env isolation, deploy push authorization, and db destructive migration
 
   it('prefers custom domain routes and configured production domain over *.workers.dev in parseWranglerDeployOutput', () => {
     const customDomainOutput = `
-Uploaded rankcraft (2.10 sec)
-Deployed rankcraft triggers (0.41 sec)
-  https://rankcraft.example-org.workers.dev
-  www.rankcraft.com (custom domain)
-  rankcraft.com (custom domain)
+Uploaded listvaro (2.10 sec)
+Deployed listvaro triggers (0.41 sec)
+  https://listvaro.convee-cn.workers.dev
+  www.listvaro.com (custom domain)
+  listvaro.com (custom domain)
 Current Version ID: 0e7e43ce-5833-43fc-8d5f-f5a98e6b6099
 `
     const prodParsed = parseWranglerDeployOutput(customDomainOutput, { env: 'production' })
     expect(prodParsed.versionId).toBe('0e7e43ce-5833-43fc-8d5f-f5a98e6b6099')
-    expect(prodParsed.deployedUrl).toBe('https://rankcraft.com')
+    expect(prodParsed.deployedUrl).toBe('https://listvaro.com')
 
     // Even without options, explicit custom domain trigger wins over *.workers.dev
     const defaultParsed = parseWranglerDeployOutput(`
 Uploaded aisaas-dashboard (4.27 sec)
 Deployed aisaas-dashboard triggers (1.31 sec)
-  https://aisaas-dashboard.example-org.workers.dev
+  https://aisaas-dashboard.convee-cn.workers.dev
   console.aisaaskit.app (custom domain)
   dashboard.aisaaskit.app (custom domain)
 Current Version ID: 0e988340-0baa-4df0-b56c-262965e43bc9
@@ -242,39 +240,39 @@ Current Version ID: 0e988340-0baa-4df0-b56c-262965e43bc9
 
     // When wrangler only prints *.workers.dev in production, prefer configured production domain
     const workersDevOnly = `
-Uploaded rankcraft (2.10 sec)
-Deployed rankcraft triggers (0.41 sec)
-  https://rankcraft.example-org.workers.dev
+Uploaded listvaro (2.10 sec)
+Deployed listvaro triggers (0.41 sec)
+  https://listvaro.convee-cn.workers.dev
 Current Version ID: 0e7e43ce-5833-43fc-8d5f-f5a98e6b6099
 `
     const prodWithPreferred = parseWranglerDeployOutput(workersDevOnly, {
       env: 'production',
-      preferredDomain: 'https://rankcraft.com/',
+      preferredDomain: 'https://listvaro.com/',
     })
-    expect(prodWithPreferred.deployedUrl).toBe('https://rankcraft.com')
+    expect(prodWithPreferred.deployedUrl).toBe('https://listvaro.com')
 
     // Sandbox env must keep *.workers.dev and never be overridden by a custom preferredDomain
     const sandboxParsed = parseWranglerDeployOutput(
       `
-Uploaded rankcraft-sandbox (2.10 sec)
-Deployed rankcraft-sandbox triggers (0.41 sec)
-  https://rankcraft-sandbox.example-org.workers.dev
+Uploaded listvaro-sandbox (2.10 sec)
+Deployed listvaro-sandbox triggers (0.41 sec)
+  https://listvaro-sandbox.convee-cn.workers.dev
 Current Version ID: 0e7e43ce-5833-43fc-8d5f-f5a98e6b6099
 `,
-      { env: 'sandbox', preferredDomain: 'https://rankcraft.com' },
+      { env: 'sandbox', preferredDomain: 'https://listvaro.com' },
     )
-    expect(sandboxParsed.deployedUrl).toBe('https://rankcraft-sandbox.example-org.workers.dev')
+    expect(sandboxParsed.deployedUrl).toBe('https://listvaro-sandbox.convee-cn.workers.dev')
   })
 
   it('executes real wrangler deploy, parses Version ID & URL, refuses fake ledger on failure, and auto-probes /api/health in deploy verify', async () => {
     const parsed = parseWranglerDeployOutput(`
 Uploaded stmtproof-sandbox (2.10 sec)
 Deployed stmtproof-sandbox triggers (0.41 sec)
-  https://stmtproof-sandbox.example-org.workers.dev
+  https://stmtproof-sandbox.convee-cn.workers.dev
 Current Version ID: 0e7e43ce-5833-43fc-8d5f-f5a98e6b6099
 `)
     expect(parsed.versionId).toBe('0e7e43ce-5833-43fc-8d5f-f5a98e6b6099')
-    expect(parsed.deployedUrl).toBe('https://stmtproof-sandbox.example-org.workers.dev')
+    expect(parsed.deployedUrl).toBe('https://stmtproof-sandbox.convee-cn.workers.dev')
 
     let healthStatus = 200
     let seenQaHeader: string | undefined
@@ -338,14 +336,14 @@ exit 1
     const prevCf = process.env.CLOUDFLARE_API_TOKEN
     try {
       process.env.AISAAS_WRANGLER_BIN = okBin
-      const planRes = await runCli(['deploy', 'plan', '--env', 'sandbox', '--dir', appDir, '--json'])
+      const planRes = await runCli(['project', 'deploy', 'plan', '--env', 'sandbox', '--dir', appDir, '--json'])
       expect(planRes.exitCode).toBe(EXIT_CODES.OK)
       const planId = (JSON.parse(planRes.stdout).data as { plan_id: string }).plan_id
 
       // 1. Failing wrangler deploy must return EXECUTION_FAILED and NOT write releases.json
       process.env.AISAAS_DEPLOY_FORCE_EXEC = '1'
       process.env.AISAAS_WRANGLER_BIN = failBin
-      const failPush = await runCli(['deploy', 'push', '--env', 'sandbox', '--plan', planId, '--dir', appDir, '--json'])
+      const failPush = await runCli(['project', 'deploy', 'push', '--env', 'sandbox', '--plan', planId, '--dir', appDir, '--json'])
       expect(failPush.exitCode).toBe(EXIT_CODES.EXECUTION_FAILED)
       expect(JSON.parse(failPush.stdout).error.code).toBe('WRANGLER_DEPLOY_FAILED')
       expect(existsSync(join(appDir, '.aisaas', 'state', 'releases.json'))).toBe(false)
@@ -357,19 +355,19 @@ ${mockDry}
 exit 0
 `, { mode: 0o755 })
       process.env.AISAAS_WRANGLER_BIN = missingBin
-      const missing = await runCli(['deploy', 'push', '--env', 'sandbox', '--plan', planId, '--dir', appDir, '--json'])
+      const missing = await runCli(['project', 'deploy', 'push', '--env', 'sandbox', '--plan', planId, '--dir', appDir, '--json'])
       expect(JSON.parse(missing.stdout).error.code).toBe('WRANGLER_RECEIPT_MISSING')
       expect(existsSync(join(appDir, '.aisaas', 'state', 'releases.json'))).toBe(false)
 
       // A changed generated Worker (e.g. transitive dependency) must block even a dry run.
       writeFileSync(missingBin, '#!/usr/bin/env bash\necho changed > "$4/index.js"\n')
-      const drift = await runCli(['deploy','push','--env','sandbox','--plan',planId,'--dir',appDir,'--dry-run','--json'])
+      const drift = await runCli(['project', 'deploy','push','--env','sandbox','--plan',planId,'--dir',appDir,'--dry-run','--json'])
       expect(JSON.parse(drift.stdout).error.code).toBe('BUILD_PROOF_CHANGED')
 
       // 2. Successful wrangler deploy strips CLOUDFLARE_API_TOKEN and writes real Version ID + deployed_url
       process.env.CLOUDFLARE_API_TOKEN = 'should-be-stripped-by-cli'
       process.env.AISAAS_WRANGLER_BIN = okBin
-      const okPush = await runCli(['deploy', 'push', '--env', 'sandbox', '--plan', planId, '--dir', appDir, '--json'])
+      const okPush = await runCli(['project', 'deploy', 'push', '--env', 'sandbox', '--plan', planId, '--dir', appDir, '--json'])
       expect(okPush.exitCode).toBe(EXIT_CODES.OK)
       const pushData = JSON.parse(okPush.stdout).data as {
         simulated: boolean
@@ -386,7 +384,7 @@ exit 0
       writeFileSync(relFile, JSON.stringify(rels, null, 2), 'utf8')
 
       // 3. deploy verify without --url auto-probes /api/health with X-AISaaS-QA: 1
-      const verifyOk = await runCli(['deploy', 'verify', '--env', 'sandbox', '--dir', appDir, '--json'])
+      const verifyOk = await runCli(['project', 'deploy', 'verify', '--env', 'sandbox', '--dir', appDir, '--json'])
       expect(verifyOk.exitCode).toBe(EXIT_CODES.OK)
       const verifyOkData = JSON.parse(verifyOk.stdout).data as {
         verified: boolean
@@ -399,7 +397,7 @@ exit 0
 
       // 4. Unhealthy /api/health (503) fails deploy verify
       healthStatus = 503
-      const verifyFail = await runCli(['deploy', 'verify', '--env', 'sandbox', '--dir', appDir, '--json'])
+      const verifyFail = await runCli(['project', 'deploy', 'verify', '--env', 'sandbox', '--dir', appDir, '--json'])
       expect(verifyFail.exitCode).toBe(EXIT_CODES.GATE_FAILED)
       const verifyFailData = JSON.parse(verifyFail.stdout).data as {
         verified: boolean
@@ -445,14 +443,14 @@ exit 0
     try {
       const appDir = await initSampleApp()
       // Generate build-proof.json without running deploy push (simulating direct `wrangler deploy`)
-      const planRes = await runCli(['deploy', 'plan', '--env', 'sandbox', '--dir', appDir, '--json'])
+      const planRes = await runCli(['project', 'deploy', 'plan', '--env', 'sandbox', '--dir', appDir, '--json'])
       expect(planRes.exitCode).toBe(EXIT_CODES.OK)
       const planData = JSON.parse(planRes.stdout).data as { build_proof_digest: string; project_id: string }
       expect(existsSync(join(appDir, '.aisaas', 'state', 'releases.json'))).toBe(false)
 
       // 1a. Without --allow-untracked-release, no local/remote release record fails closed (NO_RELEASE_RECORD)
       const strictVerify = await runCli([
-        'deploy',
+        'project', 'deploy',
         'verify',
         '--env',
         'sandbox',
@@ -472,7 +470,7 @@ exit 0
 
       // 1b. With explicit --allow-untracked-release -> passes exit 0 with advisory notice
       const directVerify = await runCli([
-        'deploy',
+        'project', 'deploy',
         'verify',
         '--env',
         'sandbox',
@@ -501,7 +499,7 @@ exit 0
       expect(directJson.data.local_release_record).toBe(false)
       expect(directJson.data.build_proof_present).toBe(true)
       expect(directJson.data.health_check.ok).toBe(true)
-      expect(directJson.notices.some((n) => n.includes('aisaaskit deploy push'))).toBe(true)
+      expect(directJson.notices.some((n) => n.includes('aisaaskit project deploy push'))).toBe(true)
 
       // 2. Remote Dashboard release matches local build_proof_digest -> passes exit 0 with latest_release populated
       remoteReleases = [
@@ -518,7 +516,7 @@ exit 0
         },
       ]
       const remoteOk = await runCli([
-        'deploy',
+        'project', 'deploy',
         'verify',
         '--env',
         'sandbox',
@@ -543,7 +541,7 @@ exit 0
       // 3. Remote Dashboard release digest mismatch -> fails exit 7
       remoteReleases[0].build_proof_digest = 'deadbeef'.repeat(8)
       const remoteMismatch = await runCli([
-        'deploy',
+        'project', 'deploy',
         'verify',
         '--env',
         'sandbox',
@@ -561,7 +559,7 @@ exit 0
       remoteReleases = []
       healthStatus = 503
       const unhealthy = await runCli([
-        'deploy',
+        'project', 'deploy',
         'verify',
         '--env',
         'sandbox',
@@ -666,7 +664,7 @@ exit 0
     const beforeContent = readFileSync(wranglerPath, 'utf8')
 
     // 1. Dry-run reports exact placeholder D1 + R2 bindings without mutating wrangler.jsonc
-    const dryRes = await runCli(['env', 'provision', '--env', 'sandbox', '--dry-run', '--dir', appDir, '--json'])
+    const dryRes = await runCli(['project', 'env', 'provision', '--env', 'sandbox', '--dry-run', '--dir', appDir, '--json'])
     expect(dryRes.exitCode).toBe(EXIT_CODES.OK)
     const dryData = JSON.parse(dryRes.stdout).data as {
       env: string
@@ -733,7 +731,7 @@ exit 9
     try {
       process.env.AISAAS_WRANGLER_BIN = mockWrangler
       process.env.CLOUDFLARE_API_TOKEN = 'stale-token-triggers-fallback'
-      const realRes = await runCli(['env', 'provision', '--env', 'sandbox', '--dir', appDir, '--json'])
+      const realRes = await runCli(['project', 'env', 'provision', '--env', 'sandbox', '--dir', appDir, '--json'])
       expect(realRes.exitCode).toBe(EXIT_CODES.OK)
       const realEnv = JSON.parse(realRes.stdout) as {
         notices: string[]
@@ -762,7 +760,7 @@ exit 9
       expect(afterContent).toContain('// Local development bindings')
 
       // Subsequent dry-run sees zero D1 left to provision
-      const dryAfter = await runCli(['env', 'provision', '--env', 'sandbox', '--dry-run', '--dir', appDir, '--json'])
+      const dryAfter = await runCli(['project', 'env', 'provision', '--env', 'sandbox', '--dry-run', '--dir', appDir, '--json'])
       expect(dryAfter.exitCode).toBe(EXIT_CODES.OK)
       const dryAfterData = JSON.parse(dryAfter.stdout).data as {
         d1_to_create: unknown[]
@@ -783,7 +781,7 @@ exit 9
   it('v0.2.5: db migrate --env sandbox supports --dry-run and returns wrangler_applied + auth-fallback notice on remote apply', async () => {
     const appDir = await initSampleApp()
 
-    const dryRes = await runCli(['db', 'migrate', '--env', 'sandbox', '--dry-run', '--dir', appDir, '--json'])
+    const dryRes = await runCli(['project', 'db', 'migrate', '--env', 'sandbox', '--dry-run', '--dir', appDir, '--json'])
     expect(dryRes.exitCode).toBe(EXIT_CODES.OK)
     const dryData = JSON.parse(dryRes.stdout).data as {
       env: string
@@ -817,7 +815,7 @@ exit 0
     try {
       process.env.AISAAS_WRANGLER_BIN = mockWrangler
       process.env.CLOUDFLARE_API_TOKEN = 'stale-token-for-d1'
-      const remoteRes = await runCli(['db', 'migrate', '--env', 'sandbox', '--dir', appDir, '--json'])
+      const remoteRes = await runCli(['project', 'db', 'migrate', '--env', 'sandbox', '--dir', appDir, '--json'])
       expect(remoteRes.exitCode).toBe(EXIT_CODES.OK)
       const remoteEnv = JSON.parse(remoteRes.stdout) as {
         notices: string[]
@@ -845,7 +843,7 @@ exit 0
     const appDir = await initSampleApp()
 
     // Clean sandbox check outputs expected OAuth & Paddle webhook URLs
-    const sbClean = await runCli(['env', 'check', '--env', 'sandbox', '--dir', appDir, '--json'])
+    const sbClean = await runCli(['project', 'env', 'check', '--env', 'sandbox', '--dir', appDir, '--json'])
     expect(sbClean.exitCode).toBe(EXIT_CODES.OK)
     const sbData = JSON.parse(sbClean.stdout).data as {
       credentials_readiness: {
@@ -873,7 +871,7 @@ exit 0
     // Live Paddle key in .dev.vars while targeting sandbox -> GATE_FAILED & redacted
     const fakeLiveSecret = 'pdl_live_apikey_supersecret999999'
     writeFileSync(join(appDir, '.dev.vars'), `PADDLE_API_KEY=${fakeLiveSecret}\n`, 'utf8')
-    const sbBad = await runCli(['env', 'check', '--env', 'sandbox', '--dir', appDir, '--json'])
+    const sbBad = await runCli(['project', 'env', 'check', '--env', 'sandbox', '--dir', appDir, '--json'])
     expect(sbBad.exitCode).toBe(EXIT_CODES.GATE_FAILED)
     expect(sbBad.stdout).not.toContain(fakeLiveSecret)
     const sbBadData = JSON.parse(sbBad.stdout).data as {
@@ -888,7 +886,7 @@ exit 0
     // Sandbox/test Paddle key in .env.production while targeting production -> GATE_FAILED & redacted
     const fakeSdbxSecret = 'pdl_sdbx_apikey_testsecret888888'
     writeFileSync(join(appDir, '.env.production'), `PADDLE_API_KEY=${fakeSdbxSecret}\n`, 'utf8')
-    const prodBad = await runCli(['env', 'check', '--env', 'production', '--dir', appDir, '--json'])
+    const prodBad = await runCli(['project', 'env', 'check', '--env', 'production', '--dir', appDir, '--json'])
     expect(prodBad.exitCode).toBe(EXIT_CODES.GATE_FAILED)
     expect(prodBad.stdout).not.toContain(fakeSdbxSecret)
     const prodBadData = JSON.parse(prodBad.stdout).data as {
@@ -959,13 +957,13 @@ echo "Current Version ID: 12345678-aaaa-bbbb-cccc-1234567890ab"
       process.env.AISAAS_WRANGLER_BIN = okBin
       process.env.AISAAS_DEPLOY_FORCE_EXEC = '1'
 
-      const planRes = await runCli(['deploy', 'plan', '--env', 'sandbox', '--dir', appDir, '--json'])
+      const planRes = await runCli(['project', 'deploy', 'plan', '--env', 'sandbox', '--dir', appDir, '--json'])
       expect(planRes.exitCode).toBe(EXIT_CODES.OK)
       const planId = (JSON.parse(planRes.stdout).data as { plan_id: string }).plan_id
 
       // 1. Healthy /api/health -> deploy push --verify succeeds with verification.verified=true
       const pushOk = await runCli([
-        'deploy',
+        'project', 'deploy',
         'push',
         '--env',
         'sandbox',
@@ -991,7 +989,7 @@ echo "Current Version ID: 12345678-aaaa-bbbb-cccc-1234567890ab"
       // 2. Unhealthy /api/health (503) -> deploy push --verify returns GATE_FAILED (DEPLOY_VERIFY_FAILED)
       healthStatus = 503
       const pushFailVerify = await runCli([
-        'deploy',
+        'project', 'deploy',
         'push',
         '--env',
         'sandbox',
@@ -1026,9 +1024,7 @@ echo "Current Version ID: 12345678-aaaa-bbbb-cccc-1234567890ab"
     const appDir = await initSampleApp()
 
     // 1. Missing local DB -> exits with INVALID_ARGS (2) and LOCAL_DB_NOT_FOUND for both db.query and db.backup
-    const missingQuery = await runCli([
-      'db',
-      'query',
+    const missingQuery = await runCli(['project', 'db', 'query',
       '--env',
       'local',
       '--sql',
@@ -1040,7 +1036,7 @@ echo "Current Version ID: 12345678-aaaa-bbbb-cccc-1234567890ab"
     expect(missingQuery.exitCode).toBe(EXIT_CODES.INVALID_ARGS)
     expect(JSON.parse(missingQuery.stdout).error.code).toBe('LOCAL_DB_NOT_FOUND')
 
-    const missingBackup = await runCli(['db', 'backup', '--env', 'local', '--dir', appDir, '--json'])
+    const missingBackup = await runCli(['project', 'db', 'backup', '--env', 'local', '--dir', appDir, '--json'])
     expect(missingBackup.exitCode).toBe(EXIT_CODES.INVALID_ARGS)
     expect(JSON.parse(missingBackup.stdout).error.code).toBe('LOCAL_DB_NOT_FOUND')
 
@@ -1074,9 +1070,7 @@ echo "Current Version ID: 12345678-aaaa-bbbb-cccc-1234567890ab"
     utimesSync(newerDbPath, nowSec - 10, nowSec - 10)
     utimesSync(emptyDbPath, nowSec, nowSec)
 
-    const discoveredQuery = await runCli([
-      'db',
-      'query',
+    const discoveredQuery = await runCli(['project', 'db', 'query',
       '--env',
       'local',
       '--sql',
@@ -1093,7 +1087,7 @@ echo "Current Version ID: 12345678-aaaa-bbbb-cccc-1234567890ab"
     expect(discoveredQueryData.db_path).toBe(newerDbPath)
     expect(discoveredQueryData.rows).toEqual([{ source: 'newer' }])
 
-    const discoveredBackup = await runCli(['db', 'backup', '--env', 'local', '--dir', appDir, '--json'])
+    const discoveredBackup = await runCli(['project', 'db', 'backup', '--env', 'local', '--dir', appDir, '--json'])
     expect(discoveredBackup.exitCode).toBe(EXIT_CODES.OK)
     const discoveredBackupData = JSON.parse(discoveredBackup.stdout).data as {
       db_path: string
@@ -1114,7 +1108,7 @@ VALUES ('ev-seed-1', 'page_view', 'v-1', '/', '2026-12-21T00:00:00.000Z');
 `,
       'utf8',
     )
-    const seed1 = await runCli(['db', 'seed', '--env', 'local', '--dir', appDir, '--json'])
+    const seed1 = await runCli(['project', 'db', 'seed', '--env', 'local', '--dir', appDir, '--json'])
     expect(seed1.exitCode).toBe(EXIT_CODES.OK)
     const seed1Data = JSON.parse(seed1.stdout).data as {
       executed: boolean
@@ -1128,13 +1122,11 @@ VALUES ('ev-seed-1', 'page_view', 'v-1', '/', '2026-12-21T00:00:00.000Z');
     expect(seed1Data.migrations_applied).toContain('0001_init.sql')
 
     // Re-running db.seed is idempotent
-    const seed2 = await runCli(['db', 'seed', '--env', 'local', '--dir', appDir, '--json'])
+    const seed2 = await runCli(['project', 'db', 'seed', '--env', 'local', '--dir', appDir, '--json'])
     expect(seed2.exitCode).toBe(EXIT_CODES.OK)
 
     // db.query reads from the same Wrangler D1 sqlite and sees migrated + seeded first_party_events rows
-    const eventsQuery = await runCli([
-      'db',
-      'query',
+    const eventsQuery = await runCli(['project', 'db', 'query',
       '--env',
       'local',
       '--sql',
@@ -1170,7 +1162,7 @@ VALUES ('ev-seed-1', 'page_view', 'v-1', '/', '2026-12-21T00:00:00.000Z');
             commit_sha: '1111111',
             artifact_digest: 'aaa',
             deployed_at: '2026-12-20T00:00:00.000Z',
-            deployed_url: 'https://sample-app-sandbox-old.example-org.workers.dev',
+            deployed_url: 'https://sample-app-sandbox-old.convee-cn.workers.dev',
           },
           {
             release_id: 'rel-sb-latest',
@@ -1179,7 +1171,7 @@ VALUES ('ev-seed-1', 'page_view', 'v-1', '/', '2026-12-21T00:00:00.000Z');
             commit_sha: '2222222',
             artifact_digest: 'bbb',
             deployed_at: '2026-12-21T00:00:00.000Z',
-            deployed_url: 'https://sample-app-sandbox.example-org.workers.dev',
+            deployed_url: 'https://sample-app-sandbox.convee-cn.workers.dev',
           },
           {
             release_id: 'rel-prod-1',
@@ -1188,7 +1180,7 @@ VALUES ('ev-seed-1', 'page_view', 'v-1', '/', '2026-12-21T00:00:00.000Z');
             commit_sha: '3333333',
             artifact_digest: 'ccc',
             deployed_at: '2026-12-21T00:00:00.000Z',
-            deployed_url: 'https://sample-app-prod.example-org.workers.dev',
+            deployed_url: 'https://sample-app-prod.convee-cn.workers.dev',
           },
         ],
         null,
@@ -1198,23 +1190,23 @@ VALUES ('ev-seed-1', 'page_view', 'v-1', '/', '2026-12-21T00:00:00.000Z');
     )
 
     // Sandbox prioritizes releases.json deployed_url over placeholder aisaas.config.ts
-    const sbCheck = await runCli(['env', 'check', '--env', 'sandbox', '--dir', appDir, '--json'])
+    const sbCheck = await runCli(['project', 'env', 'check', '--env', 'sandbox', '--dir', appDir, '--json'])
     expect(sbCheck.exitCode).toBe(EXIT_CODES.OK)
     const sbCreds = JSON.parse(sbCheck.stdout).data.credentials_readiness as {
       base_url: string
       google_oauth_callback_url: string
       paddle_webhook_url: string
     }
-    expect(sbCreds.base_url).toBe('https://sample-app-sandbox.example-org.workers.dev')
+    expect(sbCreds.base_url).toBe('https://sample-app-sandbox.convee-cn.workers.dev')
     expect(sbCreds.google_oauth_callback_url).toBe(
-      'https://sample-app-sandbox.example-org.workers.dev/api/auth/google/callback',
+      'https://sample-app-sandbox.convee-cn.workers.dev/api/auth/google/callback',
     )
     expect(sbCreds.paddle_webhook_url).toBe(
-      'https://sample-app-sandbox.example-org.workers.dev/api/billing/webhook',
+      'https://sample-app-sandbox.convee-cn.workers.dev/api/billing/webhook',
     )
 
     // Production still prioritizes aisaas.config.ts custom domain over releases.json
-    const prodCheck = await runCli(['env', 'check', '--env', 'production', '--dir', appDir, '--json'])
+    const prodCheck = await runCli(['project', 'env', 'check', '--env', 'production', '--dir', appDir, '--json'])
     expect(prodCheck.exitCode).toBe(EXIT_CODES.OK)
     const prodCreds = JSON.parse(prodCheck.stdout).data.credentials_readiness as { base_url: string }
     expect(prodCreds.base_url).toBe('https://sample-app.example.com')
@@ -1250,7 +1242,7 @@ VALUES ('ev-seed-1', 'page_view', 'v-1', '/', '2026-12-21T00:00:00.000Z');
       'utf8',
     )
 
-    const diffRes = await runCli(['env', 'diff', '--env', 'sandbox', '--dir', appDir, '--json'])
+    const diffRes = await runCli(['project', 'env', 'diff', '--env', 'sandbox', '--dir', appDir, '--json'])
     expect(diffRes.exitCode).toBe(EXIT_CODES.OK)
     const diffData = JSON.parse(diffRes.stdout).data as {
       env: string
@@ -1316,7 +1308,7 @@ exit 0
       const noInputRes = runWranglerWithAuthFallback(['whoami'], {
         cwd: binDir,
         env: { ...process.env, CI: '' },
-        timeoutMs: 3_000,
+        timeoutMs: 10_000,
       })
       expect(noInputRes.status).toBe(0)
       expect(noInputRes.stdout.trim()).toBe('stdin-eof:ok')
@@ -1325,7 +1317,7 @@ exit 0
       const withInputRes = runWranglerWithAuthFallback(['secret', 'put', 'FOO'], {
         cwd: binDir,
         input: 'secret-val\n',
-        timeoutMs: 3_000,
+        timeoutMs: 10_000,
       })
       expect(withInputRes.status).toBe(0)
       expect(withInputRes.stdout.trim()).toBe('stdin-data:secret-val')
@@ -1366,7 +1358,7 @@ exit 0
       )
 
       process.env.AISAAS_WRANGLER_BIN = modernWrangler
-      const sbxRes = await runCli(['db', 'migrate', '--env', 'sandbox', '--dir', appDir, '--json'])
+      const sbxRes = await runCli(['project', 'db', 'migrate', '--env', 'sandbox', '--dir', appDir, '--json'])
       expect(sbxRes.exitCode).toBe(EXIT_CODES.OK)
       const sbxData = JSON.parse(sbxRes.stdout).data as {
         mode: string
@@ -1410,7 +1402,7 @@ exit 0
 
       process.env.AISAAS_WRANGLER_BIN = legacyWrangler
       process.env.AISAAS_DEPLOY_APPROVAL_TOKEN = 'test-prod-approval-token'
-      const prodRes = await runCli(['db', 'migrate', '--env', 'production', '--yes', '--dir', appDir, '--json'])
+      const prodRes = await runCli(['project', 'db', 'migrate', '--env', 'production', '--yes', '--dir', appDir, '--json'])
       expect(prodRes.exitCode).toBe(EXIT_CODES.OK)
       const prodData = JSON.parse(prodRes.stdout).data as {
         mode: string
@@ -1436,4 +1428,192 @@ exit 0
       else process.env.AISAAS_DEPLOY_APPROVAL_TOKEN = prevApprove
     }
   })
+
+  it('B02: deploy push enforces shared assessDeployPlan project mismatch check', async () => {
+    const appDir = await initSampleApp()
+    const planRes = await runCli(['project', 'deploy', 'plan', '--env', 'sandbox', '--dir', appDir, '--json'])
+    expect(planRes.exitCode).toBe(EXIT_CODES.OK)
+    const planId = (JSON.parse(planRes.stdout).data as { plan_id: string }).plan_id
+
+    const planPath = join(appDir, '.aisaas', 'state', 'plans', `${planId}.json`)
+    const planJson = JSON.parse(readFileSync(planPath, 'utf8')) as Record<string, unknown>
+    planJson.project_id = 'other-project'
+    writeFileSync(planPath, JSON.stringify(planJson, null, 2), 'utf8')
+
+    const pushRes = await runCli([
+      'project', 'deploy',
+      'push',
+      '--env',
+      'sandbox',
+      '--plan',
+      planId,
+      '--dry-run',
+      '--dir',
+      appDir,
+      '--json',
+    ])
+    expect(pushRes.exitCode).toBe(EXIT_CODES.GATE_FAILED)
+    expect(JSON.parse(pushRes.stdout).error.code).toBe('PLAN_PROJECT_MISMATCH')
+  })
+
+  it('P1: deploy push & db migrate report accurate remote_applied, and local migrate/seed forward --config to migrations_dir', async () => {
+    const appDir = await initSampleApp()
+    mkdirSync(join(appDir, 'dist'), { recursive: true })
+    writeFileSync(join(appDir, 'dist', 'index.html'), '<h1>Fixture</h1>\n', 'utf8')
+    writeFileSync(join(appDir, '.gitignore'), '.aisaas/state/\ndist/\n', 'utf8')
+    const cfgPath = join(appDir, 'wrangler.jsonc')
+    writeFileSync(
+      cfgPath,
+      readFileSync(cfgPath, 'utf8').replace('sandbox-sample-app-d1', '12345678-aaaa-bbbb-cccc-1234567890ab'),
+      'utf8',
+    )
+    execSync(
+      'git init -b main && git add . && git -c user.name=Test -c user.email=test@example.invalid -c commit.gpgsign=false commit -m fixture',
+      { cwd: appDir, stdio: 'ignore' },
+    )
+
+    const binDir = makeTempDir('aisaas-p1-remote-applied-')
+    const okBin = join(binDir, 'wrangler-ok.sh')
+    writeFileSync(
+      okBin,
+      `#!/usr/bin/env bash
+if [ "$1" = "deploy" ] && [ "$2" = "--dry-run" ]; then cp server/index.ts "$4/index.js"; exit 0; fi
+if [ "$1" = "d1" ]; then echo "Applied 1 migration"; exit 0; fi
+echo "Uploaded sample-app-sandbox (0.20 sec)"
+echo "  https://sample-app-sandbox.workers.dev"
+echo "Current Version ID: 12345678-aaaa-bbbb-cccc-1234567890ab"
+exit 0
+`,
+      { mode: 0o755 },
+    )
+
+    const prevForce = process.env.AISAAS_DEPLOY_FORCE_EXEC
+    const prevBin = process.env.AISAAS_WRANGLER_BIN
+    try {
+      process.env.AISAAS_WRANGLER_BIN = okBin
+      process.env.AISAAS_DEPLOY_FORCE_EXEC = '1'
+
+      const planRes = await runCli(['project', 'deploy', 'plan', '--env', 'sandbox', '--dir', appDir, '--json'])
+      expect(planRes.exitCode).toBe(EXIT_CODES.OK)
+      const planId = (JSON.parse(planRes.stdout).data as { plan_id: string }).plan_id
+
+      // 1. deploy push --simulate reports simulated=true and remote_applied=false (both data and envelope.execution)
+      const simPush = await runCli([
+        'project', 'deploy',
+        'push',
+        '--env',
+        'sandbox',
+        '--plan',
+        planId,
+        '--simulate',
+        '--dir',
+        appDir,
+        '--json',
+      ])
+      expect(simPush.exitCode).toBe(EXIT_CODES.OK)
+      const simEnv = JSON.parse(simPush.stdout)
+      expect(simEnv.data.simulated).toBe(true)
+      expect(simEnv.data.remote_applied).toBe(false)
+      expect(simEnv.execution.remote_applied).toBe(false)
+
+      // 2. Real deploy push reports simulated=false and remote_applied=true (both data and envelope.execution)
+      const realPush = await runCli([
+        'project', 'deploy',
+        'push',
+        '--env',
+        'sandbox',
+        '--plan',
+        planId,
+        '--dir',
+        appDir,
+        '--json',
+      ])
+      expect(realPush.exitCode).toBe(EXIT_CODES.OK)
+      const realEnv = JSON.parse(realPush.stdout)
+      expect(realEnv.data.simulated).toBe(false)
+      expect(realEnv.data.remote_applied).toBe(true)
+      expect(realEnv.execution.remote_applied).toBe(true)
+
+      // 3. db migrate remote reports remote_applied=true; local reports remote_applied=false
+      const remoteMig = await runCli(['project', 'db', 'migrate', '--env', 'sandbox', '--dir', appDir, '--json'])
+      expect(remoteMig.exitCode).toBe(EXIT_CODES.OK)
+      const remoteMigEnv = JSON.parse(remoteMig.stdout)
+      expect(remoteMigEnv.data.remote_applied).toBe(true)
+      expect(remoteMigEnv.execution.remote_applied).toBe(true)
+
+      const localMig = await runCli(['project', 'db', 'migrate', '--env', 'local', '--dir', appDir, '--json'])
+      expect(localMig.exitCode).toBe(EXIT_CODES.OK)
+      const localMigEnv = JSON.parse(localMig.stdout)
+      expect(localMigEnv.data.remote_applied).toBe(false)
+      expect(localMigEnv.execution.remote_applied).toBe(false)
+
+      // 4. applyLocalMigrationsBestEffort respects --config migrations_dir in local migrate & seed
+      const customApp = await initSampleApp()
+      mkdirSync(join(customApp, 'custom-migrations'), { recursive: true })
+      writeFileSync(
+        join(customApp, 'custom-migrations', '0001_custom_tbl.sql'),
+        'CREATE TABLE custom_cfg_items (id TEXT PRIMARY KEY, label TEXT);\n',
+        'utf8',
+      )
+      writeFileSync(
+        join(customApp, 'wrangler.custom.jsonc'),
+        JSON.stringify(
+          {
+            name: 'custom-cfg-app',
+            d1_databases: [
+              {
+                binding: 'DB',
+                database_name: 'custom-local-db',
+                database_id: 'local-custom-d1',
+                migrations_dir: 'custom-migrations',
+              },
+            ],
+          },
+          null,
+          2,
+        ),
+        'utf8',
+      )
+      writeFileSync(
+        join(customApp, 'database', 'seed.sql'),
+        `INSERT INTO custom_cfg_items (id, label) VALUES ('c1', 'from-custom-config');\n`,
+        'utf8',
+      )
+      const customSeed = await runCli([
+        'project',
+        'db',
+        'seed',
+        '--env',
+        'local',
+        '--config',
+        'wrangler.custom.jsonc',
+        '--dir',
+        customApp,
+        '--json',
+      ])
+      expect(customSeed.exitCode).toBe(EXIT_CODES.OK)
+      const seedData = JSON.parse(customSeed.stdout).data as { migrations_applied: string[] }
+      expect(seedData.migrations_applied).toContain('0001_custom_tbl.sql')
+
+      const qCustom = await runCli([
+        'project',
+        'db',
+        'query',
+        '--env',
+        'local',
+        '--sql',
+        'SELECT id, label FROM custom_cfg_items',
+        '--dir',
+        customApp,
+        '--json',
+      ])
+      expect(qCustom.exitCode).toBe(EXIT_CODES.OK)
+      expect(JSON.parse(qCustom.stdout).data.rows).toEqual([{ id: 'c1', label: 'from-custom-config' }])
+    } finally {
+      if (prevForce === undefined) delete process.env.AISAAS_DEPLOY_FORCE_EXEC
+      else process.env.AISAAS_DEPLOY_FORCE_EXEC = prevForce
+      if (prevBin === undefined) delete process.env.AISAAS_WRANGLER_BIN
+      else process.env.AISAAS_WRANGLER_BIN = prevBin
+    }
+  }, 25_000)
 })

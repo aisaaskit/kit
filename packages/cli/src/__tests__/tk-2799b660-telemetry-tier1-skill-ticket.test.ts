@@ -4,9 +4,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { runCli } from '../index.js'
-import { loadAvailableSkills } from '../services/skill.js'
+import { loadAvailableSkills } from '../services/essentials/skill.js'
 
 const tempDirs: string[] = []
 const activeServers: Array<ReturnType<typeof createServer>> = []
@@ -55,15 +55,15 @@ describe('TK-2799b6603270: 1P telemetry readiness & probe, Tier-1 adopt, skill -
       mkdirSync(join(dir, '.aisaas'), { recursive: true })
       writeFileSync(
         join(dir, 'aisaas.config.ts'),
-        `export default { projectId: 'rankcraft', name: 'RankCraft' }\n`,
+        `export default { projectId: 'listvaro', name: 'Listvaro' }\n`,
         'utf8',
       )
       writeFileSync(
         join(dir, '.aisaas', 'profile.yaml'),
-        'project_id: rankcraft\nautonomy_level: A2\n',
+        'project_id: listvaro\nautonomy_level: A2\n',
         'utf8',
       )
-      writeFileSync(join(dir, 'aisaas.lock'), 'lock_version: 1\nproject_id: rankcraft\n', 'utf8')
+      writeFileSync(join(dir, 'aisaas.lock'), 'lock_version: 1\nproject_id: listvaro\n', 'utf8')
       writeFileSync(
         join(dir, 'server', 'index.ts'),
         `export function handle() { return '/e' }\n// createCollectHandler\n`,
@@ -71,21 +71,21 @@ describe('TK-2799b6603270: 1P telemetry readiness & probe, Tier-1 adopt, skill -
       )
       const prodVars: Record<string, string> = {
         ENVIRONMENT: 'production',
-        ...(opts?.siteUrl ? { PUBLIC_BASE_URL: opts.siteUrl } : { PUBLIC_BASE_URL: 'https://rankcraft.com' }),
+        ...(opts?.siteUrl ? { PUBLIC_BASE_URL: opts.siteUrl } : { PUBLIC_BASE_URL: 'https://listvaro.com' }),
         ...(opts?.withDashboardUrl ? { AISAAS_DASHBOARD_URL: 'https://console.aisaaskit.app' } : {}),
       }
       writeFileSync(
         join(dir, 'wrangler.jsonc'),
         JSON.stringify(
           {
-            name: 'rankcraft',
+            name: 'listvaro',
             env: {
               sandbox: {
-                name: 'rankcraft-sandbox',
-                vars: { ENVIRONMENT: 'sandbox', PUBLIC_BASE_URL: 'https://rankcraft-sandbox.workers.dev' },
+                name: 'listvaro-sandbox',
+                vars: { ENVIRONMENT: 'sandbox', PUBLIC_BASE_URL: 'https://listvaro-sandbox.workers.dev' },
               },
               production: {
-                name: 'rankcraft-prod',
+                name: 'listvaro-prod',
                 vars: prodVars,
               },
             },
@@ -112,7 +112,7 @@ describe('TK-2799b6603270: 1P telemetry readiness & probe, Tier-1 adopt, skill -
       })
 
       const envMissing = await runCli(
-        ['env', 'check', '--env', 'production', '--dir', missingDir, '--json'],
+        ['project', 'env', 'check', '--env', 'production', '--dir', missingDir, '--json'],
         { cwd: missingDir, disableTelemetry: true },
       )
       expect(envMissing.exitCode).toBe(EXIT_CODES.OK)
@@ -150,7 +150,7 @@ describe('TK-2799b6603270: 1P telemetry readiness & probe, Tier-1 adopt, skill -
         withDashboardToken: true,
       })
       const envReady = await runCli(
-        ['env', 'check', '--env', 'production', '--dir', readyDir, '--json'],
+        ['project', 'env', 'check', '--env', 'production', '--dir', readyDir, '--json'],
         { cwd: readyDir, disableTelemetry: true },
       )
       expect(envReady.exitCode).toBe(EXIT_CODES.OK)
@@ -195,7 +195,7 @@ describe('TK-2799b6603270: 1P telemetry readiness & probe, Tier-1 adopt, skill -
       const consoleSrv = await startHttpServer((req, res) => {
         if (
           req.method === 'GET' &&
-          req.url === '/v1/projects/rankcraft/environments/production/funnel'
+          req.url === '/v1/projects/listvaro/environments/production/funnel'
         ) {
           res.writeHead(200, { 'Content-Type': 'application/json' })
           res.end(
@@ -221,9 +221,7 @@ describe('TK-2799b6603270: 1P telemetry readiness & probe, Tier-1 adopt, skill -
       try {
         // 1. Positive probe via env check
         const okEnv = await runCli(
-          [
-            'env',
-            'check',
+          ['project', 'env', 'check',
             '--env',
             'production',
             '--dir',
@@ -285,9 +283,7 @@ describe('TK-2799b6603270: 1P telemetry readiness & probe, Tier-1 adopt, skill -
         // 3. Negative probe: site returns 200 but drops forwarding to Console
         forwardToConsole = false
         const failEnv = await runCli(
-          [
-            'env',
-            'check',
+          ['project', 'env', 'check',
             '--env',
             'production',
             '--dir',
@@ -313,7 +309,7 @@ describe('TK-2799b6603270: 1P telemetry readiness & probe, Tier-1 adopt, skill -
 
         // 4. Rejects --probe-telemetry for --env local
         const localRes = await runCli(
-          ['env', 'check', '--env', 'local', '--dir', dir, '--probe-telemetry', '--json'],
+          ['project', 'env', 'check', '--env', 'local', '--dir', dir, '--probe-telemetry', '--json'],
           { cwd: dir, disableTelemetry: true },
         )
         expect(localRes.exitCode).toBe(EXIT_CODES.INVALID_ARGS)
@@ -344,7 +340,7 @@ describe('TK-2799b6603270: 1P telemetry readiness & probe, Tier-1 adopt, skill -
         join(dir, 'package.json'),
         JSON.stringify(
           {
-            name: 'legacy-adpulse',
+            name: 'legacy-anglecue',
             private: true,
             scripts: { test: 'node --test tests/worker.test.js' },
             dependencies: { astro: '^4.0.0' },
@@ -376,9 +372,11 @@ describe('TK-2799b6603270: 1P telemetry readiness & probe, Tier-1 adopt, skill -
       expect(dryRes.result.envelope.notices.some((n) => n.includes('Miniflare'))).toBe(true)
       expect(dryData.tier1_actions.map((a) => a.file).sort()).toEqual([
         '.aisaas/profile.yaml',
+        '.gitignore',
         'aisaas.config.ts',
         'aisaas.lock',
         'package.json',
+        'public/_headers',
       ])
       expect(existsSync(join(dir, 'aisaas.config.ts'))).toBe(false)
 

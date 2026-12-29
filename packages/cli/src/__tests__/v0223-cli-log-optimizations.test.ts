@@ -5,12 +5,12 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { runCli } from '../index.js'
-import { findLatestValidDeployPlan } from '../services/deploy.js'
-import { formatWranglerErrorTail } from '../services/env.js'
-import { isTransientSmokeFetchError } from '../services/qa.js'
-import { extractReportJsonFromStdout, resolveEvalRunnerCommand } from '../services/agent-eval.js'
+import { findLatestValidDeployPlan } from '../services/project/deploy/index.js'
+import { formatWranglerErrorTail } from '../services/project/env/index.js'
+import { isTransientSmokeFetchError } from '../services/project/qa/index.js'
+import { extractReportJsonFromStdout, resolveEvalRunnerCommand } from '../services/console/ai/eval.js'
 
 const tempDirs: string[] = []
 function makeTempDir(prefix: string): string {
@@ -102,7 +102,7 @@ describe('v0.2.23 CLI optimizations from 4-site LoopLog audit', () => {
         process.env.AISAAS_WRANGLER_BIN = mockWranglerBin
 
         // 0. Schema exposes <plan_id|latest>
-        const schemaRes = await runCli(['schema', 'deploy push', '--json'])
+        const schemaRes = await runCli(['schema', 'project deploy push', '--json'])
         expect(schemaRes.exitCode).toBe(EXIT_CODES.OK)
         const schemaData = JSON.parse(schemaRes.stdout).data as {
           command: { inputSchema: { properties: { plan: { description: string } } } }
@@ -111,7 +111,7 @@ describe('v0.2.23 CLI optimizations from 4-site LoopLog audit', () => {
 
         // 1. No plans yet: MISSING_DEPLOY_PLAN falls back to deploy plan hint
         const missingNone = await runCli([
-          'deploy',
+          'project', 'deploy',
           'push',
           '--env',
           'sandbox',
@@ -125,12 +125,12 @@ describe('v0.2.23 CLI optimizations from 4-site LoopLog audit', () => {
           error: { code: string; hint: string }
         }
         expect(missingNoneJson.error.code).toBe('MISSING_DEPLOY_PLAN')
-        expect(missingNoneJson.error.hint).toContain('aisaaskit deploy plan --env sandbox --json')
+        expect(missingNoneJson.error.hint).toContain('aisaaskit project deploy plan --env sandbox --json')
         expect(missingNoneJson.error.hint).not.toContain('Latest valid plan')
 
         // 2. --plan latest with no valid plan -> NO_VALID_DEPLOY_PLAN (FORBIDDEN) even with --yes
         const noValidLatest = await runCli([
-          'deploy',
+          'project', 'deploy',
           'push',
           '--env',
           'sandbox',
@@ -146,10 +146,10 @@ describe('v0.2.23 CLI optimizations from 4-site LoopLog audit', () => {
           error: { code: string; hint: string }
         }
         expect(noValidJson.error.code).toBe('NO_VALID_DEPLOY_PLAN')
-        expect(noValidJson.error.hint).toContain('aisaaskit deploy plan --env sandbox --json')
+        expect(noValidJson.error.hint).toContain('aisaaskit project deploy plan --env sandbox --json')
 
         // 3. Create a real valid sandbox plan
-        const planRes = await runCli(['deploy', 'plan', '--env', 'sandbox', '--dir', appDir, '--json'])
+        const planRes = await runCli(['project', 'deploy', 'plan', '--env', 'sandbox', '--dir', appDir, '--json'])
         expect(planRes.exitCode).toBe(EXIT_CODES.OK)
         const validPlan = JSON.parse(planRes.stdout).data as {
           plan_id: string
@@ -216,7 +216,7 @@ describe('v0.2.23 CLI optimizations from 4-site LoopLog audit', () => {
 
         // 4. Omitted --plan now includes latest valid plan ID & --plan latest in hint
         const missingWithPlan = await runCli([
-          'deploy',
+          'project', 'deploy',
           'push',
           '--env',
           'sandbox',
@@ -234,7 +234,7 @@ describe('v0.2.23 CLI optimizations from 4-site LoopLog audit', () => {
 
         // 5. deploy push --plan latest resolves to validPlan.plan_id and passes through all gates
         const latestPush = await runCli([
-          'deploy',
+          'project', 'deploy',
           'push',
           '--env',
           'sandbox',
@@ -255,10 +255,10 @@ describe('v0.2.23 CLI optimizations from 4-site LoopLog audit', () => {
         expect(latestPushJson.notices.some((n) => n.includes(validPlan.plan_id))).toBe(true)
 
         // 6. Production --plan latest --yes STILL enforces PRODUCTION_APPROVAL_REQUIRED
-        const prodPlanRes = await runCli(['deploy', 'plan', '--env', 'production', '--dir', appDir, '--json'])
+        const prodPlanRes = await runCli(['project', 'deploy', 'plan', '--env', 'production', '--dir', appDir, '--json'])
         expect(prodPlanRes.exitCode).toBe(EXIT_CODES.OK)
         const prodPushNoToken = await runCli([
-          'deploy',
+          'project', 'deploy',
           'push',
           '--env',
           'production',
@@ -304,6 +304,12 @@ describe('v0.2.23 CLI optimizations from 4-site LoopLog audit', () => {
     it('retries transient UND_ERR_SOCKET on attempt 1 and attempt 2, succeeding on retry #2', async () => {
       let attempts = 0
       const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+        const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
+        if (pathname === '/sitemap.xml') {
+          res.statusCode = 404
+          res.end()
+          return
+        }
         attempts += 1
         if (attempts <= 2) {
           req.socket.destroy()
@@ -322,7 +328,7 @@ describe('v0.2.23 CLI optimizations from 4-site LoopLog audit', () => {
       const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
 
       try {
-        const res = await runCli(['qa', 'smoke', '--url', baseUrl, '--json'])
+        const res = await runCli(['project', 'qa', 'smoke', '--url', baseUrl, '--json'])
         expect(res.exitCode).toBe(EXIT_CODES.OK)
         const env = JSON.parse(res.stdout) as {
           ok: boolean
@@ -349,7 +355,7 @@ describe('v0.2.23 CLI optimizations from 4-site LoopLog audit', () => {
         throw err
       })
 
-      const res = await runCli(['qa', 'smoke', '--url', 'https://flaky.example.test', '--json'])
+      const res = await runCli(['project', 'qa', 'smoke', '--url', 'https://flaky.example.test', '--json'])
       expect(res.exitCode).toBe(EXIT_CODES.EXECUTION_FAILED)
       const env = JSON.parse(res.stdout) as {
         ok: boolean
@@ -424,9 +430,7 @@ exit 1
       const prevBin = process.env.AISAAS_WRANGLER_BIN
       try {
         process.env.AISAAS_WRANGLER_BIN = errWrangler
-        const res = await runCli([
-          'env',
-          'secrets',
+        const res = await runCli(['project', 'env', 'secrets',
           '--env',
           'sandbox',
           '--remote',
@@ -450,7 +454,7 @@ exit 1
   })
 
   describe('4. agent eval run resilient tsx invocation & stdout JSON extraction', () => {
-    it('resolveEvalRunnerCommand prefers local tsx, falls back to cwd tsx, and uses npx --yes with update notifier disabled', () => {
+    it('resolveEvalRunnerCommand prefers local tsx, falls back to cwd tsx or local node TS stripping, and never uses implicit network npx', () => {
       const localRes = resolveEvalRunnerCommand({
         suitePath: '/proj/tests/agent.eval.ts',
         projectDir: '/proj',
@@ -471,20 +475,27 @@ exit 1
       expect(cwdRes.runner).toBe('cwd_tsx')
       expect(cwdRes.cmd).toContain('/work/node_modules/.bin/tsx')
 
-      const npxRes = resolveEvalRunnerCommand({
+      const nodeTsRes = resolveEvalRunnerCommand({
         suitePath: '/proj/tests/agent.eval.ts',
         projectDir: '/proj',
         cwd: '/work',
         tmpOutPath: '/tmp/out.json',
         existsFn: () => false,
+        nodeSupportsTypeStripping: true,
       })
-      expect(npxRes.runner).toBe('npx_tsx')
-      expect(npxRes.cmd).toBe('npx')
-      expect(npxRes.args.slice(0, 2)).toEqual(['--yes', 'tsx'])
-      expect(npxRes.envOverrides).toMatchObject({
-        NPM_CONFIG_UPDATE_NOTIFIER: 'false',
-        NO_UPDATE_NOTIFIER: '1',
-      })
+      expect(nodeTsRes.runner).toBe('node_ts')
+      expect(nodeTsRes.cmd).toBe(process.execPath)
+
+      expect(() =>
+        resolveEvalRunnerCommand({
+          suitePath: '/proj/tests/agent.eval.ts',
+          projectDir: '/proj',
+          cwd: '/work',
+          tmpOutPath: '/tmp/out.json',
+          existsFn: () => false,
+          nodeSupportsTypeStripping: false,
+        }),
+      ).toThrow(/No local TypeScript eval runner found/)
     })
 
     it('extractReportJsonFromStdout extracts valid multi-line or single-line AgentEvalReport despite npm/tsx warnings, ANSI, and trailing logs', () => {
@@ -544,7 +555,7 @@ echo "[tsx-local] completed"
       )
       chmodSync(localTsx, 0o755)
 
-      const res = await runCli(['ai', 'eval', 'run', '--dir', dir, '--json'])
+      const res = await runCli(['console', 'ai', 'eval', 'run', '--dir', dir, '--json'])
       expect(res.exitCode).toBe(EXIT_CODES.OK)
       const env = JSON.parse(res.stdout) as {
         ok: boolean

@@ -1,5 +1,5 @@
 import { createServer, IncomingMessage, Server, ServerResponse } from 'node:http'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -336,13 +336,13 @@ async function startMockDashboardServer(expectedToken = 'test-bearer-token'): Pr
 function makePassingSmokeResult(url: string): QaSmokeResult {
   return {
     schema_version: 1,
-    command_id: 'qa.smoke',
+    command_id: 'project.qa.smoke',
     run_id: 'run-smoke-mock',
     ok: true,
     status: 'completed',
     verdict: 'passed',
     duration_ms: 42,
-    command: `aisaaskit qa smoke --url ${url} --json`,
+    command: `aisaaskit project qa smoke --url ${url} --json`,
     data: {
       url: `${url}/?utm_source=qa`,
       status_code: 200,
@@ -421,6 +421,7 @@ describe('DashboardHttpClient & Autonomous Live Daemon', () => {
       expect(snap).toEqual({ ok: true, updated_instances: 1, updated_quota_groups: 1 })
 
       // Verify User-Agent header on real HTTP request
+      expect(DAEMON_USER_AGENT).toBe('aisaaskit-patrol-daemon/0.7.9')
       expect(mock.state.requests[0]?.headers['user-agent']).toBe(DAEMON_USER_AGENT)
 
       // 2. createTicket & getTicketContext
@@ -524,7 +525,7 @@ describe('DashboardHttpClient & Autonomous Live Daemon', () => {
       const summary = await runDaemonTick({
         client,
         runnerId: 'test-runner-1',
-        smokeUrl: 'https://aisaas-demo-sandbox.example-org.workers.dev',
+        smokeUrl: 'https://aisaas-demo-sandbox.convee-cn.workers.dev',
         autonomy: 'A2',
         env: 'sandbox',
         projectId: 'aisaas-demo-sandbox',
@@ -546,7 +547,7 @@ describe('DashboardHttpClient & Autonomous Live Daemon', () => {
 
       // QA runner invoked exactly once with target URL
       expect(qaRunner).toHaveBeenCalledTimes(1)
-      expect(qaRunner).toHaveBeenCalledWith('https://aisaas-demo-sandbox.example-org.workers.dev')
+      expect(qaRunner).toHaveBeenCalledWith('https://aisaas-demo-sandbox.convee-cn.workers.dev')
 
       // All 3 LoopLog phases emitted locally to JSONL mirror & uploaded to Dashboard
       expect(mock.state.loopLogs.map((l) => l.phase)).toEqual(['detect', 'verify', 'learn'])
@@ -596,7 +597,7 @@ describe('DashboardHttpClient & Autonomous Live Daemon', () => {
       const summary = await runDaemonTick({
         client,
         runnerId: 'test-runner-a4',
-        smokeUrl: 'https://aisaas-demo-sandbox.example-org.workers.dev',
+        smokeUrl: 'https://aisaas-demo-sandbox.convee-cn.workers.dev',
         autonomy: 'A3',
         env: 'sandbox',
         projectId: 'aisaas-demo-sandbox',
@@ -644,7 +645,7 @@ describe('DashboardHttpClient & Autonomous Live Daemon', () => {
     const summary = await runDaemonTick({
       client,
       runnerId: 'test-runner-offline',
-      smokeUrl: 'https://aisaas-demo-sandbox.example-org.workers.dev',
+      smokeUrl: 'https://aisaas-demo-sandbox.convee-cn.workers.dev',
       autonomy: 'A2',
       env: 'sandbox',
       projectId: 'aisaas-demo-sandbox',
@@ -672,7 +673,7 @@ describe('DashboardHttpClient & Autonomous Live Daemon', () => {
       const summary = await runDaemonTick({
         client,
         runnerId: 'test-runner-err',
-        smokeUrl: 'https://aisaas-demo-sandbox.example-org.workers.dev',
+        smokeUrl: 'https://aisaas-demo-sandbox.convee-cn.workers.dev',
         autonomy: 'A2',
         env: 'sandbox',
         projectId: 'aisaas-demo-sandbox',
@@ -701,7 +702,7 @@ describe('DashboardHttpClient & Autonomous Live Daemon', () => {
       '--once',
       '--seed-demo-item',
       '--smoke-url',
-      'https://aisaas-demo-sandbox.example-org.workers.dev',
+      'https://aisaas-demo-sandbox.convee-cn.workers.dev',
       '--autonomy',
       'A3',
       '--json',
@@ -725,6 +726,7 @@ describe('DashboardHttpClient & Autonomous Live Daemon', () => {
     const fakeHome = makeTempDir()
     const agentsSkillsDir = join(fakeHome, '.agents', 'skills')
     const codexSkillsDir = join(fakeHome, '.codex', 'skills')
+    const agySkillsDir = join(fakeHome, '.gemini', 'config', 'skills')
     const fakeCliPkg = join(fakeHome, 'cli', 'package.json')
     const fakePluginRoot = join(fakeHome, 'plugins')
 
@@ -743,12 +745,16 @@ describe('DashboardHttpClient & Autonomous Live Daemon', () => {
       const id = AISAAS_RUNNER_SKILL_IDS[idx]!
       const primaryDir = join(agentsSkillsDir, id)
       const codexDir = join(codexSkillsDir, id)
+      const agyDir = join(agySkillsDir, id)
       mkdirSync(join(primaryDir, 'references'), { recursive: true })
       mkdirSync(join(codexDir, 'references'), { recursive: true })
+      mkdirSync(join(agyDir, 'references'), { recursive: true })
       const md = `---\nname: ${id}\nversion: 1.${idx}.0\ndescription: Skill ${id}\n---\n# ${id}\n`
       writeFileSync(join(primaryDir, 'SKILL.md'), md, 'utf8')
       writeFileSync(join(codexDir, 'SKILL.md'), md, 'utf8')
+      writeFileSync(join(agyDir, 'SKILL.md'), md, 'utf8')
       writeFileSync(join(primaryDir, 'references', 'guide.md'), `# Guide ${id}\n`, 'utf8')
+      writeFileSync(join(agyDir, 'references', 'guide.md'), `# Guide ${id}\n`, 'utf8')
       writeFileSync(
         join(codexDir, 'references', 'guide.md'),
         idx === 0 ? `# Guide ${id}\nDrifted ref edit\n` : `# Guide ${id}\n`,
@@ -765,9 +771,111 @@ describe('DashboardHttpClient & Autonomous Live Daemon', () => {
 
     expect(collected.cli_version).toBe('0.2.3')
     expect(collected.plugins['@aisaaskit/plugin-ml']).toBe('0.1.5')
+    expect(collected.plugins['@aisaaskit/plugin-patrol']).toBe('0.7.9')
+    expect(collected.skills[1]?.agents_synced).toContain('antigravity')
+
+    // Standalone install layout: root package.json takes precedence over a stale nested manifest
+    const standalonePatrolDir = join(fakeHome, 'standalone-patrol')
+    mkdirSync(join(standalonePatrolDir, 'plugins', 'patrol'), { recursive: true })
+    writeFileSync(
+      join(standalonePatrolDir, 'package.json'),
+      JSON.stringify({ name: '@aisaaskit/plugin-patrol', version: '0.4.0' }),
+      'utf8',
+    )
+    writeFileSync(
+      join(standalonePatrolDir, 'plugins', 'patrol', 'plugin.json'),
+      JSON.stringify({ plugin_id: 'patrol-loop', service: 'patrol', version: '2.0.1' }),
+      'utf8',
+    )
+    const standaloneCollected = collectLocalRunnerSkillsAndPlugins({
+      homeDir: fakeHome,
+      skillsRoots: [agentsSkillsDir],
+      cliPackageJsonPath: fakeCliPkg,
+      pluginRoots: [standalonePatrolDir, join(standalonePatrolDir, 'plugins')],
+    })
+    expect(standaloneCollected.plugins['@aisaaskit/plugin-patrol']).toBe('0.4.0')
+
+    // Standalone non-/usr npm global install (`aisaaskit/bin.js` + sibling `@aisaaskit/plugin-{game,ml}`)
+    const customNpmHome = makeTempDir()
+    const npmPrefixLib = join(customNpmHome, 'custom-prefix', 'lib', 'node_modules')
+    const metaBinPath = join(npmPrefixLib, 'aisaaskit', 'bin.js')
+    mkdirSync(join(npmPrefixLib, 'aisaaskit', 'node_modules', '@aisaaskit', 'cli'), {
+      recursive: true,
+    })
+    mkdirSync(join(npmPrefixLib, '@aisaaskit', 'plugin-game'), { recursive: true })
+    mkdirSync(join(npmPrefixLib, '@aisaaskit', 'plugin-ml'), { recursive: true })
+    mkdirSync(join(customNpmHome, '.local', 'bin'), { recursive: true })
+    writeFileSync(metaBinPath, '#!/usr/bin/env node\n', 'utf8')
+    writeFileSync(
+      join(npmPrefixLib, 'aisaaskit', 'package.json'),
+      JSON.stringify({ name: 'aisaaskit', version: '0.4.9' }),
+      'utf8',
+    )
+    writeFileSync(
+      join(npmPrefixLib, 'aisaaskit', 'node_modules', '@aisaaskit', 'cli', 'package.json'),
+      JSON.stringify({ name: '@aisaaskit/cli', version: '0.4.9' }),
+      'utf8',
+    )
+    writeFileSync(
+      join(npmPrefixLib, '@aisaaskit', 'plugin-game', 'package.json'),
+      JSON.stringify({ name: '@aisaaskit/plugin-game', version: '0.4.8' }),
+      'utf8',
+    )
+    writeFileSync(
+      join(npmPrefixLib, '@aisaaskit', 'plugin-ml', 'package.json'),
+      JSON.stringify({ name: '@aisaaskit/plugin-ml', version: '0.4.7' }),
+      'utf8',
+    )
+    symlinkSync(metaBinPath, join(customNpmHome, '.local', 'bin', 'aisaaskit'))
+
+    const npmGlobalCollected = collectLocalRunnerSkillsAndPlugins({
+      homeDir: customNpmHome,
+      skillsRoots: [agentsSkillsDir],
+    })
+    expect(npmGlobalCollected.cli_version).toBe('0.4.9')
+    expect(npmGlobalCollected.plugins['@aisaaskit/plugin-game']).toBe('0.4.8')
+    expect(npmGlobalCollected.plugins['@aisaaskit/plugin-ml']).toBe('0.4.7')
+
+    // Standalone pnpm store layout (`node_modules/.pnpm/.../node_modules/@aisaaskit/cli` walks up past `.pnpm`)
+    const pnpmHome = makeTempDir()
+    const pnpmNm = join(pnpmHome, 'pnpm-global', 'node_modules')
+    const pnpmCliDir = join(
+      pnpmNm,
+      '.pnpm',
+      '@aisaaskit+cli@0.4.6',
+      'node_modules',
+      '@aisaaskit',
+      'cli',
+    )
+    mkdirSync(pnpmCliDir, { recursive: true })
+    mkdirSync(join(pnpmNm, '@aisaaskit', 'plugin-game'), { recursive: true })
+    mkdirSync(join(pnpmNm, '@aisaaskit', 'plugin-ml'), { recursive: true })
+    writeFileSync(
+      join(pnpmCliDir, 'package.json'),
+      JSON.stringify({ name: '@aisaaskit/cli', version: '0.4.6' }),
+      'utf8',
+    )
+    writeFileSync(
+      join(pnpmNm, '@aisaaskit', 'plugin-game', 'package.json'),
+      JSON.stringify({ name: '@aisaaskit/plugin-game', version: '0.4.6' }),
+      'utf8',
+    )
+    writeFileSync(
+      join(pnpmNm, '@aisaaskit', 'plugin-ml', 'package.json'),
+      JSON.stringify({ name: '@aisaaskit/plugin-ml', version: '0.4.6' }),
+      'utf8',
+    )
+    const pnpmCollected = collectLocalRunnerSkillsAndPlugins({
+      homeDir: pnpmHome,
+      skillsRoots: [agentsSkillsDir],
+      cliPackageJsonPath: join(pnpmCliDir, 'package.json'),
+    })
+    expect(pnpmCollected.cli_version).toBe('0.4.6')
+    expect(pnpmCollected.plugins['@aisaaskit/plugin-game']).toBe('0.4.6')
+    expect(pnpmCollected.plugins['@aisaaskit/plugin-ml']).toBe('0.4.6')
     expect(collected.skills).toHaveLength(14)
     expect(collected.skills[0]).toMatchObject({
-      id: 'aisaaskit-dev',
+      id: AISAAS_RUNNER_SKILL_IDS[0],
       version: '1.0.0',
       installed: true,
       drift: true,
@@ -857,7 +965,7 @@ describe('DashboardHttpClient & Autonomous Live Daemon', () => {
       status: 'open',
       dispatchable: true,
       approval_status: 'approved',
-      approved_by: 'alice@aisaaskit.app',
+      approved_by: 'alice@convee.cn',
       approved_at: '2026-12-20T10:00:00.000Z',
       payload: {
         triggered_a4_actions: ['skill_lock_promotion'],
@@ -983,7 +1091,7 @@ describe('DashboardHttpClient & Autonomous Live Daemon', () => {
       const summary = await runDaemonTick({
         client,
         runnerId: 'runner-transparent',
-        smokeUrl: 'https://aisaas-demo-sandbox.example-org.workers.dev',
+        smokeUrl: 'https://aisaas-demo-sandbox.convee-cn.workers.dev',
         autonomy: 'A2',
         env: 'sandbox',
         projectId: 'aisaas-demo-sandbox',
@@ -1019,7 +1127,7 @@ describe('DashboardHttpClient & Autonomous Live Daemon', () => {
       expect(approvedRuns[1]?.status).toBe('completed')
       expect(approvedRuns[1]?.revision).toBe(2)
       expect(approvedRuns[1]?.verdict).toBe('passed')
-      expect(approvedRuns[1]?.metadata?.approved_by).toBe('alice@aisaaskit.app')
+      expect(approvedRuns[1]?.metadata?.approved_by).toBe('alice@convee.cn')
       expect(approvedRuns[1]?.tasks?.[0]?.status).toBe('succeeded')
       expect(approvedRuns[1]?.attempts?.[0]?.status).toBe('succeeded')
       expect(approvedRuns[1]?.attempts?.[0]?.fencing_token).toBeGreaterThan(0)
@@ -1037,7 +1145,7 @@ describe('DashboardHttpClient & Autonomous Live Daemon', () => {
       expect(approvedLoopLogs).toHaveLength(3)
       for (const l of approvedLoopLogs) {
         expect(l.artifact_refs).toEqual(
-          expect.arrayContaining(['approval_status:approved', 'approved_by:alice@aisaaskit.app']),
+          expect.arrayContaining(['approval_status:approved', 'approved_by:alice@convee.cn']),
         )
       }
 

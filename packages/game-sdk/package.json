@@ -1,0 +1,60 @@
+{
+  "name": "@aisaaskit/game-sdk",
+  "version": "0.7.9",
+  "description": "Zero-Node browser and Edge runtime SDK for HTML5 game portals and mini-games — typed iframe PostMessage bridge, kids-safe ad hygiene guards, and deterministic daily challenges",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./types": {
+      "types": "./dist/types.d.ts",
+      "default": "./dist/types.js"
+    },
+    "./bridge": {
+      "types": "./dist/bridge.d.ts",
+      "default": "./dist/bridge.js"
+    },
+    "./ads": {
+      "types": "./dist/ads.d.ts",
+      "default": "./dist/ads.js"
+    },
+    "./daily-challenge": {
+      "types": "./dist/daily-challenge.d.ts",
+      "default": "./dist/daily-challenge.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "prepublishOnly": "pnpm run build && node ../../scripts/assert-clean-publish.mjs"
+  },
+  "dependencies": {
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.12.0",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1"
+  },
+  "files": [
+    "dist",
+    "!dist/**/*.map"
+  ],
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "homepage": "https://aisaaskit.app",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aisaaskit/kit.git",
+    "directory": "packages/game-sdk"
+  },
+  "bugs": {
+    "url": "https://github.com/aisaaskit/kit/issues"
+  }
+}

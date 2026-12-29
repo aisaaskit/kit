@@ -1,119 +1,101 @@
-# AISaaS Kit
+# AISaaS Kit (`v0.7.9`)
 
-**Ship & autonomously grow profitable AI SaaS on Cloudflare Workers.**
+Open-source SDK, CLI, templates, and AI agent skills for scaffolding, verifying, deploying, and operating **Edge-first AI SaaS applications** and **HTML5 game portals** on Cloudflare Workers.
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
-[![npm version](https://img.shields.io/npm/v/@aisaaskit/kit.svg)](https://www.npmjs.com/package/@aisaaskit/kit)
-[![Live GEO Auditor](https://img.shields.io/badge/Live_GEO_Auditor-aisaaskit.app%2Faudit-10b981)](https://aisaaskit.app/audit)
-
-**AISaaS Kit** is an MIT-licensed, Edge-first TypeScript SDK, CLI, and 14-skill agent toolkit built for **Cloudflare Workers + D1 + R2**. Run your entire AI SaaS backend on a $5/mo zero-markup edge runtime—with Stripe, Paddle, Polar & Creem commerce, 14-day refund-hold Hybrid Credits FinOps, approval-gated Agents + hosted `/mcp` servers, 15-rule 2026 GEO/SSR auditing, and RFC 8058 lifecycle email.
-
-- **Website & Docs:** [https://aisaaskit.app](https://aisaaskit.app) · [https://aisaaskit.app/docs](https://aisaaskit.app/docs)
-- **Free 10-Second GEO & Edge SSR Auditor:** [https://aisaaskit.app/audit](https://aisaaskit.app/audit)
-- **Live Read-Only Docs MCP Server:** `https://aisaaskit.app/mcp` ([Server Card](https://aisaaskit.app/.well-known/mcp/server-card.json))
+- **Website**: [https://aisaaskit.app](https://aisaaskit.app)
+- **License**: [MIT](./LICENSE)
+- **Runtime**: Node.js >= 22.5 (CLI & tooling) · Cloudflare Workers / WinterCG Edge (runtime SDKs)
 
 ---
 
-## Quick Start
+## Quickstart
 
-### 1. Audit any live URL in 10 seconds (zero install)
-
-Run all 15 empirical 2026 AI Search / GEO & Edge SSR checks against your production site right from the terminal:
-
-```bash
-npx aisaaskit qa seo --url https://your-site.com
-```
-
-### 2. Scaffold a new Edge-first AI SaaS app
+Scaffold a new Edge-first AI SaaS app or HTML5 game portal in seconds:
 
 ```bash
 npm create aisaaskit@latest my-app
 cd my-app
 pnpm install
-npx aisaaskit doctor --json
-npx aisaaskit project verify --strict --json
+pnpm run dev
 ```
 
-Or install the CLI globally:
+Run a standalone technical SEO & GEO readiness audit against any live URL without global installation:
 
 ```bash
-npm i -g aisaaskit
-aisaaskit project init my-app --template tool-first
+npx aisaaskit project qa seo --url https://your-app.com
+```
+
+Verify AppGraph contracts, environment isolation, and static SEO guards locally:
+
+```bash
+npx aisaaskit project verify --json
+```
+
+Install the 14 bundled AI coding-agent skills globally (Claude Code, Codex, Cursor, Gemini / Antigravity):
+
+```bash
+npx aisaaskit skill install --global --agent all
 ```
 
 ---
 
-## Why Cloudflare Workers + AISaaS Kit?
+## Packages (11 MIT Packages · `v0.7.9`)
 
-| Pain Point | What AISaaS Kit Ships Out of the Box |
-| --- | --- |
-| **$200+/mo idle infra tax** | Runs on Cloudflare Workers, D1, and R2 ($5/mo Workers Paid plan) with zero seat or token markup. |
-| **14-day refund & credit-drain abuse** | `@aisaaskit/kit/commerce` (Stripe, Paddle, Polar & Creem) + `@aisaaskit/kit/credits` (atomic `reserve -> commit/release`, intro refund-window credit holds, pro-rata clawbacks). |
-| **Invisible to ChatGPT, Claude & Perplexity** | `@aisaaskit/kit/seo` + `aisaaskit qa seo` enforce 15 empirical 2026 GEO/SSR gates: zero-JS first paint, Answer Capsules, `<details>` ↔ `FAQPage` parity, `/llms.txt`, raster 1200×630 OG, AI crawler checks. |
-| **Bolted-on agent loops & unsafe shells** | `@aisaaskit/kit/agent`, `@aisaaskit/kit/mcp-server`, `@aisaaskit/kit/workspace-fs`, and `@aisaaskit/kit/sandbox` (Cloudflare Containers / E2B microVMs / local HTTP runner) with budget caps & tool approvals. |
-| **Broken deliverability** | `@aisaaskit/kit/email` with Resend + RFC 8058 one-click unsubscribe headers and suppression hygiene. |
+AISaaS Kit follows a strict **4-Tier Architecture** keeping Edge/browser runtime packages completely free of `node:*` builtins and platform CLI coupling:
+
+| Package | Path | Tier | Description |
+| --- | --- | --- | --- |
+| `@aisaaskit/core` | `packages/core` | Tier 1 | Edge-safe core primitives: `defineConfig`, plaintext-secret guards, `defineAction`, AppGraph DAG diffing, and `defineTracking` schemas |
+| `@aisaaskit/contracts` | `packages/contracts` | Tier 2 | Typed platform contracts: CLI envelopes, exit codes `0..9`, Dashboard API paths, LoopLog schemas, A4 guardrails, and dual-line version policy |
+| `@aisaaskit/kit` | `packages/kit` | Tier 2 | Full-stack Cloudflare Workers runtime SDK: auth, billing (Paddle/Stripe/Polar/Creem), credits ledger, D1/R2, AI routing, SSRF guards, and SEO/GEO |
+| `@aisaaskit/game-sdk` | `packages/game-sdk` | Tier 2 | Zero-Node browser & Edge SDK for HTML5 game portals: typed iframe `postMessage` bridge, kids-safe ad hygiene guards, and daily challenges |
+| `@aisaaskit/extractors` | `packages/extractors` | Tier 2 | Edge-compatible web, video, transcript, comment, DNS-over-HTTPS, local PDF, and technical SEO site-audit extractors |
+| `@aisaaskit/agent` | `packages/agent` | Tier 3 | AI agent runtime: tool execution loops, MCP client/server, D1/R2 virtual workspace FS, eval harness, and HTTP/Cloudflare/E2B sandbox adapters |
+| `@aisaaskit/cli` | `packages/cli` | Tier 3 | Core CLI engine powering `project`, `discover`, `growth`, `game`, `ml`, `ops`, `skill`, and `plugin` workflows |
+| `@aisaaskit/sandbox-runner` | `services/sandbox-runner` | Tier 3 | Zero-dependency HTTP & SSE sandbox runner with fail-closed Linux `bubblewrap` (`bwrap`) namespace isolation |
+| `@aisaaskit/plugin-patrol` | `plugins/patrol` | Tier 3 | Autonomous L1–L4 closed-loop patrol orchestrator, Host-2PC release daemon, and CLI plugin |
+| `aisaaskit` | `packages/aisaaskit` | Tier 4 | Top-level CLI distribution bundling `@aisaaskit/cli` and `@aisaaskit/plugin-patrol` (`npx aisaaskit ...`) |
+| `create-aisaaskit` | `packages/create-aisaaskit` | Tier 4 | Interactive & zero-config project initializer (`npm create aisaaskit@latest my-app`) |
+
+### Starter Templates
+
+- `templates/tool-first` — Isomorphic React 19 + Hono + Cloudflare Workers + D1 AI/SaaS starter with built-in SSR, auth, billing, and 1P telemetry.
+- `templates/game-portal` — High-CLS-discipline HTML5 game portal & solver starter wired with `@aisaaskit/game-sdk`.
 
 ---
 
-## Packages & Plugins (`v0.3.33`)
+## Bundled AI Agent Skills (14 `aisaaskit-*` Skills)
 
-| Package | Version | Description |
+All 14 skills live under [`skills/`](./skills) and encode deterministic CLI pipelines and verification gates:
+
+| Skill | Layer / Role | Purpose |
 | --- | --- | --- |
-| [`@aisaaskit/kit`](./packages/kit) | `0.3.33` | Modular Cloudflare Workers SDK (29 subpath exports: `auth`, `commerce`, `credits`, `ai`, `agent`, `mcp-server`, `mcp-client`, `seo`, `email`, `workspace-fs`, `sandbox`, `analytics`, `edge`, `http`, `flags`, ...) |
-| [`@aisaaskit/core`](./packages/core) | `0.3.33` | Core contracts, Zod schemas, AppGraph specification, and structured exit codes |
-| [`@aisaaskit/cli`](./packages/cli) | `0.3.33` | CLI engine for scaffolding, `qa seo`, AppGraph contract verification, D1 migrations, evals, and deploy plans |
-| [`aisaaskit`](./packages/aisaaskit) | `0.3.33` | Global / `npx aisaaskit` CLI entrypoint |
-| [`create-aisaaskit`](./packages/create-aisaaskit) | `0.3.33` | `npm create aisaaskit@latest` project initializer |
-| [`@aisaaskit/sandbox-runner`](./packages/sandbox-runner) | `0.3.33` | Zero-dependency HTTP sandbox RPC runner for local dev, CI, and trusted single-tenant self-hosting |
-| [`@aisaaskit/extractors`](./packages/extractors) | `0.1.2` | Web, video, transcript, and comment extraction pipelines |
-| [`@aisaaskit/plugin-patrol`](./plugins/patrol) | `0.3.33` | Autonomous L1–L4 patrol orchestrator and 2PC release daemon |
-| [`@aisaaskit/plugin-ml`](./plugins/ml) | `0.2.4` | Dataset curation, eval, vertical 3–5B model fine-tuning, and 4-tier routing |
-| [`@aisaaskit/plugin-game`](./plugins/game) | `0.2.2` | HTML5 game/solver portal build, PokiSDK/CrazyGames bridge, and AdSense hygiene gates |
+| `aisaaskit-project-lifecycle` | L0 Entry | Primary single-project lifecycle router (`S0`–`S5`) for Solo Local and Console Connected modes |
+| `aisaaskit-platform-evolve` | L0 Entry · Loop 4 | Platform self-evolution (`M0`–`M4`), fleet friction triage, Wiki curation, and blind-replay gates |
+| `aisaaskit-site-discovery` | L1 Workflow | `S0` pre-build niche discovery, keyword volume, SERP/domain checks, and competitor paywall gap validation |
+| `aisaaskit-dev` | L1 Workflow | `S1`–`S4` project scaffolding, Tier-1 adoption, capability wiring, AppGraph verification, and Cloudflare deploy |
+| `aisaaskit-project-walkthrough` | L1 Workflow | AppGraph-targeted QA-isolated browser walkthrough, billing/MCP smoke check, and 8-dim visual/UX gate |
+| `aisaaskit-intake-triage` | L1 Ops | Front-desk request triage across CLI/Console: live data Q&A, ambiguity checks, and work-order dispatch |
+| `aisaaskit-loop-qa` | L1 Loop 1 | Single-site bug & incident repair orchestrator (`L1_saas_qa_repair`) in isolated git worktrees |
+| `aisaaskit-loop-sdk` | L1 Loop 2 | Shared SDK, CLI & template repair (`L2_sdk_cli_qa_repair`) with 4-tier architecture boundary checks |
+| `aisaaskit-loop-growth` | L1 Loop 3 | 8D growth audits, D1 funnel drop forensics, SEO/GEO acquisition, unit economics, and conversion experiments |
+| `aisaaskit-research` | L2 Specialist | Read-only deep topic feasibility synthesis and 6D competitor teardowns |
+| `aisaaskit-seo-geo` | L2 Guard | Technical SEO/GEO guard: zero-JS SSR first paint, canonical/hreflang, JSON-LD parity, CLS, and IndexNow |
+| `aisaaskit-ui-craft` | L2 Guard | Domain aesthetic profiles, pre-UI Design Brief, anti-AI-slop layout guards, and scored 8-dim screenshot critique |
+| `aisaaskit-game-release` | L2 Extension | HTML5 game portal & mini-game release budgets, channel packs, canvas QA, and ad hygiene audits |
+| `aisaaskit-ml-loop` | L2 Extension | 3–5B vertical small-model flywheel: PII-redacted traces, LoRA training, golden evals, and canary routing |
 
 ---
 
-## 14 Official Coding-Agent Skills
-
-Install and sync all 14 L1–L4 skills (`aisaaskit-dev`, `aisaaskit-site-discovery`, `aisaaskit-app-walkthrough`, `seo-geo-component-guard`, `aisaaskit-ui-craft`, `aisaaskit-ml-loop`, `aisaaskit-game-release`, `wf-saas-qa-repair`, `wf-saas-growth-conversion`, and more) into Claude Code, Codex, Cursor, or Antigravity:
+## Monorepo Development
 
 ```bash
-npx aisaaskit skill list
-npx aisaaskit skill install --all
+pnpm install --frozen-lockfile
+pnpm run build
+pnpm run typecheck
+pnpm run test
 ```
-
----
-
-## Connect the Docs MCP Server
-
-Point any MCP-compatible client (Claude Desktop, Cursor, Windsurf, Codex) to the public read-only Streamable HTTP server:
-
-```json
-{
-  "mcpServers": {
-    "aisaaskit-docs": {
-      "url": "https://aisaaskit.app/mcp"
-    }
-  }
-}
-```
-
-Tools exposed: `search_docs`, `list_packages`, and `generate_agent_setup`.
-
----
-
-## Development
-
-```bash
-pnpm install
-pnpm build
-pnpm typecheck
-pnpm test
-```
-
-See [CONTRIBUTING.md](./CONTRIBUTING.md) and [SECURITY.md](./SECURITY.md) for guidelines.
-
----
 
 ## License
 
-MIT © 2026 AISaaS Kit Contributors. See [LICENSE](./LICENSE).
+Released under the [MIT License](./LICENSE).

@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite'
 import { randomUUID } from 'node:crypto'
-import { StateEvent, StateEventSchema } from '@aisaaskit/core'
+import { StateEvent, StateEventSchema } from '@aisaaskit/contracts'
 
 export interface AuditLogRecord {
   audit_id: string
@@ -25,6 +25,7 @@ export class OrchestratorStore {
     this.db.exec('PRAGMA foreign_keys = ON;')
     if (dbPath !== ':memory:') {
       this.db.exec('PRAGMA journal_mode = WAL;')
+      this.db.exec('PRAGMA busy_timeout = 5000;')
     }
     this.initSchema()
   }
@@ -174,6 +175,7 @@ export class OrchestratorStore {
         evidence_digest TEXT,
         cost_usd REAL NOT NULL DEFAULT 0,
         duration_ms INTEGER NOT NULL DEFAULT 0,
+        resources_released INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -324,6 +326,11 @@ export class OrchestratorStore {
       CREATE INDEX IF NOT EXISTS idx_module_edit_lookup ON module_edit_history(project_id, module_key, occurred_at);
       CREATE INDEX IF NOT EXISTS idx_experiment_windows_project ON experiment_windows(project_id, ends_at);
     `)
+    try {
+      this.db.exec(`ALTER TABLE task_attempts ADD COLUMN resources_released INTEGER NOT NULL DEFAULT 0;`)
+    } catch {
+      // Column already exists on fresh or migrated databases
+    }
   }
 
   public runInImmediateTransaction<T>(fn: () => T): T {

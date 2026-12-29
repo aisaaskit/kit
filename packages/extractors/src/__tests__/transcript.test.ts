@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
+  DEFAULT_ASR_MAX_AUDIO_BYTES,
   cleanAsrSegments,
   createDirectCaptionProvider,
   createOpenAICompatibleAsrProvider,
@@ -316,5 +317,41 @@ describe('createTranscriptExtractor', () => {
     expect(res.status).toBe('unavailable')
     expect(res.reason).toBe('caption_timeout')
     expect(Date.now() - started).toBeLessThan(1_500)
+  })
+
+  it('defaults ASR audio limit to 12MB while allowing explicit 24MB override without extra buffer copy', async () => {
+    expect(DEFAULT_ASR_MAX_AUDIO_BYTES).toBe(12 * 1024 * 1024)
+
+    const thirteenMb = new Uint8Array(13 * 1024 * 1024)
+    const defaultExtractor = createTranscriptExtractor({
+      captionProviders: [],
+      asrProviders: [createOpenAICompatibleAsrProvider({ apiKey: 'asr_key' })],
+      fetchImpl: vi.fn(async () => new Response('{}', { status: 200 })),
+    })
+    const tooLarge = await defaultExtractor.extract({ audioBytes: thirteenMb })
+    expect(tooLarge.status).toBe('unavailable')
+    expect(tooLarge.reason).toBe('audio_too_large')
+
+    const explicit24MbExtractor = createTranscriptExtractor({
+      captionProviders: [],
+      asrProviders: [
+        createOpenAICompatibleAsrProvider({
+          apiKey: 'asr_key',
+          maxAudioBytes: 24 * 1024 * 1024,
+        }),
+      ],
+      fetchImpl: vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            duration: 12,
+            segments: [{ start: 0, end: 3, text: 'Explicit 24MB override succeeded.' }],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      ),
+    })
+    const allowed = await explicit24MbExtractor.extract({ audioBytes: thirteenMb })
+    expect(allowed.status).toBe('available')
+    expect(allowed.text).toBe('Explicit 24MB override succeeded.')
   })
 })

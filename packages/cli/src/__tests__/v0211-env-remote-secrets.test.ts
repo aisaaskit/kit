@@ -5,10 +5,10 @@ import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { parseEnv } from 'node:util'
 import { afterEach, describe, expect, it } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { runWranglerWithAuthFallback } from '../core/wrangler.js'
 import { createCliRuntime, runCli } from '../index.js'
-import { parseWranglerSecretListOutput, setEnvStdinForTesting } from '../services/env.js'
+import { parseWranglerSecretListOutput, setEnvStdinForTesting } from '../services/project/env/index.js'
 
 const tempDirs: string[] = []
 function makeTempDir(prefix: string): string {
@@ -67,9 +67,7 @@ exit 0
       process.env.AISAAS_WRANGLER_BIN = mockWrangler
 
       // 1. Direct --value with --remote pipes secret via stdin and NEVER exposes it in argv/stdout/stderr
-      const res = await runCli([
-        'env',
-        'set',
+      const res = await runCli(['project', 'env', 'set',
         '--env',
         'sandbox',
         '--key',
@@ -111,13 +109,23 @@ exit 0
         'secret',
         'put',
         'GOOGLE_CLIENT_SECRET',
+        '--config',
+        'wrangler.jsonc',
         '--env',
         'sandbox',
       ])
 
       const capturedArgv = readFileSync(argvLog, 'utf8').trim().split('\n')
       const capturedStdin = readFileSync(stdinLog, 'utf8')
-      expect(capturedArgv).toEqual(['secret', 'put', 'GOOGLE_CLIENT_SECRET', '--env', 'sandbox'])
+      expect(capturedArgv).toEqual([
+        'secret',
+        'put',
+        'GOOGLE_CLIENT_SECRET',
+        '--config',
+        'wrangler.jsonc',
+        '--env',
+        'sandbox',
+      ])
       expect(capturedArgv.join(' ')).not.toContain(secretVal)
       expect(capturedStdin).toBe(`${secretVal}\n`)
 
@@ -127,9 +135,7 @@ exit 0
       // 2. --value-stdin reads secret from stream (strips single trailing newline) without putting secret on CLI argv
       const stdinSecret = 'stdin-only-google-secret-999'
       setEnvStdinForTesting(Readable.from([`${stdinSecret}\n`]))
-      const stdinRes = await runCli([
-        'env',
-        'set',
+      const stdinRes = await runCli(['project', 'env', 'set',
         '--env',
         'sandbox',
         '--key',
@@ -154,9 +160,7 @@ exit 0
 
       // 3. --remote --dry-run does not invoke wrangler or write local files
       rmSync(argvLog, { force: true })
-      const dryRes = await runCli([
-        'env',
-        'set',
+      const dryRes = await runCli(['project', 'env', 'set',
         '--env',
         'sandbox',
         '--key',
@@ -228,9 +232,7 @@ exit 1
       process.env.AISAAS_WRANGLER_BIN = leakyFailBin
 
       const leakedVal = 'never-appear-in-error-777'
-      const failRes = await runCli([
-        'env',
-        'set',
+      const failRes = await runCli(['project', 'env', 'set',
         '--env',
         'sandbox',
         '--key',
@@ -256,9 +258,7 @@ exit 1
         'utf8',
       )
       process.env.AISAAS_WRANGLER_BIN = mockWrangler
-      const topRes = await runCli([
-        'env',
-        'set',
+      const topRes = await runCli(['project', 'env', 'set',
         '--env',
         'sandbox',
         '--key',
@@ -275,6 +275,8 @@ exit 1
         'secret',
         'put',
         'TOP_LEVEL_SECRET',
+        '--config',
+        'wrangler.jsonc',
       ])
     } finally {
       if (prevBin === undefined) delete process.env.AISAAS_WRANGLER_BIN
@@ -309,9 +311,7 @@ exit 0
       process.env.AISAAS_WRANGLER_BIN = mockWrangler
 
       // Without --yes -> blocked with CONFIRMATION_REQUIRED / AWAITING_AUTH and wrangler is NOT called
-      const blocked = await runCli([
-        'env',
-        'set',
+      const blocked = await runCli(['project', 'env', 'set',
         '--env',
         'production',
         '--key',
@@ -337,9 +337,7 @@ exit 0
       expect(blockedEnv.error.code).toBe('CONFIRMATION_REQUIRED')
 
       // With --yes -> pushes cleanly via stdin
-      const allowed = await runCli([
-        'env',
-        'set',
+      const allowed = await runCli(['project', 'env', 'set',
         '--env',
         'production',
         '--key',
@@ -360,6 +358,8 @@ exit 0
         'secret',
         'put',
         'PADDLE_API_KEY',
+        '--config',
+        'wrangler.jsonc',
         '--env',
         'production',
       ])
@@ -415,14 +415,12 @@ exit 0
       process.env.AISAAS_WRANGLER_BIN = mockWrangler
 
       // --remote without --env fails with INVALID_ARGS
-      const missingEnv = await runCli(['env', 'secrets', '--remote', '--dir', appDir, '--json'])
+      const missingEnv = await runCli(['project', 'env', 'secrets', '--remote', '--dir', appDir, '--json'])
       expect(missingEnv.exitCode).toBe(EXIT_CODES.INVALID_ARGS)
       expect(JSON.parse(missingEnv.stdout).error.code).toBe('REMOTE_REQUIRES_TARGET_ENV')
 
       // --env sandbox --remote merges local + remote secret key names only
-      const res = await runCli([
-        'env',
-        'secrets',
+      const res = await runCli(['project', 'env', 'secrets',
         '--env',
         'sandbox',
         '--remote',
@@ -462,6 +460,8 @@ exit 0
         'list',
         '--format',
         'json',
+        '--config',
+        'wrangler.jsonc',
         '--env',
         'sandbox',
       ])
@@ -493,7 +493,7 @@ exit 0
       process.env.AISAAS_WRANGLER_BIN = mockWrangler
 
       // 1. Default offline check does NOT call wrangler
-      const offlineRes = await runCli(['env', 'check', '--env', 'sandbox', '--dir', appDir, '--json'])
+      const offlineRes = await runCli(['project', 'env', 'check', '--env', 'sandbox', '--dir', appDir, '--json'])
       expect(offlineRes.exitCode).toBe(EXIT_CODES.OK)
       expect(existsSync(calledFlag)).toBe(false)
       const offlineCreds = JSON.parse(offlineRes.stdout).data.credentials_readiness as {
@@ -506,9 +506,7 @@ exit 0
       expect(offlineCreds.google_oauth_keys_found).toEqual([])
 
       // 2. With --remote-secrets, queries wrangler secret list --format json and detects keys
-      const remoteRes = await runCli([
-        'env',
-        'check',
+      const remoteRes = await runCli(['project', 'env', 'check',
         '--env',
         'sandbox',
         '--remote-secrets',
@@ -553,9 +551,7 @@ exit 0
     delete process.env.AISAAS_WRANGLER_BIN
     process.env.PATH = ''
     try {
-      const setRes = await runCli([
-        'env',
-        'set',
+      const setRes = await runCli(['project', 'env', 'set',
         '--env',
         'sandbox',
         '--key',
@@ -571,9 +567,7 @@ exit 0
       expect(setRes.stdout).not.toContain('secret-value')
       expect(JSON.parse(setRes.stdout).error.code).toBe('WRANGLER_NOT_INSTALLED')
 
-      const listRes = await runCli([
-        'env',
-        'secrets',
+      const listRes = await runCli(['project', 'env', 'secrets',
         '--env',
         'sandbox',
         '--remote',
@@ -584,9 +578,7 @@ exit 0
       expect(listRes.exitCode).toBe(EXIT_CODES.CAPABILITY_UNAVAILABLE)
       expect(JSON.parse(listRes.stdout).error.code).toBe('WRANGLER_NOT_INSTALLED')
 
-      const checkRes = await runCli([
-        'env',
-        'check',
+      const checkRes = await runCli(['project', 'env', 'check',
         '--env',
         'sandbox',
         '--remote-secrets',
@@ -627,16 +619,14 @@ exit 0
 
     // Schema exposes --stdin alias on env.set
     const { registry } = createCliRuntime({ cwd: appDir })
-    const setSpec = registry.getById('env.set')?.spec
+    const setSpec = registry.getById('project.env.set')?.spec
     const setProps = setSpec?.inputSchema?.properties as Record<string, { type?: string }> | undefined
     expect(setProps?.stdin?.type).toBe('boolean')
 
     // 1. Exact failing reproduction: demo"hash#sign (length 14)
     const doubleQuoteHash = 'demo"hash#sign'
     expect(doubleQuoteHash.length).toBe(14)
-    const res1 = await runCli([
-      'env',
-      'set',
+    const res1 = await runCli(['project', 'env', 'set',
       '--env',
       'local',
       '--key',
@@ -668,9 +658,7 @@ exit 0
     ]
 
     for (const tc of roundTripCases) {
-      const res = await runCli([
-        'env',
-        'set',
+      const res = await runCli(['project', 'env', 'set',
         '--env',
         'local',
         '--key',
@@ -693,9 +681,7 @@ exit 0
     // 3. --stdin alias works identically to --value-stdin and rejects conflict with --value
     const stdinValue = 'stdin"hash#alias-value'
     setEnvStdinForTesting(Readable.from([`${stdinValue}\n`]))
-    const stdinAliasRes = await runCli([
-      'env',
-      'set',
+    const stdinAliasRes = await runCli(['project', 'env', 'set',
       '--env',
       'local',
       '--key',
@@ -711,9 +697,7 @@ exit 0
     expect(parseEnv(readFileSync(envFile, 'utf8')).STDIN_ALIAS_TOKEN).toBe(stdinValue)
     expect(readViaNodeEnvFile('STDIN_ALIAS_TOKEN')).toBe(stdinValue)
 
-    const conflictRes = await runCli([
-      'env',
-      'set',
+    const conflictRes = await runCli(['project', 'env', 'set',
       '--env',
       'local',
       '--key',
@@ -738,9 +722,7 @@ exit 0
     ]
 
     for (const badVal of unrepresentableValues) {
-      const badRes = await runCli([
-        'env',
-        'set',
+      const badRes = await runCli(['project', 'env', 'set',
         '--env',
         'local',
         '--key',
@@ -758,9 +740,7 @@ exit 0
     }
 
     // Dry-run also rejects unrepresentable values before writing
-    const badDry = await runCli([
-      'env',
-      'set',
+    const badDry = await runCli(['project', 'env', 'set',
       '--env',
       'local',
       '--key',
@@ -784,14 +764,12 @@ exit 0
 
     // Schema exposes remote_secrets_checked in env.secrets outputSchema
     const { registry } = createCliRuntime({ cwd: appDir })
-    const secretsSpec = registry.getById('env.secrets')?.spec
+    const secretsSpec = registry.getById('project.env.secrets')?.spec
     const outProps = secretsSpec?.outputSchema?.properties as Record<string, { type?: string }> | undefined
     expect(outProps?.remote_secrets_checked?.type).toBe('boolean')
 
     // 1. sandbox without --remote -> count=0, remote_secrets_checked=false, explicit notice
-    const sbLocalOnly = await runCli([
-      'env',
-      'secrets',
+    const sbLocalOnly = await runCli(['project', 'env', 'secrets',
       '--env',
       'sandbox',
       '--dir',
@@ -817,9 +795,7 @@ exit 0
     )
 
     // 2. production without --remote -> remote_secrets_checked=false, explicit notice for production
-    const prodLocalOnly = await runCli([
-      'env',
-      'secrets',
+    const prodLocalOnly = await runCli(['project', 'env', 'secrets',
       '--env',
       'production',
       '--dir',
@@ -838,7 +814,7 @@ exit 0
     )
 
     // 3. local without --remote -> does NOT emit the remote Worker notice
-    const localOnly = await runCli(['env', 'secrets', '--env', 'local', '--dir', appDir, '--json'])
+    const localOnly = await runCli(['project', 'env', 'secrets', '--env', 'local', '--dir', appDir, '--json'])
     expect(localOnly.exitCode).toBe(EXIT_CODES.OK)
     const localEnv = JSON.parse(localOnly.stdout) as {
       notices: string[]
@@ -865,9 +841,7 @@ exit 0
     const prevBin = process.env.AISAAS_WRANGLER_BIN
     try {
       process.env.AISAAS_WRANGLER_BIN = mockWrangler
-      const sbRemote = await runCli([
-        'env',
-        'secrets',
+      const sbRemote = await runCli(['project', 'env', 'secrets',
         '--env',
         'sandbox',
         '--remote',

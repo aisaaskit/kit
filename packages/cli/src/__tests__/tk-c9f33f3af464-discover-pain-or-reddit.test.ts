@@ -5,7 +5,7 @@ import {
   runPainMining,
   splitPainQueryOrClauses,
   type FetchLike,
-} from '../services/discover.js'
+} from '../services/discover/index.js'
 import { clearVaultCredentialCache } from '../core/credential-vault.js'
 
 describe('TK-c9f33f3af464: discover pain OR-clause relevance & Reddit OAuth/timeout resilience', () => {

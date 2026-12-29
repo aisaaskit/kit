@@ -1,7 +1,9 @@
+import { useEffect } from 'react'
 import { SiteFooter } from './components/SiteFooter'
 import { SiteHeader } from './components/SiteHeader'
 import { CommandPalette } from './components/ui/command-palette'
 import { ToastHost } from './components/ui/toast'
+import { LANDING_META } from './data/landing'
 import { AuthProvider } from './lib/auth'
 import { cn } from './lib/cn'
 import { Link, RouterProvider, useRouter } from './lib/router'
@@ -56,17 +58,55 @@ function PageSwitch() {
   }
 }
 
+const APP_NAME = '{{APP_NAME}}'
+
+function clampTitle(rawTitle: string): string {
+  if (rawTitle.length <= 60) return rawTitle
+  return `${rawTitle.slice(0, 57).trimEnd()}...`
+}
+
+export function resolveDocumentTitle(pathname: string): string {
+  const cleanPath = pathname.replace(/\/+$/, '') || '/'
+  switch (cleanPath) {
+    case '/':
+      return clampTitle(LANDING_META.title)
+    case '/pricing':
+      return clampTitle(`Pricing — ${APP_NAME}`)
+    case '/billing':
+      return clampTitle(`Billing & Plans — ${APP_NAME}`)
+    case '/account':
+      return clampTitle(`Account Center — ${APP_NAME}`)
+    case '/login':
+      return clampTitle(`Sign In — ${APP_NAME}`)
+    case '/about':
+      return clampTitle(`About — ${APP_NAME}`)
+    case '/privacy':
+      return clampTitle(`Privacy Policy — ${APP_NAME}`)
+    case '/terms':
+      return clampTitle(`Terms of Service — ${APP_NAME}`)
+    case '/refund-policy':
+      return clampTitle(`Refund Policy — ${APP_NAME}`)
+    default:
+      return clampTitle(`Page Not Found — ${APP_NAME}`)
+  }
+}
+
 function AppShell() {
   const { pathname } = useRouter()
   const isStudioRoute = pathname === '/'
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return
+    document.title = resolveDocumentTitle(pathname)
+  }, [pathname])
 
   return (
     <div className="flex min-h-screen flex-col bg-[#FAFAFA] text-zinc-950">
       <SiteHeader />
       <main
         className={cn(
-          'mx-auto w-full flex-1 px-4 sm:px-6',
-          isStudioRoute ? 'max-w-[1400px] py-6 sm:py-8' : 'max-w-6xl py-10 sm:py-12',
+          'mx-auto w-full max-w-[1280px] flex-1 px-4 sm:px-6',
+          isStudioRoute ? 'py-6 sm:py-8' : 'py-10 sm:py-12',
         )}
       >
         <PageSwitch />

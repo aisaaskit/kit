@@ -25,11 +25,11 @@ export function FaqAccordion({
       </h2>
       <div className="divide-y divide-zinc-200 overflow-hidden rounded-xl border border-zinc-200 bg-white shadow-2xs">
         {items.map((item) => (
-          <details key={item.question} className="group px-5 py-4">
-            <summary className="cursor-pointer list-none font-semibold text-zinc-950 transition-colors group-open:text-zinc-950">
+          <details key={item.question} className="group">
+            <summary className="flex min-h-[44px] cursor-pointer list-none items-center justify-between px-5 py-4 font-semibold text-zinc-950 transition-colors group-open:text-zinc-950">
               {item.question}
             </summary>
-            <p className="mt-2.5 mb-0 text-sm leading-relaxed text-zinc-600">{item.answer}</p>
+            <p className="m-0 px-5 pb-4 text-sm leading-relaxed text-zinc-600">{item.answer}</p>
           </details>
         ))}
       </div>

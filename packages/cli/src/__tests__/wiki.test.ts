@@ -2,9 +2,9 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { CliEnvelopeSchema, EXIT_CODES } from '@aisaaskit/core/contracts'
+import { CliEnvelopeSchema, EXIT_CODES } from '@aisaaskit/contracts'
 import { runCli } from '../index.js'
-import { WIKI_USER_AGENT } from '../services/wiki.js'
+import { KB_SOURCE_TYPES, KB_TOPIC_STATUSES, WIKI_USER_AGENT } from '../services/discover/wiki.js'
 
 const CONSOLE_URL = 'https://console.test.aisaaskit.app'
 const CONSOLE_TOKEN = 'tok_test_discover_kb_123'
@@ -89,54 +89,62 @@ afterEach(() => {
 })
 
 describe('wiki top-level service CLI suite', () => {
-  it('registers all 17 wiki.* commands in `schema wiki --json` and `schema "wiki topic" --json`', async () => {
-    const res = await runCli(['schema', 'wiki', '--json'], { cwd })
+  it('registers all 23 discover.wiki.* commands in `schema "discover wiki" --json` and `schema "discover wiki topic" --json`', async () => {
+    const res = await runCli(['schema', 'discover wiki', '--json'], { cwd })
     expect(res.exitCode).toBe(EXIT_CODES.OK)
     const env = CliEnvelopeSchema.parse(JSON.parse(res.stdout))
     const data = env.data as {
+      level: string
       service: string
-      groups: Array<{ group: string; commands: Array<{ id: string; path: string }> }>
+      resource: string
+      commands: Array<{ id: string; path: string }>
     }
-    expect(data.service).toBe('wiki')
-    const allWikiIds = data.groups.flatMap((g) => g.commands.map((c) => c.id)).sort()
+    expect(data.level).toBe('resource')
+    expect(data.service).toBe('discover')
+    expect(data.resource).toBe('discover wiki')
+    const allWikiIds = data.commands.map((c) => c.id).sort()
     expect(allWikiIds).toEqual([
-      'wiki.compile',
-      'wiki.eval.optimize',
-      'wiki.eval.questions',
-      'wiki.eval.review',
-      'wiki.eval.run',
-      'wiki.eval.runs',
-      'wiki.eval.show',
-      'wiki.export',
-      'wiki.graduate',
-      'wiki.index',
-      'wiki.lint',
-      'wiki.query',
-      'wiki.read',
-      'wiki.runs',
-      'wiki.source.add',
-      'wiki.source.list',
-      'wiki.source.remove',
-      'wiki.sync',
-      'wiki.topic.list',
-      'wiki.topic.promote',
-      'wiki.topic.show',
-      'wiki.topic.update',
-      'wiki.write',
+      'discover.wiki.compile',
+      'discover.wiki.eval.optimize',
+      'discover.wiki.eval.questions',
+      'discover.wiki.eval.review',
+      'discover.wiki.eval.run',
+      'discover.wiki.eval.runs',
+      'discover.wiki.eval.show',
+      'discover.wiki.export',
+      'discover.wiki.graduate',
+      'discover.wiki.index',
+      'discover.wiki.lint',
+      'discover.wiki.query',
+      'discover.wiki.read',
+      'discover.wiki.runs',
+      'discover.wiki.source.add',
+      'discover.wiki.source.list',
+      'discover.wiki.source.remove',
+      'discover.wiki.sync',
+      'discover.wiki.topic.list',
+      'discover.wiki.topic.promote',
+      'discover.wiki.topic.show',
+      'discover.wiki.topic.update',
+      'discover.wiki.write',
     ])
 
-    const topicRes = await runCli(['schema', 'wiki topic', '--json'], { cwd })
+    const topicRes = await runCli(['schema', 'discover wiki topic', '--json'], { cwd })
     expect(topicRes.exitCode).toBe(EXIT_CODES.OK)
     const topicData = JSON.parse(topicRes.stdout).data as {
       level: string
+      service: string
+      resource: string
       commands: Array<{ id: string }>
     }
     expect(topicData.level).toBe('resource')
+    expect(topicData.service).toBe('discover')
+    expect(topicData.resource).toBe('discover wiki topic')
     expect(topicData.commands.map((c) => c.id).sort()).toEqual([
-      'wiki.topic.list',
-      'wiki.topic.promote',
-      'wiki.topic.show',
-      'wiki.topic.update',
+      'discover.wiki.topic.list',
+      'discover.wiki.topic.promote',
+      'discover.wiki.topic.show',
+      'discover.wiki.topic.update',
     ])
   })
 
@@ -150,7 +158,7 @@ describe('wiki top-level service CLI suite', () => {
 
     const res = await runCli(
       [
-        'wiki',
+        'discover', 'wiki',
         'topic',
         'list',
         '--domain',
@@ -158,7 +166,7 @@ describe('wiki top-level service CLI suite', () => {
         '--type',
         'feature_gap',
         '--project',
-        'shopguard',
+        'dtcshield',
         '--status',
         'shortlisted',
         '--source',
@@ -187,7 +195,7 @@ describe('wiki top-level service CLI suite', () => {
     expect(u.pathname).toBe('/v1/control/opportunities/kb/topics')
     expect(u.searchParams.get('domain')).toBe('ecommerce_dtc')
     expect(u.searchParams.get('opportunity_type')).toBe('feature_gap')
-    expect(u.searchParams.get('matched_project_id')).toBe('shopguard')
+    expect(u.searchParams.get('matched_project_id')).toBe('dtcshield')
     expect(u.searchParams.get('status')).toBe('shortlisted')
     expect(u.searchParams.get('source_type')).toBe('reddit')
     expect(u.searchParams.get('min_score')).toBe('65')
@@ -203,7 +211,7 @@ describe('wiki top-level service CLI suite', () => {
     }))
 
     const resPos = await runCli(
-      ['wiki', 'topic', 'show', 'top_42', '--url', CONSOLE_URL, '--token', CONSOLE_TOKEN, '--json'],
+      ['discover', 'wiki', 'topic', 'show', 'top_42', '--url', CONSOLE_URL, '--token', CONSOLE_TOKEN, '--json'],
       { cwd },
     )
     expect(resPos.exitCode).toBe(EXIT_CODES.OK)
@@ -211,7 +219,7 @@ describe('wiki top-level service CLI suite', () => {
     expect(calls[0].headers['user-agent']).toBe(WIKI_USER_AGENT)
 
     const resFlag = await runCli(
-      ['wiki', 'topic', 'show', '--id', 'top_99', '--url', CONSOLE_URL, '--token', CONSOLE_TOKEN, '--json'],
+      ['discover', 'wiki', 'topic', 'show', '--id', 'top_99', '--url', CONSOLE_URL, '--token', CONSOLE_TOKEN, '--json'],
       { cwd },
     )
     expect(resFlag.exitCode).toBe(EXIT_CODES.OK)
@@ -220,11 +228,11 @@ describe('wiki top-level service CLI suite', () => {
 
   it('3. `discover kb update` sends PATCH with partial fields and rejects empty updates', async () => {
     const { calls } = stubKbFetch(() => ({
-      body: { topic: { topic_id: 'top_1', status: 'shortlisted', matched_project_id: 'shopguard' } },
+      body: { topic: { topic_id: 'top_1', status: 'shortlisted', matched_project_id: 'dtcshield' } },
     }))
 
     const emptyRes = await runCli(
-      ['wiki', 'topic', 'update', 'top_1', '--url', CONSOLE_URL, '--token', CONSOLE_TOKEN, '--json'],
+      ['discover', 'wiki', 'topic', 'update', 'top_1', '--url', CONSOLE_URL, '--token', CONSOLE_TOKEN, '--json'],
       { cwd },
     )
     expect(emptyRes.exitCode).toBe(EXIT_CODES.INVALID_ARGS)
@@ -233,7 +241,7 @@ describe('wiki top-level service CLI suite', () => {
 
     const res = await runCli(
       [
-        'wiki',
+        'discover', 'wiki',
         'topic',
         'update',
         'top_1',
@@ -244,7 +252,7 @@ describe('wiki top-level service CLI suite', () => {
         '--type',
         'feature_gap',
         '--project',
-        'shopguard',
+        'dtcshield',
         '--notes',
         'Strong Shopify merchant demand',
         '--url',
@@ -263,31 +271,31 @@ describe('wiki top-level service CLI suite', () => {
       status: 'shortlisted',
       domain: 'ecommerce_dtc',
       opportunity_type: 'feature_gap',
-      matched_project_id: 'shopguard',
+      matched_project_id: 'dtcshield',
       notes: 'Strong Shopify merchant demand',
     })
   })
 
-  it('4. `discover kb sync` handles default notify=true, --no-notify, --notify false, --sources, and --dry-run', async () => {
+  it('4. `discover kb sync` sends canonical source_ids, notify_feishu, and dry_run', async () => {
     const { calls } = stubKbFetch(() => ({
       body: { run_id: 'run_01', status: 'completed', dry_run: false },
     }))
 
     const r1 = await runCli(
-      ['wiki', 'sync', '--url', CONSOLE_URL, '--token', CONSOLE_TOKEN, '--json'],
+      ['discover', 'wiki', 'sync', '--url', CONSOLE_URL, '--token', CONSOLE_TOKEN, '--json'],
       { cwd },
     )
     expect(r1.exitCode).toBe(EXIT_CODES.OK)
     expect(calls[0].method).toBe('POST')
     expect(calls[0].url).toBe(`${CONSOLE_URL}/v1/control/opportunities/kb/sync`)
-    expect(calls[0].body).toEqual({ dry_run: false, notify: true })
+    expect(calls[0].body).toEqual({ dry_run: false, notify_feishu: true })
 
     const r2 = await runCli(
       [
-        'wiki',
+        'discover', 'wiki',
         'sync',
         '--sources',
-        'reddit,hackernews',
+        'src_reddit,src_hackernews',
         '--dry-run',
         '--no-notify',
         '--url',
@@ -301,13 +309,13 @@ describe('wiki top-level service CLI suite', () => {
     expect(r2.exitCode).toBe(EXIT_CODES.OK)
     expect(calls[1].body).toEqual({
       dry_run: true,
-      notify: false,
-      sources: ['reddit', 'hackernews'],
+      notify_feishu: false,
+      source_ids: ['src_reddit', 'src_hackernews'],
     })
 
     const r3 = await runCli(
       [
-        'wiki',
+        'discover', 'wiki',
         'sync',
         '--notify',
         'false',
@@ -320,7 +328,24 @@ describe('wiki top-level service CLI suite', () => {
       { cwd },
     )
     expect(r3.exitCode).toBe(EXIT_CODES.OK)
-    expect(calls[2].body).toEqual({ dry_run: false, notify: false })
+    expect(calls[2].body).toEqual({ dry_run: false, notify_feishu: false })
+
+    const r4 = await runCli(
+      [
+        'discover', 'wiki',
+        'sync',
+        '--notify',
+        'true',
+        '--url',
+        CONSOLE_URL,
+        '--token',
+        CONSOLE_TOKEN,
+        '--json',
+      ],
+      { cwd },
+    )
+    expect(r4.exitCode).toBe(EXIT_CODES.OK)
+    expect(calls[3].body).toEqual({ dry_run: false, notify_feishu: true })
   })
 
   it('5. `discover kb runs` fetches sync run history with optional --limit', async () => {
@@ -329,7 +354,7 @@ describe('wiki top-level service CLI suite', () => {
     }))
 
     const res = await runCli(
-      ['wiki', 'runs', '--limit', '5', '--url', CONSOLE_URL, '--token', CONSOLE_TOKEN, '--json'],
+      ['discover', 'wiki', 'runs', '--limit', '5', '--url', CONSOLE_URL, '--token', CONSOLE_TOKEN, '--json'],
       { cwd },
     )
     expect(res.exitCode).toBe(EXIT_CODES.OK)
@@ -345,7 +370,7 @@ describe('wiki top-level service CLI suite', () => {
     })
 
     const listRes = await runCli(
-      ['wiki', 'source', 'list', '--url', CONSOLE_URL, '--token', CONSOLE_TOKEN, '--json'],
+      ['discover', 'wiki', 'source', 'list', '--url', CONSOLE_URL, '--token', CONSOLE_TOKEN, '--json'],
       { cwd },
     )
     expect(listRes.exitCode).toBe(EXIT_CODES.OK)
@@ -354,7 +379,7 @@ describe('wiki top-level service CLI suite', () => {
 
     const addRes = await runCli(
       [
-        'wiki',
+        'discover', 'wiki',
         'source',
         'add',
         '--id',
@@ -394,11 +419,11 @@ describe('wiki top-level service CLI suite', () => {
         feed_url: 'https://www.reddit.com/r/shopify/.rss',
       },
       enabled: false,
-      interval_hours: 12,
+      schedule_interval_hours: 12,
     })
 
     const removeRes = await runCli(
-      ['wiki', 'source', 'remove', 'src_reddit_dtc', '--url', CONSOLE_URL, '--token', CONSOLE_TOKEN, '--json'],
+      ['discover', 'wiki', 'source', 'remove', '--env', 'production', '--yes', 'src_reddit_dtc', '--url', CONSOLE_URL, '--token', CONSOLE_TOKEN, '--json'],
       { cwd },
     )
     expect(removeRes.exitCode).toBe(EXIT_CODES.OK)
@@ -413,7 +438,7 @@ describe('wiki top-level service CLI suite', () => {
 
     const res = await runCli(
       [
-        'wiki',
+        'discover', 'wiki',
         'topic',
         'promote',
         '--no-dispatch',
@@ -421,7 +446,7 @@ describe('wiki top-level service CLI suite', () => {
         '--type',
         'competitor_research',
         '--project',
-        'shopguard',
+        'dtcshield',
         '--priority',
         'P1',
         '--url',
@@ -437,8 +462,8 @@ describe('wiki top-level service CLI suite', () => {
     expect(calls[0].method).toBe('POST')
     expect(calls[0].url).toBe(`${CONSOLE_URL}/v1/control/opportunities/kb/topics/top_9/promote`)
     expect(calls[0].body).toEqual({
-      type: 'competitor_research',
-      project_id: 'shopguard',
+      ticket_type: 'competitor_research',
+      project_id: 'dtcshield',
       priority: 'P1',
       auto_dispatch: false,
     })
@@ -488,7 +513,7 @@ describe('wiki top-level service CLI suite', () => {
 
     // 10. wiki index
     const indexRes = await runCli(
-      ['wiki', 'index', '--url', CONSOLE_URL, '--token', CONSOLE_TOKEN, '--json'],
+      ['discover', 'wiki', 'index', '--url', CONSOLE_URL, '--token', CONSOLE_TOKEN, '--json'],
       { cwd },
     )
     expect(indexRes.exitCode).toBe(EXIT_CODES.OK)
@@ -498,7 +523,7 @@ describe('wiki top-level service CLI suite', () => {
 
     // 11. wiki read
     const readRes = await runCli(
-      ['wiki', 'read', 'domain/ecommerce_dtc', '--url', CONSOLE_URL, '--token', CONSOLE_TOKEN, '--json'],
+      ['discover', 'wiki', 'read', 'domain/ecommerce_dtc', '--url', CONSOLE_URL, '--token', CONSOLE_TOKEN, '--json'],
       { cwd },
     )
     expect(readRes.exitCode).toBe(EXIT_CODES.OK)
@@ -509,7 +534,7 @@ describe('wiki top-level service CLI suite', () => {
     // 12. wiki query (with -q, --domain, --limit, --save-as, --title)
     const queryRes = await runCli(
       [
-        'wiki',
+        'discover', 'wiki',
         'query',
         '-q',
         'shopify chargebacks',
@@ -544,7 +569,7 @@ describe('wiki top-level service CLI suite', () => {
 
     // 13. wiki compile
     const compileRes = await runCli(
-      ['wiki', 'compile', '--url', CONSOLE_URL, '--token', CONSOLE_TOKEN, '--json'],
+      ['discover', 'wiki', 'compile', '--url', CONSOLE_URL, '--token', CONSOLE_TOKEN, '--json'],
       { cwd },
     )
     expect(compileRes.exitCode).toBe(EXIT_CODES.OK)
@@ -554,7 +579,7 @@ describe('wiki top-level service CLI suite', () => {
     // 14. wiki lint (--fix + --stale-days)
     const lintRes = await runCli(
       [
-        'wiki',
+        'discover', 'wiki',
         'lint',
         '--fix',
         '--stale-days',
@@ -602,7 +627,7 @@ describe('wiki top-level service CLI suite', () => {
     const outRel = 'local-wiki-out'
     const res = await runCli(
       [
-        'wiki',
+        'discover', 'wiki',
         'export',
         '--dir',
         outRel,
@@ -647,7 +672,7 @@ describe('wiki top-level service CLI suite', () => {
 
     const r1 = await runCli(
       [
-        'wiki',
+        'discover', 'wiki',
         'write',
         '--slug',
         'playbook/shopify-chargebacks',
@@ -677,7 +702,6 @@ describe('wiki top-level service CLI suite', () => {
       slug: 'playbook/shopify-chargebacks',
       title: 'Shopify Chargeback Playbook',
       markdown: '# Shopify Chargeback Playbook\n\nStep 1: Evidence bundle.',
-      content_md: '# Shopify Chargeback Playbook\n\nStep 1: Evidence bundle.',
       page_type: 'playbook',
       summary: 'Evidence-backed chargeback defense patterns',
       domain: 'ecommerce_dtc',
@@ -688,7 +712,7 @@ describe('wiki top-level service CLI suite', () => {
 
     const r2 = await runCli(
       [
-        'wiki',
+        'discover', 'wiki',
         'write',
         '--slug',
         'competitor/acme',
@@ -712,7 +736,6 @@ describe('wiki top-level service CLI suite', () => {
       slug: 'competitor/acme',
       title: 'Acme Teardown',
       markdown: '# Acme Competitor Teardown\n\nWeak mobile LCP.\n',
-      content_md: '# Acme Competitor Teardown\n\nWeak mobile LCP.\n',
       page_type: 'competitor',
     })
   })
@@ -721,7 +744,7 @@ describe('wiki top-level service CLI suite', () => {
     const { calls } = stubKbFetch(() => ({
       body: {
         slug: 'pitfall/ig-share-urls',
-        skill_id: 'patrol-adpulse',
+        skill_id: 'patrol-anglecue',
         reference_path: 'references/ig-url-pitfalls.md',
         appended: true,
       },
@@ -729,11 +752,11 @@ describe('wiki top-level service CLI suite', () => {
 
     const res = await runCli(
       [
-        'wiki',
+        'discover', 'wiki',
         'graduate',
         'pitfall/ig-share-urls',
         '--skill',
-        'patrol-adpulse',
+        'patrol-anglecue',
         '--topic',
         'ig-url-pitfalls',
         '--title',
@@ -754,7 +777,7 @@ describe('wiki top-level service CLI suite', () => {
     expect(calls[0].headers['user-agent']).toBe(WIKI_USER_AGENT)
     expect(calls[0].body).toEqual({
       slug: 'pitfall/ig-share-urls',
-      skill_id: 'patrol-adpulse',
+      skill_id: 'patrol-anglecue',
       topic: 'ig-url-pitfalls',
       title: 'Instagram Share URL Pitfalls',
       append: true,
@@ -762,7 +785,7 @@ describe('wiki top-level service CLI suite', () => {
   })
 
   it('18. `wiki query` exposes and forwards --type, --domain, and --min-score filters (TK-8f3ae0f46f89)', async () => {
-    const schemaRes = await runCli(['schema', 'wiki query', '--compact', '--json'], { cwd })
+    const schemaRes = await runCli(['schema', 'discover wiki query', '--compact', '--json'], { cwd })
     expect(schemaRes.exitCode).toBe(EXIT_CODES.OK)
     const schemaParsed = JSON.parse(schemaRes.stdout)
     const props = schemaParsed.data.command.inputSchema.properties
@@ -772,7 +795,7 @@ describe('wiki top-level service CLI suite', () => {
 
     const dryRes = await runCli(
       [
-        'wiki',
+        'discover', 'wiki',
         'query',
         'new site opportunity high cpc low kd',
         '--type',
@@ -809,7 +832,7 @@ describe('wiki top-level service CLI suite', () => {
 
     const liveRes = await runCli(
       [
-        'wiki',
+        'discover', 'wiki',
         'query',
         'new site opportunity',
         '--type',
@@ -837,5 +860,578 @@ describe('wiki top-level service CLI suite', () => {
       domain: 'compliance_finance',
       min_score: 50,
     })
+  })
+
+  it('19. `discover wiki source add` enforces aligned KB_SOURCE_TYPES (accepts youtube/dataforseo/x, rejects shopify_app/tiktok_comments) and sends schedule_interval_hours', async () => {
+    expect([...KB_SOURCE_TYPES]).toEqual([
+      'reddit',
+      'hackernews',
+      'github',
+      'producthunt',
+      'cws',
+      'youtube',
+      'apify',
+      'exa',
+      'dataforseo',
+      'x',
+    ])
+
+    const { calls } = stubKbFetch((call) => ({
+      body: { source: call.body },
+    }))
+
+    for (const sourceType of ['youtube', 'dataforseo', 'x'] as const) {
+      const res = await runCli(
+        [
+          'discover',
+          'wiki',
+          'source',
+          'add',
+          '--type',
+          sourceType,
+          '--name',
+          `Source ${sourceType}`,
+          '--queries',
+          'saas pain',
+          '--interval-hours',
+          '24',
+          '--url',
+          CONSOLE_URL,
+          '--token',
+          CONSOLE_TOKEN,
+          '--json',
+        ],
+        { cwd },
+      )
+      expect(res.exitCode, `expected ${sourceType} to be accepted`).toBe(EXIT_CODES.OK)
+      expect(JSON.parse(res.stdout).command_id).toBe('discover.wiki.source.add')
+    }
+
+    expect(calls).toHaveLength(3)
+    expect(calls[0].body).toEqual({
+      source_type: 'youtube',
+      name: 'Source youtube',
+      config: { queries: ['saas pain'] },
+      enabled: true,
+      schedule_interval_hours: 24,
+    })
+    expect(calls[1].body).toEqual({
+      source_type: 'dataforseo',
+      name: 'Source dataforseo',
+      config: { queries: ['saas pain'] },
+      enabled: true,
+      schedule_interval_hours: 24,
+    })
+    expect(calls[2].body).toEqual({
+      source_type: 'x',
+      name: 'Source x',
+      config: { queries: ['saas pain'] },
+      enabled: true,
+      schedule_interval_hours: 24,
+    })
+
+    for (const unsupported of ['shopify_app', 'tiktok_comments']) {
+      const badRes = await runCli(
+        [
+          'discover',
+          'wiki',
+          'source',
+          'add',
+          '--type',
+          unsupported,
+          '--name',
+          `Unsupported ${unsupported}`,
+          '--url',
+          CONSOLE_URL,
+          '--token',
+          CONSOLE_TOKEN,
+          '--json',
+        ],
+        { cwd },
+      )
+      expect(badRes.exitCode, `expected ${unsupported} to be rejected`).toBe(EXIT_CODES.INVALID_ARGS)
+      expect(JSON.parse(badRes.stdout).error.code).toBe('INVALID_FLAG_VALUE')
+    }
+    expect(calls).toHaveLength(3)
+  })
+
+  it('20. `discover wiki compile --dry-run` forwards dry_run: true to backend preview endpoint and live compile sends { domain }', async () => {
+    const { calls } = stubKbFetch((call) => {
+      const body = (call.body ?? {}) as Record<string, unknown>
+      return {
+        body: {
+          dry_run: Boolean(body.dry_run),
+          compiled_pages: 12,
+          index_updated: !body.dry_run,
+          log_updated: !body.dry_run,
+        },
+      }
+    })
+
+    const dryDomainRes = await runCli(
+      [
+        'discover',
+        'wiki',
+        'compile',
+        '--domain',
+        'ecommerce_dtc',
+        '--dry-run',
+        '--url',
+        CONSOLE_URL,
+        '--token',
+        CONSOLE_TOKEN,
+        '--json',
+      ],
+      { cwd },
+    )
+    expect(dryDomainRes.exitCode).toBe(EXIT_CODES.OK)
+    expect(calls).toHaveLength(1)
+    expect(calls[0].method).toBe('POST')
+    expect(calls[0].url).toBe(`${CONSOLE_URL}/v1/control/opportunities/kb/wiki/compile`)
+    expect(calls[0].body).toEqual({ domain: 'ecommerce_dtc', dry_run: true })
+    const dryDomainEnv = CliEnvelopeSchema.parse(JSON.parse(dryDomainRes.stdout))
+    expect(dryDomainEnv.command_id).toBe('discover.wiki.compile')
+    expect(dryDomainEnv.execution).toEqual({ mode: 'preview', remote_applied: false })
+
+    const dryAllRes = await runCli(
+      [
+        'discover',
+        'wiki',
+        'compile',
+        '--dry-run',
+        '--env',
+        'sandbox',
+        '--url',
+        CONSOLE_URL,
+        '--token',
+        CONSOLE_TOKEN,
+        '--json',
+      ],
+      { cwd },
+    )
+    expect(dryAllRes.exitCode).toBe(EXIT_CODES.OK)
+    expect(calls).toHaveLength(2)
+    expect(calls[1].body).toEqual({ dry_run: true })
+    const dryAllEnv = CliEnvelopeSchema.parse(JSON.parse(dryAllRes.stdout))
+    expect(dryAllEnv.command_id).toBe('discover.wiki.compile')
+    expect(dryAllEnv.execution).toEqual({ mode: 'preview', remote_applied: false })
+
+    const liveRes = await runCli(
+      [
+        'discover',
+        'wiki',
+        'compile',
+        '--domain',
+        'ecommerce_dtc',
+        '--url',
+        CONSOLE_URL,
+        '--token',
+        CONSOLE_TOKEN,
+        '--json',
+      ],
+      { cwd },
+    )
+    expect(liveRes.exitCode).toBe(EXIT_CODES.OK)
+    expect(calls).toHaveLength(3)
+    expect(calls[2].method).toBe('POST')
+    expect(calls[2].url).toBe(`${CONSOLE_URL}/v1/control/opportunities/kb/wiki/compile`)
+    expect(calls[2].body).toEqual({ domain: 'ecommerce_dtc' })
+  })
+
+  it('21. `discover wiki topic update` enforces backend status enum and clears matched_project_id on `--project ""` / `--project=`', async () => {
+    expect([...KB_TOPIC_STATUSES]).toEqual([
+      'new',
+      'reviewing',
+      'shortlisted',
+      'converted',
+      'dismissed',
+    ])
+
+    const schemaRes = await runCli(
+      ['schema', 'discover wiki topic update', '--compact', '--json'],
+      { cwd },
+    )
+    expect(schemaRes.exitCode).toBe(EXIT_CODES.OK)
+    const schemaCmd = JSON.parse(schemaRes.stdout).data.command
+    expect(schemaCmd.id).toBe('discover.wiki.topic.update')
+    const statusProp = schemaCmd.inputSchema.properties.status
+    expect(statusProp.enum).toEqual(['new', 'reviewing', 'shortlisted', 'converted', 'dismissed'])
+
+    const { calls } = stubKbFetch((call) => ({
+      body: { topic: { topic_id: 'top_1', ...(call.body as Record<string, unknown>) } },
+    }))
+
+    for (const badStatus of ['watching', 'promoted', 'archived']) {
+      const badRes = await runCli(
+        [
+          'discover',
+          'wiki',
+          'topic',
+          'update',
+          'top_1',
+          '--status',
+          badStatus,
+          '--url',
+          CONSOLE_URL,
+          '--token',
+          CONSOLE_TOKEN,
+          '--json',
+        ],
+        { cwd },
+      )
+      expect(badRes.exitCode, `expected status "${badStatus}" to be rejected`).toBe(
+        EXIT_CODES.INVALID_ARGS,
+      )
+      expect(JSON.parse(badRes.stdout).error.code).toBe('INVALID_FLAG_VALUE')
+    }
+    expect(calls).toHaveLength(0)
+
+    const reviewingRes = await runCli(
+      [
+        'discover',
+        'wiki',
+        'topic',
+        'update',
+        'top_1',
+        '--status',
+        'reviewing',
+        '--url',
+        CONSOLE_URL,
+        '--token',
+        CONSOLE_TOKEN,
+        '--json',
+      ],
+      { cwd },
+    )
+    expect(reviewingRes.exitCode).toBe(EXIT_CODES.OK)
+    expect(calls[0].body).toEqual({ status: 'reviewing' })
+
+    const convertedRes = await runCli(
+      [
+        'discover',
+        'wiki',
+        'topic',
+        'update',
+        'top_1',
+        '--status',
+        'converted',
+        '--url',
+        CONSOLE_URL,
+        '--token',
+        CONSOLE_TOKEN,
+        '--json',
+      ],
+      { cwd },
+    )
+    expect(convertedRes.exitCode).toBe(EXIT_CODES.OK)
+    expect(calls[1].body).toEqual({ status: 'converted' })
+
+    // Explicit empty string `--project ""` sends matched_project_id: '' (not dropped / not EMPTY_UPDATE_PAYLOAD)
+    const clearSpaceRes = await runCli(
+      [
+        'discover',
+        'wiki',
+        'topic',
+        'update',
+        'top_1',
+        '--project',
+        '',
+        '--url',
+        CONSOLE_URL,
+        '--token',
+        CONSOLE_TOKEN,
+        '--json',
+      ],
+      { cwd },
+    )
+    expect(clearSpaceRes.exitCode).toBe(EXIT_CODES.OK)
+    expect(calls[2].method).toBe('PATCH')
+    expect(calls[2].url).toBe(`${CONSOLE_URL}/v1/control/opportunities/kb/topics/top_1`)
+    expect(calls[2].body).toEqual({ matched_project_id: '' })
+
+    // Explicit `--project=` also sends matched_project_id: ''
+    const clearEqRes = await runCli(
+      [
+        'discover',
+        'wiki',
+        'topic',
+        'update',
+        'top_1',
+        '--project=',
+        '--url',
+        CONSOLE_URL,
+        '--token',
+        CONSOLE_TOKEN,
+        '--json',
+      ],
+      { cwd },
+    )
+    expect(clearEqRes.exitCode).toBe(EXIT_CODES.OK)
+    expect(calls[3].body).toEqual({ matched_project_id: '' })
+  })
+
+  it('22. `discover wiki topic list --source` forwards source_type query param cleanly for all canonical source types', async () => {
+    const { calls } = stubKbFetch(() => ({
+      body: { topics: [], total: 0 },
+    }))
+
+    for (const source of ['youtube', 'dataforseo', 'x'] as const) {
+      const res = await runCli(
+        [
+          'discover',
+          'wiki',
+          'topic',
+          'list',
+          '--source',
+          source,
+          '--status',
+          'reviewing',
+          '--url',
+          CONSOLE_URL,
+          '--token',
+          CONSOLE_TOKEN,
+          '--json',
+        ],
+        { cwd },
+      )
+      expect(res.exitCode).toBe(EXIT_CODES.OK)
+      expect(JSON.parse(res.stdout).command_id).toBe('discover.wiki.topic.list')
+    }
+
+    expect(calls).toHaveLength(3)
+    expect(new URL(calls[0].url).pathname).toBe('/v1/control/opportunities/kb/topics')
+    expect(new URL(calls[0].url).searchParams.get('source_type')).toBe('youtube')
+    expect(new URL(calls[0].url).searchParams.get('status')).toBe('reviewing')
+    expect(new URL(calls[1].url).searchParams.get('source_type')).toBe('dataforseo')
+    expect(new URL(calls[2].url).searchParams.get('source_type')).toBe('x')
+  })
+
+  it('23. `discover wiki topic promote --dry-run` previews ticket_type with 0 HTTP calls', async () => {
+    const { calls } = stubKbFetch(() => ({
+      body: { topic_id: 'top_9', ticket_id: 'tkt_1' },
+    }))
+
+    const res = await runCli(
+      [
+        'discover',
+        'wiki',
+        'topic',
+        'promote',
+        'top_9',
+        '--type',
+        'idea',
+        '--dry-run',
+        '--json',
+      ],
+      { cwd },
+    )
+    expect(res.exitCode).toBe(EXIT_CODES.OK)
+    expect(calls).toHaveLength(0)
+    const env = CliEnvelopeSchema.parse(JSON.parse(res.stdout))
+    expect(env.command_id).toBe('discover.wiki.topic.promote')
+    expect(env.execution).toEqual({ mode: 'preview', remote_applied: false })
+    expect(env.data).toEqual({
+      dry_run: true,
+      env: 'production',
+      topic_id: 'top_9',
+      method: 'POST',
+      path: '/v1/control/opportunities/kb/topics/top_9/promote',
+      payload: {
+        ticket_type: 'idea',
+        auto_dispatch: true,
+      },
+    })
+  })
+
+  it('24. `SAFE_COMMAND_ALIASES` forwards retired `wiki`, `platform wiki`, and `mail` prefixes with trailing positionals & flags', async () => {
+    const { calls } = stubKbFetch((call) => {
+      if (call.url.endsWith('/wiki/query')) {
+        return { body: { ok: true, query: 'shopify chargebacks', matched_pages: [] } }
+      }
+      if (call.url.endsWith('/wiki/lint')) {
+        return { body: { ok: true, issues: [], repaired: ['index'] } }
+      }
+      return { status: 404, body: { error: 'not_found' } }
+    })
+
+    const wikiQueryRes = await runCli(
+      [
+        'wiki',
+        'query',
+        'shopify chargebacks',
+        '--domain',
+        'ecommerce_dtc',
+        '--limit',
+        '5',
+        '--url',
+        CONSOLE_URL,
+        '--token',
+        CONSOLE_TOKEN,
+        '--json',
+      ],
+      { cwd },
+    )
+    expect(wikiQueryRes.exitCode).toBe(EXIT_CODES.OK)
+    const wikiQueryEnv = CliEnvelopeSchema.parse(JSON.parse(wikiQueryRes.stdout))
+    expect(wikiQueryEnv.command_id).toBe('discover.wiki.query')
+    expect(wikiQueryEnv.notices?.some((n) => n.includes('discover wiki'))).toBe(true)
+    expect(calls[0].method).toBe('POST')
+    expect(calls[0].url).toBe(`${CONSOLE_URL}/v1/control/opportunities/kb/wiki/query`)
+    expect(calls[0].body).toEqual({
+      query: 'shopify chargebacks',
+      domain: 'ecommerce_dtc',
+      limit: 5,
+    })
+
+    const platformWikiLintRes = await runCli(
+      [
+        'platform',
+        'wiki',
+        'lint',
+        '--fix',
+        '--stale-days',
+        '14',
+        '--url',
+        CONSOLE_URL,
+        '--token',
+        CONSOLE_TOKEN,
+        '--json',
+      ],
+      { cwd },
+    )
+    expect(platformWikiLintRes.exitCode).toBe(EXIT_CODES.OK)
+    const platformWikiLintEnv = CliEnvelopeSchema.parse(JSON.parse(platformWikiLintRes.stdout))
+    expect(platformWikiLintEnv.command_id).toBe('discover.wiki.lint')
+    expect(platformWikiLintEnv.notices?.some((n) => n.includes('platform wiki'))).toBe(true)
+    expect(calls[1].method).toBe('POST')
+    expect(calls[1].url).toBe(`${CONSOLE_URL}/v1/control/opportunities/kb/wiki/lint`)
+    expect(calls[1].body).toEqual({ fix: true, stale_days: 14 })
+
+    // Verify `mail` prefix forwards to `growth mail` (e.g. `mail list --help` or dispatch check)
+    const mailDryRes = await runCli(
+      [
+        'mail',
+        'send',
+        '--to',
+        'ops@example.com',
+        '--subject',
+        'Hi',
+        '--body',
+        'Hello',
+        '--dry-run',
+        '--json',
+      ],
+      { cwd },
+    )
+    const mailEnv = CliEnvelopeSchema.parse(JSON.parse(mailDryRes.stdout))
+    expect(mailEnv.command_id).toBe('growth.mail.send')
+  })
+
+  it('25. `discover wiki source remove --dry-run` includes `--env <env>` in confirm_example', async () => {
+    const prodRes = await runCli(
+      ['discover', 'wiki', 'source', 'remove', 'src_reddit_dtc', '--env', 'production', '--dry-run', '--json'],
+      { cwd },
+    )
+    expect(prodRes.exitCode).toBe(EXIT_CODES.OK)
+    const prodData = JSON.parse(prodRes.stdout).data as Record<string, unknown>
+    expect(prodData.dry_run).toBe(true)
+    expect(prodData.env).toBe('production')
+    expect(prodData.confirm_example).toBe(
+      'aisaaskit discover wiki source remove src_reddit_dtc --env production --yes',
+    )
+
+    const sandboxRes = await runCli(
+      ['discover', 'wiki', 'source', 'remove', 'src_hn_01', '--env', 'sandbox', '--dry-run', '--json'],
+      { cwd },
+    )
+    expect(sandboxRes.exitCode).toBe(EXIT_CODES.OK)
+    const sandboxData = JSON.parse(sandboxRes.stdout).data as Record<string, unknown>
+    expect(sandboxData.confirm_example).toBe(
+      'aisaaskit discover wiki source remove src_hn_01 --env sandbox --yes',
+    )
+  })
+
+  it('26. Wiki CLI attaches `x-wiki-eval-role` header when AISAAS_WIKI_EVAL_ROLE is judge or optimizer', async () => {
+    const originalEvalRole = process.env.AISAAS_WIKI_EVAL_ROLE
+    try {
+      const { calls } = stubKbFetch(() => ({
+        body: { ok: true, questions: [] },
+      }))
+
+      process.env.AISAAS_WIKI_EVAL_ROLE = 'optimizer'
+      const optRes = await runCli(
+        [
+          'discover',
+          'wiki',
+          'eval',
+          'questions',
+          '--url',
+          CONSOLE_URL,
+          '--token',
+          CONSOLE_TOKEN,
+          '--json',
+        ],
+        { cwd },
+      )
+      expect(optRes.exitCode).toBe(EXIT_CODES.OK)
+      expect(calls[0].headers['x-wiki-eval-role']).toBe('optimizer')
+
+      process.env.AISAAS_WIKI_EVAL_ROLE = '  JUDGE  '
+      const judgeRes = await runCli(
+        [
+          'discover',
+          'wiki',
+          'eval',
+          'questions',
+          '--url',
+          CONSOLE_URL,
+          '--token',
+          CONSOLE_TOKEN,
+          '--json',
+        ],
+        { cwd },
+      )
+      expect(judgeRes.exitCode).toBe(EXIT_CODES.OK)
+      expect(calls[1].headers['x-wiki-eval-role']).toBe('judge')
+
+      process.env.AISAAS_WIKI_EVAL_ROLE = 'admin'
+      const invalidRes = await runCli(
+        [
+          'discover',
+          'wiki',
+          'eval',
+          'questions',
+          '--url',
+          CONSOLE_URL,
+          '--token',
+          CONSOLE_TOKEN,
+          '--json',
+        ],
+        { cwd },
+      )
+      expect(invalidRes.exitCode).toBe(EXIT_CODES.OK)
+      expect(calls[2].headers['x-wiki-eval-role']).toBeUndefined()
+
+      delete process.env.AISAAS_WIKI_EVAL_ROLE
+      const unsetRes = await runCli(
+        [
+          'discover',
+          'wiki',
+          'eval',
+          'questions',
+          '--url',
+          CONSOLE_URL,
+          '--token',
+          CONSOLE_TOKEN,
+          '--json',
+        ],
+        { cwd },
+      )
+      expect(unsetRes.exitCode).toBe(EXIT_CODES.OK)
+      expect(calls[3].headers['x-wiki-eval-role']).toBeUndefined()
+    } finally {
+      if (originalEvalRole === undefined) delete process.env.AISAAS_WIKI_EVAL_ROLE
+      else process.env.AISAAS_WIKI_EVAL_ROLE = originalEvalRole
+    }
   })
 })

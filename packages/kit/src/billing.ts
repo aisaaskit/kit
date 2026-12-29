@@ -91,7 +91,9 @@ const PROVIDER_CSP_SOURCES: Record<
 /**
  * Builds a strict merged Content-Security-Policy header for one or both payment providers.
  */
-export function createCheckoutCsp(providers: ReadonlyArray<BillingProvider>): string {
+export function createCheckoutCsp(
+  providers: ReadonlyArray<BillingProvider> = ['paddle', 'stripe', 'polar', 'creem'],
+): string {
   const uniqueProviders = [...new Set(providers)]
   const directives: Record<string, Set<string>> = {
     'default-src': new Set(["'self'"]),
@@ -679,30 +681,360 @@ export function normalizePaddleWebhookEvent(
   }
 }
 
+export function normalizePolarWebhookEvent(
+  projectId: string,
+  env: TargetEnv,
+  rawPayload: unknown,
+  fallbackEventId?: string,
+): CanonicalBillingEvent {
+  const root = asRecord(rawPayload)
+  if (!root) {
+    throw new AisaasError('VALIDATION_ERROR', 'Polar webhook payload must be a JSON object')
+  }
+  const eventType = asNonEmptyString(root.type) ?? asNonEmptyString(root.event_type)
+  if (!eventType) {
+    throw new AisaasError('VALIDATION_ERROR', 'Polar webhook payload missing type')
+  }
+
+  const data = asRecord(root.data) ?? {}
+  const metadata = asRecord(data.metadata) ?? {}
+  const customerObj = asRecord(data.customer)
+  const subscriptionObj = asRecord(data.subscription)
+
+  const occurredAt =
+    asNonEmptyString(root.timestamp) ??
+    asNonEmptyString(root.occurred_at) ??
+    asNonEmptyString(data.created_at) ??
+    new Date().toISOString()
+
+  const dataId = asNonEmptyString(data.id)
+  const eventId =
+    asNonEmptyString(root.id) ??
+    asNonEmptyString(root.event_id) ??
+    asNonEmptyString(fallbackEventId) ??
+    (dataId ? `${eventType}:${dataId}:${occurredAt}` : undefined)
+  if (!eventId) {
+    throw new AisaasError('VALIDATION_ERROR', 'Polar webhook payload missing id')
+  }
+
+  const customerId = asNonEmptyString(data.customer_id) ?? asNonEmptyString(customerObj?.id)
+  const subscriptionId =
+    asNonEmptyString(data.subscription_id) ??
+    asNonEmptyString(subscriptionObj?.id) ??
+    (eventType.startsWith('subscription.') ? dataId : undefined)
+  const currency = asNonEmptyString(data.currency)?.toLowerCase()
+  const benefitKey = asNonEmptyString(metadata.benefit_key)
+  let periodKey =
+    asNonEmptyString(metadata.period_key) ??
+    isoToPeriodKey(
+      asNonEmptyString(data.current_period_start) ??
+        asNonEmptyString(subscriptionObj?.current_period_start),
+    )
+
+  let canonicalType: CanonicalBillingEventKind = 'unknown'
+  let entityId = subscriptionId ?? dataId ?? eventId
+  let orderId: string | undefined
+  let amountCents: number | undefined
+  let status = asNonEmptyString(data.status)
+
+  if (eventType === 'order.paid' || eventType === 'order.created') {
+    const billingReason = asNonEmptyString(data.billing_reason)?.toLowerCase()
+    canonicalType = billingReason === 'subscription_cycle' ? 'invoice.paid' : 'checkout.completed'
+    orderId = dataId ?? asNonEmptyString(data.checkout_id) ?? eventId
+    entityId = subscriptionId ?? orderId
+    amountCents =
+      asFiniteNumber(data.total_amount) ??
+      asFiniteNumber(data.amount) ??
+      asFiniteNumber(data.net_amount)
+    periodKey = periodKey ?? isoToPeriodKey(occurredAt)
+    status = status ?? 'paid'
+  } else if (
+    eventType === 'checkout.created' ||
+    eventType === 'checkout.updated'
+  ) {
+    if (status === 'succeeded' || status === 'confirmed') {
+      canonicalType = 'checkout.completed'
+    }
+    orderId = dataId ?? eventId
+    entityId = subscriptionId ?? orderId
+    amountCents = asFiniteNumber(data.total_amount) ?? asFiniteNumber(data.amount)
+  } else if (
+    eventType === 'subscription.created' ||
+    eventType === 'subscription.active' ||
+    eventType === 'subscription.updated' ||
+    eventType === 'subscription.uncanceled'
+  ) {
+    canonicalType = 'subscription.updated'
+    entityId = subscriptionId ?? dataId ?? eventId
+  } else if (eventType === 'subscription.canceled' || eventType === 'subscription.revoked') {
+    canonicalType = 'subscription.canceled'
+    entityId = subscriptionId ?? dataId ?? eventId
+    status = status ?? 'canceled'
+  } else if (
+    eventType === 'order.refunded' ||
+    eventType === 'refund.created' ||
+    eventType === 'refund.updated'
+  ) {
+    canonicalType = 'refund.created'
+    orderId = asNonEmptyString(data.order_id) ?? dataId ?? eventId
+    entityId = orderId
+    amountCents =
+      asFiniteNumber(data.refunded_amount) ??
+      asFiniteNumber(data.amount) ??
+      asFiniteNumber(data.total_amount)
+    status = status ?? 'refunded'
+  }
+
+  return {
+    project_id: projectId,
+    env,
+    provider: 'polar',
+    canonical_type: canonicalType,
+    event_id: eventId,
+    event_type: eventType,
+    entity_id: entityId,
+    occurred_at: occurredAt,
+    ...(orderId ? { order_id: orderId } : {}),
+    ...(benefitKey ? { benefit_key: benefitKey } : {}),
+    ...(periodKey ? { period_key: periodKey } : {}),
+    ...(customerId ? { customer_id: customerId } : {}),
+    ...(subscriptionId ? { subscription_id: subscriptionId } : {}),
+    ...(amountCents !== undefined ? { amount_cents: amountCents } : {}),
+    ...(currency ? { currency } : {}),
+    ...(status ? { status } : {}),
+    payload: root,
+  }
+}
+
+export function normalizeCreemWebhookEvent(
+  projectId: string,
+  env: TargetEnv,
+  rawPayload: unknown,
+): CanonicalBillingEvent {
+  const root = asRecord(rawPayload)
+  if (!root) {
+    throw new AisaasError('VALIDATION_ERROR', 'Creem webhook payload must be a JSON object')
+  }
+  const eventType =
+    asNonEmptyString(root.eventType) ??
+    asNonEmptyString(root.type) ??
+    asNonEmptyString(root.event_type)
+  if (!eventType) {
+    throw new AisaasError('VALIDATION_ERROR', 'Creem webhook payload missing eventType')
+  }
+
+  const obj = asRecord(root.object) ?? asRecord(root.data) ?? {}
+  const orderObj = asRecord(obj.order)
+  const subObj = asRecord(obj.subscription)
+  const custObj = asRecord(obj.customer)
+  const prodObj = asRecord(obj.product)
+  const checkoutObj = asRecord(obj.checkout)
+  const txnObj = asRecord(obj.transaction)
+
+  const createdRaw = root.created_at ?? root.occurred_at
+  const createdNum = asFiniteNumber(createdRaw)
+  const occurredAt =
+    createdNum !== undefined
+      ? new Date(createdNum > 1e12 ? createdNum : createdNum * 1000).toISOString()
+      : asNonEmptyString(createdRaw) ?? new Date().toISOString()
+
+  const objId = asNonEmptyString(obj.id) ?? asNonEmptyString(orderObj?.id)
+  const eventId =
+    asNonEmptyString(root.id) ??
+    asNonEmptyString(root.event_id) ??
+    (objId ? `${eventType}:${objId}:${occurredAt}` : undefined)
+  if (!eventId) {
+    throw new AisaasError('VALIDATION_ERROR', 'Creem webhook payload missing id')
+  }
+
+  const metadata: Record<string, unknown> = {
+    ...(asRecord(subObj?.metadata) ?? {}),
+    ...(asRecord(orderObj?.metadata) ?? {}),
+    ...(asRecord(checkoutObj?.metadata) ?? {}),
+    ...(asRecord(obj.metadata) ?? {}),
+  }
+
+  const customerId =
+    asNonEmptyString(custObj?.id) ??
+    asNonEmptyString(obj.customer) ??
+    asNonEmptyString(obj.customer_id)
+  const subscriptionId =
+    asNonEmptyString(subObj?.id) ??
+    asNonEmptyString(obj.subscription) ??
+    asNonEmptyString(obj.subscription_id) ??
+    (eventType.startsWith('subscription.') ? asNonEmptyString(obj.id) : undefined)
+  const currency = (
+    asNonEmptyString(obj.refund_currency) ??
+    asNonEmptyString(orderObj?.currency) ??
+    asNonEmptyString(obj.currency) ??
+    asNonEmptyString(prodObj?.currency)
+  )?.toLowerCase()
+  const benefitKey = asNonEmptyString(metadata.benefit_key)
+  let periodKey =
+    asNonEmptyString(metadata.period_key) ??
+    isoToPeriodKey(
+      asNonEmptyString(subObj?.current_period_start_date) ??
+        asNonEmptyString(obj.current_period_start_date),
+    )
+
+  let canonicalType: CanonicalBillingEventKind = 'unknown'
+  let entityId = subscriptionId ?? objId ?? eventId
+  let orderId: string | undefined
+  let amountCents: number | undefined
+  let status = asNonEmptyString(obj.status)
+
+  if (eventType === 'checkout.completed') {
+    canonicalType = 'checkout.completed'
+    orderId = asNonEmptyString(orderObj?.id) ?? asNonEmptyString(obj.id) ?? eventId
+    entityId = subscriptionId ?? orderId
+    amountCents =
+      asFiniteNumber(orderObj?.amount) ??
+      asFiniteNumber(obj.amount) ??
+      asFiniteNumber(prodObj?.price)
+    status = status ?? 'completed'
+  } else if (eventType === 'subscription.paid') {
+    canonicalType = 'invoice.paid'
+    orderId =
+      asNonEmptyString(orderObj?.id) ??
+      asNonEmptyString(obj.last_transaction_id) ??
+      asNonEmptyString(obj.id) ??
+      eventId
+    entityId = subscriptionId ?? orderId
+    amountCents =
+      asFiniteNumber(orderObj?.amount) ??
+      asFiniteNumber(obj.amount) ??
+      asFiniteNumber(prodObj?.price)
+    periodKey = periodKey ?? isoToPeriodKey(occurredAt)
+    status = status ?? 'paid'
+  } else if (
+    eventType === 'subscription.active' ||
+    eventType === 'subscription.created' ||
+    eventType === 'subscription.updated' ||
+    eventType === 'subscription.trialing'
+  ) {
+    canonicalType = 'subscription.updated'
+    entityId = subscriptionId ?? objId ?? eventId
+  } else if (eventType === 'subscription.canceled' || eventType === 'subscription.expired') {
+    canonicalType = 'subscription.canceled'
+    entityId = subscriptionId ?? objId ?? eventId
+    status = status ?? 'canceled'
+  } else if (eventType === 'refund.created') {
+    canonicalType = 'refund.created'
+    orderId =
+      asNonEmptyString(orderObj?.id) ??
+      asNonEmptyString(obj.order_id) ??
+      asNonEmptyString(txnObj?.id) ??
+      objId ??
+      eventId
+    entityId = orderId
+    amountCents =
+      asFiniteNumber(obj.refund_amount) ??
+      asFiniteNumber(obj.amount) ??
+      asFiniteNumber(orderObj?.amount)
+    status = status ?? 'refunded'
+  }
+
+  return {
+    project_id: projectId,
+    env,
+    provider: 'creem',
+    canonical_type: canonicalType,
+    event_id: eventId,
+    event_type: eventType,
+    entity_id: entityId,
+    occurred_at: occurredAt,
+    ...(orderId ? { order_id: orderId } : {}),
+    ...(benefitKey ? { benefit_key: benefitKey } : {}),
+    ...(periodKey ? { period_key: periodKey } : {}),
+    ...(customerId ? { customer_id: customerId } : {}),
+    ...(subscriptionId ? { subscription_id: subscriptionId } : {}),
+    ...(amountCents !== undefined ? { amount_cents: amountCents } : {}),
+    ...(currency ? { currency } : {}),
+    ...(status ? { status } : {}),
+    payload: root,
+  }
+}
+
+function readWebhookHeader(
+  headers:
+    | Headers
+    | Record<string, string | null | undefined>
+    | PolarWebhookSignatureHeaders
+    | undefined,
+  names: readonly string[],
+): string | null {
+  if (!headers) return null
+  if (headers instanceof Headers) {
+    for (const name of names) {
+      const val = headers.get(name)
+      if (val && val.trim().length > 0) return val
+    }
+    return null
+  }
+  const rec = headers as Record<string, unknown>
+  for (const name of names) {
+    if (typeof rec[name] === 'string' && (rec[name] as string).trim().length > 0) {
+      return rec[name] as string
+    }
+    const lower = name.toLowerCase()
+    for (const [k, v] of Object.entries(rec)) {
+      if (k.toLowerCase() === lower && typeof v === 'string' && v.trim().length > 0) {
+        return v
+      }
+    }
+  }
+  return null
+}
+
 export async function verifyAndNormalizeBillingWebhook(params: {
   provider: BillingProvider
   projectId: string
   env: TargetEnv
   rawBody: string
-  signatureHeader: string | null
+  signatureHeader?: string | null
+  headers?: Headers | Record<string, string | null | undefined> | PolarWebhookSignatureHeaders
+  webhookId?: string | null
+  webhookTimestamp?: string | null
   webhookSecret: string
   toleranceSeconds?: number
   nowSeconds?: number
 }): Promise<CanonicalBillingEvent> {
-  const sigResult =
-    params.provider === 'stripe'
-      ? await verifyStripeWebhookSignature(
-          params.rawBody,
-          params.signatureHeader,
-          params.webhookSecret,
-          { toleranceSeconds: params.toleranceSeconds, nowSeconds: params.nowSeconds },
-        )
-      : await verifyPaddleWebhookSignature(
-          params.rawBody,
-          params.signatureHeader,
-          params.webhookSecret,
-          { toleranceSeconds: params.toleranceSeconds, nowSeconds: params.nowSeconds },
-        )
+  let sigResult: { ok: boolean; reason?: string; webhookId?: string }
+
+  if (params.provider === 'stripe') {
+    const header =
+      params.signatureHeader ?? readWebhookHeader(params.headers, ['stripe-signature'])
+    sigResult = await verifyStripeWebhookSignature(params.rawBody, header, params.webhookSecret, {
+      toleranceSeconds: params.toleranceSeconds,
+      nowSeconds: params.nowSeconds,
+    })
+  } else if (params.provider === 'polar') {
+    const webhookId =
+      params.webhookId ?? readWebhookHeader(params.headers, ['webhook-id', 'webhookId'])
+    const webhookTimestamp =
+      params.webhookTimestamp ??
+      readWebhookHeader(params.headers, ['webhook-timestamp', 'webhookTimestamp'])
+    const webhookSignature =
+      params.signatureHeader ??
+      readWebhookHeader(params.headers, ['webhook-signature', 'webhookSignature'])
+    sigResult = await verifyPolarWebhookSignature(
+      params.rawBody,
+      { webhookId, webhookTimestamp, webhookSignature },
+      params.webhookSecret,
+      { toleranceSeconds: params.toleranceSeconds, nowSeconds: params.nowSeconds },
+    )
+  } else if (params.provider === 'creem') {
+    const header =
+      params.signatureHeader ?? readWebhookHeader(params.headers, ['creem-signature'])
+    sigResult = await verifyCreemWebhookSignature(params.rawBody, header, params.webhookSecret)
+  } else {
+    const header =
+      params.signatureHeader ?? readWebhookHeader(params.headers, ['paddle-signature'])
+    sigResult = await verifyPaddleWebhookSignature(params.rawBody, header, params.webhookSecret, {
+      toleranceSeconds: params.toleranceSeconds,
+      nowSeconds: params.nowSeconds,
+    })
+  }
 
   if (!sigResult.ok) {
     throw new AisaasError(
@@ -719,9 +1051,16 @@ export async function verifyAndNormalizeBillingWebhook(params: {
     throw new AisaasError('VALIDATION_ERROR', `Invalid JSON payload in ${params.provider} webhook`)
   }
 
-  return params.provider === 'stripe'
-    ? normalizeStripeWebhookEvent(params.projectId, params.env, parsed)
-    : normalizePaddleWebhookEvent(params.projectId, params.env, parsed)
+  if (params.provider === 'stripe') {
+    return normalizeStripeWebhookEvent(params.projectId, params.env, parsed)
+  }
+  if (params.provider === 'polar') {
+    return normalizePolarWebhookEvent(params.projectId, params.env, parsed, sigResult.webhookId)
+  }
+  if (params.provider === 'creem') {
+    return normalizeCreemWebhookEvent(params.projectId, params.env, parsed)
+  }
+  return normalizePaddleWebhookEvent(params.projectId, params.env, parsed)
 }
 
 export interface BillingWebhookEvent {
@@ -853,7 +1192,20 @@ export class BillingWebhookProcessor {
           needsReconcile: false,
         }
       }
-      if (occurredAtMs === existing.occurredAtMs && event.event_id !== existing.eventId) {
+      const existingIsTerminalCancel =
+        existing.eventType === 'subscription.canceled' ||
+        existing.eventType === 'customer.subscription.deleted' ||
+        existing.eventType === 'subscription.revoked'
+      const incomingIsInitialActivation =
+        event.event_type === 'subscription.created' ||
+        event.event_type === 'subscription.activated' ||
+        event.event_type === 'customer.subscription.created'
+      if (
+        occurredAtMs === existing.occurredAtMs &&
+        event.event_id !== existing.eventId &&
+        existingIsTerminalCancel &&
+        incomingIsInitialActivation
+      ) {
         await markEventProcessed()
         return {
           status: 'stale_ignored',
@@ -1110,7 +1462,17 @@ export function maskForPlan<TItem>(
   plan: string,
   options: PaywallMaskOptions<TItem>,
 ): MaskedPlanPayload<TItem> {
-  const entitled = new Set(options.entitledPlans ?? ['pro', 'team', 'enterprise'])
+  const entitled = new Set(
+    options.entitledPlans ?? [
+      'pro',
+      'pro_monthly',
+      'pro_annual',
+      'lifetime',
+      'team',
+      'business',
+      'enterprise',
+    ],
+  )
   const normalizedPlan = plan.trim().toLowerCase()
   const isEntitled = entitled.has(normalizedPlan)
 

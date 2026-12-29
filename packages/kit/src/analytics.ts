@@ -11,6 +11,7 @@ import {
   UsageCostRecord,
 } from '@aisaaskit/core'
 import { resolveFetchImpl } from './_fetch.js'
+import { parseOAuthUtmCookie, type OAuthAttributionPayload } from './auth.js'
 
 export interface EdgeCfMetadata {
   country?: string
@@ -582,6 +583,11 @@ export function classifyTrafficEvent(
     reasons.push('layer3_bot_user_agent')
   }
 
+  const hasNormalBrowserUa =
+    typeof effectiveUserAgent === 'string' &&
+    /mozilla\/5\.0/i.test(effectiveUserAgent) &&
+    !isBotUserAgent(effectiveUserAgent)
+
   // Layer 3: Unforgeable edge request.cf ASN / AS Org tagging
   if (signals.cf) {
     const internalAsns = new Set(config.internalAsns ?? [])
@@ -597,6 +603,11 @@ export function classifyTrafficEvent(
     } else if (signals.cf.asOrganization) {
       for (const pattern of botPatterns) {
         if (pattern.test(signals.cf.asOrganization)) {
+          // Apple iCloud Private Relay exits via Akamai ASNs with real Safari/Mozilla/5.0 UAs;
+          // do not classify as bot solely on /akamai/i when a normal non-bot browser UA is present.
+          if (pattern.source.toLowerCase() === 'akamai' && hasNormalBrowserUa) {
+            continue
+          }
           isBot = true
           reasons.push(`layer3_bot_as_org:${signals.cf.asOrganization}`)
           break
@@ -993,13 +1004,25 @@ export interface RecordServerEventInput {
   channel?: AttributionChannel
   props?: Record<string, unknown>
   isInternal?: boolean
+  /** Optional incoming Request (used for QA/Bot classification, URL utm/path extraction, and `request.cf`). */
+  request?: Request
+  /** Optional HTTP headers bag when `request` is not passed directly. */
+  headers?: Headers | Record<string, string | undefined>
+  /** Optional request URL string when `request` is not passed directly. */
+  url?: string
+  /** Optional edge Cloudflare metadata (`country`, `asn`, `asOrganization`). */
+  cf?: EdgeCfMetadata
+  /** Optional custom classifier configuration for `classifyTrafficEvent()`. */
+  classifierConfig?: TrafficClassifierConfig
   sink: (event: FirstPartyEvent) => Promise<void> | void
   waitUntil?: (promise: Promise<unknown>) => void
 }
 
 /**
  * Non-browser server-side event writer (for Chrome extensions, Remote MCP, REST APIs).
- * Validates against compiled `serverWhitelist` and writes asynchronously via `ctx.waitUntil` when provided.
+ * Validates against compiled `serverWhitelist`, runs `classifyTrafficEvent()` when request/header/cf
+ * signals are present (guaranteeing QA hits force `traffic: 'internal'` and are never masked by a
+ * default `utm_source: 'mcp_server'`), and writes asynchronously via `ctx.waitUntil` when provided.
  */
 export async function recordServerEvent(
   input: RecordServerEventInput,
@@ -1009,14 +1032,56 @@ export async function recordServerEvent(
     return { ok: false, error: check.error }
   }
 
+  const headers = input.headers ?? input.request?.headers
+  const url = input.url ?? input.request?.url
+  const cf = input.cf ?? (input.request as (Request & { cf?: EdgeCfMetadata }) | undefined)?.cf
+  const visitorId =
+    input.visitorId?.trim() ||
+    (headers ? extractVisitorIdFromHeaders(headers, input.actorKey) : input.actorKey)
+
+  let urlPath: string | undefined
+  let urlUtmSource: string | undefined
+  if (url) {
+    try {
+      const parsed = new URL(url, 'https://example.invalid')
+      urlPath = parsed.pathname || undefined
+      const u = parsed.searchParams.get('utm_source')?.trim()
+      if (u) urlUtmSource = u
+    } catch {
+      // ignore invalid URL
+    }
+  }
+
   const eventProps: Record<string, unknown> = { ...(check.data ?? {}) }
+  const classification = classifyTrafficEvent(
+    {
+      visitorId,
+      eventName: input.eventName,
+      utmSource: input.utmSource,
+      firstTouchUtmSource: input.firstTouchUtmSource,
+      props: eventProps,
+      url,
+      headers,
+      cf,
+    },
+    input.classifierConfig,
+  )
+
+  const preInternal = Boolean(input.isInternal) || classification.is_internal
+  const effectivePath = input.path ?? urlPath ?? '/api'
   const resolvedChannel = resolveAttributionChannel({
     channel: input.channel,
-    utmSource: input.utmSource,
+    utmSource: urlUtmSource ?? input.utmSource,
     firstTouchUtmSource: input.firstTouchUtmSource,
-    path: input.path ?? '/api',
+    referrer:
+      typeof eventProps.referrer === 'string'
+        ? eventProps.referrer
+        : readHeaderCaseInsensitive(headers, 'referer'),
+    path: effectivePath,
     eventName: input.eventName,
-    isInternal: input.isInternal,
+    origin: readHeaderCaseInsensitive(headers, 'origin'),
+    clientHeader: readHeaderCaseInsensitive(headers, 'x-aisaas-client'),
+    isInternal: preInternal,
     props: eventProps,
   })
   const isFirstClassChannel =
@@ -1026,15 +1091,35 @@ export async function recordServerEvent(
       ? eventProps.channel.trim()
       : undefined
   const normalizedInputChannel = normalizeAttributionChannel(input.channel)
-  if (resolvedChannel === 'internal') {
+  const isInternal = preInternal || resolvedChannel === 'internal'
+
+  if (isInternal) {
     eventProps.channel = 'internal'
   } else if ((normalizedInputChannel || isFirstClassChannel) && !nonEmptyPropChannel) {
     eventProps.channel = normalizedInputChannel ?? resolvedChannel
   }
-  const rawUtmSource = input.utmSource?.trim() || undefined
-  const effectiveUtmSource =
-    rawUtmSource ?? (isFirstClassChannel ? resolvedChannel : undefined)
-  const isInternal = Boolean(input.isInternal) || resolvedChannel === 'internal'
+
+  const qaSources = new Set(
+    (input.classifierConfig?.qaUtmSources ?? DEFAULT_QA_UTM_SOURCES).map((s) => s.toLowerCase()),
+  )
+  const qaUtmFromSignals = [urlUtmSource, input.utmSource, input.firstTouchUtmSource]
+    .map((v) => v?.trim())
+    .find((v): v is string => Boolean(v && qaSources.has(v.toLowerCase())))
+  const rawUtmSource = urlUtmSource || input.utmSource?.trim() || undefined
+  const isDefaultMcpUtm =
+    rawUtmSource !== undefined && normalizeAttributionChannel(rawUtmSource) === 'mcp'
+
+  let effectiveUtmSource: string | undefined
+  if (isInternal) {
+    // QA / internal traffic MUST NEVER be masked by default `utm_source: 'mcp_server'` / `'mcp'`
+    effectiveUtmSource =
+      qaUtmFromSignals ??
+      (classification.is_internal || isDefaultMcpUtm ? 'qa' : rawUtmSource)
+  } else {
+    effectiveUtmSource = rawUtmSource ?? (isFirstClassChannel ? resolvedChannel : undefined)
+  }
+
+  const traffic: TrafficClass = isInternal ? 'internal' : classification.traffic
 
   const event: FirstPartyEvent = FirstPartyEventSchema.parse({
     event_id: `srv_${crypto.randomUUID().replace(/-/g, '')}`,
@@ -1043,13 +1128,16 @@ export async function recordServerEvent(
     event_name: input.eventName,
     occurred_at: new Date().toISOString(),
     actor_key: input.actorKey,
-    visitor_id: input.visitorId ?? input.actorKey,
+    visitor_id: visitorId,
     operation_id: input.operationId,
-    path: input.path ?? '/api',
+    path: effectivePath,
     ...(effectiveUtmSource ? { utm_source: effectiveUtmSource } : {}),
     ...(input.firstTouchUtmSource ? { first_touch_utm_source: input.firstTouchUtmSource } : {}),
     is_internal: isInternal,
-    traffic: isInternal ? 'internal' : 'human',
+    traffic,
+    ...(cf?.country ? { country: cf.country } : {}),
+    ...(cf?.asn !== undefined ? { asn: cf.asn } : {}),
+    ...(cf?.asOrganization ? { as_org: cf.asOrganization } : {}),
     props: eventProps,
   })
 
@@ -1089,6 +1177,8 @@ export interface DashboardEventForwarderOptions {
   ingestUrl?: string
   projectId?: string
   env?: TargetEnv
+  /** Explicitly opt in to forwarding events when `env === 'local'` to a non-loopback endpoint. Default: `false`. */
+  allowLocalForwarding?: boolean
   token: string
   chunkSize?: number
   timeoutMs?: number
@@ -1101,12 +1191,16 @@ export interface DashboardEventForwarderOptions {
 export interface DashboardEventForwardResult {
   ok: boolean
   attempted: number
+  queued: number
   accepted: number
   duplicates: number
   rejected: number
+  unconfirmed: number
   chunksSent: number
   failedChunks: number
   errors: string[]
+  rejectedIds?: string[]
+  unconfirmedIds?: string[]
 }
 
 export interface EdgeExecutionContextLike {
@@ -1121,30 +1215,62 @@ export interface DashboardEventForwarder {
   ): Promise<DashboardEventForwardResult>
 }
 
+const VALID_FORWARD_TARGET_ENVS: ReadonlySet<string> = new Set(['local', 'sandbox', 'production'])
+
+function isLoopbackBaseUrl(baseUrl: string): boolean {
+  try {
+    const host = new URL(baseUrl).hostname.toLowerCase()
+    return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]'
+  } catch {
+    return false
+  }
+}
+
 function resolveDashboardBatchUrl(
   options: {
     baseUrl?: string
     ingestUrl?: string
     projectId?: string
-    env?: TargetEnv
+    env?: TargetEnv | string
+    allowLocalForwarding?: boolean
     serviceBinding?: ServiceBindingFetcher
   },
   suffix: 'events/batch' | 'usage-costs/batch' | 'billing/facts',
-): string | null {
+): { url: string | null; reason?: string } {
   const direct = options.ingestUrl?.trim()
-  if (direct) return direct
+  if (direct) return { url: direct }
 
   const base =
     options.baseUrl?.trim().replace(/\/+$/, '') ||
     (options.serviceBinding ? 'https://dashboard.internal' : '')
   const projectId = options.projectId?.trim()
-  if (!base || !projectId) return null
+  if (!base || !projectId) return { url: null }
 
-  const env = options.env ?? 'production'
-  return `${base}/v1/projects/${encodeURIComponent(projectId)}/environments/${encodeURIComponent(env)}/${suffix}`
+  const rawEnv = typeof options.env === 'string' ? options.env.trim().toLowerCase() : ''
+  if (!rawEnv || !VALID_FORWARD_TARGET_ENVS.has(rawEnv)) {
+    return {
+      url: null,
+      reason: `Dashboard forwarder blocked: invalid or missing env "${rawEnv || 'missing'}" (never defaults to production)`,
+    }
+  }
+  if (
+    rawEnv === 'local' &&
+    options.allowLocalForwarding !== true &&
+    !options.serviceBinding &&
+    (!options.baseUrl || !isLoopbackBaseUrl(base))
+  ) {
+    return {
+      url: null,
+      reason: 'Dashboard forwarder blocked: local environment remote forwarding is disabled by default',
+    }
+  }
+
+  return {
+    url: `${base}/v1/projects/${encodeURIComponent(projectId)}/environments/${encodeURIComponent(rawEnv)}/${suffix}`,
+  }
 }
 
-function resolveDashboardIngestUrl(options: DashboardEventForwarderOptions): string | null {
+function resolveDashboardIngestUrl(options: DashboardEventForwarderOptions): { url: string | null; reason?: string } {
   return resolveDashboardBatchUrl(options, 'events/batch')
 }
 
@@ -1188,38 +1314,239 @@ function createTimeoutSignal(timeoutMs: number): AbortSignal | undefined {
   return undefined
 }
 
-function parseAckCounts(
-  body: unknown,
-  chunkLength: number,
-): { accepted: number; duplicates: number; rejected: number } {
+export interface ParsedAckCounts {
+  valid: boolean
+  queued: number
+  accepted: number
+  duplicates: number
+  rejected: number
+  unconfirmed: number
+  queuedIds?: string[]
+  acceptedIds?: string[]
+  duplicateIds?: string[]
+  rejectedIds?: string[]
+  reason?: string
+}
+
+function extractReceiptIdArray(items: readonly unknown[]): string[] {
+  const ids: string[] = []
+  for (const item of items) {
+    if (typeof item === 'string' && item.trim().length > 0) {
+      ids.push(item.trim())
+    } else if (item && typeof item === 'object') {
+      const rec = item as Record<string, unknown>
+      const id =
+        typeof rec.event_id === 'string'
+          ? rec.event_id
+          : typeof rec.id === 'string'
+            ? rec.id
+            : typeof rec.operation_id === 'string'
+              ? rec.operation_id
+              : null
+      if (id && id.trim().length > 0) ids.push(id.trim())
+    }
+  }
+  return ids
+}
+
+export function parseAckCounts(body: unknown, chunkLength: number): ParsedAckCounts {
+  const expected = Math.max(0, Math.floor(chunkLength))
+  if (expected === 0) {
+    return { valid: true, queued: 0, accepted: 0, duplicates: 0, rejected: 0, unconfirmed: 0 }
+  }
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
-    return { accepted: chunkLength, duplicates: 0, rejected: 0 }
+    return {
+      valid: false,
+      queued: 0,
+      accepted: 0,
+      duplicates: 0,
+      rejected: 0,
+      unconfirmed: expected,
+      reason: 'invalid_ack_body',
+    }
   }
   const rec = body as Record<string, unknown>
-  const countField = (val: unknown): number | undefined => {
-    if (Array.isArray(val)) return val.length
-    if (typeof val === 'number' && Number.isFinite(val) && val >= 0) return val
-    return undefined
+  const parseField = (
+    val: unknown,
+  ):
+    | { present: false }
+    | { present: true; valid: false }
+    | { present: true; valid: true; count: number; ids?: string[] } => {
+    if (val === undefined) return { present: false }
+    if (Array.isArray(val)) {
+      const ids = extractReceiptIdArray(val)
+      if (val.length > 0 && ids.length !== val.length) {
+        return { present: true, valid: false }
+      }
+      return { present: true, valid: true, count: val.length, ids }
+    }
+    if (typeof val === 'number' && Number.isInteger(val) && val >= 0) {
+      return { present: true, valid: true, count: val }
+    }
+    return { present: true, valid: false }
   }
 
-  const acc = countField(rec.accepted)
-  const dup = countField(rec.duplicates)
-  const rej = countField(rec.rejected)
+  const queuedField = parseField(rec.queued)
+  const accField = parseField(rec.accepted)
+  const dupField = parseField(rec.duplicates)
+  const rejField = parseField(rec.rejected)
 
-  if (acc === undefined && dup === undefined && rej === undefined) {
-    return { accepted: chunkLength, duplicates: 0, rejected: 0 }
+  if (
+    (queuedField.present && !queuedField.valid) ||
+    (accField.present && !accField.valid) ||
+    (dupField.present && !dupField.valid) ||
+    (rejField.present && !rejField.valid)
+  ) {
+    return {
+      valid: false,
+      queued: 0,
+      accepted: 0,
+      duplicates: 0,
+      rejected: 0,
+      unconfirmed: expected,
+      reason: 'malformed_ack_counts',
+    }
   }
+
+  if (!queuedField.present && !accField.present && !dupField.present && !rejField.present) {
+    return {
+      valid: false,
+      queued: 0,
+      accepted: 0,
+      duplicates: 0,
+      rejected: 0,
+      unconfirmed: expected,
+      reason: 'missing_ack_counts',
+    }
+  }
+
+  const queued = queuedField.present && queuedField.valid ? queuedField.count : 0
+  const accepted = accField.present && accField.valid ? accField.count : 0
+  const duplicates = dupField.present && dupField.valid ? dupField.count : 0
+  const rejected = rejField.present && rejField.valid ? rejField.count : 0
+  const accounted = queued + accepted + duplicates + rejected
+
+  if (accounted > expected) {
+    return {
+      valid: false,
+      queued: 0,
+      accepted: 0,
+      duplicates: 0,
+      rejected: 0,
+      unconfirmed: expected,
+      reason: `ack_count_exceeds_batch (${accounted} > ${expected})`,
+    }
+  }
+
+  if (rec.ok === false && rejected === 0 && accounted === expected) {
+    return {
+      valid: false,
+      queued: 0,
+      accepted: 0,
+      duplicates: 0,
+      rejected: 0,
+      unconfirmed: expected,
+      reason: 'ack_explicit_ok_false',
+    }
+  }
+
+  const unconfirmed = Math.max(0, expected - accounted)
   return {
-    accepted: acc ?? 0,
-    duplicates: dup ?? 0,
-    rejected: rej ?? 0,
+    valid: true,
+    queued,
+    accepted,
+    duplicates,
+    rejected,
+    unconfirmed,
+    ...(queuedField.present && queuedField.valid && queuedField.ids ? { queuedIds: queuedField.ids } : {}),
+    ...(accField.present && accField.valid && accField.ids ? { acceptedIds: accField.ids } : {}),
+    ...(dupField.present && dupField.valid && dupField.ids ? { duplicateIds: dupField.ids } : {}),
+    ...(rejField.present && rejField.valid && rejField.ids ? { rejectedIds: rejField.ids } : {}),
+    ...(unconfirmed > 0 ? { reason: `partial_ack_unconfirmed (${unconfirmed}/${expected})` } : {}),
   }
+}
+
+async function parseForwarderReceiptResponse(
+  res: Response,
+  chunkLength: number,
+): Promise<ParsedAckCounts> {
+  const contentType = res.headers?.get('content-type')?.toLowerCase() ?? ''
+  if (contentType.includes('text/html') || contentType.includes('application/xhtml')) {
+    await res.text().catch(() => '')
+    return {
+      valid: false,
+      queued: 0,
+      accepted: 0,
+      duplicates: 0,
+      rejected: 0,
+      unconfirmed: chunkLength,
+      reason: `non_json_html_response (${contentType})`,
+    }
+  }
+  const text = await res.text().catch(() => '')
+  const trimmed = text.trim()
+  if (trimmed.length === 0) {
+    return {
+      valid: false,
+      queued: 0,
+      accepted: 0,
+      duplicates: 0,
+      rejected: 0,
+      unconfirmed: chunkLength,
+      reason: 'empty_ack_body',
+    }
+  }
+  if (/^(?:<!doctype\s+html|<html\b)/i.test(trimmed)) {
+    return {
+      valid: false,
+      queued: 0,
+      accepted: 0,
+      duplicates: 0,
+      rejected: 0,
+      unconfirmed: chunkLength,
+      reason: 'non_json_html_response',
+    }
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(trimmed)
+  } catch {
+    return {
+      valid: false,
+      queued: 0,
+      accepted: 0,
+      duplicates: 0,
+      rejected: 0,
+      unconfirmed: chunkLength,
+      reason: 'unparseable_json_ack',
+    }
+  }
+  return parseAckCounts(parsed, chunkLength)
+}
+
+function computeUnconfirmedIdsFromReceipt(
+  chunkIds: readonly string[],
+  counts: ParsedAckCounts,
+): string[] {
+  if (counts.unconfirmed <= 0 || chunkIds.length === 0) return []
+  if (!counts.valid) return [...chunkIds]
+  if (counts.queuedIds || counts.acceptedIds || counts.duplicateIds || counts.rejectedIds) {
+    const accounted = new Set<string>([
+      ...(counts.queuedIds ?? []),
+      ...(counts.acceptedIds ?? []),
+      ...(counts.duplicateIds ?? []),
+      ...(counts.rejectedIds ?? []),
+    ])
+    const missing = chunkIds.filter((id) => !accounted.has(id))
+    if (missing.length > 0) return missing
+  }
+  return [...chunkIds]
 }
 
 /**
  * Edge-safe batch event forwarder from a site Worker (`POST /e`) to the AISaaS Dashboard
  * event ingestion API. Chunks events, retries transient failures (network, 429, 5xx),
- * and never throws.
+ * validates strict JSON business receipts, and never throws.
  */
 export async function forwardEventsToDashboard(
   events: readonly FirstPartyEvent[],
@@ -1229,9 +1556,11 @@ export async function forwardEventsToDashboard(
     return {
       ok: true,
       attempted: 0,
+      queued: 0,
       accepted: 0,
       duplicates: 0,
       rejected: 0,
+      unconfirmed: 0,
       chunksSent: 0,
       failedChunks: 0,
       errors: [],
@@ -1256,21 +1585,28 @@ export async function forwardEventsToDashboard(
     chunks.push(normalizedEvents.slice(i, i + chunkSize))
   }
 
-  const url = resolveDashboardIngestUrl(options)
-  if (!url) {
-    const err = new Error('Dashboard event forwarder requires ingestUrl or baseUrl + projectId')
+  const resolvedUrl = resolveDashboardIngestUrl(options)
+  if (!resolvedUrl.url) {
+    const err = new Error(
+      resolvedUrl.reason ??
+        'Dashboard event forwarder requires ingestUrl or baseUrl + projectId + valid env',
+    )
     safeInvokeOnError(options.onError, err, 0)
     return {
       ok: false,
       attempted: events.length,
+      queued: 0,
       accepted: 0,
       duplicates: 0,
       rejected: 0,
+      unconfirmed: events.length,
       chunksSent: 0,
       failedChunks: chunks.length,
       errors: [err.message],
+      unconfirmedIds: normalizedEvents.map((e) => e.event_id),
     }
   }
+  const url = resolvedUrl.url
 
   const token = options.token?.trim()
   if (!token) {
@@ -1279,12 +1615,15 @@ export async function forwardEventsToDashboard(
     return {
       ok: false,
       attempted: events.length,
+      queued: 0,
       accepted: 0,
       duplicates: 0,
       rejected: 0,
+      unconfirmed: events.length,
       chunksSent: 0,
       failedChunks: chunks.length,
       errors: [err.message],
+      unconfirmedIds: normalizedEvents.map((e) => e.event_id),
     }
   }
 
@@ -1296,24 +1635,32 @@ export async function forwardEventsToDashboard(
     return {
       ok: false,
       attempted: events.length,
+      queued: 0,
       accepted: 0,
       duplicates: 0,
       rejected: 0,
+      unconfirmed: events.length,
       chunksSent: 0,
       failedChunks: chunks.length,
       errors: [err.message],
+      unconfirmedIds: normalizedEvents.map((e) => e.event_id),
     }
   }
 
+  let queued = 0
   let accepted = 0
   let duplicates = 0
   let rejected = 0
+  let unconfirmed = 0
   let chunksSent = 0
   let failedChunks = 0
   const errors: string[] = []
+  const rejectedIds: string[] = []
+  const unconfirmedIds: string[] = []
 
   for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex++) {
     const chunk = chunks[chunkIndex]
+    const chunkIds = chunk.map((e) => e.event_id)
     const body = JSON.stringify({ events: chunk })
     let succeeded = false
     let lastError: unknown = null
@@ -1333,19 +1680,25 @@ export async function forwardEventsToDashboard(
         })
 
         if (res.ok) {
-          let parsed: unknown = null
-          try {
-            const text = await res.text()
-            if (text.trim().length > 0) {
-              parsed = JSON.parse(text)
-            }
-          } catch {
-            parsed = null
+          const counts = await parseForwarderReceiptResponse(res, chunk.length)
+          if (!counts.valid) {
+            lastMessage = `Chunk ${chunkIndex} unconfirmed receipt: ${counts.reason ?? 'invalid_ack'}`
+            lastError = new Error(lastMessage)
+            break
           }
-          const counts = parseAckCounts(parsed, chunk.length)
+          queued += counts.queued
           accepted += counts.accepted
           duplicates += counts.duplicates
           rejected += counts.rejected
+          unconfirmed += counts.unconfirmed
+          if (counts.rejectedIds?.length) rejectedIds.push(...counts.rejectedIds)
+          if (counts.unconfirmed > 0) {
+            unconfirmedIds.push(...computeUnconfirmedIdsFromReceipt(chunkIds, counts))
+            errors.push(`Chunk ${chunkIndex} partial receipt: unconfirmed=${counts.unconfirmed}`)
+          }
+          if (counts.rejected > 0) {
+            errors.push(`Chunk ${chunkIndex} rejected=${counts.rejected}`)
+          }
           chunksSent += 1
           succeeded = true
           break
@@ -1374,20 +1727,26 @@ export async function forwardEventsToDashboard(
 
     if (!succeeded) {
       failedChunks += 1
+      unconfirmed += chunk.length
+      unconfirmedIds.push(...chunkIds)
       errors.push(lastMessage)
       safeInvokeOnError(options.onError, lastError, chunkIndex)
     }
   }
 
   return {
-    ok: failedChunks === 0,
+    ok: failedChunks === 0 && rejected === 0 && unconfirmed === 0,
     attempted: events.length,
+    queued,
     accepted,
     duplicates,
     rejected,
+    unconfirmed,
     chunksSent,
     failedChunks,
     errors,
+    ...(rejectedIds.length > 0 ? { rejectedIds } : {}),
+    ...(unconfirmedIds.length > 0 ? { unconfirmedIds } : {}),
   }
 }
 
@@ -1429,6 +1788,7 @@ export interface DashboardUsageCostForwarderOptions {
   ingestUrl?: string
   projectId?: string
   env?: TargetEnv
+  allowLocalForwarding?: boolean
   token: string
   chunkSize?: number
   timeoutMs?: number
@@ -1459,7 +1819,7 @@ function isQaUsageCostRecord(record: DashboardUsageCostRecord): boolean {
  * `/v1/projects/:id/environments/:env/usage-costs/batch`.
  * Supports optional Cloudflare Service Binding (`serviceBinding`) to prevent same-account Worker Error 1042.
  * Skips QA-flagged records (`is_qa: true` or `traffic_class: 'qa'`) by default unless `skipQa: false`.
- * Chunks records, retries transient failures (network, 429, 5xx), and never throws.
+ * Chunks records, retries transient failures (network, 429, 5xx), validates strict JSON receipts, and never throws.
  */
 export async function forwardUsageCostsToDashboard(
   records: readonly DashboardUsageCostRecord[],
@@ -1472,9 +1832,11 @@ export async function forwardUsageCostsToDashboard(
     return {
       ok: true,
       attempted: 0,
+      queued: 0,
       accepted: 0,
       duplicates: 0,
       rejected: 0,
+      unconfirmed: 0,
       chunksSent: 0,
       failedChunks: 0,
       errors: [],
@@ -1495,21 +1857,28 @@ export async function forwardUsageCostsToDashboard(
     chunks.push(filteredRecords.slice(i, i + chunkSize))
   }
 
-  const url = resolveDashboardBatchUrl(options, 'usage-costs/batch')
-  if (!url) {
-    const err = new Error('Dashboard usage-cost forwarder requires ingestUrl or (baseUrl|serviceBinding) + projectId')
+  const resolvedUrl = resolveDashboardBatchUrl(options, 'usage-costs/batch')
+  if (!resolvedUrl.url) {
+    const err = new Error(
+      resolvedUrl.reason ??
+        'Dashboard usage-cost forwarder requires ingestUrl or (baseUrl|serviceBinding) + projectId + valid env',
+    )
     safeInvokeOnError(options.onError, err, 0)
     return {
       ok: false,
       attempted: filteredRecords.length,
+      queued: 0,
       accepted: 0,
       duplicates: 0,
       rejected: 0,
+      unconfirmed: filteredRecords.length,
       chunksSent: 0,
       failedChunks: chunks.length,
       errors: [err.message],
+      unconfirmedIds: filteredRecords.map((r) => r.attempt_id || r.operation_id),
     }
   }
+  const url = resolvedUrl.url
 
   const token = options.token?.trim()
   if (!token) {
@@ -1518,12 +1887,15 @@ export async function forwardUsageCostsToDashboard(
     return {
       ok: false,
       attempted: filteredRecords.length,
+      queued: 0,
       accepted: 0,
       duplicates: 0,
       rejected: 0,
+      unconfirmed: filteredRecords.length,
       chunksSent: 0,
       failedChunks: chunks.length,
       errors: [err.message],
+      unconfirmedIds: filteredRecords.map((r) => r.attempt_id || r.operation_id),
     }
   }
 
@@ -1534,24 +1906,32 @@ export async function forwardUsageCostsToDashboard(
     return {
       ok: false,
       attempted: filteredRecords.length,
+      queued: 0,
       accepted: 0,
       duplicates: 0,
       rejected: 0,
+      unconfirmed: filteredRecords.length,
       chunksSent: 0,
       failedChunks: chunks.length,
       errors: [err.message],
+      unconfirmedIds: filteredRecords.map((r) => r.attempt_id || r.operation_id),
     }
   }
 
+  let queued = 0
   let accepted = 0
   let duplicates = 0
   let rejected = 0
+  let unconfirmed = 0
   let chunksSent = 0
   let failedChunks = 0
   const errors: string[] = []
+  const rejectedIds: string[] = []
+  const unconfirmedIds: string[] = []
 
   for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex++) {
     const chunk = chunks[chunkIndex]
+    const chunkIds = chunk.map((r) => r.attempt_id || r.operation_id)
     const body = JSON.stringify({ records: chunk })
     let succeeded = false
     let lastError: unknown = null
@@ -1571,19 +1951,25 @@ export async function forwardUsageCostsToDashboard(
         })
 
         if (res.ok) {
-          let parsed: unknown = null
-          try {
-            const text = await res.text()
-            if (text.trim().length > 0) {
-              parsed = JSON.parse(text)
-            }
-          } catch {
-            parsed = null
+          const counts = await parseForwarderReceiptResponse(res, chunk.length)
+          if (!counts.valid) {
+            lastMessage = `Chunk ${chunkIndex} unconfirmed receipt: ${counts.reason ?? 'invalid_ack'}`
+            lastError = new Error(lastMessage)
+            break
           }
-          const counts = parseAckCounts(parsed, chunk.length)
+          queued += counts.queued
           accepted += counts.accepted
           duplicates += counts.duplicates
           rejected += counts.rejected
+          unconfirmed += counts.unconfirmed
+          if (counts.rejectedIds?.length) rejectedIds.push(...counts.rejectedIds)
+          if (counts.unconfirmed > 0) {
+            unconfirmedIds.push(...computeUnconfirmedIdsFromReceipt(chunkIds, counts))
+            errors.push(`Chunk ${chunkIndex} partial receipt: unconfirmed=${counts.unconfirmed}`)
+          }
+          if (counts.rejected > 0) {
+            errors.push(`Chunk ${chunkIndex} rejected=${counts.rejected}`)
+          }
           chunksSent += 1
           succeeded = true
           break
@@ -1612,20 +1998,26 @@ export async function forwardUsageCostsToDashboard(
 
     if (!succeeded) {
       failedChunks += 1
+      unconfirmed += chunk.length
+      unconfirmedIds.push(...chunkIds)
       errors.push(lastMessage)
       safeInvokeOnError(options.onError, lastError, chunkIndex)
     }
   }
 
   return {
-    ok: failedChunks === 0,
+    ok: failedChunks === 0 && rejected === 0 && unconfirmed === 0,
     attempted: filteredRecords.length,
+    queued,
     accepted,
     duplicates,
     rejected,
+    unconfirmed,
     chunksSent,
     failedChunks,
     errors,
+    ...(rejectedIds.length > 0 ? { rejectedIds } : {}),
+    ...(unconfirmedIds.length > 0 ? { unconfirmedIds } : {}),
   }
 }
 
@@ -1661,6 +2053,245 @@ export function createDashboardUsageCostForwarder(
   }
 }
 
+const ZERO_DECIMAL_CURRENCIES = [
+  'BIF',
+  'CLP',
+  'DJF',
+  'GNF',
+  'ISK',
+  'JPY',
+  'KMF',
+  'KRW',
+  'MGA',
+  'PYG',
+  'RWF',
+  'UGX',
+  'VND',
+  'VUV',
+  'XAF',
+  'XOF',
+  'XPF',
+] as const
+
+const THREE_DECIMAL_CURRENCIES = ['BHD', 'IQD', 'JOD', 'KWD', 'LYD', 'OMR', 'TND'] as const
+
+const TWO_DECIMAL_CURRENCIES = [
+  'AED',
+  'AFN',
+  'ALL',
+  'AMD',
+  'ANG',
+  'AOA',
+  'ARS',
+  'AUD',
+  'AWG',
+  'AZN',
+  'BAM',
+  'BBD',
+  'BDT',
+  'BGN',
+  'BMD',
+  'BND',
+  'BOB',
+  'BRL',
+  'BSD',
+  'BTN',
+  'BWP',
+  'BYN',
+  'BZD',
+  'CAD',
+  'CDF',
+  'CHF',
+  'CNY',
+  'COP',
+  'CRC',
+  'CUP',
+  'CVE',
+  'CZK',
+  'DKK',
+  'DOP',
+  'DZD',
+  'EGP',
+  'ERN',
+  'ETB',
+  'EUR',
+  'FJD',
+  'FKP',
+  'GBP',
+  'GEL',
+  'GHS',
+  'GIP',
+  'GMD',
+  'GTQ',
+  'GYD',
+  'HKD',
+  'HNL',
+  'HRK',
+  'HTG',
+  'HUF',
+  'IDR',
+  'ILS',
+  'INR',
+  'IRR',
+  'JMD',
+  'KES',
+  'KGS',
+  'KHR',
+  'KYD',
+  'KZT',
+  'LAK',
+  'LBP',
+  'LKR',
+  'LRD',
+  'LSL',
+  'MAD',
+  'MDL',
+  'MKD',
+  'MMK',
+  'MNT',
+  'MOP',
+  'MUR',
+  'MVR',
+  'MWK',
+  'MXN',
+  'MYR',
+  'MZN',
+  'NAD',
+  'NGN',
+  'NIO',
+  'NOK',
+  'NPR',
+  'NZD',
+  'PAB',
+  'PEN',
+  'PGK',
+  'PHP',
+  'PKR',
+  'PLN',
+  'QAR',
+  'RON',
+  'RSD',
+  'RUB',
+  'SAR',
+  'SBD',
+  'SCR',
+  'SDG',
+  'SEK',
+  'SGD',
+  'SHP',
+  'SLE',
+  'SLL',
+  'SOS',
+  'SRD',
+  'SSP',
+  'STN',
+  'SYP',
+  'SZL',
+  'THB',
+  'TJS',
+  'TMT',
+  'TOP',
+  'TRY',
+  'TTD',
+  'TWD',
+  'TZS',
+  'UAH',
+  'USD',
+  'UYU',
+  'UZS',
+  'VES',
+  'WST',
+  'XCD',
+  'YER',
+  'ZAR',
+  'ZMW',
+  'ZWL',
+] as const
+
+/** Unified ISO-4217 minor-unit exponent map (0-, 2-, and 3-decimal currencies). */
+export const ISO_CURRENCY_MINOR_UNITS: Readonly<Record<string, number>> = Object.freeze({
+  ...Object.fromEntries(ZERO_DECIMAL_CURRENCIES.map((c) => [c, 0])),
+  ...Object.fromEntries(TWO_DECIMAL_CURRENCIES.map((c) => [c, 2])),
+  ...Object.fromEntries(THREE_DECIMAL_CURRENCIES.map((c) => [c, 3])),
+})
+
+export function normalizeCurrencyCode(raw?: string | null): string | null {
+  if (typeof raw !== 'string') return null
+  const upper = raw.trim().toUpperCase()
+  return /^[A-Z]{3}$/.test(upper) ? upper : null
+}
+
+/**
+ * Return the ISO-4217 minor-unit decimal exponent (`0`, `2`, or `3`) for a known currency,
+ * or `null` when currency is missing/unrecognized so unknown precisions are never silently divided by 100.
+ */
+export function getCurrencyMinorUnitExponent(currency?: string | null): number | null {
+  const code = normalizeCurrencyCode(currency)
+  if (!code) return null
+  return Object.prototype.hasOwnProperty.call(ISO_CURRENCY_MINOR_UNITS, code)
+    ? ISO_CURRENCY_MINOR_UNITS[code]!
+    : null
+}
+
+export function parseMinorUnitsInt(raw?: string | number | null): number | null {
+  if (raw === undefined || raw === null) return null
+  if (typeof raw === 'string' && raw.trim().length === 0) return null
+  const num = typeof raw === 'number' ? raw : Number(raw)
+  if (!Number.isFinite(num)) return null
+  return Math.abs(Math.round(num))
+}
+
+export function minorUnitsToMajor(
+  raw: string | number | null | undefined,
+  currency?: string | null,
+): number | undefined {
+  const minor = parseMinorUnitsInt(raw)
+  if (minor === null) return undefined
+  const exp = getCurrencyMinorUnitExponent(currency)
+  if (exp === null) return undefined
+  if (exp === 0) return minor
+  return Number((minor / 10 ** exp).toFixed(exp))
+}
+
+export interface VerifiedFxConversion {
+  rateToUsd: number
+  source: string
+  asOf: string
+}
+
+/**
+ * Convert native integer minor units to USD major units ONLY when `currency === 'USD'`
+ * or when an explicit verified FX conversion is provided. Never mislabels JPY/EUR/KWD raw values as USD.
+ */
+export function minorUnitsToUsd(
+  raw: string | number | null | undefined,
+  currency?: string | null,
+  fx?: VerifiedFxConversion | null,
+): number | undefined {
+  const minor = parseMinorUnitsInt(raw)
+  if (minor === null) return undefined
+  const code = normalizeCurrencyCode(currency)
+  if (!code) return undefined
+  if (code === 'USD') {
+    return Number((minor / 100).toFixed(2))
+  }
+  if (
+    fx &&
+    typeof fx.rateToUsd === 'number' &&
+    Number.isFinite(fx.rateToUsd) &&
+    fx.rateToUsd > 0 &&
+    typeof fx.source === 'string' &&
+    fx.source.trim().length > 0 &&
+    typeof fx.asOf === 'string' &&
+    fx.asOf.trim().length > 0
+  ) {
+    const major = minorUnitsToMajor(minor, code)
+    if (major === undefined) return undefined
+    return Number((major * fx.rateToUsd).toFixed(6))
+  }
+  return undefined
+}
+
 export type DashboardPaymentFactType =
   | 'subscription_charge'
   | 'one_time_charge'
@@ -1669,6 +2300,8 @@ export type DashboardPaymentFactType =
   | 'fee'
 
 export type DashboardPaymentFactInterval = 'month' | 'year' | 'week' | 'one_time'
+
+export type DashboardPaymentFactPlanMode = 'subscription' | 'one_time'
 
 export type DashboardPaymentFactStatus =
   | 'paid'
@@ -1684,14 +2317,165 @@ export interface DashboardPaymentFact {
   subscription_id?: string
   actor_key: string
   fact_type: DashboardPaymentFactType
+  plan_mode?: DashboardPaymentFactPlanMode
   billing_interval?: DashboardPaymentFactInterval
+  /** Explicit subscription billing interval in months (`1`, `3`, `6`, `12`, ...); omitted/`null` for one-time payments. */
+  billing_interval_months?: number | null
+  /** Backwards-compatible alias kept in sync with `billing_interval_months` for subscriptions. */
   period_months?: number
+  /** Exact integer gross amount in native currency minor units. */
+  gross_minor?: number
+  /** Exact integer refund amount in native currency minor units. */
+  refund_minor?: number
+  /** Exact integer fee amount in native currency minor units. */
+  fee_minor?: number
+  /** ISO-4217 minor-unit decimal exponent for `currency` (`0`, `2`, `3`, or `null` if unknown). */
+  currency_minor_unit_exponent?: number | null
+  /** Populated ONLY when `currency === 'USD'` or an explicit verified FX conversion is provided. */
   gross_usd?: number
   refund_usd?: number
   fee_usd?: number
+  fx_rate_to_usd?: number
+  fx_source?: string
+  fx_as_of?: string
   currency?: string
   status?: DashboardPaymentFactStatus
   occurred_at: string
+  diagnostics?: string[]
+}
+
+export interface BuildDashboardPaymentFactInput {
+  provider?: string
+  event_id: string
+  order_id?: string
+  subscription_id?: string
+  actor_key: string
+  fact_type: DashboardPaymentFactType
+  plan_mode?: DashboardPaymentFactPlanMode
+  billing_interval?: DashboardPaymentFactInterval
+  billing_interval_months?: number | null
+  gross_minor?: string | number | null
+  refund_minor?: string | number | null
+  fee_minor?: string | number | null
+  currency?: string | null
+  fx?: VerifiedFxConversion | null
+  status?: DashboardPaymentFactStatus
+  occurred_at: string
+  diagnostics?: readonly string[]
+}
+
+/**
+ * Construct a normalized `DashboardPaymentFact` carrying exact integer native minor units,
+ * validated ISO currency precision, USD major fields ONLY for USD (or verified FX), and
+ * explicit `billing_interval_months` / `plan_mode` without silently defaulting one-time or annual plans to 1-month MRR.
+ */
+export function buildDashboardPaymentFact(
+  input: BuildDashboardPaymentFactInput,
+): DashboardPaymentFact {
+  const diagnostics: string[] = [...(input.diagnostics ?? [])]
+  const rawCurrency = typeof input.currency === 'string' ? input.currency.trim().toUpperCase() : ''
+  const currency = normalizeCurrencyCode(rawCurrency)
+  const exponent = currency ? getCurrencyMinorUnitExponent(currency) : null
+
+  if (!rawCurrency) {
+    diagnostics.push('missing_currency')
+  } else if (!currency || exponent === null) {
+    diagnostics.push(`unknown_currency_precision:${rawCurrency}`)
+  }
+
+  const grossMinor = parseMinorUnitsInt(input.gross_minor)
+  const refundMinor = parseMinorUnitsInt(input.refund_minor)
+  const feeMinor = parseMinorUnitsInt(input.fee_minor)
+
+  const hasVerifiedFx = Boolean(
+    currency &&
+      currency !== 'USD' &&
+      exponent !== null &&
+      input.fx &&
+      typeof input.fx.rateToUsd === 'number' &&
+      Number.isFinite(input.fx.rateToUsd) &&
+      input.fx.rateToUsd > 0 &&
+      typeof input.fx.source === 'string' &&
+      input.fx.source.trim().length > 0 &&
+      typeof input.fx.asOf === 'string' &&
+      input.fx.asOf.trim().length > 0,
+  )
+
+  const grossUsd =
+    grossMinor !== null && currency ? minorUnitsToUsd(grossMinor, currency, input.fx) : undefined
+  const refundUsd =
+    refundMinor !== null && currency ? minorUnitsToUsd(refundMinor, currency, input.fx) : undefined
+  const feeUsd =
+    feeMinor !== null && currency ? minorUnitsToUsd(feeMinor, currency, input.fx) : undefined
+
+  const isOneTime =
+    input.plan_mode === 'one_time' ||
+    input.billing_interval === 'one_time' ||
+    input.fact_type === 'one_time_charge'
+  const planMode: DashboardPaymentFactPlanMode =
+    input.plan_mode ?? (isOneTime ? 'one_time' : 'subscription')
+
+  let billingInterval: DashboardPaymentFactInterval | undefined = input.billing_interval
+  let intervalMonths: number | undefined
+
+  if (planMode === 'one_time') {
+    billingInterval = 'one_time'
+    intervalMonths = undefined
+  } else {
+    const explicitMonths =
+      typeof input.billing_interval_months === 'number' &&
+      Number.isInteger(input.billing_interval_months) &&
+      input.billing_interval_months > 0
+        ? input.billing_interval_months
+        : undefined
+    if (explicitMonths !== undefined) {
+      intervalMonths = explicitMonths
+      if (!billingInterval) {
+        billingInterval = explicitMonths === 12 ? 'year' : 'month'
+      }
+    } else if (billingInterval === 'year') {
+      intervalMonths = 12
+    } else if (billingInterval === 'month') {
+      intervalMonths = 1
+    } else if (billingInterval !== 'week') {
+      diagnostics.push('unknown_billing_interval')
+    }
+  }
+
+  return {
+    ...(input.provider ? { provider: input.provider } : {}),
+    event_id: input.event_id,
+    ...(input.order_id ? { order_id: input.order_id } : {}),
+    ...(input.subscription_id ? { subscription_id: input.subscription_id } : {}),
+    actor_key: input.actor_key,
+    fact_type: input.fact_type,
+    plan_mode: planMode,
+    ...(billingInterval ? { billing_interval: billingInterval } : {}),
+    ...(intervalMonths !== undefined
+      ? { billing_interval_months: intervalMonths, period_months: intervalMonths }
+      : {}),
+    ...(grossMinor !== null ? { gross_minor: grossMinor } : {}),
+    ...(refundMinor !== null ? { refund_minor: refundMinor } : {}),
+    ...(feeMinor !== null ? { fee_minor: feeMinor } : {}),
+    ...(currency
+      ? { currency, currency_minor_unit_exponent: exponent }
+      : rawCurrency
+        ? { currency: rawCurrency, currency_minor_unit_exponent: null }
+        : { currency_minor_unit_exponent: null }),
+    ...(grossUsd !== undefined ? { gross_usd: grossUsd } : {}),
+    ...(refundUsd !== undefined ? { refund_usd: refundUsd } : {}),
+    ...(feeUsd !== undefined ? { fee_usd: feeUsd } : {}),
+    ...(hasVerifiedFx && input.fx
+      ? {
+          fx_rate_to_usd: input.fx.rateToUsd,
+          fx_source: input.fx.source.trim(),
+          fx_as_of: input.fx.asOf.trim(),
+        }
+      : {}),
+    ...(input.status ? { status: input.status } : {}),
+    occurred_at: input.occurred_at,
+    ...(diagnostics.length > 0 ? { diagnostics: Array.from(new Set(diagnostics)) } : {}),
+  }
 }
 
 export interface DashboardPaymentFactForwarderOptions {
@@ -1699,6 +2483,7 @@ export interface DashboardPaymentFactForwarderOptions {
   ingestUrl?: string
   projectId?: string
   env?: TargetEnv
+  allowLocalForwarding?: boolean
   token: string
   chunkSize?: number
   timeoutMs?: number
@@ -1722,7 +2507,7 @@ export interface DashboardPaymentFactForwarder {
  * Edge-safe batch payment-fact forwarder targeting Dashboard
  * `POST /v1/projects/:id/environments/:env/billing/facts` (or custom `ingestUrl`).
  * Supports optional Cloudflare Service Binding (`serviceBinding`) to prevent same-account Worker Error 1042.
- * Chunks facts, retries transient failures (network, 429, 5xx), and never throws.
+ * Chunks facts, retries transient failures (network, 429, 5xx), validates strict JSON receipts, and never throws.
  */
 export async function forwardPaymentFactsToDashboard(
   facts: readonly DashboardPaymentFact[],
@@ -1732,9 +2517,11 @@ export async function forwardPaymentFactsToDashboard(
     return {
       ok: true,
       attempted: 0,
+      queued: 0,
       accepted: 0,
       duplicates: 0,
       rejected: 0,
+      unconfirmed: 0,
       chunksSent: 0,
       failedChunks: 0,
       errors: [],
@@ -1755,23 +2542,28 @@ export async function forwardPaymentFactsToDashboard(
     chunks.push(facts.slice(i, i + chunkSize))
   }
 
-  const url = resolveDashboardBatchUrl(options, 'billing/facts')
-  if (!url) {
+  const resolvedUrl = resolveDashboardBatchUrl(options, 'billing/facts')
+  if (!resolvedUrl.url) {
     const err = new Error(
-      'Dashboard payment-fact forwarder requires ingestUrl or (baseUrl|serviceBinding) + projectId',
+      resolvedUrl.reason ??
+        'Dashboard payment-fact forwarder requires ingestUrl or (baseUrl|serviceBinding) + projectId + valid env',
     )
     safeInvokeOnError(options.onError, err, 0)
     return {
       ok: false,
       attempted: facts.length,
+      queued: 0,
       accepted: 0,
       duplicates: 0,
       rejected: 0,
+      unconfirmed: facts.length,
       chunksSent: 0,
       failedChunks: chunks.length,
       errors: [err.message],
+      unconfirmedIds: facts.map((f) => f.event_id),
     }
   }
+  const url = resolvedUrl.url
 
   const token = options.token?.trim()
   if (!token) {
@@ -1780,12 +2572,15 @@ export async function forwardPaymentFactsToDashboard(
     return {
       ok: false,
       attempted: facts.length,
+      queued: 0,
       accepted: 0,
       duplicates: 0,
       rejected: 0,
+      unconfirmed: facts.length,
       chunksSent: 0,
       failedChunks: chunks.length,
       errors: [err.message],
+      unconfirmedIds: facts.map((f) => f.event_id),
     }
   }
 
@@ -1796,24 +2591,32 @@ export async function forwardPaymentFactsToDashboard(
     return {
       ok: false,
       attempted: facts.length,
+      queued: 0,
       accepted: 0,
       duplicates: 0,
       rejected: 0,
+      unconfirmed: facts.length,
       chunksSent: 0,
       failedChunks: chunks.length,
       errors: [err.message],
+      unconfirmedIds: facts.map((f) => f.event_id),
     }
   }
 
+  let queued = 0
   let accepted = 0
   let duplicates = 0
   let rejected = 0
+  let unconfirmed = 0
   let chunksSent = 0
   let failedChunks = 0
   const errors: string[] = []
+  const rejectedIds: string[] = []
+  const unconfirmedIds: string[] = []
 
   for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex++) {
     const chunk = chunks[chunkIndex]
+    const chunkIds = chunk.map((f) => f.event_id)
     const body = JSON.stringify({ facts: chunk })
     let succeeded = false
     let lastError: unknown = null
@@ -1833,19 +2636,25 @@ export async function forwardPaymentFactsToDashboard(
         })
 
         if (res.ok) {
-          let parsed: unknown = null
-          try {
-            const text = await res.text()
-            if (text.trim().length > 0) {
-              parsed = JSON.parse(text)
-            }
-          } catch {
-            parsed = null
+          const counts = await parseForwarderReceiptResponse(res, chunk.length)
+          if (!counts.valid) {
+            lastMessage = `Chunk ${chunkIndex} unconfirmed receipt: ${counts.reason ?? 'invalid_ack'}`
+            lastError = new Error(lastMessage)
+            break
           }
-          const counts = parseAckCounts(parsed, chunk.length)
+          queued += counts.queued
           accepted += counts.accepted
           duplicates += counts.duplicates
           rejected += counts.rejected
+          unconfirmed += counts.unconfirmed
+          if (counts.rejectedIds?.length) rejectedIds.push(...counts.rejectedIds)
+          if (counts.unconfirmed > 0) {
+            unconfirmedIds.push(...computeUnconfirmedIdsFromReceipt(chunkIds, counts))
+            errors.push(`Chunk ${chunkIndex} partial receipt: unconfirmed=${counts.unconfirmed}`)
+          }
+          if (counts.rejected > 0) {
+            errors.push(`Chunk ${chunkIndex} rejected=${counts.rejected}`)
+          }
           chunksSent += 1
           succeeded = true
           break
@@ -1874,20 +2683,26 @@ export async function forwardPaymentFactsToDashboard(
 
     if (!succeeded) {
       failedChunks += 1
+      unconfirmed += chunk.length
+      unconfirmedIds.push(...chunkIds)
       errors.push(lastMessage)
       safeInvokeOnError(options.onError, lastError, chunkIndex)
     }
   }
 
   return {
-    ok: failedChunks === 0,
+    ok: failedChunks === 0 && rejected === 0 && unconfirmed === 0,
     attempted: facts.length,
+    queued,
     accepted,
     duplicates,
     rejected,
+    unconfirmed,
     chunksSent,
     failedChunks,
     errors,
+    ...(rejectedIds.length > 0 ? { rejectedIds } : {}),
+    ...(unconfirmedIds.length > 0 ? { unconfirmedIds } : {}),
   }
 }
 
@@ -1962,18 +2777,77 @@ export interface RecordServerConversionInput {
   waitUntil?: (promise: Promise<unknown>) => void
 }
 
-export interface RecordServerConversionResult {
+export interface RecordServerConversionDeliveryResult {
   ok: boolean
-  deduplicated: boolean
-  visitorId: string
-  classification: TrafficClassification
-  event?: FirstPartyEvent
+  confirmed: boolean
+  sinkConfirmed: boolean
+  forwardConfirmed: boolean
   forwardResult?: DashboardEventForwardResult
   error?: string
 }
 
+export interface RecordServerConversionResult {
+  ok: boolean
+  deduplicated: boolean
+  /** True when delivery was scheduled asynchronously via `waitUntil`. */
+  queued?: boolean
+  /** True once all configured destinations (`sink` and/or `forwarder`) have confirmed delivery (or prior dedup hit). */
+  confirmed?: boolean
+  visitorId: string
+  classification: TrafficClassification
+  event?: FirstPartyEvent
+  forwardResult?: DashboardEventForwardResult
+  /** Resolves with the background delivery outcome when scheduled via `waitUntil`. */
+  deliveryPromise?: Promise<RecordServerConversionDeliveryResult>
+  error?: string
+}
+
 const DEFAULT_CONVERSION_DEDUP_MAX = 50_000
+const DEFAULT_CONVERSION_INFLIGHT_TTL_MS = 30_000
 const defaultServerConversionDedup = new Set<string>()
+
+interface ConversionInFlightEntry {
+  expiresAtMs: number
+  promise: Promise<RecordServerConversionDeliveryResult>
+}
+
+interface ConversionDestinationState {
+  sinkConfirmed: boolean
+  forwardConfirmed: boolean
+}
+
+const conversionInFlightByStore = new WeakMap<object, Map<string, ConversionInFlightEntry>>()
+const conversionDestStateByStore = new WeakMap<object, Map<string, ConversionDestinationState>>()
+
+function getInFlightMap(store: ConversionDedupStoreLike): Map<string, ConversionInFlightEntry> {
+  const key = store as unknown as object
+  let map = conversionInFlightByStore.get(key)
+  if (!map) {
+    map = new Map()
+    conversionInFlightByStore.set(key, map)
+  }
+  return map
+}
+
+function getDestStateMap(store: ConversionDedupStoreLike): Map<string, ConversionDestinationState> {
+  const key = store as unknown as object
+  let map = conversionDestStateByStore.get(key)
+  if (!map) {
+    map = new Map()
+    conversionDestStateByStore.set(key, map)
+  }
+  return map
+}
+
+function isForwardDeliveryConfirmed(result: DashboardEventForwardResult): boolean {
+  return (
+    result.ok &&
+    result.failedChunks === 0 &&
+    result.rejected === 0 &&
+    result.unconfirmed === 0 &&
+    (result.queued > 0 || result.accepted > 0 || result.duplicates > 0)
+  )
+}
 
 function readHeaderCaseInsensitive(
   headers: Headers | Record<string, string | undefined> | undefined,
@@ -2102,16 +2976,74 @@ export async function recordServerConversion(
     ? `${input.projectId}:${input.env}:${input.eventName}:${input.idempotencyKey.trim()}`
     : null
   const store = input.dedupStore ?? defaultServerConversionDedup
+  const inFlightMap = getInFlightMap(store)
+  const destStateMap = getDestStateMap(store)
+
+  const waitUntilFn =
+    input.waitUntil ??
+    (input.ctx && typeof input.ctx.waitUntil === 'function'
+      ? input.ctx.waitUntil.bind(input.ctx)
+      : undefined)
+
+  const findActiveInFlight = (): ConversionInFlightEntry | undefined => {
+    if (!dedupKey) return undefined
+    const existing = inFlightMap.get(dedupKey)
+    if (!existing) return undefined
+    if (existing.expiresAtMs <= Date.now()) {
+      inFlightMap.delete(dedupKey)
+      return undefined
+    }
+    return existing
+  }
+
+  const coalesceInFlight = async (
+    existing: ConversionInFlightEntry,
+  ): Promise<RecordServerConversionResult> => {
+    if (waitUntilFn) {
+      waitUntilFn(existing.promise)
+      return {
+        ok: true,
+        deduplicated: true,
+        queued: true,
+        confirmed: false,
+        visitorId,
+        classification,
+        deliveryPromise: existing.promise,
+      }
+    }
+    const outcome = await existing.promise
+    return {
+      ok: outcome.ok,
+      deduplicated: true,
+      queued: false,
+      confirmed: outcome.confirmed,
+      visitorId,
+      classification,
+      ...(outcome.forwardResult ? { forwardResult: outcome.forwardResult } : {}),
+      ...(outcome.error ? { error: outcome.error } : {}),
+    }
+  }
 
   if (dedupKey) {
+    const alreadyInFlight = findActiveInFlight()
+    if (alreadyInFlight) {
+      return coalesceInFlight(alreadyInFlight)
+    }
     const alreadySeen = await store.has(dedupKey)
     if (alreadySeen) {
       return {
         ok: true,
         deduplicated: true,
+        queued: false,
+        confirmed: true,
         visitorId,
         classification,
       }
+    }
+    // Re-check in-flight lock after async store.has() to safely coalesce concurrent callers
+    const racedInFlight = findActiveInFlight()
+    if (racedInFlight) {
+      return coalesceInFlight(racedInFlight)
     }
   }
 
@@ -2141,7 +3073,7 @@ export async function recordServerConversion(
     props: validatedProps,
   })
 
-  const markDedup = async () => {
+  const markConfirmedDedup = async () => {
     if (!dedupKey) return
     if (store === defaultServerConversionDedup) {
       while (defaultServerConversionDedup.size >= DEFAULT_CONVERSION_DEDUP_MAX) {
@@ -2151,6 +3083,7 @@ export async function recordServerConversion(
       }
     }
     await store.add(dedupKey)
+    destStateMap.delete(dedupKey)
   }
 
   const resolvedForwarder = input.forwarder
@@ -2159,53 +3092,119 @@ export async function recordServerConversion(
       : createDashboardEventForwarder(input.forwarder)
     : undefined
 
-  let forwardResult: DashboardEventForwardResult | undefined
-  const dispatch = async (): Promise<void> => {
-    if (input.sink) {
-      await input.sink(event)
+  const needsSink = Boolean(input.sink)
+  const needsForward = Boolean(resolvedForwarder)
+
+  const runDelivery = async (): Promise<RecordServerConversionDeliveryResult> => {
+    const destState: ConversionDestinationState = (dedupKey ? destStateMap.get(dedupKey) : undefined) ?? {
+      sinkConfirmed: !needsSink,
+      forwardConfirmed: !needsForward,
     }
-    if (resolvedForwarder) {
-      forwardResult = await resolvedForwarder.forward([event])
+    if (!needsSink) destState.sinkConfirmed = true
+    if (!needsForward) destState.forwardConfirmed = true
+
+    const errs: string[] = []
+    let forwardResult: DashboardEventForwardResult | undefined
+
+    if (needsSink && !destState.sinkConfirmed) {
+      try {
+        await input.sink!(event)
+        destState.sinkConfirmed = true
+      } catch (err) {
+        errs.push(`sink error: ${err instanceof Error ? err.message : String(err)}`)
+      }
+    }
+
+    if (needsForward && !destState.forwardConfirmed) {
+      try {
+        forwardResult = await resolvedForwarder!.forward([event])
+        if (isForwardDeliveryConfirmed(forwardResult)) {
+          destState.forwardConfirmed = true
+        } else {
+          const reason =
+            forwardResult.errors[0] ??
+            `forward unconfirmed (rejected=${forwardResult.rejected}, unconfirmed=${forwardResult.unconfirmed})`
+          errs.push(reason)
+        }
+      } catch (err) {
+        errs.push(`forward error: ${err instanceof Error ? err.message : String(err)}`)
+      }
+    }
+
+    const confirmed = destState.sinkConfirmed && destState.forwardConfirmed
+    if (dedupKey) {
+      if (confirmed) {
+        try {
+          await markConfirmedDedup()
+        } catch {
+          // keep destination state if permanent dedup store fails transiently
+          destStateMap.set(dedupKey, destState)
+        }
+      } else {
+        while (destStateMap.size >= DEFAULT_CONVERSION_DEDUP_MAX) {
+          const oldest = destStateMap.keys().next().value
+          if (oldest === undefined) break
+          destStateMap.delete(oldest)
+        }
+        destStateMap.set(dedupKey, destState)
+      }
+    }
+
+    return {
+      ok: confirmed,
+      confirmed,
+      sinkConfirmed: destState.sinkConfirmed,
+      forwardConfirmed: destState.forwardConfirmed,
+      ...(forwardResult ? { forwardResult } : {}),
+      ...(errs.length > 0 ? { error: errs.join('; ') } : {}),
     }
   }
 
-  const waitUntilFn =
-    input.waitUntil ??
-    (input.ctx && typeof input.ctx.waitUntil === 'function'
-      ? input.ctx.waitUntil.bind(input.ctx)
-      : undefined)
+  let deliveryPromise: Promise<RecordServerConversionDeliveryResult>
+  if (dedupKey) {
+    let entryRef: ConversionInFlightEntry | undefined
+    deliveryPromise = Promise.resolve()
+      .then(() => runDelivery())
+      .finally(() => {
+        if (inFlightMap.get(dedupKey) === entryRef) {
+          inFlightMap.delete(dedupKey)
+        }
+      })
+    entryRef = {
+      expiresAtMs: Date.now() + DEFAULT_CONVERSION_INFLIGHT_TTL_MS,
+      promise: deliveryPromise,
+    }
+    inFlightMap.set(dedupKey, entryRef)
+  } else {
+    deliveryPromise = runDelivery()
+  }
 
   if (waitUntilFn) {
-    await markDedup()
-    const bgPromise = dispatch().catch(async () => {
-      if (dedupKey && typeof store.delete === 'function') {
-        try {
-          await store.delete(dedupKey)
-        } catch {
-          // ignore cleanup failure
-        }
-      }
-    })
-    waitUntilFn(bgPromise)
+    waitUntilFn(deliveryPromise)
     return {
       ok: true,
       deduplicated: false,
+      queued: true,
+      confirmed: false,
       visitorId,
       classification,
       event,
+      deliveryPromise,
     }
   }
 
-  await dispatch()
-  await markDedup()
+  const outcome = await deliveryPromise
 
   return {
-    ok: forwardResult ? forwardResult.ok : true,
+    ok: outcome.ok,
     deduplicated: false,
+    queued: false,
+    confirmed: outcome.confirmed,
     visitorId,
     classification,
     event,
-    ...(forwardResult ? { forwardResult } : {}),
+    ...(outcome.forwardResult ? { forwardResult: outcome.forwardResult } : {}),
+    ...(outcome.error ? { error: outcome.error } : {}),
   }
 }
 
@@ -2234,4 +3233,59 @@ export function createServerConversionRecorder(defaults: ServerConversionRecorde
       projectId: input.projectId ?? defaults.projectId,
       env: input.env ?? defaults.env,
     })
+}
+
+export interface RecordOAuthSignInInput
+  extends Omit<RecordServerConversionInput, 'eventName' | 'actorKey'> {
+  /** Signed-in user/account identifier. */
+  userId: string
+  /** Optional explicit actor key (defaults to `user:${userId}`). */
+  actorKey?: string
+  /** OAuth provider name (e.g. `'google'`, `'github'`). */
+  provider?: string
+  /** Whether this sign-in created a brand-new account. */
+  isNewUser?: boolean
+  /** Override emitted event name (defaults to `'signed_in'`). */
+  eventName?: string
+  /** Cookie name used for cross-redirect attribution passthrough (defaults to `'oauth_utm'`). */
+  oauthUtmCookieName?: string
+  /** Optional pre-parsed OAuth attribution payload (overrides cookie lookup when provided). */
+  attribution?: OAuthAttributionPayload | null
+}
+
+/**
+ * Server-side OAuth sign-in event helper:
+ * - Reads the short-lived `oauth_utm` cookie from the callback request to restore UTM attribution
+ *   and QA isolation markers that would otherwise be stripped during cross-origin OAuth redirects.
+ * - Delegates directly to `recordServerConversion` with `eventName: 'signed_in'`.
+ */
+export async function recordOAuthSignIn(
+  input: RecordOAuthSignInInput,
+): Promise<RecordServerConversionResult> {
+  const attribution =
+    input.attribution !== undefined
+      ? input.attribution
+      : parseOAuthUtmCookie(input.headers ?? input.request, input.oauthUtmCookieName)
+
+  const utmSource = input.utmSource ?? attribution?.utm_source
+  const firstTouchUtmSource = input.firstTouchUtmSource ?? attribution?.first_touch_utm_source
+  const isInternal = Boolean(input.isInternal) || Boolean(attribution?.qa)
+
+  const mergedProps: Record<string, unknown> = {
+    ...(attribution?.utm_medium ? { utm_medium: attribution.utm_medium } : {}),
+    ...(attribution?.utm_campaign ? { utm_campaign: attribution.utm_campaign } : {}),
+    ...(input.provider ? { provider: input.provider } : {}),
+    ...(input.isNewUser !== undefined ? { is_new_user: input.isNewUser } : {}),
+    ...(input.props ?? {}),
+  }
+
+  return recordServerConversion({
+    ...input,
+    eventName: input.eventName ?? 'signed_in',
+    actorKey: input.actorKey ?? `user:${input.userId}`,
+    ...(utmSource ? { utmSource } : {}),
+    ...(firstTouchUtmSource ? { firstTouchUtmSource } : {}),
+    isInternal,
+    props: mergedProps,
+  })
 }

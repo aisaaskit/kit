@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, readFileSync, renameSync, rmSync } from 'node:fs'
+import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -275,6 +275,19 @@ export function buildCliAtomic(options = {}) {
         `TypeScript compile failed with exit code ${tscResult.status ?? 'null'}` +
           (output ? `\n${output}` : ''),
       )
+    }
+
+    // 1b. Copy static runtime assets for built-in services into stagingDir before smoke gate.
+    const gamePoliciesSrc = resolve(cliDir, 'src', 'services', 'game', 'policies')
+    if (existsSync(gamePoliciesSrc)) {
+      cpSync(gamePoliciesSrc, resolve(stagingDir, 'services', 'game', 'policies'), {
+        recursive: true,
+      })
+    }
+    const modalWorkerSrc = resolve(cliDir, 'src', 'services', 'ml', 'modal_worker.py')
+    if (existsSync(modalWorkerSrc)) {
+      mkdirSync(resolve(stagingDir, 'services', 'ml'), { recursive: true })
+      cpSync(modalWorkerSrc, resolve(stagingDir, 'services', 'ml', 'modal_worker.py'))
     }
 
     // 2. Ensure executable bit and run startup smoke gate against staged build before touching dist/.

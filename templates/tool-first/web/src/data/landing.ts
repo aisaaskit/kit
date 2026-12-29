@@ -1,3 +1,5 @@
+import { PRICING_PLANS } from '../../../shared/pricing'
+
 export interface FaqItem {
   question: string
   answer: string
@@ -67,7 +69,7 @@ export const PRICING_FAQ_ITEMS: readonly FaqItem[] = [
   {
     question: 'What is included in Pro Monthly vs Lifetime Pass?',
     answer:
-      'Both Pro options unlock CSV report exports and persistent Account Center order records. Pro Monthly bills $19/month and can be cancelled anytime, while Lifetime Pass is a single $49 payment when enabled.',
+      `Both Pro options unlock CSV report exports and persistent Account Center order records. ${PRICING_PLANS.pro_monthly.label} bills ${PRICING_PLANS.pro_monthly.priceDisplay}/month and can be cancelled anytime, while ${PRICING_PLANS.lifetime.label} is a single ${PRICING_PLANS.lifetime.priceDisplay} payment when enabled.`,
   },
   {
     question: 'How do I sign in to manage my subscription?',

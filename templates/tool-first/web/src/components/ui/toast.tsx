@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { CheckCircle2, AlertTriangle, XCircle, Info, X } from 'lucide-react'
 import { cn } from '../../lib/cn'
 
-export type ToastTone = 'default' | 'success' | 'warning' | 'error'
+export type ToastTone = 'default' | 'info' | 'success' | 'warning' | 'error'
 
 export interface ToastInput {
   title: string
@@ -70,6 +70,7 @@ export function ToastHost() {
             toast.tone === 'success' && 'border-emerald-200',
             toast.tone === 'warning' && 'border-amber-200',
             toast.tone === 'error' && 'border-rose-200',
+            toast.tone === 'info' && 'border-sky-200',
             toast.tone === 'default' && 'border-zinc-200',
           )}
         >
@@ -80,6 +81,8 @@ export function ToastHost() {
               <AlertTriangle className="h-4 w-4 text-amber-600" />
             ) : toast.tone === 'error' ? (
               <XCircle className="h-4 w-4 text-rose-600" />
+            ) : toast.tone === 'info' ? (
+              <Info className="h-4 w-4 text-sky-600" />
             ) : (
               <Info className="h-4 w-4 text-zinc-500" />
             )}

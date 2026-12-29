@@ -16,6 +16,11 @@ if (!existsSync(distIndexPath)) {
 }
 
 const clientTemplateHtml = readFileSync(distIndexPath, 'utf8')
+if (!clientTemplateHtml.includes('<!--AISAAS_SSR_ROOT-->')) {
+  throw new Error(
+    'dist/index.html is already prerendered (missing <!--AISAAS_SSR_ROOT-->). Run `vite build` before `scripts/prerender.mjs`.',
+  )
+}
 
 try {
   await build({
@@ -45,6 +50,12 @@ try {
   const { enrichHtmlForRoute } = await import(
     pathToFileURL(resolve(ssrOutDir, 'server-seo.mjs')).href
   )
+
+  // Preserve an unhydrated SPA shell before overwriting dist/index.html so dynamic
+  // parameterized routes (e.g. /p/:token, /portal/:token) can mount with createRoot()
+  // instead of triggering a React #418 hydration mismatch against prerendered HomePage HTML.
+  const spaShellHtml = clientTemplateHtml.replace('<!--AISAAS_SSR_ROOT-->', '')
+  writeFileSync(resolve(distDir, 'spa-shell.html'), spaShellHtml, 'utf8')
 
   for (const route of PRERENDER_ROUTES) {
     const ssrHtml = render(route)

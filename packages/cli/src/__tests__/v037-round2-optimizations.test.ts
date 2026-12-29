@@ -10,12 +10,12 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { CliEnvelopeSchema, EXIT_CODES } from '@aisaaskit/core/contracts'
+import { CliEnvelopeSchema, EXIT_CODES } from '@aisaaskit/contracts'
 import { runCli } from '../index.js'
-import { renderAgentChatTsxSource } from '../services/agent-chat-react.js'
-import { capabilityReport } from '../services/capabilities.js'
-import { compileAppGraph } from '../services/graph.js'
-import { analyzePromotionGap } from '../services/promote.js'
+import { renderAgentChatTsxSource } from '../services/project/agent-chat-react.js'
+import { capabilityReport } from '../services/project/capabilities/index.js'
+import { compileAppGraph } from '../services/project/graph.js'
+import { analyzePromotionGap } from '../services/growth/promote.js'
 
 const tempDirs: string[] = []
 
@@ -62,7 +62,7 @@ describe('v0.3.7 Round 2 CLI Core, Security & DX Optimizations', () => {
       )
 
       const res = await runCli([
-        'ai',
+        'console', 'ai',
         'eval',
         'harvest',
         '--project',
@@ -333,15 +333,15 @@ export function App() {
 
   describe('5. CLI DX & Contract Consistency Fixes', () => {
     it('supports dot-notation command_id and resource lookup in aisaas schema', async () => {
-      const envDiff = await runCli(['schema', 'env.diff', '--json'])
+      const envDiff = await runCli(['schema', 'project.env.diff', '--json'])
       expect(envDiff.exitCode).toBe(EXIT_CODES.OK)
       const d1 = JSON.parse(envDiff.stdout).data as {
         level: string
         command: { id: string; path: string[] }
       }
       expect(d1.level).toBe('command')
-      expect(d1.command.id).toBe('env.diff')
-      expect(d1.command.path).toEqual(['env', 'diff'])
+      expect(d1.command.id).toBe('project.env.diff')
+      expect(d1.command.path).toEqual(['project', 'env', 'diff'])
 
       const ticketCreate = await runCli(['schema', 'ops.ticket.create', '--compact', '--json'])
       expect(ticketCreate.exitCode).toBe(EXIT_CODES.OK)
@@ -436,7 +436,7 @@ exit 0
         process.env.AISAAS_D1_LOCAL_WRANGLER_TEST = '1'
         process.env.CI = 'false'
 
-        const res = await runCli(['db', 'migrate', '--env', 'local', '--dir', appDir, '--json'])
+        const res = await runCli(['project', 'db', 'migrate', '--env', 'local', '--dir', appDir, '--json'])
         expect(res.exitCode).toBe(EXIT_CODES.OK)
         expect(readFileSync(ciLog, 'utf8').trim()).toBe('CI=true')
       } finally {
@@ -517,11 +517,11 @@ export default app
         'P1',
         '--json',
       ])
-      expect(res.exitCode).toBe(EXIT_CODES.OK)
-      const parsed = JSON.parse(res.stdout) as { notices?: string[] }
-      expect(parsed.notices?.some((n) => n.includes('UNKNOWN_FLAG') && n.includes('Did you mean "--priority"'))).toBe(
-        true,
-      )
+      // Typo'd flags on write commands are refused (exit 2) instead of silently dropped.
+      expect(res.exitCode).toBe(EXIT_CODES.INVALID_ARGS)
+      const parsed = JSON.parse(res.stdout) as { error?: { code?: string; reason?: string } }
+      expect(parsed.error?.code).toBe('UNKNOWN_FLAG')
+      expect(parsed.error?.reason).toContain('Did you mean "--priority"')
     })
 
     it('supports env diff --from <envA> --to <envB> pairwise comparison and ops ticket ergonomic aliases', async () => {
@@ -532,9 +532,7 @@ export default app
           .exitCode,
       ).toBe(EXIT_CODES.OK)
 
-      const diffRes = await runCli([
-        'env',
-        'diff',
+      const diffRes = await runCli(['project', 'env', 'diff',
         '--from',
         'local',
         '--to',

@@ -119,9 +119,10 @@ export function normalizeEmail(email: string): string {
 }
 
 export function isValidEmail(email: string): boolean {
+  if (typeof email !== 'string' || /[\r\n\0]/.test(email)) return false
   const normalized = normalizeEmail(email)
   if (!normalized || normalized.length > MAX_EMAIL_LENGTH) return false
-  if (/[\s\r\n\0]/.test(normalized)) return false
+  if (/\s/.test(normalized)) return false
 
   const atIndex = normalized.indexOf('@')
   if (atIndex <= 0 || atIndex !== normalized.lastIndexOf('@')) return false
@@ -199,8 +200,8 @@ function escapeHtml(value: string): string {
 }
 
 function assertSafeHeaderValue(value: string, field: string): string {
-  if (/[\r\n]/.test(value)) {
-    throw new Error(`Invalid ${field}: CR/LF characters are not allowed`)
+  if (/[\r\n\0]/.test(value)) {
+    throw new Error(`Invalid ${field}: CR/LF/NUL characters are not allowed`)
   }
   return value
 }
@@ -460,14 +461,14 @@ export function createEmailCaptureHandler(opts: EmailCaptureHandlerOptions): Ema
     }
 
     const rawEmail = typeof payload.email === 'string' ? payload.email : ''
-    const email = normalizeEmail(rawEmail)
-    if (!isValidEmail(email)) {
+    if (!isValidEmail(rawEmail)) {
       return jsonResponse(
         { ok: false, error: 'invalid_email', message: 'Please provide a valid email address.' },
         400,
         corsHeaders,
       )
     }
+    const email = normalizeEmail(rawEmail)
 
     const url = new URL(req.url, 'https://example.invalid')
     const source = cleanOptionalString(payload.source) ?? cleanOptionalString(url.searchParams.get('source')) ?? defaultSource
@@ -932,6 +933,31 @@ export interface EmailSender {
 
 const DEFAULT_RESEND_API_URL = 'https://api.resend.com/emails'
 
+function assertSafeHeaderName(name: string): string {
+  assertSafeHeaderValue(name, 'header name')
+  const trimmed = name.trim()
+  if (!trimmed || !/^[A-Za-z0-9-]+$/.test(trimmed)) {
+    throw new Error(`Invalid header name "${name}": must contain only ASCII letters, digits, and hyphens`)
+  }
+  return trimmed
+}
+
+function sanitizeAndValidateHeaders(
+  headers: Record<string, string> | undefined,
+  sourceLabel: string,
+): Record<string, string> {
+  if (!headers) return {}
+  const out: Record<string, string> = {}
+  for (const [rawKey, rawVal] of Object.entries(headers)) {
+    const key = assertSafeHeaderName(rawKey)
+    assertSafeHeaderValue(String(rawVal), `${sourceLabel}["${key}"]`)
+    out[key] = String(rawVal)
+  }
+  return out
+}
+
+const EMAIL_FETCH_TIMEOUT_MS = 15_000
+
 export function createEmailSender(config: EmailSenderConfig): EmailSender {
   if (!config.from || !config.from.trim()) {
     throw new Error('createEmailSender: "from" address is required')
@@ -940,6 +966,10 @@ export function createEmailSender(config: EmailSenderConfig): EmailSender {
   if (config.replyTo) {
     assertSafeHeaderValue(config.replyTo, 'replyTo')
   }
+  const validatedDefaultHeaders = sanitizeAndValidateHeaders(
+    config.defaultHeaders,
+    'defaultHeaders',
+  )
 
   if (config.provider === 'resend') {
     if (!config.apiKey || !config.apiKey.trim()) {
@@ -970,11 +1000,23 @@ export function createEmailSender(config: EmailSenderConfig): EmailSender {
   return {
     provider: config.provider,
     async send(input: SendEmailInput): Promise<SendEmailResult> {
-      const recipients = (Array.isArray(input.to) ? input.to : [input.to])
-        .map((addr) => normalizeEmail(addr))
-        .filter((addr) => addr.length > 0)
+      const rawRecipients = Array.isArray(input.to) ? input.to : [input.to]
+      const recipients: string[] = []
+      const seenRecipients = new Set<string>()
+      let hasInvalidRecipient = rawRecipients.length === 0
+      for (const rawAddr of rawRecipients) {
+        if (typeof rawAddr !== 'string' || !isValidEmail(rawAddr)) {
+          hasInvalidRecipient = true
+          break
+        }
+        const addr = normalizeEmail(rawAddr)
+        if (!seenRecipients.has(addr)) {
+          seenRecipients.add(addr)
+          recipients.push(addr)
+        }
+      }
 
-      if (recipients.length === 0 || recipients.some((addr) => !isValidEmail(addr))) {
+      if (hasInvalidRecipient || recipients.length === 0) {
         return {
           ok: false,
           provider: config.provider,
@@ -985,8 +1027,18 @@ export function createEmailSender(config: EmailSenderConfig): EmailSender {
         }
       }
 
-      const from = (input.from ?? config.from).trim()
-      const replyTo = input.replyTo ?? config.replyTo
+      const rawFrom = input.from ?? config.from
+      assertSafeHeaderValue(rawFrom, 'from')
+      const from = rawFrom.trim()
+      if (!from) {
+        throw new Error('Invalid from: address cannot be empty')
+      }
+      const rawReplyTo = input.replyTo ?? config.replyTo
+      if (rawReplyTo !== undefined) {
+        assertSafeHeaderValue(rawReplyTo, 'replyTo')
+      }
+      const replyTo = rawReplyTo?.trim() || undefined
+      assertSafeHeaderValue(input.subject, 'subject')
       const subject = input.subject.trim()
       if (!subject) {
         return {
@@ -1000,8 +1052,8 @@ export function createEmailSender(config: EmailSenderConfig): EmailSender {
       }
 
       const emailHeaders: Record<string, string> = {
-        ...(config.defaultHeaders ?? {}),
-        ...(input.headers ?? {}),
+        ...validatedDefaultHeaders,
+        ...sanitizeAndValidateHeaders(input.headers, 'headers'),
       }
 
       if (input.unsubscribeUrl && input.unsubscribeUrl.trim()) {
@@ -1053,6 +1105,7 @@ export function createEmailSender(config: EmailSenderConfig): EmailSender {
             method: 'POST',
             headers: reqHeaders,
             body: JSON.stringify(body),
+            signal: AbortSignal.timeout(EMAIL_FETCH_TIMEOUT_MS),
           })
           const rawText = await res.text()
           let parsed: Record<string, unknown> | null = null
@@ -1131,6 +1184,7 @@ export function createEmailSender(config: EmailSenderConfig): EmailSender {
           method: 'POST',
           headers: reqHeaders,
           body: JSON.stringify(webhookBody),
+          signal: AbortSignal.timeout(EMAIL_FETCH_TIMEOUT_MS),
         })
         const rawText = await res.text()
         let parsed: Record<string, unknown> | null = null
@@ -1199,6 +1253,7 @@ export interface LifecycleEmailTemplateInput {
 }
 
 export interface LifecycleEmailTemplateOutput {
+  campaign?: string
   subject: string
   html: string
   text: string
@@ -1250,6 +1305,10 @@ function resolveTemplatePreset(kind: LifecycleEmailKind, appName: string): Templ
   }
 }
 
+function resolveLifecycleCampaign(kind: LifecycleEmailKind, campaign?: string): string {
+  return campaign?.trim() || `lifecycle_${kind}`
+}
+
 export function buildLifecycleEmailTemplate(
   input: LifecycleEmailTemplateInput,
 ): LifecycleEmailTemplateOutput {
@@ -1275,7 +1334,7 @@ export function buildLifecycleEmailTemplate(
     targetUrl = new URL(parsedBase.toString())
   }
 
-  const campaign = (input.campaign?.trim() || `lifecycle_${input.kind}`)
+  const campaign = resolveLifecycleCampaign(input.kind, input.campaign)
   targetUrl.searchParams.set('utm_source', 'email')
   targetUrl.searchParams.set('utm_medium', 'lifecycle')
   targetUrl.searchParams.set('utm_campaign', campaign)
@@ -1354,6 +1413,7 @@ export function buildLifecycleEmailTemplate(
   ]
 
   return {
+    campaign,
     subject: preset.subject,
     html,
     text: textLines.join('\n'),
@@ -1401,9 +1461,12 @@ export interface LifecycleDripBatchItemResult {
   status: 'sent' | 'dry_run' | 'failed' | 'preview'
   provider: EmailProvider
   providerMessageId: string | null
+  campaign: string
   subject: string
   trackedUrl: string
   unsubscribeUrl: string
+  text?: string
+  html?: string
   attempts?: number
   error?: string
 }
@@ -1533,6 +1596,7 @@ export async function runLifecycleDripBatch(
   let sentCount = 0
   let failedCount = 0
   let previewCount = 0
+  const campaign = resolveLifecycleCampaign(opts.kind, opts.campaign)
 
   for (const row of rows) {
     const subscriber = mapSubscriberRow(row)
@@ -1552,9 +1616,10 @@ export async function runLifecycleDripBatch(
           ctaUrl: opts.ctaUrl,
           ctaLabel: opts.ctaLabel,
           customNote: opts.customNote,
-          campaign: opts.campaign,
+          campaign,
           postalAddress: opts.postalAddress,
         })
+    const effectiveCampaign = rendered.campaign || campaign
 
     if (dryRun) {
       previewCount += 1
@@ -1565,109 +1630,176 @@ export async function runLifecycleDripBatch(
         status: 'preview',
         provider: opts.sender.provider,
         providerMessageId: null,
+        campaign: effectiveCampaign,
         subject: rendered.subject,
         trackedUrl: rendered.trackedUrl,
         unsubscribeUrl,
+        text: rendered.text,
+        html: rendered.html,
       })
       continue
     }
 
-    const priorSend = hasAttemptsColumn
-      ? await adapter.first<{ send_id: string; status: string; attempts: number | string }>(
-          `SELECT send_id, status, attempts FROM email_sends WHERE subscriber_id = ? AND sequence_step = ?`,
-          [subscriber.id, step],
+    const claimStartedAt = now().toISOString()
+    const candidateSendId = generateSendId()
+
+    // Atomically claim `(subscriber_id, sequence_step)` before dispatching to the email provider
+    // so concurrent workers can never double-send the same lifecycle step.
+    const insertClaim = hasAttemptsColumn
+      ? await adapter.run(
+          `INSERT OR IGNORE INTO email_sends (
+            send_id, subscriber_id, sequence_step, kind, provider,
+            provider_message_id, status, error, attempts, sent_at
+          ) VALUES (?, ?, ?, ?, ?, NULL, 'sending', NULL, 0, ?)`,
+          [candidateSendId, subscriber.id, step, opts.kind, opts.sender.provider, claimStartedAt],
         )
-      : await adapter.first<{ send_id: string; status: string }>(
-          `SELECT send_id, status FROM email_sends WHERE subscriber_id = ? AND sequence_step = ?`,
-          [subscriber.id, step],
+      : await adapter.run(
+          `INSERT OR IGNORE INTO email_sends (
+            send_id, subscriber_id, sequence_step, kind, provider,
+            provider_message_id, status, error, sent_at
+          ) VALUES (?, ?, ?, ?, ?, NULL, 'sending', NULL, ?)`,
+          [candidateSendId, subscriber.id, step, opts.kind, opts.sender.provider, claimStartedAt],
         )
 
-    const priorAttempts =
-      priorSend && 'attempts' in priorSend && Number.isFinite(Number(priorSend.attempts))
-        ? Math.max(0, Math.floor(Number(priorSend.attempts)))
-        : priorSend
-          ? 1
-          : 0
+    let claimed = insertClaim.changes > 0
+    let sendId = candidateSendId
+    let priorAttempts = 0
 
-    const remainingAttempts = Math.max(1, maxAttempts - priorAttempts)
-    let sendResult!: SendEmailResult
-    let runAttempts = 0
+    if (!claimed) {
+      // A row already exists: only reclaim atomically if it is in `'failed'` state and under `maxAttempts`.
+      const reclaimRes = hasAttemptsColumn
+        ? await adapter.run(
+            `UPDATE email_sends
+             SET status = 'sending',
+                 provider = ?,
+                 error = NULL,
+                 sent_at = ?
+             WHERE subscriber_id = ? AND sequence_step = ?
+               AND status = 'failed'
+               AND COALESCE(attempts, 1) < ?`,
+            [opts.sender.provider, claimStartedAt, subscriber.id, step, maxAttempts],
+          )
+        : await adapter.run(
+            `UPDATE email_sends
+             SET status = 'sending',
+                 provider = ?,
+                 error = NULL,
+                 sent_at = ?
+             WHERE subscriber_id = ? AND sequence_step = ?
+               AND status = 'failed'`,
+            [opts.sender.provider, claimStartedAt, subscriber.id, step],
+          )
 
-    for (let attempt = 1; attempt <= remainingAttempts; attempt++) {
-      runAttempts += 1
-      sendResult = await opts.sender.send({
-        to: subscriber.email,
-        subject: rendered.subject,
-        html: rendered.html,
-        text: rendered.text,
-        unsubscribeUrl,
-        idempotencyKey: `${step}:${subscriber.id}`,
-        tags: {
-          step,
-          kind: opts.kind,
-        },
-      })
-      if (sendResult.ok || !isTransientSendFailure(sendResult) || attempt >= remainingAttempts) {
-        break
+      if (reclaimRes.changes <= 0) {
+        // Another worker already claimed, sent, or exhausted retries for this subscriber/step.
+        continue
       }
-      const backoffMs = retryBaseDelayMs * Math.pow(2, priorAttempts + attempt - 1)
-      await sleepFn(backoffMs)
+      claimed = true
+
+      const existingRow = hasAttemptsColumn
+        ? await adapter.first<{ send_id: string; attempts: number | string }>(
+            `SELECT send_id, attempts FROM email_sends WHERE subscriber_id = ? AND sequence_step = ?`,
+            [subscriber.id, step],
+          )
+        : await adapter.first<{ send_id: string }>(
+            `SELECT send_id FROM email_sends WHERE subscriber_id = ? AND sequence_step = ?`,
+            [subscriber.id, step],
+          )
+
+      if (existingRow?.send_id) {
+        sendId = existingRow.send_id
+      }
+      priorAttempts =
+        existingRow && 'attempts' in existingRow && Number.isFinite(Number(existingRow.attempts))
+          ? Math.max(0, Math.floor(Number(existingRow.attempts)))
+          : 1
     }
 
-    const totalAttempts = priorAttempts + runAttempts
-    const sendId = priorSend?.send_id ?? generateSendId()
+    const remainingAttempts = Math.max(1, maxAttempts - priorAttempts)
+    let sendResult: SendEmailResult = {
+      ok: false,
+      provider: opts.sender.provider,
+      status: 'failed',
+      messageId: null,
+      headers: {},
+      error: 'Unknown send error',
+    }
+    let runAttempts = 0
+
+    try {
+      for (let attempt = 1; attempt <= remainingAttempts; attempt++) {
+        runAttempts += 1
+        sendResult = await opts.sender.send({
+          to: subscriber.email,
+          subject: rendered.subject,
+          html: rendered.html,
+          text: rendered.text,
+          unsubscribeUrl,
+          idempotencyKey: `${step}:${subscriber.id}`,
+          tags: {
+            step,
+            kind: opts.kind,
+            campaign: effectiveCampaign,
+          },
+        })
+        if (sendResult.ok || !isTransientSendFailure(sendResult) || attempt >= remainingAttempts) {
+          break
+        }
+        const backoffMs = retryBaseDelayMs * Math.pow(2, priorAttempts + attempt - 1)
+        await sleepFn(backoffMs)
+      }
+    } catch (err) {
+      sendResult = {
+        ok: false,
+        provider: opts.sender.provider,
+        status: 'failed',
+        messageId: null,
+        headers: {},
+        error: err instanceof Error ? err.message : String(err),
+      }
+    }
+
+    const totalAttempts = priorAttempts + Math.max(1, runAttempts)
     const sentAt = now().toISOString()
 
     if (hasAttemptsColumn) {
       await adapter.run(
-        `INSERT INTO email_sends (
-          send_id, subscriber_id, sequence_step, kind, provider,
-          provider_message_id, status, error, attempts, sent_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(subscriber_id, sequence_step) DO UPDATE SET
-          provider = excluded.provider,
-          provider_message_id = COALESCE(excluded.provider_message_id, email_sends.provider_message_id),
-          status = excluded.status,
-          error = excluded.error,
-          attempts = excluded.attempts,
-          sent_at = excluded.sent_at
-        WHERE email_sends.status = 'failed'`,
+        `UPDATE email_sends
+         SET provider = ?,
+             provider_message_id = COALESCE(?, provider_message_id),
+             status = ?,
+             error = ?,
+             attempts = ?,
+             sent_at = ?
+         WHERE subscriber_id = ? AND sequence_step = ?`,
         [
-          sendId,
-          subscriber.id,
-          step,
-          opts.kind,
           sendResult.provider,
           sendResult.messageId,
           sendResult.status,
           sendResult.error ?? null,
           totalAttempts,
           sentAt,
+          subscriber.id,
+          step,
         ],
       )
     } else {
       await adapter.run(
-        `INSERT INTO email_sends (
-          send_id, subscriber_id, sequence_step, kind, provider,
-          provider_message_id, status, error, sent_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(subscriber_id, sequence_step) DO UPDATE SET
-          provider = excluded.provider,
-          provider_message_id = COALESCE(excluded.provider_message_id, email_sends.provider_message_id),
-          status = excluded.status,
-          error = excluded.error,
-          sent_at = excluded.sent_at
-        WHERE email_sends.status = 'failed'`,
+        `UPDATE email_sends
+         SET provider = ?,
+             provider_message_id = COALESCE(?, provider_message_id),
+             status = ?,
+             error = ?,
+             sent_at = ?
+         WHERE subscriber_id = ? AND sequence_step = ?`,
         [
-          sendId,
-          subscriber.id,
-          step,
-          opts.kind,
           sendResult.provider,
           sendResult.messageId,
           sendResult.status,
           sendResult.error ?? null,
           sentAt,
+          subscriber.id,
+          step,
         ],
       )
     }
@@ -1685,9 +1817,12 @@ export async function runLifecycleDripBatch(
       status: sendResult.status,
       provider: sendResult.provider,
       providerMessageId: sendResult.messageId,
+      campaign: effectiveCampaign,
       subject: rendered.subject,
       trackedUrl: rendered.trackedUrl,
       unsubscribeUrl,
+      text: rendered.text,
+      html: rendered.html,
       attempts: totalAttempts,
       ...(sendResult.error ? { error: sendResult.error } : {}),
     })

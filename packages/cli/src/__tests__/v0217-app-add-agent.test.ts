@@ -8,7 +8,7 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { CliEnvelopeSchema, EXIT_CODES } from '@aisaaskit/core/contracts'
+import { CliEnvelopeSchema, EXIT_CODES } from '@aisaaskit/contracts'
 import { runCli } from '../index.js'
 
 const tempDirs: string[] = []
@@ -212,22 +212,22 @@ describe('v0.2.17 aisaas project add agent [--with-sandbox] & capability.agent v
     expect(agentSrc).toContain('buildCloudflareAiGatewayUrl')
     expect(agentSrc).toContain('createOpenAiCompatibleGatewayTransport')
 
-    expect(agentSrc).toContain("'@aisaaskit/kit/agent'")
+    expect(agentSrc).toContain("'@aisaaskit/agent'")
     expect(agentSrc).toContain('createAgentLoop')
     expect(agentSrc).toContain('createMemoryAgentSessionStore')
     expect(agentSrc).toContain('createSqlAgentSessionStore')
     expect(agentSrc).toContain('createAgentHandlers')
     expect(agentSrc).toContain('defineAgentTool')
 
-    expect(agentSrc).toContain("'@aisaaskit/kit/workspace-fs'")
+    expect(agentSrc).toContain("'@aisaaskit/agent/workspace-fs'")
     expect(agentSrc).toContain('createR2WorkspaceFS')
     expect(agentSrc).toContain('createMemoryWorkspaceFS')
     expect(agentSrc).toContain('createWorkspaceFsTools')
 
-    expect(agentSrc).toContain("'@aisaaskit/kit/mcp-client'")
+    expect(agentSrc).toContain("'@aisaaskit/agent/mcp-client'")
     expect(agentSrc).toContain('createMcpClientsFromEnv')
     expect(agentSrc).toContain('createMcpAgentTools')
-    expect(agentSrc).toContain("'@aisaaskit/kit/agent-skills'")
+    expect(agentSrc).toContain("'@aisaaskit/agent/skills'")
     expect(agentSrc).toContain('createAgentSkillRegistry')
     expect(agentSrc).toContain('createAgentSkillTools')
     expect(agentSrc).toContain('parseAgentSkillsEnv')
@@ -243,7 +243,13 @@ describe('v0.2.17 aisaas project add agent [--with-sandbox] & capability.agent v
     expect(agentSrc).toContain("'/api/agent/approve'")
     expect(agentSrc).toContain("'/api/agent/files'")
     expect(agentSrc).toContain("'/api/agent/sessions/:id'")
-    expect(agentSrc).not.toContain('@aisaaskit/kit/sandbox')
+    expect(agentSrc).not.toContain('@aisaaskit/agent/sandbox')
+
+    // 1b. Verify package.json declares @aisaaskit/agent ^0.4.0
+    const pkgJson = JSON.parse(readFileSync(join(appDir, 'package.json'), 'utf8')) as {
+      dependencies?: Record<string, string>
+    }
+    expect(pkgJson.dependencies?.['@aisaaskit/agent']).toBe('^0.7.9')
 
     // 2. Verify server/index.ts mounts registerAgentRoutes(app)
     const serverIndexSrc = readFileSync(join(appDir, 'server', 'index.ts'), 'utf8')
@@ -281,9 +287,9 @@ describe('v0.2.17 aisaas project add agent [--with-sandbox] & capability.agent v
     expect(verifyData.sdk_wiring.used_subpaths).toEqual(
       expect.arrayContaining([
         '@aisaaskit/kit/ai',
-        '@aisaaskit/kit/agent',
-        '@aisaaskit/kit/workspace-fs',
-        '@aisaaskit/kit/mcp-client',
+        '@aisaaskit/agent',
+        '@aisaaskit/agent/workspace-fs',
+        '@aisaaskit/agent/mcp-client',
       ]),
     )
     const agentCapCheck = verifyData.checks.find((c) => c.id === 'capability.agent')
@@ -310,12 +316,23 @@ describe('v0.2.17 aisaas project add agent [--with-sandbox] & capability.agent v
     expect(failGuardrail.stdout).toContain('maxCostUsd guardrail')
     writeFileSync(agentPath, agentSrc, 'utf8')
 
+    // 6b. Removing @aisaaskit/agent from package.json fails capability.agent
+    const pkgPath = join(appDir, 'package.json')
+    const origPkg = readFileSync(pkgPath, 'utf8')
+    const parsedPkg = JSON.parse(origPkg) as { dependencies?: Record<string, string> }
+    delete parsedPkg.dependencies?.['@aisaaskit/agent']
+    writeFileSync(pkgPath, JSON.stringify(parsedPkg, null, 2) + '\n', 'utf8')
+    const failMissingDep = await runCli(['project', 'verify', '--dir', appDir, '--json'])
+    expect(failMissingDep.exitCode).toBe(EXIT_CODES.GATE_FAILED)
+    expect(failMissingDep.stdout).toContain('package.json @aisaaskit/agent dependency')
+    writeFileSync(pkgPath, origPkg, 'utf8')
+
     expect((await runCli(['project', 'verify', '--dir', appDir, '--json'])).exitCode).toBe(
       EXIT_CODES.OK,
     )
   })
 
-  it('scaffolds Mode B with --with-sandbox (@aisaaskit/kit/sandbox, requireExecApproval: true, env/wrangler hints) and passes aisaas project verify', async () => {
+  it('scaffolds Mode B with --with-sandbox (@aisaaskit/agent/sandbox, requireExecApproval: true, env/wrangler hints) and passes aisaas project verify', async () => {
     const appDir = await initSampleApp()
 
     const res = await runCli([
@@ -365,7 +382,7 @@ describe('v0.2.17 aisaas project add agent [--with-sandbox] & capability.agent v
 
     const agentPath = join(appDir, 'server', 'agent.ts')
     const agentSrc = readFileSync(agentPath, 'utf8')
-    expect(agentSrc).toContain("'@aisaaskit/kit/sandbox'")
+    expect(agentSrc).toContain("'@aisaaskit/agent/sandbox'")
     expect(agentSrc).toContain('createCloudflareSandboxAdapter')
     expect(agentSrc).toContain('createHttpSandboxAdapter')
     expect(agentSrc).toContain('createSandboxTools')
@@ -387,7 +404,7 @@ describe('v0.2.17 aisaas project add agent [--with-sandbox] & capability.agent v
       checks: Array<{ id: string; passed: boolean; details?: Record<string, unknown> }>
     }
     expect(verifyData.passed).toBe(true)
-    expect(verifyData.sdk_wiring.used_subpaths).toContain('@aisaaskit/kit/sandbox')
+    expect(verifyData.sdk_wiring.used_subpaths).toContain('@aisaaskit/agent/sandbox')
     const agentCapCheck = verifyData.checks.find((c) => c.id === 'capability.agent')
     expect(agentCapCheck?.passed).toBe(true)
     expect(agentCapCheck?.details).toMatchObject({
@@ -397,15 +414,15 @@ describe('v0.2.17 aisaas project add agent [--with-sandbox] & capability.agent v
       state: 'installed',
     })
 
-    // Removing @aisaaskit/kit/sandbox import when sandbox sub-option is enabled fails app verify
+    // Removing @aisaaskit/agent/sandbox import when sandbox sub-option is enabled fails app verify
     writeFileSync(
       agentPath,
-      agentSrc.replace("'@aisaaskit/kit/sandbox'", "'./unused-local-stub'"),
+      agentSrc.replace("'@aisaaskit/agent/sandbox'", "'./unused-local-stub'"),
       'utf8',
     )
     const failSandboxVerify = await runCli(['project', 'verify', '--dir', appDir, '--json'])
     expect(failSandboxVerify.exitCode).toBe(EXIT_CODES.GATE_FAILED)
-    expect(failSandboxVerify.stdout).toContain('@aisaaskit/kit/sandbox import')
+    expect(failSandboxVerify.stdout).toContain('@aisaaskit/agent/sandbox import')
     writeFileSync(agentPath, agentSrc, 'utf8')
   })
 
@@ -500,5 +517,128 @@ describe('v0.2.17 aisaas project add agent [--with-sandbox] & capability.agent v
 
     const verifyFinal = await runCli(['project', 'verify', '--dir', appDir, '--json'])
     expect(verifyFinal.exitCode).toBe(EXIT_CODES.OK)
+  })
+
+  it('v0.4.1 P0-5: passes project verify with a migration warning for legitimate legacy kit <0.4.0 agent apps, while failing hard for kit >=0.4.0', async () => {
+    const appDir = await initSampleApp('Legacy Agent App')
+    const addRes = await runCli([
+      'project',
+      'add',
+      'agent',
+      '--with-sandbox',
+      '--dir',
+      appDir,
+      '--json',
+    ])
+    expect(addRes.exitCode).toBe(EXIT_CODES.OK)
+
+    // Convert scaffolded app into a legitimate pre-v0.4.0 app: kit ^0.3.25, no @aisaaskit/agent dep, legacy @aisaaskit/kit/agent + @aisaaskit/kit/sandbox imports
+    const pkgPath = join(appDir, 'package.json')
+    const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as {
+      dependencies: Record<string, string>
+    }
+    pkg.dependencies['@aisaaskit/core'] = '^0.3.25'
+    pkg.dependencies['@aisaaskit/kit'] = '^0.3.25'
+    delete pkg.dependencies['@aisaaskit/agent']
+    writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n', 'utf8')
+
+    const agentPath = join(appDir, 'server', 'agent.ts')
+    const v04AgentSrc = readFileSync(agentPath, 'utf8')
+    const legacyAgentSrc = v04AgentSrc
+      .replaceAll("'@aisaaskit/agent'", "'@aisaaskit/kit/agent'")
+      .replaceAll("'@aisaaskit/agent/sandbox'", "'@aisaaskit/kit/sandbox'")
+      .replaceAll("'@aisaaskit/agent/workspace-fs'", "'@aisaaskit/kit/workspace-fs'")
+      .replaceAll("'@aisaaskit/agent/mcp-client'", "'@aisaaskit/kit/mcp-client'")
+      .replaceAll("'@aisaaskit/agent/skills'", "'@aisaaskit/kit/agent-skills'")
+    writeFileSync(agentPath, legacyAgentSrc, 'utf8')
+
+    const legacyVerify = await runCli(['project', 'verify', '--dir', appDir, '--json'])
+    expect(legacyVerify.exitCode).toBe(EXIT_CODES.OK)
+    const legacyEnv = JSON.parse(legacyVerify.stdout) as {
+      notices: string[]
+      data: {
+        passed: boolean
+        checks: Array<{ id: string; passed: boolean; details?: { missing?: string[]; warnings?: string[] } }>
+      }
+    }
+    expect(legacyEnv.data.passed).toBe(true)
+    const agentCheck = legacyEnv.data.checks.find((c) => c.id === 'capability.agent')
+    expect(agentCheck?.passed).toBe(true)
+    expect(agentCheck?.details?.missing).toEqual([])
+    expect(
+      agentCheck?.details?.warnings?.some((w) => w.includes('aisaaskit project upgrade --apply --migrate')),
+    ).toBe(true)
+    expect(
+      legacyEnv.notices.some((n) => n.includes('aisaaskit project upgrade --apply --migrate')),
+    ).toBe(true)
+
+    // For kit >= 0.4.0, legacy imports & missing @aisaaskit/agent MUST still fail hard
+    pkg.dependencies['@aisaaskit/kit'] = '^0.4.0'
+    pkg.dependencies['@aisaaskit/core'] = '^0.4.0'
+    writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n', 'utf8')
+    const strictVerify = await runCli(['project', 'verify', '--dir', appDir, '--json'])
+    expect(strictVerify.exitCode).toBe(EXIT_CODES.GATE_FAILED)
+    const strictCheck = (
+      JSON.parse(strictVerify.stdout).data as {
+        checks: Array<{ id: string; passed: boolean; details?: { missing?: string[] } }>
+      }
+    ).checks.find((c) => c.id === 'capability.agent')
+    expect(strictCheck?.passed).toBe(false)
+    expect(strictCheck?.details?.missing).toEqual(
+      expect.arrayContaining([
+        'package.json @aisaaskit/agent dependency',
+        'server/agent.ts @aisaaskit/agent import',
+        'server/agent.ts @aisaaskit/agent/sandbox import (required when agent.sandbox is enabled)',
+      ]),
+    )
+
+    // v0.4.2: compound range checks (`^0.3.44 || ^0.4.1`, `0.4.0-rc.1`, `0.3.x`, `@aisaas/kit`)
+    // and accurate sandbox-only missing message for legacy 0.3 apps
+    for (const nonLegacySpec of ['^0.3.44 || ^0.4.1', '0.4.0-rc.1']) {
+      pkg.dependencies['@aisaaskit/kit'] = nonLegacySpec
+      pkg.dependencies['@aisaaskit/core'] = '^0.4.0'
+      writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n', 'utf8')
+      const res = await runCli(['project', 'verify', '--dir', appDir, '--json'])
+      expect(res.exitCode, `spec=${nonLegacySpec}`).toBe(EXIT_CODES.GATE_FAILED)
+      const chk = (
+        JSON.parse(res.stdout).data as {
+          checks: Array<{ id: string; passed: boolean; details?: { missing?: string[] } }>
+        }
+      ).checks.find((c) => c.id === 'capability.agent')
+      expect(chk?.passed, `spec=${nonLegacySpec}`).toBe(false)
+      expect(chk?.details?.missing).toContain('package.json @aisaaskit/agent dependency')
+    }
+
+    // `0.3.x` is strictly pre-v0.4.0 -> passes with migration warning
+    pkg.dependencies['@aisaaskit/kit'] = '0.3.x'
+    pkg.dependencies['@aisaaskit/core'] = '0.3.x'
+    writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n', 'utf8')
+    const xRangeRes = await runCli(['project', 'verify', '--dir', appDir, '--json'])
+    expect(xRangeRes.exitCode).toBe(EXIT_CODES.OK)
+
+    // Legacy `@aisaas/kit` alias with pre-v0.4.0 range -> passes with migration warning
+    delete pkg.dependencies['@aisaaskit/kit']
+    pkg.dependencies['@aisaas/kit'] = '^0.3.25'
+    writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n', 'utf8')
+    const aliasRes = await runCli(['project', 'verify', '--dir', appDir, '--json'])
+    expect(aliasRes.exitCode).toBe(EXIT_CODES.OK)
+
+    // Sandbox-only missing on legacy 0.3 app -> reports ONLY missing @aisaaskit/kit/sandbox (noting 0.3 vs 0.4), NOT @aisaaskit/agent dependency!
+    writeFileSync(
+      agentPath,
+      legacyAgentSrc.replaceAll("'@aisaaskit/kit/sandbox'", "'./local-stub'"),
+      'utf8',
+    )
+    const sandboxOnlyMissing = await runCli(['project', 'verify', '--dir', appDir, '--json'])
+    expect(sandboxOnlyMissing.exitCode).toBe(EXIT_CODES.GATE_FAILED)
+    const sandboxChk = (
+      JSON.parse(sandboxOnlyMissing.stdout).data as {
+        checks: Array<{ id: string; passed: boolean; details?: { missing?: string[] } }>
+      }
+    ).checks.find((c) => c.id === 'capability.agent')
+    expect(sandboxChk?.passed).toBe(false)
+    expect(sandboxChk?.details?.missing).toEqual([
+      'server/agent.ts @aisaaskit/kit/sandbox import (required when agent.sandbox is enabled on legacy v0.3; or upgrade to @aisaaskit/agent/sandbox on v0.4+)',
+    ])
   })
 })

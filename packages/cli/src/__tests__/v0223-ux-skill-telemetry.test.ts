@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import {
   createCliRuntime,
   runCli,
@@ -10,7 +10,7 @@ import {
   suggestClosestCommands,
 } from '../index.js'
 import { shouldSkipGlobalLogAppend } from '../core/telemetry.js'
-import { loadAvailableSkills } from '../services/skill.js'
+import { loadAvailableSkills } from '../services/essentials/skill.js'
 
 const tempDirs: string[] = []
 const originalEnv = {
@@ -46,13 +46,20 @@ afterEach(() => {
 
 describe('v0.2.23 P1 UX, Skill Install, and Telemetry Guard fixes', () => {
   describe('1. Command Discovery ("Did you mean?") & Safe Aliases', () => {
-    it('every SAFE_COMMAND_ALIASES target resolves to a real registered command', () => {
+    it('every SAFE_COMMAND_ALIASES target resolves to a real registered command or resource prefix', () => {
       const { registry } = createCliRuntime()
+      const allCommands = registry.listAll()
       for (const alias of SAFE_COMMAND_ALIASES) {
+        const direct = registry.getByPath(alias.to)
+        const prefixMatch = allCommands.some(
+          (c) =>
+            c.spec.path.length >= alias.to.length &&
+            alias.to.every((seg, idx) => c.spec.path[idx] === seg),
+        )
         expect(
-          registry.getByPath(alias.to),
-          `Safe alias "${alias.from.join(' ')}" -> "${alias.to.join(' ')}" must point to an existing command`,
-        ).toBeDefined()
+          Boolean(direct) || prefixMatch,
+          `Safe alias "${alias.from.join(' ')}" -> "${alias.to.join(' ')}" must point to an existing command or sub-resource prefix`,
+        ).toBe(true)
       }
     })
 
@@ -93,9 +100,12 @@ describe('v0.2.23 P1 UX, Skill Install, and Telemetry Guard fixes', () => {
       expect(appShwEnv.error.hint).toContain('Did you mean:')
       expect(appShwEnv.error.hint).toContain('`aisaaskit project list`')
 
-      // Typo `skill instal` suggests `skill install` first
+      // Typo `skill instal` / `platform skill instal` suggests `skill install` first
       const { registry } = createCliRuntime()
       expect(suggestClosestCommands(registry, ['skill', 'instal'])[0]).toBe('skill install')
+      expect(suggestClosestCommands(registry, ['platform', 'skill', 'instal'])[0]).toBe(
+        'skill install',
+      )
 
       // Completely unrelated gibberish returns empty suggestions and fallback help hint
       const gibberish = await runCli(['zzzzzzzzz', '--json'])
@@ -224,24 +234,24 @@ describe('v0.2.23 P1 UX, Skill Install, and Telemetry Guard fixes', () => {
       const initRes = await runCli(['skill', 'install', '--agent', 'codex', '--dir', dir, '--json'])
       expect(initRes.exitCode).toBe(EXIT_CODES.OK)
 
-      // Customize aisaaskit-dev locally, and delete wf-saas-growth-conversion so it needs re-install
+      // Customize aisaaskit-dev locally, and delete aisaaskit-loop-growth so it needs re-install
       const customDevPath = join(dir, '.codex', 'skills', 'aisaaskit-dev', 'SKILL.md')
       const customContent = '# My custom aisaaskit-dev edits\n'
       writeFileSync(customDevPath, customContent, 'utf8')
-      rmSync(join(dir, '.codex', 'skills', 'wf-saas-growth-conversion'), { recursive: true, force: true })
+      rmSync(join(dir, '.codex', 'skills', 'aisaaskit-loop-growth'), { recursive: true, force: true })
 
       // Full install fails because of aisaaskit-dev conflict
       const fullFail = await runCli(['skill', 'install', '--agent', 'codex', '--dir', dir, '--json'])
       expect(fullFail.exitCode).toBe(EXIT_CODES.CONTRACT_CONFLICT)
 
-      // Selective --only wf-saas-growth-conversion succeeds without touching or failing on aisaaskit-dev
+      // Selective --only aisaaskit-loop-growth succeeds without touching or failing on aisaaskit-dev
       const onlyRes = await runCli([
         'skill',
         'install',
         '--agent',
         'codex',
         '--only',
-        'wf-saas-growth-conversion',
+        'aisaaskit-loop-growth',
         '--dir',
         dir,
         '--json',
@@ -252,10 +262,10 @@ describe('v0.2.23 P1 UX, Skill Install, and Telemetry Guard fixes', () => {
         only: string[]
         installed: Array<{ skill_id: string }>
       }
-      expect(onlyData.only).toEqual(['wf-saas-growth-conversion'])
+      expect(onlyData.only).toEqual(['aisaaskit-loop-growth'])
       expect(onlyData.installed_count).toBe(1)
-      expect(onlyData.installed[0]?.skill_id).toBe('wf-saas-growth-conversion')
-      expect(existsSync(join(dir, '.codex', 'skills', 'wf-saas-growth-conversion', 'SKILL.md'))).toBe(true)
+      expect(onlyData.installed[0]?.skill_id).toBe('aisaaskit-loop-growth')
+      expect(existsSync(join(dir, '.codex', 'skills', 'aisaaskit-loop-growth', 'SKILL.md'))).toBe(true)
       // Customized aisaaskit-dev remains completely untouched
       expect(readFileSync(customDevPath, 'utf8')).toBe(customContent)
 
@@ -266,7 +276,7 @@ describe('v0.2.23 P1 UX, Skill Install, and Telemetry Guard fixes', () => {
         '--agent',
         'codex',
         '--only',
-        'wf-saas-growth-conversion,nonexistent-skill-xyz',
+        'aisaaskit-loop-growth,nonexistent-skill-xyz',
         '--dir',
         dir,
         '--json',

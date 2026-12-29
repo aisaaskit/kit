@@ -2,9 +2,9 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { runCli } from '../index.js'
-import { compileAppGraph } from '../services/graph.js'
+import { compileAppGraph } from '../services/project/graph.js'
 
 const tempDirs: string[] = []
 function makeTempDir(prefix: string): string {
@@ -29,7 +29,7 @@ describe('v0.2.10 TK-b90c6e2cfd25: AppGraph transitive page_calls & external scr
     mkdirSync(join(dir, 'web', 'src', 'lib', 'api'), { recursive: true })
     mkdirSync(join(dir, 'public', 'js'), { recursive: true })
 
-    writeFileSync(join(dir, 'aisaas.config.ts'), `export default { projectId: 'feedpulse' }\n`, 'utf8')
+    writeFileSync(join(dir, 'aisaas.config.ts'), `export default { projectId: 'feedfinch' }\n`, 'utf8')
     writeFileSync(
       join(dir, 'shared', 'tracking.ts'),
       `export const tracking = {
@@ -68,7 +68,7 @@ export default app
 import ToolWorkbench from '../components/ToolWorkbench.astro'
 ---
 <main>
-  <h1>FeedPulse</h1>
+  <h1>FeedFinch</h1>
   <ToolWorkbench />
 </main>
 `,

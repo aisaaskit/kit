@@ -3,7 +3,7 @@ import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { parseArgv } from '../core/argv.js'
 import { resolveTemplatesDir } from '../core/constants.js'
 import { runCli, runPlaywrightWalkthrough } from '../index.js'
@@ -25,7 +25,7 @@ afterEach(() => {
 describe('qa seo-audit, qa smoke, qa sdk-audit, qa findings, obs loops, and skill setup/doctor', () => {
   it('qa seo-audit verifies templates/tool-first meets all Section 3.6 SEO/GEO invariants', async () => {
     const templateDir = resolve(resolveTemplatesDir(), 'tool-first')
-    const res = await runCli(['qa', 'seo', '--dir', templateDir, '--json'])
+    const res = await runCli(['project', 'qa', 'seo', '--dir', templateDir, '--json'])
     expect(res.exitCode).toBe(EXIT_CODES.OK)
     const data = JSON.parse(res.stdout).data as {
       passed: boolean
@@ -85,7 +85,7 @@ describe('qa seo-audit, qa smoke, qa sdk-audit, qa findings, obs loops, and skil
       'utf8',
     )
 
-    const goodRes = await runCli(['qa', 'smoke', '--file', goodHtml, '--json'])
+    const goodRes = await runCli(['project', 'qa', 'smoke', '--file', goodHtml, '--json'])
     expect(goodRes.exitCode).toBe(EXIT_CODES.OK)
 
     // Mismatched FAQ JSON-LD fails with exit 7
@@ -118,7 +118,7 @@ describe('qa seo-audit, qa smoke, qa sdk-audit, qa findings, obs loops, and skil
       'utf8',
     )
 
-    const badRes = await runCli(['qa', 'smoke', '--file', badHtml, '--json'])
+    const badRes = await runCli(['project', 'qa', 'smoke', '--file', badHtml, '--json'])
     expect(badRes.exitCode).toBe(EXIT_CODES.GATE_FAILED)
   })
 
@@ -163,7 +163,7 @@ describe('qa seo-audit, qa smoke, qa sdk-audit, qa findings, obs loops, and skil
       'utf8',
     )
 
-    const okRes = await runCli(['qa', 'smoke', '--file', graphHtml, '--json'])
+    const okRes = await runCli(['project', 'qa', 'smoke', '--file', graphHtml, '--json'])
     expect(okRes.exitCode).toBe(EXIT_CODES.OK)
     const okData = JSON.parse(okRes.stdout).data as {
       passed: boolean
@@ -205,7 +205,7 @@ describe('qa seo-audit, qa smoke, qa sdk-audit, qa findings, obs loops, and skil
       'utf8',
     )
 
-    const badGraphRes = await runCli(['qa', 'smoke', '--file', badGraphHtml, '--json'])
+    const badGraphRes = await runCli(['project', 'qa', 'smoke', '--file', badGraphHtml, '--json'])
     expect(badGraphRes.exitCode).toBe(EXIT_CODES.GATE_FAILED)
     const badData = JSON.parse(badGraphRes.stdout).data as {
       passed: boolean
@@ -238,7 +238,7 @@ describe('qa seo-audit, qa smoke, qa sdk-audit, qa findings, obs loops, and skil
     writeFileSync(join(dir, 'site', 'pages', 'sitemap.xml.ts'), 'export function GET() { return new Response("<urlset/>") }\n', 'utf8')
     writeFileSync(join(dir, 'dist', 'llms.txt'), '# Astro Site Dir Tool\n', 'utf8')
 
-    const res = await runCli(['qa', 'seo', '--dir', dir, '--json'])
+    const res = await runCli(['project', 'qa', 'seo', '--dir', dir, '--json'])
     const data = JSON.parse(res.stdout).data as {
       checks: Array<{ id: string; passed: boolean; details?: Record<string, unknown> }>
     }
@@ -427,7 +427,7 @@ describe('qa seo-audit, qa smoke, qa sdk-audit, qa findings, obs loops, and skil
     const resolveRes = await runCli(['skill', 'resolve', '--category', 'seo', '--json'])
     expect(resolveRes.exitCode).toBe(EXIT_CODES.OK)
     const matched = (JSON.parse(resolveRes.stdout).data as { matched: Array<{ id: string }> }).matched
-    expect(matched.map((m) => m.id)).toContain('seo-geo-component-guard')
+    expect(matched.map((m) => m.id)).toContain('aisaaskit-seo-geo')
   })
 })
 
@@ -711,7 +711,7 @@ describe('qa walkthrough Playwright browser support', () => {
     expect(parsed.flags['url']).toBe('https://example.com')
 
     // Missing --url with --browser fails with INVALID_ARGS
-    const missingUrl = await runCli(['qa', 'walkthrough', '--browser', '--json'])
+    const missingUrl = await runCli(['project', 'qa', 'walkthrough', '--browser', '--json'])
     expect(missingUrl.exitCode).toBe(EXIT_CODES.INVALID_ARGS)
 
     // End-to-end CLI invocation with local HTTP server + AISAAS_PLAYWRIGHT_PATH mock
@@ -764,7 +764,7 @@ module.exports = {
     try {
       const templateDir = resolve(resolveTemplatesDir(), 'tool-first')
       const res = await runCli([
-        'qa',
+        'project', 'qa',
         'walkthrough',
         '--dir',
         templateDir,

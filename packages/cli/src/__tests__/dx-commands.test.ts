@@ -14,7 +14,7 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { CliEnvelopeSchema, EXIT_CODES } from '@aisaaskit/core/contracts'
+import { CliEnvelopeSchema, EXIT_CODES } from '@aisaaskit/contracts'
 import { runCli } from '../index.js'
 
 const tempDirs: string[] = []
@@ -73,15 +73,15 @@ describe('Section 4.2 DX CLI commands (all 19 built-in commands)', () => {
       'project.dev',
       'project.build',
       'project.logs',
-      'db.generate',
-      'db.query',
-      'db.seed',
-      'db.backup',
-      'env.set',
-      'env.secrets',
-      'env.diff',
-      'deploy.status',
-      'deploy.releases',
+      'project.db.generate',
+      'project.db.query',
+      'project.db.seed',
+      'project.db.backup',
+      'project.env.set',
+      'project.env.secrets',
+      'project.env.diff',
+      'project.deploy.status',
+      'project.deploy.releases',
       'growth.economics',
       'ops.ticket.create',
       'ops.ticket.show',
@@ -411,9 +411,7 @@ describe('Section 4.2 DX CLI commands (all 19 built-in commands)', () => {
     const appDir = await initSampleApp()
 
     // db generate --dry-run and real
-    const genDry = await runCli([
-      'db',
-      'generate',
+    const genDry = await runCli(['project', 'db', 'generate',
       '--name',
       'add users index',
       '--dir',
@@ -426,9 +424,7 @@ describe('Section 4.2 DX CLI commands (all 19 built-in commands)', () => {
       false,
     )
 
-    const genReal = await runCli([
-      'db',
-      'generate',
+    const genReal = await runCli(['project', 'db', 'generate',
       '--name',
       'add users index',
       '--dir',
@@ -451,9 +447,7 @@ INSERT INTO items (id, label) VALUES (1, 'alpha'), (2, 'beta');
     )
 
     // Production seed blocked without --yes
-    const prodSeedBlocked = await runCli([
-      'db',
-      'seed',
+    const prodSeedBlocked = await runCli(['project', 'db', 'seed',
       '--env',
       'production',
       '--dir',
@@ -464,16 +458,14 @@ INSERT INTO items (id, label) VALUES (1, 'alpha'), (2, 'beta');
     expect(JSON.parse(prodSeedBlocked.stdout).error.code).toBe('PRODUCTION_SEED_BLOCKED')
 
     // Local seed executes real SQLite statements
-    const localSeed = await runCli(['db', 'seed', '--dir', appDir, '--json'])
+    const localSeed = await runCli(['project', 'db', 'seed', '--dir', appDir, '--json'])
     expect(localSeed.exitCode).toBe(EXIT_CODES.OK)
     const seedData = JSON.parse(localSeed.stdout).data as { executed: boolean; db_path: string }
     expect(seedData.executed).toBe(true)
     expect(existsSync(seedData.db_path)).toBe(true)
 
     // Read-only SELECT succeeds
-    const selectRes = await runCli([
-      'db',
-      'query',
+    const selectRes = await runCli(['project', 'db', 'query',
       '--sql',
       'SELECT id, label FROM items ORDER BY id',
       '--dir',
@@ -492,9 +484,7 @@ INSERT INTO items (id, label) VALUES (1, 'alpha'), (2, 'beta');
     ])
 
     // Read-only PRAGMA & EXPLAIN succeed
-    const pragmaRes = await runCli([
-      'db',
-      'query',
+    const pragmaRes = await runCli(['project', 'db', 'query',
       'PRAGMA table_info(items)',
       '--dir',
       appDir,
@@ -502,9 +492,7 @@ INSERT INTO items (id, label) VALUES (1, 'alpha'), (2, 'beta');
     ])
     expect(pragmaRes.exitCode).toBe(EXIT_CODES.OK)
 
-    const explainRes = await runCli([
-      'db',
-      'query',
+    const explainRes = await runCli(['project', 'db', 'query',
       'EXPLAIN QUERY PLAN SELECT * FROM items',
       '--dir',
       appDir,
@@ -523,15 +511,13 @@ INSERT INTO items (id, label) VALUES (1, 'alpha'), (2, 'beta');
       'SELECT * FROM items; DROP TABLE items;',
     ]
     for (const badSql of forbiddenQueries) {
-      const res = await runCli(['db', 'query', '--sql', badSql, '--dir', appDir, '--json'])
+      const res = await runCli(['project', 'db', 'query', '--sql', badSql, '--dir', appDir, '--json'])
       expect(res.exitCode).toBe(EXIT_CODES.FORBIDDEN)
       expect(JSON.parse(res.stdout).error.code).toBe('SQL_WRITE_FORBIDDEN')
     }
 
     // Remote db query returns structured plan
-    const remotePlan = await runCli([
-      'db',
-      'query',
+    const remotePlan = await runCli(['project', 'db', 'query',
       '--env',
       'sandbox',
       '--sql',
@@ -544,7 +530,7 @@ INSERT INTO items (id, label) VALUES (1, 'alpha'), (2, 'beta');
     expect((JSON.parse(remotePlan.stdout).data as { mode: string }).mode).toBe('remote_plan')
 
     // db backup creates timestamped copy with matching SHA-256
-    const backupRes = await runCli(['db', 'backup', '--dir', appDir, '--json'])
+    const backupRes = await runCli(['project', 'db', 'backup', '--dir', appDir, '--json'])
     expect(backupRes.exitCode).toBe(EXIT_CODES.OK)
     const backupData = JSON.parse(backupRes.stdout).data as {
       created: boolean
@@ -561,9 +547,7 @@ INSERT INTO items (id, label) VALUES (1, 'alpha'), (2, 'beta');
     const appDir = await initSampleApp()
     const secretVal = 'pdl_sandbox_very_secret_987654321'
 
-    const setDry = await runCli([
-      'env',
-      'set',
+    const setDry = await runCli(['project', 'env', 'set',
       '--env',
       'sandbox',
       '--key',
@@ -579,9 +563,7 @@ INSERT INTO items (id, label) VALUES (1, 'alpha'), (2, 'beta');
     expect(setDry.stdout).not.toContain(secretVal)
     expect(existsSync(join(appDir, '.env.sandbox'))).toBe(false)
 
-    const setReal = await runCli([
-      'env',
-      'set',
+    const setReal = await runCli(['project', 'env', 'set',
       '--env',
       'sandbox',
       '--key',
@@ -598,9 +580,7 @@ INSERT INTO items (id, label) VALUES (1, 'alpha'), (2, 'beta');
     expect(existsSync(envFile)).toBe(true)
     expect(statSync(envFile).mode & 0o777).toBe(0o600)
 
-    const listRes = await runCli([
-      'env',
-      'secrets',
+    const listRes = await runCli(['project', 'env', 'secrets',
       '--env',
       'sandbox',
       '--dir',
@@ -618,9 +598,7 @@ INSERT INTO items (id, label) VALUES (1, 'alpha'), (2, 'beta');
       'PADDLE_API_KEY=\nOPENAI_API_KEY=\nENVIRONMENT=sandbox\n',
       'utf8',
     )
-    const diffRes = await runCli([
-      'env',
-      'diff',
+    const diffRes = await runCli(['project', 'env', 'diff',
       '--env',
       'sandbox',
       '--dir',
@@ -646,7 +624,7 @@ INSERT INTO items (id, label) VALUES (1, 'alpha'), (2, 'beta');
 
     // Before push: not_deployed
     const statusBefore = await runCli([
-      'deploy',
+      'project', 'deploy',
       'status',
       '--env',
       'sandbox',
@@ -658,10 +636,10 @@ INSERT INTO items (id, label) VALUES (1, 'alpha'), (2, 'beta');
     expect((JSON.parse(statusBefore.stdout).data as { status: string }).status).toBe('not_deployed')
 
     // A preview plan must not invent a provider receipt.
-    const planRes = await runCli(['deploy', 'plan', '--env', 'sandbox', '--dir', appDir, '--json'])
+    const planRes = await runCli(['project', 'deploy', 'plan', '--env', 'sandbox', '--dir', appDir, '--json'])
     const planId = (JSON.parse(planRes.stdout).data as { plan_id: string }).plan_id
     const pushRes = await runCli([
-      'deploy',
+      'project', 'deploy',
       'push',
       '--env',
       'sandbox',
@@ -737,7 +715,7 @@ INSERT INTO items (id, label) VALUES (1, 'alpha'), (2, 'beta');
 
     try {
       const statusAfter = await runCli([
-        'deploy',
+        'project', 'deploy',
         'status',
         '--env',
         'sandbox',
@@ -762,7 +740,7 @@ INSERT INTO items (id, label) VALUES (1, 'alpha'), (2, 'beta');
 
       // Remote Dashboard lookup via standard --url + --token
       const remoteRelRes = await runCli([
-        'deploy',
+        'project', 'deploy',
         'releases',
         '--env',
         'sandbox',
@@ -789,7 +767,7 @@ INSERT INTO items (id, label) VALUES (1, 'alpha'), (2, 'beta');
     }
 
     const relRes = await runCli([
-      'deploy',
+      'project', 'deploy',
       'releases',
       '--env',
       'sandbox',

@@ -8,17 +8,23 @@ import {
   TaskAttemptStatus,
   TaskStatus,
   Verdict,
-} from '@aisaaskit/core'
+} from '@aisaaskit/contracts'
 import { OrchestratorStore } from './store.js'
-import { extractVendorModelFamily, StandardRoleId, verifyModelReceipt } from './registry.js'
+import {
+  AgentRegistry,
+  extractVendorModelFamily,
+  StandardRoleId,
+  verifyModelReceipt,
+} from './registry.js'
 
 // Legal transition tables for all 6 orthogonal state machines (Section 7.7)
 export const AGENT_TRANSITIONS: Record<AgentInstanceStatus, readonly AgentInstanceStatus[]> = {
   registered: ['probing', 'disabled'],
   probing: ['online', 'offline', 'degraded'],
-  online: ['cooldown', 'degraded', 'offline', 'draining'],
-  cooldown: ['online', 'degraded', 'offline', 'draining'],
-  degraded: ['online', 'probing', 'offline', 'draining'],
+  online: ['paused', 'cooldown', 'degraded', 'offline', 'draining'],
+  paused: ['online', 'probing', 'draining', 'disabled'],
+  cooldown: ['online', 'paused', 'degraded', 'offline', 'draining'],
+  degraded: ['online', 'paused', 'probing', 'offline', 'draining'],
   offline: ['probing', 'disabled'],
   draining: ['disabled'],
   disabled: ['registered', 'probing'],
@@ -402,6 +408,7 @@ export class StateMachineEngine {
     reasonCode: string,
     actorId: string,
     expectedRevision?: number,
+    options?: { preserveInFlightLocks?: boolean },
   ): PipelineRunRecord {
     const now = new Date().toISOString()
     return this.store.runInImmediateTransaction(() => {
@@ -436,6 +443,101 @@ export class StateMachineEngine {
         actor_id: actorId,
         occurred_at: now,
       })
+
+      if (toStatus === 'canceled') {
+        const tasks = this.listTasksForRun(runId)
+        const registry = new AgentRegistry(this.store)
+        const preserveInFlightLocks = Boolean(options?.preserveInFlightLocks)
+        for (const task of tasks) {
+          if (['succeeded', 'failed', 'canceled', 'skipped'].includes(task.status)) {
+            continue
+          }
+          if (
+            preserveInFlightLocks &&
+            ['leased', 'running', 'verifying', 'reconciling'].includes(task.status)
+          ) {
+            continue
+          }
+          const nextTaskRev = task.revision + 1
+          this.store.db
+            .prepare(`UPDATE tasks SET status = 'canceled', revision = ?, updated_at = ? WHERE task_id = ?`)
+            .run(nextTaskRev, now, task.task_id)
+          this.store.appendStateEvent({
+            aggregate_type: 'task',
+            aggregate_id: task.task_id,
+            revision: nextTaskRev,
+            from_state: task.status,
+            to_state: 'canceled',
+            fencing_token: task.fencing_token,
+            reason_code: 'run_canceled_cascade',
+            actor_id: actorId,
+            occurred_at: now,
+          })
+
+          const activeAttempts = this.store.db
+            .prepare(
+              `SELECT attempt_id FROM task_attempts WHERE task_id = ? AND status IN ('leased', 'running')`,
+            )
+            .all(task.task_id) as { attempt_id: string }[]
+          for (const attRow of activeAttempts) {
+            const att = this.getAttempt(attRow.attempt_id)
+            if (!att) continue
+            const nextAttRev = att.revision + 1
+            const casAtt = this.store.db
+              .prepare(
+                `UPDATE task_attempts SET status = 'canceled', revision = ?, updated_at = ?
+                 WHERE attempt_id = ? AND status IN ('leased', 'running')`,
+              )
+              .run(nextAttRev, now, att.attempt_id)
+            if (Number(casAtt.changes) > 0) {
+              this.store.appendStateEvent({
+                aggregate_type: 'attempt',
+                aggregate_id: att.attempt_id,
+                revision: nextAttRev,
+                from_state: att.status,
+                to_state: 'canceled',
+                fencing_token: att.fencing_token,
+                reason_code: 'run_canceled_cascade',
+                actor_id: actorId,
+                occurred_at: now,
+              })
+            }
+            this.store.db
+              .prepare(`DELETE FROM local_locks WHERE owner_attempt_id = ?`)
+              .run(att.attempt_id)
+            const casRel = this.store.db
+              .prepare(
+                `UPDATE task_attempts SET resources_released = 1, updated_at = ?
+                 WHERE attempt_id = ? AND resources_released = 0`,
+              )
+              .run(now, att.attempt_id)
+            if (Number(casRel.changes) > 0) {
+              this.store.db
+                .prepare(
+                  `UPDATE agent_instances
+                   SET active_leases = MAX(0, active_leases - 1), updated_at = ?
+                   WHERE agent_id = ?`,
+                )
+                .run(now, att.agent_id)
+              this.store.db
+                .prepare(
+                  `UPDATE quota_groups
+                   SET active_parallel = MAX(0, active_parallel - 1)
+                   WHERE quota_group_id = (SELECT quota_group_id FROM agent_instances WHERE agent_id = ?)`,
+                )
+                .run(att.agent_id)
+              if (registry.getInstance(att.agent_id)) {
+                registry.completeDrainIfIdle(att.agent_id, actorId)
+              }
+            }
+          }
+
+          this.store.db
+            .prepare(`DELETE FROM local_locks WHERE owner_task_id = ?`)
+            .run(task.task_id)
+        }
+      }
+
       return this.getRun(runId)!
     })
   }
@@ -571,6 +673,26 @@ export class StateMachineEngine {
         throw new Error(`Stale task revision for ${taskId}: expected ${options.expected_revision}, actual ${task.revision}`)
       }
 
+      if (
+        options?.fencing_token !== undefined &&
+        task.fencing_token > 0 &&
+        options.fencing_token !== task.fencing_token
+      ) {
+        this.store.appendAuditLog({
+          category: 'stale_fencing_token',
+          aggregate_type: 'task',
+          aggregate_id: taskId,
+          fencing_token: options.fencing_token,
+          actual_revision: task.revision,
+          actor_id: actorId,
+          reason_code: 'task_fencing_token_mismatch',
+          payload: { expected_fencing_token: task.fencing_token, attempted_to: toStatus },
+        })
+        throw new Error(
+          `STALE_FENCING_TOKEN: task '${taskId}' fencing_token mismatch (provided ${options.fencing_token}, current ${task.fencing_token})`,
+        )
+      }
+
       assertValidTransition(TASK_TRANSITIONS, task.status, toStatus, 'Task')
 
       // Hard invariant: coding/repair tasks cannot skip verifying -> succeeded
@@ -587,7 +709,7 @@ export class StateMachineEngine {
       if (
         task.status === 'verifying' &&
         toStatus === 'succeeded' &&
-        options?.independent_verified === false
+        options?.independent_verified !== true
       ) {
         throw new Error(
           `Invariant violation: task '${taskId}' cannot transition verifying -> succeeded without independent verification`,
@@ -595,10 +717,21 @@ export class StateMachineEngine {
       }
 
       // Hard invariant: pending task cannot move to queued if dependencies are unfinished
+      // (downstream verifier roles may queue to independently verify an upstream builder/repairer task in 'verifying')
+      const isVerifierRole =
+        task.role_id === 'validator' ||
+        task.role_id === 'reviewer' ||
+        task.role_id === 'evaluator'
       if (task.status === 'pending' && toStatus === 'queued' && task.depends_on.length > 0) {
         for (const depId of task.depends_on) {
           const dep = this.getTask(depId)
-          if (!dep || dep.status !== 'succeeded') {
+          const depSatisfied =
+            Boolean(dep) &&
+            (dep!.status === 'succeeded' ||
+              (isVerifierRole &&
+                dep!.status === 'verifying' &&
+                (dep!.role_id === 'builder' || dep!.role_id === 'repairer')))
+          if (!depSatisfied) {
             throw new Error(
               `Invariant violation: task '${taskId}' dependency '${depId}' is not succeeded`,
             )
@@ -905,10 +1038,19 @@ export class StateMachineEngine {
         occurred_at: now,
       })
 
-      // Update run & task spent cost
+      // Update run, task & quota group spent cost
       this.store.db
         .prepare(`UPDATE pipeline_runs SET spent_usd = spent_usd + ?, updated_at = ? WHERE run_id = ?`)
         .run(costDelta, now, task.run_id)
+      if (costDelta > 0) {
+        this.store.db
+          .prepare(
+            `UPDATE quota_groups
+             SET spent_usd = spent_usd + ?
+             WHERE quota_group_id = (SELECT quota_group_id FROM agent_instances WHERE agent_id = ?)`,
+          )
+          .run(costDelta, attempt.agent_id)
+      }
 
       let nextTaskStatus: TaskStatus
       let reasonCode = input.reason_code ?? `attempt_${input.outcome}`
@@ -922,6 +1064,36 @@ export class StateMachineEngine {
         nextTaskStatus =
           task.role_id === 'builder' || task.role_id === 'repairer' ? 'verifying' : 'succeeded'
         newStreak = 0
+
+        // Propagate producer provenance to downstream verifier/judge tasks in this run so
+        // checkIndependenceGate prevents the same agent/session/model_family from self-verifying.
+        const mpRow = this.store.db
+          .prepare(`SELECT model_family FROM model_profiles WHERE model_profile_id = ?`)
+          .get(attempt.model_profile_id) as { model_family?: string } | undefined
+        const producerModelFamily =
+          mpRow?.model_family?.trim() ||
+          extractVendorModelFamily(attempt.actual_model ?? attempt.model_profile_id)
+        const downstreamTasks = this.listTasksForRun(task.run_id)
+        for (const downstream of downstreamTasks) {
+          const isJudge =
+            downstream.role_id === 'reviewer' ||
+            downstream.role_id === 'validator' ||
+            downstream.role_id === 'evaluator'
+          if (!isJudge || !downstream.depends_on.includes(task.task_id)) continue
+          this.store.db
+            .prepare(
+              `UPDATE tasks
+               SET produced_by_agent_id = ?, produced_by_session_id = ?, produced_by_model_family = ?, updated_at = ?
+               WHERE task_id = ?`,
+            )
+            .run(
+              attempt.agent_id,
+              attempt.session_id,
+              producerModelFamily,
+              now,
+              downstream.task_id,
+            )
+        }
 
         // If new artifact produced, mark prior verdicts on older artifact as superseded
         if (input.artifact_digest) {
@@ -1033,8 +1205,13 @@ export class StateMachineEngine {
   }
 
   // --- Crash / Heartbeat Expiry Recovery (Section 7.7) ---
-  public recoverExpiredLeases(now = new Date(), actorId = 'recovery-reaper'): ExpiredLeaseRecoveryAction[] {
+  public recoverExpiredLeases(
+    now = new Date(),
+    actorId = 'recovery-reaper',
+    options?: { maxRetries?: number },
+  ): ExpiredLeaseRecoveryAction[] {
     const nowIso = now.toISOString()
+    const maxRetries = Math.max(1, options?.maxRetries ?? 3)
     return this.store.runInImmediateTransaction(() => {
       const expired = this.store.db
         .prepare(
@@ -1044,6 +1221,7 @@ export class StateMachineEngine {
         .all(nowIso) as { attempt_id: string }[]
 
       const actions: ExpiredLeaseRecoveryAction[] = []
+      const registry = new AgentRegistry(this.store)
 
       for (const row of expired) {
         const attempt = this.getAttempt(row.attempt_id)!
@@ -1051,11 +1229,17 @@ export class StateMachineEngine {
         const oldToken = task.fencing_token
         const newToken = oldToken + 1
 
-        // 1. Mark attempt lost
+        // 1. Mark attempt lost atomically via CAS (WHERE status IN ('leased','running'))
         const nextAttRev = attempt.revision + 1
-        this.store.db
-          .prepare(`UPDATE task_attempts SET status = 'lost', revision = ?, updated_at = ? WHERE attempt_id = ?`)
+        const casAttempt = this.store.db
+          .prepare(
+            `UPDATE task_attempts SET status = 'lost', revision = ?, updated_at = ?
+             WHERE attempt_id = ? AND status IN ('leased', 'running')`,
+          )
           .run(nextAttRev, nowIso, attempt.attempt_id)
+        if (Number(casAttempt.changes) === 0) {
+          continue
+        }
         this.store.appendStateEvent({
           aggregate_type: 'attempt',
           aggregate_id: attempt.attempt_id,
@@ -1068,26 +1252,37 @@ export class StateMachineEngine {
           occurred_at: nowIso,
         })
 
-        // 2. Release local physical locks & decrement active_leases/quota for crashed attempt
+        // 2. Release local physical locks & decrement active_leases/quota ONCE (CAS on resources_released)
         this.store.db
           .prepare(`DELETE FROM local_locks WHERE owner_attempt_id = ?`)
           .run(attempt.attempt_id)
-        this.store.db
+        const casRelease = this.store.db
           .prepare(
-            `UPDATE agent_instances
-             SET active_leases = MAX(0, active_leases - 1), updated_at = ?
-             WHERE agent_id = ?`,
+            `UPDATE task_attempts SET resources_released = 1, updated_at = ?
+             WHERE attempt_id = ? AND resources_released = 0`,
           )
-          .run(nowIso, attempt.agent_id)
-        this.store.db
-          .prepare(
-            `UPDATE quota_groups
-             SET active_parallel = MAX(0, active_parallel - 1)
-             WHERE quota_group_id = (SELECT quota_group_id FROM agent_instances WHERE agent_id = ?)`,
-          )
-          .run(attempt.agent_id)
+          .run(nowIso, attempt.attempt_id)
+        if (Number(casRelease.changes) > 0) {
+          this.store.db
+            .prepare(
+              `UPDATE agent_instances
+               SET active_leases = MAX(0, active_leases - 1), updated_at = ?
+               WHERE agent_id = ?`,
+            )
+            .run(nowIso, attempt.agent_id)
+          this.store.db
+            .prepare(
+              `UPDATE quota_groups
+               SET active_parallel = MAX(0, active_parallel - 1)
+               WHERE quota_group_id = (SELECT quota_group_id FROM agent_instances WHERE agent_id = ?)`,
+            )
+            .run(attempt.agent_id)
+          if (registry.getInstance(attempt.agent_id)) {
+            registry.completeDrainIfIdle(attempt.agent_id, actorId)
+          }
+        }
 
-        // 3. Branch by side_effect_kind
+        // 3. Branch by side_effect_kind & retry cap
         if (task.side_effect_kind === 'external_write_or_deploy') {
           const nextTaskRev = task.revision + 1
           this.store.db
@@ -1113,6 +1308,32 @@ export class StateMachineEngine {
             new_fencing_token: newToken,
             side_effect_kind: task.side_effect_kind,
             resulting_task_status: 'reconciling',
+          })
+        } else if (task.attempt_count >= maxRetries) {
+          const blockedRev = task.revision + 1
+          this.store.db
+            .prepare(
+              `UPDATE tasks SET status = 'blocked', revision = ?, fencing_token = ?, updated_at = ? WHERE task_id = ?`,
+            )
+            .run(blockedRev, newToken, nowIso, task.task_id)
+          this.store.appendStateEvent({
+            aggregate_type: 'task',
+            aggregate_id: task.task_id,
+            revision: blockedRev,
+            from_state: task.status,
+            to_state: 'blocked',
+            fencing_token: newToken,
+            reason_code: 'lease_expiry_max_retries_exceeded',
+            actor_id: actorId,
+            occurred_at: nowIso,
+          })
+          actions.push({
+            task_id: task.task_id,
+            attempt_id: attempt.attempt_id,
+            old_fencing_token: oldToken,
+            new_fencing_token: newToken,
+            side_effect_kind: task.side_effect_kind,
+            resulting_task_status: 'blocked',
           })
         } else {
           // read_only or isolated_worktree: retry_wait -> queued

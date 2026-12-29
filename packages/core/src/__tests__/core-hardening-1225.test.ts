@@ -2,48 +2,19 @@ import { describe, expect, it } from 'vitest'
 import { z } from 'zod'
 import {
   AisaasError,
-  DEFAULT_SDK_VERSION_POLICY,
-  WorkOrderTypeSchema,
   assertNoPlaintextSecrets,
   buildAppGraph,
   compileTrackingArtifacts,
   defineConfig,
   defineTracking,
   diffAppGraphs,
-  evaluateSdkVersionCompliance,
-  parseSemverRange,
-  satisfiesSemverRange,
   scanPlaintextSecrets,
   type AppGraphManifest,
-  type SdkVersionPolicy,
 } from '../index.js'
 
-describe('Batch 1: @aisaaskit/core contracts & config hardening', () => {
-  it('supports all 14 WorkOrderTypeSchema values including outreach and wiki_curate', () => {
-    const expected = [
-      'idea',
-      'research',
-      'competitor_research',
-      'feedback',
-      'feature',
-      'bug',
-      'sdk_bug',
-      'incident',
-      'ops',
-      'seo',
-      'growth',
-      'outreach',
-      'wiki_curate',
-      'evolution',
-    ]
-    expect(WorkOrderTypeSchema.options).toHaveLength(14)
-    for (const kind of expected) {
-      expect(WorkOrderTypeSchema.parse(kind)).toBe(kind)
-    }
-  })
-
-  it('supports paddle, stripe, polar, and none in billing.provider', () => {
-    for (const provider of ['paddle', 'stripe', 'polar', 'none'] as const) {
+describe('Batch 1: @aisaaskit/core config hardening', () => {
+  it('supports paddle, stripe, polar, creem, and none in billing.provider', () => {
+    for (const provider of ['paddle', 'stripe', 'polar', 'creem', 'none'] as const) {
       const cfg = defineConfig({
         project_id: `billing-${provider}`,
         layout: 'tool-first',
@@ -391,106 +362,5 @@ describe('Batch 1: tracking .strict() envelope extraction & schema digest', () =
     expect(d1).not.toBe(d2)
     expect(d1).not.toBe(d3)
     expect(d2).not.toBe(d3)
-  })
-})
-
-describe('Batch 1: version-policy compound semver ranges & kit lockSdkVersion validation', () => {
-  it('evaluates compound semver ranges (>=0.3.0 <0.4.0, ^, ~, ||) and rejects unsatisfiable ranges', () => {
-    expect(satisfiesSemverRange('0.3.0', '>=0.3.0 <0.4.0')).toBe(true)
-    expect(satisfiesSemverRange('0.3.30', '>=0.3.0 <0.4.0')).toBe(true)
-    expect(satisfiesSemverRange('0.4.0', '>=0.3.0 <0.4.0')).toBe(false)
-    expect(satisfiesSemverRange('0.4.0-alpha.1', '>=0.3.0 <0.4.0')).toBe(false)
-    expect(satisfiesSemverRange('0.3.9', '^0.3.2')).toBe(true)
-    expect(satisfiesSemverRange('0.4.0', '^0.3.2')).toBe(false)
-    expect(satisfiesSemverRange('0.0.3', '^0.0.3')).toBe(true)
-    expect(satisfiesSemverRange('0.0.4', '^0.0.3')).toBe(false)
-    expect(satisfiesSemverRange('1.2.9', '~1.2.3')).toBe(true)
-    expect(satisfiesSemverRange('1.3.0', '~1.2.3')).toBe(false)
-    expect(satisfiesSemverRange('0.4.2', '^0.2.0 || >=0.4.0 <0.5.0')).toBe(true)
-    expect(parseSemverRange('>=0.4.0 <0.3.0')).toBeNull()
-
-    const rec = DEFAULT_SDK_VERSION_POLICY.packages['@aisaaskit/core'].recommended
-    const compoundOk = evaluateSdkVersionCompliance({
-      cliVersion: DEFAULT_SDK_VERSION_POLICY.packages['@aisaaskit/cli'].recommended,
-      coreDeclared: `>=${rec} <0.4.0`,
-      kitDeclared: `~${rec}`,
-      policy: DEFAULT_SDK_VERSION_POLICY,
-    })
-    expect(compoundOk.passed).toBe(true)
-    expect(compoundOk.status).toBe('up_to_date')
-  })
-
-  it('validates @aisaaskit/kit alongside @aisaaskit/core in lockSdkVersion and supports compound advisory/blocked ranges', () => {
-    const policy: SdkVersionPolicy = {
-      ...DEFAULT_SDK_VERSION_POLICY,
-      packages: {
-        '@aisaaskit/cli': {
-          latest: '0.3.30',
-          recommended: '0.3.30',
-          min_required: '0.1.0',
-          blocked_versions: [],
-        },
-        '@aisaaskit/core': {
-          latest: '0.3.30',
-          recommended: '0.3.30',
-          min_required: '0.1.0',
-          blocked_versions: [],
-        },
-        '@aisaaskit/kit': {
-          latest: '0.3.30',
-          recommended: '0.3.30',
-          min_required: '0.3.10',
-          blocked_versions: ['>=0.3.12 <0.3.15'],
-        },
-      },
-      advisories: [
-        {
-          id: 'ADV-KIT-RANGE',
-          severity: 'critical',
-          affected_packages: ['@aisaaskit/kit@>=0.3.20 <0.3.25'],
-          summary: 'Kit range advisory',
-        },
-      ],
-    }
-
-    // lockSdkVersion violates @aisaaskit/kit blocked range even when @aisaaskit/core has no blocked_versions
-    const kitLockBlocked = evaluateSdkVersionCompliance({
-      cliVersion: '0.3.30',
-      coreInstalled: '0.3.30',
-      kitInstalled: '0.3.30',
-      lockSdkVersion: '0.3.13',
-      policy,
-    })
-    expect(kitLockBlocked.passed).toBe(false)
-    expect(
-      kitLockBlocked.violations.some(
-        (v) => v.includes('lock sdk_version (0.3.13)') && v.includes('@aisaaskit/kit'),
-      ),
-    ).toBe(true)
-
-    // lockSdkVersion below @aisaaskit/kit min_required (0.3.10) even when >= @aisaaskit/core min_required (0.1.0)
-    const kitLockBelowMin = evaluateSdkVersionCompliance({
-      cliVersion: '0.3.30',
-      coreInstalled: '0.3.30',
-      kitInstalled: '0.3.30',
-      lockSdkVersion: '0.2.5',
-      policy,
-    })
-    expect(kitLockBelowMin.passed).toBe(false)
-    expect(
-      kitLockBelowMin.violations.some(
-        (v) => v.includes('lock sdk_version (0.2.5)') && v.includes('@aisaaskit/kit'),
-      ),
-    ).toBe(true)
-
-    // Compound range advisory matches kit@0.3.22
-    const kitAdv = evaluateSdkVersionCompliance({
-      cliVersion: '0.3.30',
-      coreInstalled: '0.3.30',
-      kitInstalled: '0.3.22',
-      policy,
-    })
-    expect(kitAdv.passed).toBe(false)
-    expect(kitAdv.violations.some((v) => v.includes('ADV-KIT-RANGE'))).toBe(true)
   })
 })

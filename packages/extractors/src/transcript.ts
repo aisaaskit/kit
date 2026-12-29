@@ -29,7 +29,7 @@ export interface CaptionParseOptions {
 }
 
 const DEFAULT_CAPTION_MAX_BYTES = 512 * 1024
-const DEFAULT_ASR_MAX_AUDIO_BYTES = 24 * 1024 * 1024
+export const DEFAULT_ASR_MAX_AUDIO_BYTES = 12 * 1024 * 1024
 const DEFAULT_MAX_REDIRECTS = 5
 
 // Known Whisper hallucination phrases over silence/music + subtitle credit lines.
@@ -732,25 +732,28 @@ export function createOpenAICompatibleAsrProvider(
       let filename = ctx.input.audioFilename ?? 'audio.mp4'
 
       if (ctx.input.audioBytes) {
-        if (ctx.input.audioBytes instanceof Blob) {
-          audioBlob = ctx.input.audioBytes
-        } else {
-          const src =
-            ctx.input.audioBytes instanceof Uint8Array
-              ? ctx.input.audioBytes
-              : new Uint8Array(ctx.input.audioBytes)
-          const copy = new Uint8Array(new ArrayBuffer(src.byteLength))
-          copy.set(src)
-          audioBlob = new Blob([copy], { type: ctx.input.audioContentType ?? 'audio/mpeg' })
-        }
-        if (audioBlob.size === 0) {
+        const inputBytes = ctx.input.audioBytes
+        const byteLength = inputBytes instanceof Blob ? inputBytes.size : inputBytes.byteLength
+        if (byteLength === 0) {
           throw new ProviderError('empty_audio', 'Provided audio buffer is empty')
         }
-        if (audioBlob.size > maxAudioBytes) {
+        if (byteLength > maxAudioBytes) {
           throw new ProviderError(
             'audio_too_large',
-            `Audio size (${audioBlob.size}) exceeds maxAudioBytes (${maxAudioBytes})`,
+            `Audio size (${byteLength}) exceeds maxAudioBytes (${maxAudioBytes})`,
           )
+        }
+        const contentType = ctx.input.audioContentType ?? 'audio/mpeg'
+        if (inputBytes instanceof Blob) {
+          audioBlob = inputBytes
+        } else if (inputBytes instanceof ArrayBuffer) {
+          audioBlob = new Blob([inputBytes], { type: contentType })
+        } else {
+          const part: BlobPart =
+            inputBytes.buffer instanceof ArrayBuffer
+              ? new Uint8Array(inputBytes.buffer, inputBytes.byteOffset, inputBytes.byteLength)
+              : new Uint8Array(inputBytes)
+          audioBlob = new Blob([part], { type: contentType })
         }
       } else {
         const mediaUrl = ctx.input.audioUrl ?? ctx.input.video?.audioUrl ?? ctx.input.video?.mediaUrl

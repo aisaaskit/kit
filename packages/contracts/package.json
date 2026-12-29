@@ -1,0 +1,65 @@
+{
+  "name": "@aisaaskit/contracts",
+  "version": "0.7.9",
+  "description": "Typed platform contracts for AISaaS Kit — CLI envelopes, exit codes, Dashboard API paths, LoopLog telemetry, A4 autonomy guardrails, and dual-line SDK version policy",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./cli": {
+      "types": "./dist/cli.d.ts",
+      "default": "./dist/cli.js"
+    },
+    "./dashboard-api": {
+      "types": "./dist/dashboard-api.d.ts",
+      "default": "./dist/dashboard-api.js"
+    },
+    "./looplog": {
+      "types": "./dist/looplog.d.ts",
+      "default": "./dist/looplog.js"
+    },
+    "./orchestration": {
+      "types": "./dist/orchestration.d.ts",
+      "default": "./dist/orchestration.js"
+    },
+    "./version-policy": {
+      "types": "./dist/version-policy.d.ts",
+      "default": "./dist/version-policy.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "prepublishOnly": "pnpm run build && node ../../scripts/assert-clean-publish.mjs"
+  },
+  "dependencies": {
+    "@aisaaskit/core": "workspace:*",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.12.0",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1"
+  },
+  "files": [
+    "dist",
+    "!dist/**/*.map"
+  ],
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "homepage": "https://aisaaskit.app",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aisaaskit/kit.git",
+    "directory": "packages/contracts"
+  },
+  "bugs": {
+    "url": "https://github.com/aisaaskit/kit/issues"
+  }
+}

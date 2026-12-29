@@ -4,23 +4,23 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { DEFAULT_SDK_VERSION_POLICY, EXIT_CODES } from '@aisaaskit/core/contracts'
+import { DEFAULT_SDK_VERSION_POLICY, EXIT_CODES } from '@aisaaskit/contracts'
 import { resolveTemplatesDir } from '../core/constants.js'
 import { runCli } from '../index.js'
-import { deriveSandboxDomain, sanitizeDomain } from '../services/app.js'
-import { capabilityReport } from '../services/capabilities.js'
+import { deriveSandboxDomain, sanitizeDomain } from '../services/project/index.js'
+import { capabilityReport } from '../services/project/capabilities/index.js'
 import {
   probeSerpWithCache,
   runGoogleSuggest,
   type FetchLike,
-} from '../services/discover.js'
+} from '../services/discover/index.js'
 import {
   compileAppGraph,
   pushAppGraphToDashboard,
   resolveGraphDashboardConfig,
-} from '../services/graph.js'
-import { auditProjectSeoGeo } from '../services/seo-audit.js'
-import { runAppUpgrade } from '../services/version-policy.js'
+} from '../services/project/graph.js'
+import { auditProjectSeoGeo } from '../services/project/seo-audit.js'
+import { runAppUpgrade } from '../services/project/version-policy.js'
 
 const tempDirs: string[] = []
 function makeTempDir(prefix: string): string {
@@ -221,13 +221,13 @@ describe('Soak lab P0/P1/P2 regressions (Wave-1 & Wave-2)', () => {
 
   it('Bug 3 (P1): app init --domain strips https:// and trailing /, and never creates sandbox.*.workers.dev double-subdomain', async () => {
     expect(sanitizeDomain('https://My-Tool.example.com/')).toBe('my-tool.example.com')
-    expect(sanitizeDomain('http://demo.example-org.workers.dev/foo')).toBe('demo.example-org.workers.dev')
+    expect(sanitizeDomain('http://demo.convee-cn.workers.dev/foo')).toBe('demo.convee-cn.workers.dev')
     expect(deriveSandboxDomain('https://my-tool.example.com/')).toBe('sandbox.my-tool.example.com')
-    expect(deriveSandboxDomain('https://my-tool.example-org.workers.dev/')).toBe(
-      'my-tool-sandbox.example-org.workers.dev',
+    expect(deriveSandboxDomain('https://my-tool.convee-cn.workers.dev/')).toBe(
+      'my-tool-sandbox.convee-cn.workers.dev',
     )
-    expect(deriveSandboxDomain('my-tool-sandbox.example-org.workers.dev')).toBe(
-      'my-tool-sandbox.example-org.workers.dev',
+    expect(deriveSandboxDomain('my-tool-sandbox.convee-cn.workers.dev')).toBe(
+      'my-tool-sandbox.convee-cn.workers.dev',
     )
 
     const root = makeTempDir('aisaas-domain-sanitize-')
@@ -265,7 +265,7 @@ describe('Soak lab P0/P1/P2 regressions (Wave-1 & Wave-2)', () => {
         '--template',
         'game-portal',
         '--domain',
-        'https://arcade-app.example-org.workers.dev/',
+        'https://arcade-app.convee-cn.workers.dev/',
         '--dir',
         workerDir,
         '--json',
@@ -276,8 +276,8 @@ describe('Soak lab P0/P1/P2 regressions (Wave-1 & Wave-2)', () => {
     const workerCfg = readFileSync(join(workerDir, 'aisaas.config.ts'), 'utf8')
     expect(workerCfg).not.toContain('https://https://')
     expect(workerCfg).not.toContain('sandbox.arcade-app')
-    expect(workerCfg).toContain("sandbox: 'https://arcade-app-sandbox.example-org.workers.dev'")
-    expect(workerCfg).toContain("production: 'https://arcade-app.example-org.workers.dev'")
+    expect(workerCfg).toContain("sandbox: 'https://arcade-app-sandbox.convee-cn.workers.dev'")
+    expect(workerCfg).toContain("production: 'https://arcade-app.convee-cn.workers.dev'")
 
     // Case 3: already-sandbox *.workers.dev domain -> reused directly
     const sbWorkerDir = join(root, 'sb-worker-site')
@@ -289,7 +289,7 @@ describe('Soak lab P0/P1/P2 regressions (Wave-1 & Wave-2)', () => {
         '--template',
         'tool-first',
         '--domain',
-        'https://crm-sandbox.example-org.workers.dev/',
+        'https://crm-sandbox.convee-cn.workers.dev/',
         '--dir',
         sbWorkerDir,
         '--json',
@@ -298,7 +298,7 @@ describe('Soak lab P0/P1/P2 regressions (Wave-1 & Wave-2)', () => {
     )
     expect(sbInit.exitCode).toBe(EXIT_CODES.OK)
     const sbCfg = readFileSync(join(sbWorkerDir, 'aisaas.config.ts'), 'utf8')
-    expect(sbCfg).toContain("sandbox: 'https://crm-sandbox.example-org.workers.dev'")
+    expect(sbCfg).toContain("sandbox: 'https://crm-sandbox.convee-cn.workers.dev'")
     expect(sbCfg).not.toContain('sandbox-sandbox')
   })
 
@@ -628,9 +628,7 @@ exit 1
     try {
       // 1. Failing wrangler MUST fail db migrate (non-zero) and NOT write local migration state
       process.env.AISAAS_WRANGLER_BIN = failBin
-      const failRes = await runCli([
-        'db',
-        'migrate',
+      const failRes = await runCli(['project', 'db', 'migrate',
         '--env',
         'sandbox',
         '--yes',
@@ -645,9 +643,7 @@ exit 1
       // 2. Passing wrangler executes `d1 migrations apply DB --remote --env sandbox`, strips CLOUDFLARE_API_TOKEN, sets CI=true
       process.env.CLOUDFLARE_API_TOKEN = 'must-be-stripped'
       process.env.AISAAS_WRANGLER_BIN = okBin
-      const okRes = await runCli([
-        'db',
-        'migrate',
+      const okRes = await runCli(['project', 'db', 'migrate',
         '--env',
         'sandbox',
         '--yes',
@@ -665,13 +661,13 @@ exit 1
       expect(okData.mode).toBe('wrangler_d1_remote')
       expect(okData.remote_executed).toBe(true)
       expect(okData.binding).toBe('DB')
-      expect(readFileSync(argLog, 'utf8').trim()).toBe('d1 migrations apply DB --remote --env sandbox -y')
+      expect(readFileSync(argLog, 'utf8').trim()).toBe(
+        `d1 migrations apply DB --remote --env sandbox --config ${join(appDir, 'wrangler.jsonc')} -y`,
+      )
       expect(existsSync(join(appDir, '.aisaas', 'state', 'migrations-sandbox.json'))).toBe(true)
 
       // 3. --local-only records local_ledger honestly without executing remote wrangler
-      const localOnlyRes = await runCli([
-        'db',
-        'migrate',
+      const localOnlyRes = await runCli(['project', 'db', 'migrate',
         '--env',
         'sandbox',
         '--local-only',
@@ -765,7 +761,7 @@ exit 1
       )
 
       // 1. --env sandbox without --url auto-resolves from .aisaas/releases.json and passes with noindex
-      const sbRes = await runCli(['qa', 'smoke', '--env', 'sandbox', '--dir', dir, '--json'])
+      const sbRes = await runCli(['project', 'qa', 'smoke', '--env', 'sandbox', '--dir', dir, '--json'])
       expect(sbRes.exitCode).toBe(EXIT_CODES.OK)
       const sbData = JSON.parse(sbRes.stdout).data as {
         passed: boolean
@@ -778,7 +774,7 @@ exit 1
 
       // 2. Explicit --allow-noindex=false overrides sandbox default and fails when noindex is present
       const sbOverride = await runCli([
-        'qa',
+        'project', 'qa',
         'smoke',
         '--env',
         'sandbox',
@@ -794,7 +790,7 @@ exit 1
       expect(sbOverrideData.robots_policy.allowNoindex).toBe(false)
 
       // 3. --env production without --url falls back to aisaas.config.ts domains.production
-      const prodRes = await runCli(['qa', 'smoke', '--env', 'production', '--dir', dir, '--json'])
+      const prodRes = await runCli(['project', 'qa', 'smoke', '--env', 'production', '--dir', dir, '--json'])
       expect(prodRes.exitCode).toBe(EXIT_CODES.OK)
       const prodData = JSON.parse(prodRes.stdout).data as {
         passed: boolean
@@ -961,12 +957,14 @@ exit 1
       expect(logData.count).toBe(1)
       expect(logData.entries[0].log_id).toBe('l-2')
 
-      expect(requestedPaths).toEqual(
-        expect.arrayContaining([
-          '/v1/projects/demo-saas/environments/sandbox/errors',
-          '/v1/projects/demo-saas/environments/sandbox/unit-economics',
-        ]),
-      )
+      expect(requestedPaths).toContain('/v1/projects/demo-saas/environments/sandbox/errors')
+      expect(
+        requestedPaths.some(
+          (p) =>
+            p === '/v1/projects/demo-saas/environments/sandbox/unit-economics' ||
+            p.startsWith('/v1/projects/demo-saas/environments/sandbox/unit-economics?'),
+        ),
+      ).toBe(true)
       expect(requestedPaths.some((p) => p.startsWith('/v1/control/loop-logs?'))).toBe(true)
 
       // 4. Remote unavailable (401) on app logs -> falls back to local_state with explicit notice
@@ -1003,7 +1001,7 @@ exit 1
     for (const tpl of ['tool-first', 'game-portal'] as const) {
       const raw = readFileSync(resolve(templatesDir, tpl, 'wrangler.jsonc'), 'utf8')
       expect(raw, `${tpl} optional same-account comment`).toContain('// "services": [{ "binding": "DASHBOARD", "service": "aisaas-dashboard" }]')
-      expect(raw, `${tpl} sandbox HTTPS Console URL`).toContain('"AISAAS_DASHBOARD_URL": "https://console-sandbox.aisaaskit.app"')
+      expect(raw, `${tpl} sandbox HTTPS Console URL`).toContain('"AISAAS_DASHBOARD_URL": "https://console.aisaaskit.app"')
       expect(raw, `${tpl} prod HTTPS Console URL`).toContain('"AISAAS_DASHBOARD_URL": "https://console.aisaaskit.app"')
       const uncommented = raw
         .split(/\r?\n/)
@@ -1273,7 +1271,7 @@ void routeDefs
     try {
       // 1. Sandbox with `Allow: /` in /robots.txt -> fails smoke.sandbox_robots_txt
       robotsMode = 'allow'
-      const leakRes = await runCli(['qa', 'smoke', '--env', 'sandbox', '--url', sandboxUrl, '--json'])
+      const leakRes = await runCli(['project', 'qa', 'smoke', '--env', 'sandbox', '--url', sandboxUrl, '--json'])
       expect(leakRes.exitCode).toBe(EXIT_CODES.GATE_FAILED)
       const leakData = JSON.parse(leakRes.stdout).data as {
         passed: boolean
@@ -1286,7 +1284,7 @@ void routeDefs
 
       // 2. Sandbox with `Disallow: /` in /robots.txt -> passes smoke.sandbox_robots_txt
       robotsMode = 'disallow'
-      const safeRes = await runCli(['qa', 'smoke', '--env', 'sandbox', '--url', sandboxUrl, '--json'])
+      const safeRes = await runCli(['project', 'qa', 'smoke', '--env', 'sandbox', '--url', sandboxUrl, '--json'])
       expect(safeRes.exitCode).toBe(EXIT_CODES.OK)
       const safeData = JSON.parse(safeRes.stdout).data as {
         passed: boolean
@@ -1297,7 +1295,7 @@ void routeDefs
 
       // 3. Sandbox with 404 /robots.txt -> passes (no explicit Allow: /)
       robotsMode = 'not_found'
-      const missingRes = await runCli(['qa', 'smoke', '--env', 'sandbox', '--url', sandboxUrl, '--json'])
+      const missingRes = await runCli(['project', 'qa', 'smoke', '--env', 'sandbox', '--url', sandboxUrl, '--json'])
       expect(missingRes.exitCode).toBe(EXIT_CODES.OK)
       const missingData = JSON.parse(missingRes.stdout).data as {
         checks: Array<{ id: string; passed: boolean }>
@@ -1306,7 +1304,7 @@ void routeDefs
 
       // 4. Production with `Allow: /` -> does NOT trigger smoke.sandbox_robots_txt
       robotsMode = 'allow'
-      const prodRes = await runCli(['qa', 'smoke', '--env', 'production', '--url', prodUrl, '--json'])
+      const prodRes = await runCli(['project', 'qa', 'smoke', '--env', 'production', '--url', prodUrl, '--json'])
       expect(prodRes.exitCode).toBe(EXIT_CODES.OK)
       const prodData = JSON.parse(prodRes.stdout).data as {
         checks: Array<{ id: string; passed: boolean }>
@@ -1431,7 +1429,7 @@ exit 1
 
       // 1. Failing local wrangler throws D1_LOCAL_MIGRATE_FAILED without updating migrations-local.json
       process.env.AISAAS_WRANGLER_BIN = failBin
-      const failRes = await runCli(['db', 'migrate', '--env', 'local', '--dir', appDir, '--json'])
+      const failRes = await runCli(['project', 'db', 'migrate', '--env', 'local', '--dir', appDir, '--json'])
       expect(failRes.exitCode).toBe(EXIT_CODES.EXECUTION_FAILED)
       const failEnv = JSON.parse(failRes.stdout)
       expect(failEnv.error.code).toBe('D1_LOCAL_MIGRATE_FAILED')
@@ -1440,7 +1438,7 @@ exit 1
 
       // 2. Passing local wrangler applies migrations and sets wrangler_applied: true
       process.env.AISAAS_WRANGLER_BIN = okBin
-      const okRes = await runCli(['db', 'migrate', '--env', 'local', '--dir', appDir, '--json'])
+      const okRes = await runCli(['project', 'db', 'migrate', '--env', 'local', '--dir', appDir, '--json'])
       expect(okRes.exitCode).toBe(EXIT_CODES.OK)
       const okData = JSON.parse(okRes.stdout).data as {
         mode: string
@@ -1475,7 +1473,7 @@ exit 1
     const initData = JSON.parse(initRes.stdout).data as { next_steps: string[] }
     expect(initData.next_steps).toEqual([
       `aisaaskit project link --project dx-v024 --dir ${appDir} --json`,
-      `aisaaskit qa walkthrough --dir ${appDir} --serve --browser --all-pages --json`,
+      `aisaaskit project qa walkthrough --dir ${appDir} --serve --browser --all-pages --json`,
     ])
 
     // app add billing --dry-run -> verdict passed + required_env_vars + already_scaffolded_files
@@ -1547,6 +1545,8 @@ exit 1
       '127.0.0.1',
       '--inspector-port',
       '0',
+      '--config',
+      join(appDir, 'wrangler.jsonc'),
     ])
 
     // app dev real spawn strips CLOUDFLARE_API_TOKEN from child env

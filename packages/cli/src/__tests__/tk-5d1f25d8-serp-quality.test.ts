@@ -8,7 +8,7 @@ import {
   probeSerpWithCache,
   type FetchLike,
   type SerpResultItem,
-} from '../services/discover.js'
+} from '../services/discover/index.js'
 
 const tempDirs: string[] = []
 function makeTempDir(prefix: string): string {
@@ -137,7 +137,7 @@ describe('TK-5d1f25d8998e: multi-word SERP quality guard, cache hygiene, and Ope
               JSON.stringify({
                 jsonrpc: '2.0',
                 id: 1,
-                result: { structuredContent: { projects: [{ id: 'proj-rankcraft' }] } },
+                result: { structuredContent: { projects: [{ id: 'proj-listvaro' }] } },
               }),
               { status: 200 },
             )

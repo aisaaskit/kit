@@ -13,7 +13,7 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { parseArgv } from '../core/argv.js'
 import { resolveTemplatesDir } from '../core/constants.js'
 import { runCli } from '../index.js'
@@ -28,8 +28,8 @@ import {
   selectPriorityWalkthroughScreenshots,
   type PlaywrightWalkthroughResult,
   type VisualLayoutDomSnapshot,
-} from '../services/qa.js'
-import { auditProjectSeoGeo } from '../services/seo-audit.js'
+} from '../services/project/qa/index.js'
+import { auditProjectSeoGeo } from '../services/project/seo-audit.js'
 
 const tempDirs: string[] = []
 function makeTempDir(prefix: string): string {
@@ -500,12 +500,19 @@ describe('QA Walkthrough Engine v2 (TK-3bceb90603b8 & TK-279b5b5dbe24)', () => {
           { action: 'visit', path: '/', expect: { status: 200, h1_count: 1, ssr_words_min: 60 } },
           { action: 'submit', endpoint: '/api/tool/analyze', expect: { status: 200 } },
         ]
-        // 1. Healthy visit + HTTP 400 on empty submit body (non-5xx accepted when no explicit body)
+        // 1. Healthy visit + HTTP 400 on empty submit body MUST FAIL when expect.status is 200
+        const empty400Fail = await executeYamlJourneySteps(baseUrl, steps)
+        expect(empty400Fail.passed).toBe(false)
+        expect(empty400Fail.steps_executed).toBe(2)
+        expect(empty400Fail.detail).toContain('expected HTTP 200, got 400')
+        expect(seenHeaders[0]).toMatchObject({ path: '/', method: 'GET', qaHeader: '1', utm: 'qa' })
+        expect(seenHeaders[1]).toMatchObject({ path: '/api/tool/analyze', method: 'POST', qaHeader: '1', utm: 'qa' })
+
+        // 1b. Healthy visit + HTTP 200 on submit passes
+        apiStatusToServe = 200
         const okRes = await executeYamlJourneySteps(baseUrl, steps)
         expect(okRes.passed).toBe(true)
         expect(okRes.steps_executed).toBe(2)
-        expect(seenHeaders[0]).toMatchObject({ path: '/', method: 'GET', qaHeader: '1', utm: 'qa' })
-        expect(seenHeaders[1]).toMatchObject({ path: '/api/tool/analyze', method: 'POST', qaHeader: '1', utm: 'qa' })
 
         // 2. Wrong H1 count fails visit step
         h1CountToServe = 2
@@ -546,7 +553,7 @@ describe('QA Walkthrough Engine v2 (TK-3bceb90603b8 & TK-279b5b5dbe24)', () => {
       expect(initRes.exitCode).toBe(EXIT_CODES.OK)
 
       // Static-only run without --url or --serve
-      const staticRes = await runCli(['qa', 'walkthrough', '--dir', appDir, '--json'], { cwd: appDir })
+      const staticRes = await runCli(['project', 'qa', 'walkthrough', '--dir', appDir, '--json'], { cwd: appDir })
       expect(staticRes.exitCode).toBe(EXIT_CODES.OK)
       const staticData = JSON.parse(staticRes.stdout).data as {
         journeys: Array<{ id: string; status: string; detail: string }>
@@ -573,7 +580,7 @@ describe('QA Walkthrough Engine v2 (TK-3bceb90603b8 & TK-279b5b5dbe24)', () => {
 
       try {
         const liveRes = await runCli(
-          ['qa', 'walkthrough', '--dir', appDir, '--url', baseUrl, '--json'],
+          ['project', 'qa', 'walkthrough', '--dir', appDir, '--url', baseUrl, '--json'],
           { cwd: appDir },
         )
         expect(liveRes.exitCode).toBe(EXIT_CODES.GATE_FAILED)
@@ -595,7 +602,7 @@ describe('QA Walkthrough Engine v2 (TK-3bceb90603b8 & TK-279b5b5dbe24)', () => {
     it('exposes --skip-business-journey in argv parser and schema, auto-runs tests/business.mjs with --serve, and respects opt-out', async () => {
       expect(parseArgv(['qa', 'walkthrough', '--serve', '--skip-business-journey']).flags['skip-business-journey']).toBe(true)
 
-      const schemaRes = await runCli(['schema', 'qa walkthrough', '--json'])
+      const schemaRes = await runCli(['schema', 'project qa walkthrough', '--json'])
       expect(schemaRes.exitCode).toBe(EXIT_CODES.OK)
       const schemaProps = JSON.parse(schemaRes.stdout).data.command.inputSchema.properties as Record<string, unknown>
       expect(schemaProps).toHaveProperty('skip-business-journey')
@@ -652,7 +659,7 @@ if (args[0] === 'dev') {
 
         // 1. With --skip-business-journey -> does NOT execute tests/business.mjs
         const skipRes = await runCli([
-          'qa',
+          'project', 'qa',
           'walkthrough',
           '--dir',
           projectDir,
@@ -668,7 +675,7 @@ if (args[0] === 'dev') {
 
         // 2. Without --skip-business-journey -> AUTO-RUNS tests/business.mjs
         const autoRes = await runCli([
-          'qa',
+          'project', 'qa',
           'walkthrough',
           '--dir',
           projectDir,
@@ -742,7 +749,7 @@ if (args[0] === 'dev') {
         expect(gCheck?.message).toContain('307 redirect')
 
         // End-to-end CLI qa walkthrough fails on 307 and logs concise detail to logs.jsonl
-        const cliFail = await runCli(['qa', 'walkthrough', '--dir', appDir, '--url', baseUrl, '--json'], { cwd: appDir })
+        const cliFail = await runCli(['project', 'qa', 'walkthrough', '--dir', appDir, '--url', baseUrl, '--json'], { cwd: appDir })
         expect(cliFail.exitCode).toBe(EXIT_CODES.GATE_FAILED)
         const failEnv = JSON.parse(cliFail.stdout) as {
           error?: { reason: string }
@@ -770,7 +777,7 @@ if (args[0] === 'dev') {
 
         // Now return HTTP 200 -> passes!
         googleStatus = 200
-        const cliPass = await runCli(['qa', 'walkthrough', '--dir', appDir, '--url', baseUrl, '--json'], { cwd: appDir })
+        const cliPass = await runCli(['project', 'qa', 'walkthrough', '--dir', appDir, '--url', baseUrl, '--json'], { cwd: appDir })
         expect(cliPass.exitCode).toBe(EXIT_CODES.OK)
         const passEp = (JSON.parse(cliPass.stdout).data.journeys as Array<{ id: string; status: string }>).find(
           (j) => j.id === 'machine-endpoints',

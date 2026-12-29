@@ -1,13 +1,42 @@
 import { z } from 'zod'
 import type { TargetEnv } from '@aisaaskit/core'
 import {
+  buildDashboardPaymentFact,
   createDashboardPaymentFactForwarder,
+  getCurrencyMinorUnitExponent,
+  ISO_CURRENCY_MINOR_UNITS,
+  minorUnitsToMajor,
+  minorUnitsToUsd,
+  normalizeCurrencyCode,
+  parseMinorUnitsInt,
+  type BuildDashboardPaymentFactInput,
   type DashboardPaymentFact,
   type DashboardPaymentFactInterval,
+  type DashboardPaymentFactPlanMode,
   type EdgeExecutionContextLike,
   type ServiceBindingFetcher,
+  type VerifiedFxConversion,
 } from './analytics.js'
-import { buildOAuthAuthorizeUrl, createPkcePair, parseCookies } from './auth.js'
+export {
+  buildDashboardPaymentFact,
+  getCurrencyMinorUnitExponent,
+  ISO_CURRENCY_MINOR_UNITS,
+  minorUnitsToMajor,
+  minorUnitsToUsd,
+  normalizeCurrencyCode,
+  parseMinorUnitsInt,
+  type BuildDashboardPaymentFactInput,
+  type DashboardPaymentFactPlanMode,
+  type VerifiedFxConversion,
+}
+import {
+  buildOAuthAuthorizeUrl,
+  createPkcePair,
+  extractOAuthAttributionFromRequest,
+  parseCookies,
+  parseOAuthUtmCookieValue,
+  serializeOAuthUtmCookieValue,
+} from './auth.js'
 import {
   createCheckoutCsp,
   verifyCreemWebhookSignature,
@@ -96,6 +125,7 @@ export interface CommerceContext {
   env?: unknown
   req: {
     url: string
+    method?: string
     header(name: string): string | undefined
     query(name: string): string | undefined
     text(): Promise<string>
@@ -130,6 +160,8 @@ export interface PlanDefinition {
   mode: 'subscription' | 'one_time'
   /** Billing interval for subscription plans (default `month`). */
   interval?: 'month' | 'year'
+  /** Optional explicit billing interval in months (e.g. `1`, `3`, `6`, `12`). Overrides `interval` when set. */
+  billingIntervalMonths?: number
   /** Display / sandbox-rehearsal amount in minor units. */
   amountCents: number
   /** Single env var holding the Paddle price id (shorthand for single-element `priceEnvKeys`). */
@@ -265,6 +297,8 @@ export interface CommerceHooks {
   onPaymentConfirmed?(event: CommercePaymentEvent): MaybePromise<void>
   /** Fires on full refund / chargeback transitions and on partial refunds (`partial: true`). */
   onRefund?(event: CommerceRefundEvent): MaybePromise<void>
+  /** Alias of `onRefund` for webhook refund handlers. */
+  onRefunded?(event: CommerceRefundEvent): MaybePromise<void>
   /** Fires after a subscription lifecycle webhook is applied. */
   onSubscriptionChanged?(event: CommerceSubscriptionEvent): MaybePromise<void>
   /** Override the `active_plan` reported by /api/auth/status and /api/account/me. */
@@ -405,9 +439,12 @@ export interface CommerceConfig {
   analytics?: CommerceAnalytics
 }
 
+export type CommerceAuthProvider = 'google' | 'email' | 'qa_session' | 'local'
+
 export interface CommerceSession {
   account: string
   pro: number
+  auth_provider?: CommerceAuthProvider
 }
 
 export interface Commerce {
@@ -436,30 +473,411 @@ function nonEmpty(value?: unknown): string | null {
 }
 
 export function sanitizeNextPath(raw?: string | null): string {
-  if (!raw) return '/account'
+  if (!raw || /[\u0000-\u001f\u007f]/.test(raw)) return '/account'
   const trimmed = raw.trim()
   if (
     !trimmed.startsWith('/') ||
     trimmed.startsWith('//') ||
-    trimmed.includes('\\') ||
-    /[\r\n]/.test(trimmed)
+    trimmed.includes('\\')
   ) {
+    return '/account'
+  }
+  const lower = trimmed.toLowerCase()
+  if (
+    lower === '/login' ||
+    lower.startsWith('/login?') ||
+    lower.startsWith('/login/') ||
+    lower.startsWith('/login#')
+  ) {
+    return '/account'
+  }
+  try {
+    const parsed = new URL(trimmed, 'https://a.invalid')
+    if (parsed.origin !== 'https://a.invalid') return '/account'
+    const parsedPath = parsed.pathname.toLowerCase()
+    if (parsedPath === '/login' || parsedPath.startsWith('/login/')) return '/account'
+  } catch {
     return '/account'
   }
   return trimmed
 }
 
-export function resolvePaddleEnv(env?: { PADDLE_ENV?: unknown; ENVIRONMENT?: unknown }): 'production' | 'sandbox' {
-  if (env?.PADDLE_ENV === 'sandbox') return 'sandbox'
-  if (env?.PADDLE_ENV === 'production' || env?.PADDLE_ENV === 'live') return 'production'
-  return env?.ENVIRONMENT === 'production' ? 'production' : 'sandbox'
+export type RuntimeEnvironment = TargetEnv | 'unknown'
+export type ProviderEnvMode = 'production' | 'sandbox'
+
+export interface ResolvedCommerceEnvironment {
+  /** Normalized runtime env (`'local' | 'sandbox' | 'production' | 'unknown'`). */
+  appEnv: RuntimeEnvironment
+  /** Validated target env for Dashboard forwarding, or `null` when unknown or blocked by conflict. */
+  targetEnv: TargetEnv | null
+  /** Active payment provider used for env compatibility validation. */
+  provider: CommerceBillingDriver
+  /** Effective payment provider mode (`'production' | 'sandbox'`). */
+  providerEnv: ProviderEnvMode
+  /** Raw `ENVIRONMENT` value if provided. */
+  rawAppEnv: string | null
+  /** Raw explicit provider env override if provided. */
+  rawProviderEnv: string | null
+  /** True ONLY when `appEnv` is explicit `'sandbox'` or `'production'` and has NO provider/site env conflict. */
+  remoteForwardingEnabled: boolean
+  /** True when local/sandbox simulation endpoints are allowed (`'local'` or `'sandbox'` with no conflict). */
+  localSimulationAllowed: boolean
+  /** True when site env conflicts with payment provider env (e.g. `ENVIRONMENT=production` + `PADDLE_ENV=sandbox`). */
+  hasConflict: boolean
+  /** Explicit diagnostic messages for unknown/local env or provider/site env conflicts. */
+  diagnostics: string[]
 }
 
-export function resolveTargetEnv(env?: string): TargetEnv {
-  const normalized = env?.trim().toLowerCase()
+export function resolveTargetEnv(env?: string): RuntimeEnvironment {
+  const normalized = typeof env === 'string' ? env.trim().toLowerCase() : ''
   return normalized === 'local' || normalized === 'sandbox' || normalized === 'production'
     ? normalized
-    : 'production'
+    : 'unknown'
+}
+
+export function resolvePaddleEnv(env?: { PADDLE_ENV?: unknown; ENVIRONMENT?: unknown }): 'production' | 'sandbox' {
+  const raw = typeof env?.PADDLE_ENV === 'string' ? env.PADDLE_ENV.trim().toLowerCase() : ''
+  if (raw === 'sandbox') return 'sandbox'
+  if (raw === 'production' || raw === 'live') return 'production'
+  const appEnv = resolveTargetEnv(typeof env?.ENVIRONMENT === 'string' ? env.ENVIRONMENT : undefined)
+  return appEnv === 'production' ? 'production' : 'sandbox'
+}
+
+function detectCommerceProviderForEnv(env?: CommerceEnv | Record<string, unknown>): CommerceBillingDriver {
+  if (!env) return 'paddle'
+  if (!nonEmpty(env.PADDLE_API_KEY)) {
+    if (nonEmpty(env.STRIPE_SECRET_KEY)) return 'stripe'
+    if (nonEmpty(env.POLAR_ACCESS_TOKEN)) return 'polar'
+    if (nonEmpty(env.CREEM_API_KEY)) return 'creem'
+  }
+  return 'paddle'
+}
+
+function resolveProviderModeForEnv(
+  env: CommerceEnv | Record<string, unknown> | undefined,
+  provider: CommerceBillingDriver,
+  appEnv: RuntimeEnvironment,
+): { providerEnv: ProviderEnvMode; rawProviderEnv: string | null } {
+  if (provider === 'sandbox') {
+    return { providerEnv: 'sandbox', rawProviderEnv: 'sandbox' }
+  }
+  if (provider === 'stripe') {
+    const sk = nonEmpty(env?.STRIPE_SECRET_KEY) ?? ''
+    if (sk.startsWith('sk_live_') || sk.startsWith('rk_live_')) {
+      return { providerEnv: 'production', rawProviderEnv: 'live' }
+    }
+    if (sk.startsWith('sk_test_') || sk.startsWith('rk_test_')) {
+      return { providerEnv: 'sandbox', rawProviderEnv: 'test' }
+    }
+    return {
+      providerEnv: appEnv === 'production' ? 'production' : 'sandbox',
+      rawProviderEnv: null,
+    }
+  }
+  if (provider === 'polar') {
+    const raw = nonEmpty(env?.POLAR_ENV)?.toLowerCase() ?? null
+    if (raw === 'sandbox' || raw === 'test') {
+      return { providerEnv: 'sandbox', rawProviderEnv: raw }
+    }
+    if (raw === 'production' || raw === 'live') {
+      return { providerEnv: 'production', rawProviderEnv: raw }
+    }
+    return {
+      providerEnv: appEnv === 'production' ? 'production' : 'sandbox',
+      rawProviderEnv: raw,
+    }
+  }
+  if (provider === 'creem') {
+    const raw = nonEmpty(env?.CREEM_ENV)?.toLowerCase() ?? null
+    if (raw === 'sandbox' || raw === 'test') {
+      return { providerEnv: 'sandbox', rawProviderEnv: raw }
+    }
+    if (raw === 'production' || raw === 'live') {
+      return { providerEnv: 'production', rawProviderEnv: raw }
+    }
+    const key = nonEmpty(env?.CREEM_API_KEY) ?? ''
+    if (key.startsWith('creem_test_')) {
+      return { providerEnv: 'sandbox', rawProviderEnv: 'test' }
+    }
+    if (key.startsWith('creem_live_')) {
+      return { providerEnv: 'production', rawProviderEnv: 'live' }
+    }
+    return {
+      providerEnv: appEnv === 'production' ? 'production' : 'sandbox',
+      rawProviderEnv: raw,
+    }
+  }
+  // Default: paddle
+  const raw = nonEmpty(env?.PADDLE_ENV)?.toLowerCase() ?? null
+  return {
+    providerEnv: resolvePaddleEnv(env as { PADDLE_ENV?: unknown; ENVIRONMENT?: unknown }),
+    rawProviderEnv: raw,
+  }
+}
+
+/**
+ * Single validated runtime environment mapping for app environment, payment provider mode,
+ * and remote Dashboard forwarding. Missing, empty, or unrecognized `ENVIRONMENT` values
+ * (such as `'staging'`) NEVER default to `'production'` — they resolve to `'unknown'` and
+ * disable remote forwarding. Conflicting site + provider environments (e.g.
+ * `ENVIRONMENT=production` with `PADDLE_ENV=sandbox`) emit explicit diagnostics and block
+ * formal remote forwarding.
+ */
+export function resolveRuntimeEnvironment(
+  env?: CommerceEnv | Record<string, unknown>,
+  providerOverride?: CommerceBillingDriver,
+): ResolvedCommerceEnvironment {
+  const rawAppEnv = nonEmpty(env?.ENVIRONMENT)
+  const appEnv = resolveTargetEnv(rawAppEnv ?? undefined)
+  const provider = providerOverride ?? detectCommerceProviderForEnv(env)
+  const { providerEnv, rawProviderEnv } = resolveProviderModeForEnv(env, provider, appEnv)
+  const diagnostics: string[] = []
+
+  let hasConflict = false
+  if (appEnv === 'production' && providerEnv === 'sandbox') {
+    hasConflict = true
+    diagnostics.push(
+      `provider_env_conflict: site ENVIRONMENT=production conflicts with ${provider} provider_env=sandbox; remote forwarding disabled`,
+    )
+  } else if ((appEnv === 'sandbox' || appEnv === 'local') && providerEnv === 'production') {
+    hasConflict = true
+    diagnostics.push(
+      `provider_env_conflict: site ENVIRONMENT=${appEnv} conflicts with ${provider} provider_env=production; remote forwarding disabled`,
+    )
+  }
+
+  if (appEnv === 'unknown') {
+    if (!rawAppEnv) {
+      diagnostics.push('missing_environment: ENVIRONMENT is missing or empty; remote forwarding disabled')
+    } else {
+      diagnostics.push(
+        `unrecognized_environment:${rawAppEnv}: remote forwarding disabled`,
+      )
+    }
+  } else if (appEnv === 'local' && !hasConflict) {
+    diagnostics.push('local_environment: remote forwarding disabled; local simulation enabled')
+  }
+
+  const targetEnv: TargetEnv | null =
+    appEnv === 'unknown' || hasConflict ? null : appEnv
+  const remoteForwardingEnabled =
+    !hasConflict && (appEnv === 'sandbox' || appEnv === 'production')
+  const localSimulationAllowed =
+    !hasConflict && (appEnv === 'local' || appEnv === 'sandbox')
+
+  return {
+    appEnv,
+    targetEnv,
+    provider,
+    providerEnv,
+    rawAppEnv,
+    rawProviderEnv,
+    remoteForwardingEnabled,
+    localSimulationAllowed,
+    hasConflict,
+    diagnostics,
+  }
+}
+
+export interface DerivedBillingIntervalInfo {
+  plan_mode: DashboardPaymentFactPlanMode
+  billing_interval?: DashboardPaymentFactInterval
+  billing_interval_months: number | null
+}
+
+export interface DeriveBillingIntervalInput {
+  isSubscription: boolean
+  planDef?: PlanDefinition | null
+  planId?: string | null
+  billingCycle?: { interval?: unknown; frequency?: unknown } | null
+  periodStartsAt?: string | number | null
+  periodEndsAt?: string | number | null
+  rawInterval?: string | null
+  rawIntervalCount?: number | null
+}
+
+function parseTimestampMs(raw?: string | number | null): number | null {
+  if (raw === undefined || raw === null) return null
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return raw > 1e12 ? raw : raw * 1000
+  }
+  if (typeof raw === 'string' && raw.trim().length > 0) {
+    const ms = Date.parse(raw.trim())
+    return Number.isFinite(ms) ? ms : null
+  }
+  return null
+}
+
+function parseRecurringIntervalToken(
+  rawInterval?: unknown,
+  rawCount?: unknown,
+): { billing_interval: DashboardPaymentFactInterval; billing_interval_months: number | null } | null {
+  if (typeof rawInterval !== 'string') return null
+  const token = rawInterval.trim().toLowerCase()
+  if (!token) return null
+  const parsedCount =
+    typeof rawCount === 'number' && Number.isInteger(rawCount) && rawCount > 0
+      ? rawCount
+      : typeof rawCount === 'string' && /^\d+$/.test(rawCount.trim())
+        ? Number.parseInt(rawCount.trim(), 10)
+        : 1
+  const count = parsedCount > 0 ? parsedCount : 1
+
+  if (
+    token === 'year' ||
+    token === 'yearly' ||
+    token === 'annual' ||
+    token === 'annually' ||
+    token === 'every-year' ||
+    token === 'every_year'
+  ) {
+    return { billing_interval: 'year', billing_interval_months: 12 * count }
+  }
+  if (
+    token === 'every-6-months' ||
+    token === 'every_6_months' ||
+    token === 'semiannual' ||
+    token === 'semi_annual' ||
+    token === 'semi-annual'
+  ) {
+    return { billing_interval: 'month', billing_interval_months: 6 * count }
+  }
+  if (
+    token === 'every-3-months' ||
+    token === 'every_3_months' ||
+    token === 'quarter' ||
+    token === 'quarterly'
+  ) {
+    return { billing_interval: 'month', billing_interval_months: 3 * count }
+  }
+  if (
+    token === 'month' ||
+    token === 'monthly' ||
+    token === 'every-month' ||
+    token === 'every_month'
+  ) {
+    const months = count
+    return {
+      billing_interval: months % 12 === 0 ? 'year' : 'month',
+      billing_interval_months: months,
+    }
+  }
+  if (token === 'week' || token === 'weekly' || token === 'every-week' || token === 'every_week') {
+    return { billing_interval: 'week', billing_interval_months: null }
+  }
+  return null
+}
+
+/**
+ * Derive explicit `plan_mode`, `billing_interval`, and `billing_interval_months` from
+ * provider billing cycle, explicit billing period date bounds, or plan definition —
+ * preventing annual ($120) or multi-month subscriptions from silently defaulting to 1-month MRR,
+ * and keeping one-time payments (`plan_mode: 'one_time'`) free of `billing_interval_months`.
+ */
+export function deriveBillingIntervalInfo(
+  input: DeriveBillingIntervalInput,
+): DerivedBillingIntervalInfo {
+  if (!input.isSubscription) {
+    return {
+      plan_mode: 'one_time',
+      billing_interval: 'one_time',
+      billing_interval_months: null,
+    }
+  }
+
+  // 1. Explicit provider recurring cycle (`billing_cycle`, Stripe `recurring`, Polar/Creem interval)
+  const fromCycle =
+    parseRecurringIntervalToken(input.billingCycle?.interval, input.billingCycle?.frequency) ??
+    parseRecurringIntervalToken(input.rawInterval, input.rawIntervalCount)
+  if (fromCycle) {
+    return {
+      plan_mode: 'subscription',
+      billing_interval: fromCycle.billing_interval,
+      billing_interval_months: fromCycle.billing_interval_months,
+    }
+  }
+
+  // 2. Explicit billing period date span (`starts_at` -> `ends_at`)
+  const startMs = parseTimestampMs(input.periodStartsAt)
+  const endMs = parseTimestampMs(input.periodEndsAt)
+  if (startMs !== null && endMs !== null && endMs > startMs) {
+    const days = (endMs - startMs) / 86_400_000
+    if (days >= 5 && days <= 9) {
+      return {
+        plan_mode: 'subscription',
+        billing_interval: 'week',
+        billing_interval_months: null,
+      }
+    }
+    const startDate = new Date(startMs)
+    const endDate = new Date(endMs)
+    const calMonths =
+      (endDate.getUTCFullYear() - startDate.getUTCFullYear()) * 12 +
+      (endDate.getUTCMonth() - startDate.getUTCMonth())
+    const dayDelta = Math.abs(endDate.getUTCDate() - startDate.getUTCDate())
+    if (calMonths >= 1 && dayDelta <= 4) {
+      return {
+        plan_mode: 'subscription',
+        billing_interval: calMonths % 12 === 0 ? 'year' : 'month',
+        billing_interval_months: calMonths,
+      }
+    }
+    if (days >= 27) {
+      const approxMonths = Math.max(1, Math.round(days / 30.4375))
+      return {
+        plan_mode: 'subscription',
+        billing_interval: approxMonths % 12 === 0 ? 'year' : 'month',
+        billing_interval_months: approxMonths,
+      }
+    }
+  }
+
+  // 3. Explicit PlanDefinition interval / billingIntervalMonths
+  if (
+    typeof input.planDef?.billingIntervalMonths === 'number' &&
+    Number.isInteger(input.planDef.billingIntervalMonths) &&
+    input.planDef.billingIntervalMonths > 0
+  ) {
+    const months = input.planDef.billingIntervalMonths
+    return {
+      plan_mode: 'subscription',
+      billing_interval: months % 12 === 0 ? 'year' : 'month',
+      billing_interval_months: months,
+    }
+  }
+  if (input.planDef?.interval === 'year') {
+    return { plan_mode: 'subscription', billing_interval: 'year', billing_interval_months: 12 }
+  }
+  if (input.planDef?.interval === 'month') {
+    return { plan_mode: 'subscription', billing_interval: 'month', billing_interval_months: 1 }
+  }
+
+  // 4. Plan ID naming hint
+  const planHint = (input.planId ?? input.planDef?.id ?? '').toLowerCase()
+  if (/(?:annual|yearly|_year\b|\b12m\b)/.test(planHint)) {
+    return { plan_mode: 'subscription', billing_interval: 'year', billing_interval_months: 12 }
+  }
+  if (/(?:semi[-_]?annual|\b6m\b)/.test(planHint)) {
+    return { plan_mode: 'subscription', billing_interval: 'month', billing_interval_months: 6 }
+  }
+  if (/(?:quarter|\b3m\b)/.test(planHint)) {
+    return { plan_mode: 'subscription', billing_interval: 'month', billing_interval_months: 3 }
+  }
+  if (/(?:monthly|_month\b|\b1m\b)/.test(planHint)) {
+    return { plan_mode: 'subscription', billing_interval: 'month', billing_interval_months: 1 }
+  }
+
+  // 5. Subscription PlanDefinition with omitted interval defaults to month per PlanDefinition contract
+  if (input.planDef?.mode === 'subscription') {
+    return { plan_mode: 'subscription', billing_interval: 'month', billing_interval_months: 1 }
+  }
+
+  // 6. Unknown subscription interval: never silently default to 1 month
+  return {
+    plan_mode: 'subscription',
+    billing_interval: undefined,
+    billing_interval_months: null,
+  }
 }
 
 export function normalizeEventTimestamp(raw: string): string {
@@ -521,7 +939,13 @@ function maxEventTimestamp(a: string | null | undefined, b: string): string {
 }
 
 const moneySchema = z.union([z.string(), z.number()]).optional()
-const totalsSchema = z.object({ total: moneySchema, fee: moneySchema }).optional()
+const totalsSchema = z
+  .object({
+    total: moneySchema,
+    fee: moneySchema,
+    currency_code: z.string().optional(),
+  })
+  .optional()
 const periodSchema = z
   .object({ starts_at: z.string().optional(), ends_at: z.string().optional() })
   .nullable()
@@ -580,22 +1004,32 @@ export function extractWebhookPriceIds(data: PaddleWebhookEventData): string[] {
 }
 
 function parseMinorUnitsCents(raw?: string | number | null): number | null {
-  if (raw === undefined || raw === null) return null
-  const num = typeof raw === 'number' ? raw : Number(raw)
-  if (!Number.isFinite(num)) return null
-  return Math.abs(Math.round(num))
+  return parseMinorUnitsInt(raw)
 }
 
-const minorUnitsToUsd = (raw?: string | number): number | undefined => {
-  if (raw === undefined || raw === null) return undefined
-  const num = typeof raw === 'number' ? raw : Number(raw)
-  if (!Number.isFinite(num)) return undefined
-  return Math.round(num) / 100
+function isPayoutTotalsCurrencyCompatible(
+  payoutCurrencyCode: string | null | undefined,
+  transactionCurrency: string | null | undefined,
+): boolean {
+  const payoutCurrency = nonEmpty(payoutCurrencyCode)?.toUpperCase()
+  if (!payoutCurrency) return true
+  const txCurrency = nonEmpty(transactionCurrency)?.toUpperCase()
+  return Boolean(txCurrency && payoutCurrency === txCurrency)
 }
 
-export function extractRefundAmountCents(data: PaddleWebhookEventData): number | null {
+export function extractRefundAmountCents(
+  data: PaddleWebhookEventData,
+  expectedCurrency?: string | null,
+): number | null {
+  const effectiveCurrency = nonEmpty(data.currency_code) ?? nonEmpty(expectedCurrency)
+  const payoutCompatible = isPayoutTotalsCurrencyCompatible(
+    data.payout_totals?.currency_code,
+    effectiveCurrency,
+  )
   const topLevel = parseMinorUnitsCents(
-    data.details?.totals?.total ?? data.totals?.total ?? data.payout_totals?.total,
+    data.details?.totals?.total ??
+      data.totals?.total ??
+      (payoutCompatible ? data.payout_totals?.total : undefined),
   )
   if (topLevel !== null && topLevel > 0) return topLevel
   if (data.items && data.items.length > 0) {
@@ -616,9 +1050,10 @@ export function extractRefundAmountCents(data: PaddleWebhookEventData): number |
 export function isPartialRefundWebhook(
   data: PaddleWebhookEventData,
   orderAmountCents: number | null,
+  expectedCurrency?: string | null,
 ): boolean {
   if (data.action === 'chargeback') return false
-  const refundCents = extractRefundAmountCents(data)
+  const refundCents = extractRefundAmountCents(data, expectedCurrency)
   const coversOrder =
     orderAmountCents !== null &&
     orderAmountCents > 0 &&
@@ -891,6 +1326,12 @@ const SUBSCRIPTION_DDL = [
     )`,
   `CREATE INDEX IF NOT EXISTS idx_auth_email_challenges_email
       ON auth_email_challenges (email, created_at DESC)`,
+  `CREATE TABLE IF NOT EXISTS auth_session_meta (
+      session_id TEXT PRIMARY KEY,
+      account TEXT NOT NULL,
+      auth_provider TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    )`,
   `CREATE TABLE IF NOT EXISTS paddle_subscriptions (
       subscription_id TEXT PRIMARY KEY,
       account TEXT NOT NULL,
@@ -1226,7 +1667,7 @@ function sessionCookieOpts(c: CommerceContext, env: CommerceEnv, maxAge = 86400)
 function oauthStateCookieSpec(
   c: CommerceContext,
   env: CommerceEnv,
-  baseName: 'oauth' | 'oauth-next' | 'visit',
+  baseName: 'oauth' | 'oauth-next' | 'visit' | 'oauth-utm',
 ): { name: string; opts: CookieOpts } {
   const localHttp = isLocalHttpLoopback(c, env)
   return {
@@ -1546,7 +1987,8 @@ type PlanCatalog = ReturnType<typeof createPlanCatalog>
 export function createCommerce(config: CommerceConfig): Commerce {
   const catalog: PlanCatalog = createPlanCatalog(config.plans, config.defaultPlan)
   const hooks = config.hooks ?? {}
-  const checkoutCsp = config.checkoutCsp ?? createCheckoutCsp(['paddle', 'stripe'])
+  const checkoutCsp =
+    config.checkoutCsp ?? createCheckoutCsp(['paddle', 'stripe', 'polar', 'creem'])
 
   const envOf = (rawEnv: unknown): CommerceEnv =>
     config.resolveEnv ? config.resolveEnv(rawEnv) : ((rawEnv ?? {}) as CommerceEnv)
@@ -1809,11 +2251,12 @@ export function createCommerce(config: CommerceConfig): Commerce {
     }
 
     const paddleEnv = resolvePaddleEnv(env)
+    const rawPaddleEnv = typeof env.PADDLE_ENV === 'string' ? env.PADDLE_ENV.trim().toLowerCase() : ''
     const paddleEnvValid =
       environment === 'production'
-        ? env.PADDLE_ENV !== 'sandbox'
+        ? rawPaddleEnv !== 'sandbox'
         : environment === 'sandbox'
-          ? env.PADDLE_ENV === 'sandbox'
+          ? rawPaddleEnv === 'sandbox'
           : true
     const clientToken = nonEmpty(env.PADDLE_CLIENT_TOKEN)
     const paddleCredsReady =
@@ -1912,41 +2355,113 @@ export function createCommerce(config: CommerceConfig): Commerce {
     return store ? store.getLatestSubscription(accountId) : null
   }
 
+  async function runWebhookPaymentHook(
+    c: CommerceContext,
+    event: CommercePaymentEvent,
+    rollback: () => Promise<void>,
+  ): Promise<Response | null> {
+    if (!hooks.onPaymentConfirmed) return null
+    try {
+      await hooks.onPaymentConfirmed(event)
+      return null
+    } catch (err) {
+      console.error('[aisaas/commerce] onPaymentConfirmed webhook hook failed', err)
+      try {
+        await rollback()
+      } catch (rollbackErr) {
+        console.error('[aisaas/commerce] webhook rollback failed', rollbackErr)
+      }
+      return c.json({ ok: false, error: 'Webhook hook failed' }, 500)
+    }
+  }
+
+  async function runWebhookRefundHook(
+    c: CommerceContext,
+    event: CommerceRefundEvent,
+    rollback: () => Promise<void>,
+  ): Promise<Response | null> {
+    if (!hooks.onRefund && !hooks.onRefunded) return null
+    try {
+      if (hooks.onRefund) await hooks.onRefund(event)
+      if (hooks.onRefunded) await hooks.onRefunded(event)
+      return null
+    } catch (err) {
+      console.error('[aisaas/commerce] onRefund webhook hook failed', err)
+      try {
+        await rollback()
+      } catch (rollbackErr) {
+        console.error('[aisaas/commerce] webhook rollback failed', rollbackErr)
+      }
+      return c.json({ ok: false, error: 'Webhook hook failed' }, 500)
+    }
+  }
+
+  async function restorePriorRefundLedger(
+    db: CommerceDb,
+    orderId: string,
+    priorRefundedRow: { refunded_cents: number } | null,
+    priorStoredRefunded: number,
+  ): Promise<void> {
+    try {
+      if (priorRefundedRow) {
+        await db
+          .prepare('UPDATE commerce_order_refunds SET refunded_cents=? WHERE order_id=?')
+          .bind(priorStoredRefunded, orderId)
+          .run()
+      } else {
+        await db
+          .prepare('DELETE FROM commerce_order_refunds WHERE order_id=?')
+          .bind(orderId)
+          .run()
+      }
+    } catch {
+      // ignore missing table in minimal custom test DBs
+    }
+  }
+
   async function computeActivePlan(
     env: CommerceEnv,
-    db: CommerceDb,
+    db: CommerceDb | undefined,
     accountId: string,
     preloaded?: { subscription?: SubscriptionRow | null; orders?: BillingOrderRow[] },
   ): Promise<string | null> {
     const nonPro = catalog.nonProPlanIds
     const nonProSql = nonPro.length > 0 ? ` AND plan NOT IN (${placeholders(nonPro.length)})` : ''
     const isProPlanName = (raw: string) => catalog.grantsPro(catalog.byId.get(catalog.normalize(raw) ?? ''))
+    const effectiveSubscription =
+      preloaded?.subscription !== undefined
+        ? preloaded.subscription
+        : hasCustomAccountStore && !db
+          ? await loadLatestSubscription(env, accountId)
+          : undefined
     if (
-      preloaded?.subscription &&
-      ACTIVE_SUBSCRIPTION_STATUSES.has(preloaded.subscription.status) &&
-      isProPlanName(preloaded.subscription.plan)
+      effectiveSubscription &&
+      ACTIVE_SUBSCRIPTION_STATUSES.has(effectiveSubscription.status) &&
+      isProPlanName(effectiveSubscription.plan)
     ) {
-      return catalog.normalize(preloaded.subscription.plan) ?? catalog.subscriptionPlanFor(env, null)
+      return catalog.normalize(effectiveSubscription.plan) ?? catalog.subscriptionPlanFor(env, null)
     }
 
-    let hasAnySub = Boolean(preloaded?.subscription)
-    try {
-      const activeSub = await first<{ plan: string }>(
-        db
-          .prepare(
-            `SELECT plan FROM paddle_subscriptions WHERE account=? AND status IN ('active', 'trialing')${nonProSql} ORDER BY updated_at DESC LIMIT 1`,
-          )
-          .bind(accountId, ...nonPro),
-      )
-      if (activeSub) return catalog.normalize(activeSub.plan) ?? catalog.subscriptionPlanFor(env, null)
-      if (!hasAnySub) {
-        const anySub = await first<{ ok: number }>(
-          db.prepare('SELECT 1 AS ok FROM paddle_subscriptions WHERE account=? LIMIT 1').bind(accountId),
+    let hasAnySub = Boolean(effectiveSubscription)
+    if (db) {
+      try {
+        const activeSub = await first<{ plan: string }>(
+          db
+            .prepare(
+              `SELECT plan FROM paddle_subscriptions WHERE account=? AND status IN ('active', 'trialing')${nonProSql} ORDER BY updated_at DESC LIMIT 1`,
+            )
+            .bind(accountId, ...nonPro),
         )
-        hasAnySub = Boolean(anySub)
+        if (activeSub) return catalog.normalize(activeSub.plan) ?? catalog.subscriptionPlanFor(env, null)
+        if (!hasAnySub) {
+          const anySub = await first<{ ok: number }>(
+            db.prepare('SELECT 1 AS ok FROM paddle_subscriptions WHERE account=? LIMIT 1').bind(accountId),
+          )
+          hasAnySub = Boolean(anySub)
+        }
+      } catch {
+        // Ignore if paddle_subscriptions table does not exist in legacy DBs
       }
-    } catch {
-      // Ignore if paddle_subscriptions table does not exist in legacy DBs
     }
 
     const oneTimeNames = catalog.oneTimeProPlans.flatMap((p) =>
@@ -1968,7 +2483,7 @@ export function createCommerce(config: CommerceConfig): Commerce {
         const normalized = catalog.normalize(latestPaid.plan)
         if (normalized) return normalized
       }
-    } else {
+    } else if (db) {
       try {
         if (hasAnySub && oneTimeNames.length > 0) {
           const paidOneTime = await first<{ plan: string }>(
@@ -1995,6 +2510,8 @@ export function createCommerce(config: CommerceConfig): Commerce {
         // Ignore if billing_orders table does not exist
       }
     }
+
+    if (!db) return null
 
     const oneTimePriceIds = catalog.oneTimeProPriceIds(env)
     const oneTimeIdList = Array.from(oneTimeIds)
@@ -2038,10 +2555,19 @@ export function createCommerce(config: CommerceConfig): Commerce {
     preloaded?: { subscription?: SubscriptionRow | null; orders?: BillingOrderRow[] },
   ): Promise<string | null> {
     const db = env.DB
-    const computed = isPro && db ? await computeActivePlan(env, db, accountId, preloaded) : null
-    if (!hooks.resolveActivePlan || !db) return computed
+    const computed =
+      isPro && (db || hasCustomAccountStore)
+        ? await computeActivePlan(env, db, accountId, preloaded)
+        : null
+    if (!hooks.resolveActivePlan || (!db && !hasCustomAccountStore)) return computed
     try {
-      return await hooks.resolveActivePlan({ env, db, accountId, pro: isPro, computed })
+      return await hooks.resolveActivePlan({
+        env,
+        db: db as CommerceDb,
+        accountId,
+        pro: isPro,
+        computed,
+      })
     } catch (err) {
       console.error('[aisaas/commerce] resolveActivePlan hook failed', err)
       return computed
@@ -2207,7 +2733,17 @@ export function createCommerce(config: CommerceConfig): Commerce {
     return fromCustom ?? catalog.defaultPlan
   }
 
-  function forwardPaymentFact(c: CommerceContext, env: CommerceEnv, fact: DashboardPaymentFact): void {
+  function forwardPaymentFact(
+    c: CommerceContext,
+    env: CommerceEnv,
+    fact: DashboardPaymentFact,
+    providerOverride?: CommerceBillingDriver,
+  ): void {
+    const activeProvider = providerOverride ?? resolveProviderFromEnv(env)
+    const resolvedEnv = resolveRuntimeEnvironment(env, activeProvider)
+    if (!resolvedEnv.remoteForwardingEnabled || !resolvedEnv.targetEnv) {
+      return
+    }
     let forwarder: PaymentFactForwarderLike | null = null
     if (config.paymentFactForwarder === null) return
     if (config.paymentFactForwarder) {
@@ -2219,7 +2755,7 @@ export function createCommerce(config: CommerceConfig): Commerce {
       forwarder = createDashboardPaymentFactForwarder({
         baseUrl,
         projectId: env.AISAAS_PROJECT_ID ?? config.projectId,
-        env: resolveTargetEnv(env.ENVIRONMENT),
+        env: resolvedEnv.targetEnv,
         token,
         serviceBinding: env.DASHBOARD,
       })
@@ -2231,26 +2767,50 @@ export function createCommerce(config: CommerceConfig): Commerce {
     } catch {
       execCtx = undefined
     }
-    void forwarder.forwardInBackground(execCtx, [fact])
+    void Promise.resolve(forwarder.forwardInBackground(execCtx, [fact])).catch(() => undefined)
   }
 
   function ensurePaddleConfigured(c: CommerceContext, env: CommerceEnv): Response | null {
-    const envName = env.ENVIRONMENT ?? 'local'
+    const resolvedEnv = resolveRuntimeEnvironment(env, 'paddle')
+    const rawPaddleEnv = typeof env.PADDLE_ENV === 'string' ? env.PADDLE_ENV.trim().toLowerCase() : ''
     const isHttps = new URL(c.req.url).protocol === 'https:'
     if (!env.PADDLE_WEBHOOK_SECRET) return c.json({ error: 'Billing unavailable' }, 503)
-    if (envName === 'production') {
-      if (env.PADDLE_ENV === 'sandbox' || !isHttps) {
+    if (resolvedEnv.appEnv === 'unknown' && resolvedEnv.rawAppEnv !== null) {
+      return c.json(
+        {
+          error: 'Billing unavailable',
+          code: 'UNKNOWN_ENVIRONMENT',
+          diagnostics: resolvedEnv.diagnostics,
+        },
+        503,
+      )
+    }
+    if (resolvedEnv.hasConflict) {
+      return c.json(
+        {
+          error:
+            resolvedEnv.appEnv === 'production'
+              ? 'Production billing misconfigured'
+              : 'Sandbox billing unavailable',
+          code: 'ENV_CONFLICT',
+          diagnostics: resolvedEnv.diagnostics,
+        },
+        503,
+      )
+    }
+    if (resolvedEnv.appEnv === 'production') {
+      if (rawPaddleEnv === 'sandbox' || !isHttps) {
         return c.json({ error: 'Production billing misconfigured' }, 503)
       }
       return null
     }
-    if (envName === 'sandbox') {
-      if (env.PADDLE_ENV !== 'sandbox' || !isHttps) {
+    if (resolvedEnv.appEnv === 'sandbox') {
+      if ((rawPaddleEnv && rawPaddleEnv !== 'sandbox') || !isHttps) {
         return c.json({ error: 'Sandbox billing unavailable' }, 503)
       }
       return null
     }
-    if (envName === 'local') return null
+    if (resolvedEnv.appEnv === 'local' || resolvedEnv.rawAppEnv === null) return null
     return c.json({ error: 'Billing unavailable' }, 503)
   }
 
@@ -2271,10 +2831,15 @@ export function createCommerce(config: CommerceConfig): Commerce {
     c.header('Cache-Control', 'no-store')
     readAndCaptureAffiliateRef(c)
     const activeProvider = resolveProviderFromEnv(env)
+    const resolvedEnv = resolveRuntimeEnvironment(env, activeProvider)
     return c.json({
-      environment: env.ENVIRONMENT ?? 'local',
+      environment: resolvedEnv.appEnv,
       billing: billingEnabled(env),
       provider: activeProvider,
+      provider_env: resolvedEnv.providerEnv,
+      env_conflict: resolvedEnv.hasConflict,
+      remote_forwarding_enabled: resolvedEnv.remoteForwardingEnabled,
+      ...(resolvedEnv.diagnostics.length > 0 ? { env_diagnostics: resolvedEnv.diagnostics } : {}),
       paddle: paddleConfigured(env),
       paddle_env: resolvePaddleEnv(env),
       stripe: stripeConfigured(env),
@@ -2284,12 +2849,110 @@ export function createCommerce(config: CommerceConfig): Commerce {
     })
   }
 
+  const VALID_AUTH_PROVIDERS: ReadonlySet<string> = new Set([
+    'google',
+    'email',
+    'qa_session',
+    'local',
+  ])
+
+  async function recordSessionAuthProvider(
+    db: CommerceDb,
+    sessionIdHash: string,
+    accountId: string,
+    authProvider: CommerceAuthProvider,
+    nowMs: number,
+  ): Promise<void> {
+    try {
+      await ensureCommerceSchema(db)
+      await db
+        .prepare(
+          `INSERT INTO auth_session_meta (session_id, account, auth_provider, created_at)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(session_id) DO UPDATE SET auth_provider = excluded.auth_provider`,
+        )
+        .bind(sessionIdHash, accountId, authProvider, nowMs)
+        .run()
+    } catch {
+      // Non-fatal on read-only or minimal mock DBs
+    }
+  }
+
+  async function deleteSessionAuthProvider(db: CommerceDb | undefined, sessionIdHash: string): Promise<void> {
+    if (!db) return
+    try {
+      await db
+        .prepare('DELETE FROM auth_session_meta WHERE session_id=?')
+        .bind(sessionIdHash)
+        .run()
+    } catch {
+      // Non-fatal when auth_session_meta does not exist on legacy/minimal DBs
+    }
+  }
+
+  async function resolveSessionAuthProvider(
+    c: CommerceContext,
+    env: CommerceEnv,
+    user: CommerceSession,
+    profile: AccountProfileRow | null,
+  ): Promise<CommerceAuthProvider> {
+    if (user.auth_provider && VALID_AUTH_PROVIDERS.has(user.auth_provider)) {
+      return user.auth_provider
+    }
+
+    const token = getCookie(c, 'mp')
+    if (token && env.DB) {
+      try {
+        const tokenHash = await sha256HexAsync(token)
+        const meta = await first<{ auth_provider: string }>(
+          env.DB
+            .prepare('SELECT auth_provider FROM auth_session_meta WHERE session_id=?')
+            .bind(tokenHash),
+        )
+        if (meta?.auth_provider && VALID_AUTH_PROVIDERS.has(meta.auth_provider)) {
+          return meta.auth_provider as CommerceAuthProvider
+        }
+      } catch {
+        // Ignore when auth_session_meta does not yet exist on legacy/minimal DBs
+      }
+    }
+
+    const acct = user.account
+    if (acct.startsWith('qa_wt_') || acct.startsWith('qa:') || acct.startsWith('qa-')) {
+      return 'qa_session'
+    }
+
+    const rawEmail = nonEmpty(profile?.email)
+    if (rawEmail) {
+      const normalizedEmail = normalizeEmail(rawEmail)
+      const [qaHash, emailHash] = await Promise.all([
+        sha256HexAsync('qa:' + normalizedEmail),
+        sha256HexAsync('email:' + normalizedEmail),
+      ])
+      if (acct === qaHash) return 'qa_session'
+      if (acct === emailHash) return 'email'
+      const envName = (env.ENVIRONMENT ?? 'local').trim().toLowerCase()
+      if (
+        (envName === 'sandbox' || envName === 'local') &&
+        (normalizedEmail.endsWith('@qa.internal') || normalizedEmail.endsWith('@aisaas.internal'))
+      ) {
+        return 'qa_session'
+      }
+    }
+
+    if (env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET) {
+      return 'google'
+    }
+    return 'local'
+  }
+
   async function handleAuthStatus(raw: unknown): Promise<Response> {
     const { c, env } = ctxOf(raw)
     c.header('Cache-Control', 'no-store')
     readAndCaptureAffiliateRef(c)
     const user = await getSession(c)
     const profile = user ? await loadAccountProfile(env, user.account) : null
+    const authProvider = user ? await resolveSessionAuthProvider(c, env, user, profile) : null
     const googleConfigured = Boolean(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET)
     const emailConfigured = Boolean(resolveEmailAuthAdapter(env))
     const activeProvider = resolveProviderFromEnv(env)
@@ -2312,6 +2975,7 @@ export function createCommerce(config: CommerceConfig): Commerce {
       google_oauth_configured: googleConfigured,
       email_auth_configured: emailConfigured,
       environment: env.ENVIRONMENT ?? 'local',
+      auth_provider: authProvider,
       ...(user
         ? {
             account: {
@@ -2322,6 +2986,7 @@ export function createCommerce(config: CommerceConfig): Commerce {
               avatar_url: profile?.avatar_url ?? null,
               pro,
               active_plan: activePlan,
+              auth_provider: authProvider,
             },
           }
         : {}),
@@ -2348,8 +3013,12 @@ export function createCommerce(config: CommerceConfig): Commerce {
     if (csrfBlocked) return csrfBlocked
     const token = getCookie(c, 'mp')
     const store = storeOf(env)
-    if (token && store) {
-      await store.deleteSession(await sha256HexAsync(token))
+    if (token) {
+      const tokenHash = await sha256HexAsync(token)
+      if (store) {
+        await store.deleteSession(tokenHash)
+      }
+      await deleteSessionAuthProvider(env.DB, tokenHash)
     }
     deleteCookie(c, 'mp', {
       path: '/',
@@ -2372,10 +3041,13 @@ export function createCommerce(config: CommerceConfig): Commerce {
       loadLatestSubscription(env, user.account),
     ])
     const pro = Boolean(user.pro)
-    const activePlan = await resolveActivePlan(env, user.account, pro, { subscription, orders })
+    const [activePlan, authProvider] = await Promise.all([
+      resolveActivePlan(env, user.account, pro, { subscription, orders }),
+      resolveSessionAuthProvider(c, env, user, profile),
+    ])
     let extra: Record<string, unknown> = {}
     if (hooks.extendAccountMe) {
-      if (!env.DB) return c.json({ error: 'Database unavailable' }, 503)
+      if (!env.DB && !hasCustomAccountStore) return c.json({ error: 'Database unavailable' }, 503)
       try {
         const extended = await hooks.extendAccountMe({
           accountId: user.account,
@@ -2384,7 +3056,7 @@ export function createCommerce(config: CommerceConfig): Commerce {
           profile,
           orders,
           env,
-          db: env.DB,
+          db: env.DB as CommerceDb,
           c,
         })
         if (extended && typeof extended === 'object' && !Array.isArray(extended)) {
@@ -2395,7 +3067,9 @@ export function createCommerce(config: CommerceConfig): Commerce {
       }
     }
     return c.json({
-      account: { id: user.account, pro, active_plan: activePlan },
+      ...extra,
+      ok: true,
+      account: { id: user.account, pro, active_plan: activePlan, auth_provider: authProvider },
       profile: {
         account: user.account,
         email: profile?.email ?? null,
@@ -2407,6 +3081,7 @@ export function createCommerce(config: CommerceConfig): Commerce {
       },
       pro,
       active_plan: activePlan,
+      auth_provider: authProvider,
       orders,
       subscription: subscription
         ? {
@@ -2417,7 +3092,6 @@ export function createCommerce(config: CommerceConfig): Commerce {
             updated_at: subscription.updated_at,
           }
         : null,
-      ...extra,
     })
   }
 
@@ -2487,6 +3161,19 @@ export function createCommerce(config: CommerceConfig): Commerce {
       const visitSpec = oauthStateCookieSpec(c, env, 'visit')
       setCookie(c, visitSpec.name, visitor.data, visitSpec.opts)
     }
+    const oauthAttr = extractOAuthAttributionFromRequest({
+      url: c.req.url,
+      headers: new Headers(
+        Object.entries({
+          cookie: c.req.header('cookie') ?? '',
+          'x-aisaas-qa': c.req.header('x-aisaas-qa') ?? '',
+        }).filter(([, v]) => v.length > 0),
+      ),
+    })
+    if (oauthAttr) {
+      const utmSpec = oauthStateCookieSpec(c, env, 'oauth-utm')
+      setCookie(c, utmSpec.name, serializeOAuthUtmCookieValue(oauthAttr), utmSpec.opts)
+    }
     return c.redirect(
       buildOAuthAuthorizeUrl({
         provider: 'google',
@@ -2507,10 +3194,13 @@ export function createCommerce(config: CommerceConfig): Commerce {
     const oauthCookie = oauthStateCookieSpec(c, env, 'oauth')
     const nextSpec = oauthStateCookieSpec(c, env, 'oauth-next')
     const visitSpec = oauthStateCookieSpec(c, env, 'visit')
+    const utmSpec = oauthStateCookieSpec(c, env, 'oauth-utm')
     const verifier = getCookie(c, oauthCookie.name)
     const nextCookie = getCookie(c, nextSpec.name)
+    const oauthAttr = parseOAuthUtmCookieValue(getCookie(c, utmSpec.name))
     deleteCookie(c, oauthCookie.name, oauthCookie.opts)
     deleteCookie(c, nextSpec.name, nextSpec.opts)
+    deleteCookie(c, utmSpec.name, utmSpec.opts)
     if (
       !code ||
       !verifier ||
@@ -2565,17 +3255,28 @@ export function createCommerce(config: CommerceConfig): Commerce {
           ? await store.hasAccount(id)
           : Boolean(await first<{ id: string }>(db.prepare('SELECT id FROM accounts WHERE id=?').bind(id))))
       : false
+    const sidHash = await sha256HexAsync(sid)
+    const signInEventProps: Record<string, unknown> = {
+      ...(oauthAttr?.utm_source ? { utm_source: oauthAttr.utm_source } : {}),
+      ...(oauthAttr?.utm_medium ? { utm_medium: oauthAttr.utm_medium } : {}),
+      ...(oauthAttr?.utm_campaign ? { utm_campaign: oauthAttr.utm_campaign } : {}),
+      ...(oauthAttr?.first_touch_utm_source
+        ? { first_touch_utm_source: oauthAttr.first_touch_utm_source }
+        : {}),
+      ...(oauthAttr?.qa ? { qa: true } : {}),
+    }
     await db.batch([
       ...(config.analytics
-        ? [config.analytics.recordEvent(c, 'signed_in', {}, crypto.randomUUID(), visitor)]
+        ? [config.analytics.recordEvent(c, 'signed_in', signInEventProps, crypto.randomUUID(), visitor)]
         : []),
       db.prepare('INSERT OR IGNORE INTO accounts(id) VALUES(?)').bind(id),
       db.prepare('INSERT INTO sessions(id,account,expires) VALUES (?,?,?)').bind(
-        await sha256HexAsync(sid),
+        sidHash,
         id,
         now + 86400000,
       ),
     ])
+    await recordSessionAuthProvider(db, sidHash, id, 'google', now)
     await persistOAuthProfile(env, {
       accountId: id,
       email,
@@ -2623,12 +3324,14 @@ export function createCommerce(config: CommerceConfig): Commerce {
       accountId: string
       email: string | null
       displayName: string
+      authProvider?: CommerceAuthProvider
       pro?: boolean
       visitor?: string
     },
   ): Promise<{ sid: string; isNewAccount: boolean; pro: boolean }> {
     const store = storeOf(env)
     const sid = crypto.randomUUID()
+    const sidHash = await sha256HexAsync(sid)
     const now = Date.now()
     const isNewAccount = hooks.onAccountCreated
       ? !(store
@@ -2646,11 +3349,15 @@ export function createCommerce(config: CommerceConfig): Commerce {
         : []),
       db.prepare('INSERT OR IGNORE INTO accounts(id) VALUES(?)').bind(input.accountId),
       db.prepare('INSERT INTO sessions(id,account,expires) VALUES (?,?,?)').bind(
-        await sha256HexAsync(sid),
+        sidHash,
         input.accountId,
         now + 86400000,
       ),
     ])
+
+    if (input.authProvider) {
+      await recordSessionAuthProvider(db, sidHash, input.accountId, input.authProvider, now)
+    }
 
     if (input.pro !== undefined) {
       if (store) {
@@ -2793,6 +3500,49 @@ export function createCommerce(config: CommerceConfig): Commerce {
     })
   }
 
+  async function resolveAccountIdForVerifiedEmail(
+    db: CommerceDb,
+    rawEmail: string,
+  ): Promise<string> {
+    const normalized = normalizeEmail(rawEmail)
+    try {
+      const existingByProfile = await first<{ id: string }>(
+        db
+          .prepare(
+            `SELECT a.id AS id
+             FROM accounts a
+             JOIN account_profiles p ON p.account = a.id
+             WHERE LOWER(p.email) = LOWER(?)
+             ORDER BY a.pro DESC, p.created_at ASC
+             LIMIT 1`,
+          )
+          .bind(normalized),
+      )
+      if (existingByProfile?.id) {
+        return existingByProfile.id
+      }
+    } catch {
+      // ignore if account_profiles is absent on minimal custom DB
+    }
+
+    try {
+      const existingByAccountEmail = await first<{ id: string }>(
+        db
+          .prepare(
+            `SELECT id FROM accounts WHERE LOWER(email) = LOWER(?) LIMIT 1`,
+          )
+          .bind(normalized),
+      )
+      if (existingByAccountEmail?.id) {
+        return existingByAccountEmail.id
+      }
+    } catch {
+      // standard accounts schema only has (id, pro) without email column
+    }
+
+    return sha256HexAsync('email:' + normalized)
+  }
+
   async function handleEmailVerifyGet(raw: unknown): Promise<Response> {
     const { c, env } = ctxOf(raw)
     c.header('Cache-Control', 'no-store')
@@ -2831,11 +3581,13 @@ export function createCommerce(config: CommerceConfig): Commerce {
       return c.json({ error: 'Sign-in link already used', code: 'INVALID_OR_EXPIRED_TOKEN' }, 401)
     }
 
-    const accountId = await sha256HexAsync('email:' + row.email)
+    const normalizedRowEmail = normalizeEmail(row.email)
+    const accountId = await resolveAccountIdForVerifiedEmail(db, normalizedRowEmail)
     await issueAuthenticatedSession(c, env, db, {
       accountId,
-      email: row.email,
-      displayName: row.email.split('@')[0] ?? '',
+      email: normalizedRowEmail,
+      displayName: normalizedRowEmail.split('@')[0] ?? '',
+      authProvider: 'email',
       ...(row.visitor_id ? { visitor: row.visitor_id } : {}),
     })
     return c.redirect(sanitizeNextPath(row.next_path))
@@ -2941,18 +3693,21 @@ export function createCommerce(config: CommerceConfig): Commerce {
       visitorId = latest.visitor_id ?? undefined
     }
 
-    const accountId = await sha256HexAsync('email:' + matchedEmail)
+    const normalizedMatchedEmail = normalizeEmail(matchedEmail)
+    const accountId = await resolveAccountIdForVerifiedEmail(db, normalizedMatchedEmail)
     const issued = await issueAuthenticatedSession(c, env, db, {
       accountId,
-      email: matchedEmail,
-      displayName: matchedEmail.split('@')[0] ?? '',
+      email: normalizedMatchedEmail,
+      displayName: normalizedMatchedEmail.split('@')[0] ?? '',
+      authProvider: 'email',
       visitor: visitorId,
     })
 
     return c.json({
       ok: true,
       authenticated: true,
-      account: { id: accountId, email: matchedEmail, pro: issued.pro },
+      auth_provider: 'email',
+      account: { id: accountId, email: normalizedMatchedEmail, pro: issued.pro, auth_provider: 'email' },
       next: sanitizeNextPath(nextPath),
     })
   }
@@ -3017,6 +3772,7 @@ export function createCommerce(config: CommerceConfig): Commerce {
       accountId,
       email,
       displayName,
+      authProvider: 'qa_session',
       pro: grantPro,
     })
 
@@ -3036,12 +3792,14 @@ export function createCommerce(config: CommerceConfig): Commerce {
     return c.json({
       ok: true,
       qa: true,
+      auth_provider: 'qa_session',
       account: {
         id: accountId,
         email,
         display_name: displayName,
         pro: issued.pro,
         active_plan: normalizedPlan,
+        auth_provider: 'qa_session',
       },
     })
   }
@@ -3205,77 +3963,131 @@ export function createCommerce(config: CommerceConfig): Commerce {
   })
 
   function ensureStripeConfigured(c: CommerceContext, env: CommerceEnv, requireWebhook = false): Response | null {
-    const envName = env.ENVIRONMENT ?? 'local'
+    const resolvedEnv = resolveRuntimeEnvironment(env, 'stripe')
     const isHttps = new URL(c.req.url).protocol === 'https:'
     const sk = nonEmpty(env.STRIPE_SECRET_KEY)
     const wh = nonEmpty(env.STRIPE_WEBHOOK_SECRET)
     if (requireWebhook ? !wh : (!sk || !wh)) {
       return c.json({ error: 'Billing unavailable' }, 503)
     }
-    const stripeMode = resolveStripeEnvMode(env)
-    if (envName === 'production') {
-      if ((sk && stripeMode === 'sandbox') || !isHttps) {
+    if (resolvedEnv.appEnv === 'unknown' && resolvedEnv.rawAppEnv !== null) {
+      return c.json(
+        { error: 'Billing unavailable', code: 'UNKNOWN_ENVIRONMENT', diagnostics: resolvedEnv.diagnostics },
+        503,
+      )
+    }
+    if (resolvedEnv.hasConflict) {
+      return c.json(
+        {
+          error:
+            resolvedEnv.appEnv === 'production'
+              ? 'Production billing misconfigured'
+              : 'Sandbox billing unavailable',
+          code: 'ENV_CONFLICT',
+          diagnostics: resolvedEnv.diagnostics,
+        },
+        503,
+      )
+    }
+    if (resolvedEnv.appEnv === 'production') {
+      if (!isHttps) {
         return c.json({ error: 'Production billing misconfigured' }, 503)
       }
       return null
     }
-    if (envName === 'sandbox') {
-      if ((sk && stripeMode === 'production') || !isHttps) {
+    if (resolvedEnv.appEnv === 'sandbox') {
+      if (!isHttps) {
         return c.json({ error: 'Sandbox billing unavailable' }, 503)
       }
       return null
     }
-    if (envName === 'local') return null
+    if (resolvedEnv.appEnv === 'local' || resolvedEnv.rawAppEnv === null) return null
     return c.json({ error: 'Billing unavailable' }, 503)
   }
 
   function ensurePolarConfigured(c: CommerceContext, env: CommerceEnv, requireWebhook = false): Response | null {
-    const envName = env.ENVIRONMENT ?? 'local'
+    const resolvedEnv = resolveRuntimeEnvironment(env, 'polar')
     const isHttps = new URL(c.req.url).protocol === 'https:'
     const token = nonEmpty(env.POLAR_ACCESS_TOKEN)
     const wh = nonEmpty(env.POLAR_WEBHOOK_SECRET)
     if (requireWebhook ? !wh : (!token || !wh)) {
       return c.json({ error: 'Billing unavailable' }, 503)
     }
-    const polarMode = resolvePolarEnvMode(env)
-    if (envName === 'production') {
-      if ((token && polarMode === 'sandbox') || !isHttps) {
+    if (resolvedEnv.appEnv === 'unknown' && resolvedEnv.rawAppEnv !== null) {
+      return c.json(
+        { error: 'Billing unavailable', code: 'UNKNOWN_ENVIRONMENT', diagnostics: resolvedEnv.diagnostics },
+        503,
+      )
+    }
+    if (resolvedEnv.hasConflict) {
+      return c.json(
+        {
+          error:
+            resolvedEnv.appEnv === 'production'
+              ? 'Production billing misconfigured'
+              : 'Sandbox billing unavailable',
+          code: 'ENV_CONFLICT',
+          diagnostics: resolvedEnv.diagnostics,
+        },
+        503,
+      )
+    }
+    if (resolvedEnv.appEnv === 'production') {
+      if (!isHttps) {
         return c.json({ error: 'Production billing misconfigured' }, 503)
       }
       return null
     }
-    if (envName === 'sandbox') {
-      if ((token && polarMode === 'production') || !isHttps) {
+    if (resolvedEnv.appEnv === 'sandbox') {
+      if (!isHttps) {
         return c.json({ error: 'Sandbox billing unavailable' }, 503)
       }
       return null
     }
-    if (envName === 'local') return null
+    if (resolvedEnv.appEnv === 'local' || resolvedEnv.rawAppEnv === null) return null
     return c.json({ error: 'Billing unavailable' }, 503)
   }
 
   function ensureCreemConfigured(c: CommerceContext, env: CommerceEnv, requireWebhook = false): Response | null {
-    const envName = env.ENVIRONMENT ?? 'local'
+    const resolvedEnv = resolveRuntimeEnvironment(env, 'creem')
     const isHttps = new URL(c.req.url).protocol === 'https:'
     const apiKey = nonEmpty(env.CREEM_API_KEY)
     const wh = nonEmpty(env.CREEM_WEBHOOK_SECRET)
     if (requireWebhook ? !wh : (!apiKey || !wh)) {
       return c.json({ error: 'Billing unavailable' }, 503)
     }
-    const creemMode = resolveCreemEnvMode(env)
-    if (envName === 'production') {
-      if ((apiKey && creemMode === 'sandbox') || !isHttps) {
+    if (resolvedEnv.appEnv === 'unknown' && resolvedEnv.rawAppEnv !== null) {
+      return c.json(
+        { error: 'Billing unavailable', code: 'UNKNOWN_ENVIRONMENT', diagnostics: resolvedEnv.diagnostics },
+        503,
+      )
+    }
+    if (resolvedEnv.hasConflict) {
+      return c.json(
+        {
+          error:
+            resolvedEnv.appEnv === 'production'
+              ? 'Production billing misconfigured'
+              : 'Sandbox billing unavailable',
+          code: 'ENV_CONFLICT',
+          diagnostics: resolvedEnv.diagnostics,
+        },
+        503,
+      )
+    }
+    if (resolvedEnv.appEnv === 'production') {
+      if (!isHttps) {
         return c.json({ error: 'Production billing misconfigured' }, 503)
       }
       return null
     }
-    if (envName === 'sandbox') {
-      if ((apiKey && creemMode === 'production') || !isHttps) {
+    if (resolvedEnv.appEnv === 'sandbox') {
+      if (!isHttps) {
         return c.json({ error: 'Sandbox billing unavailable' }, 503)
       }
       return null
     }
-    if (envName === 'local') return null
+    if (resolvedEnv.appEnv === 'local' || resolvedEnv.rawAppEnv === null) return null
     return c.json({ error: 'Billing unavailable' }, 503)
   }
 
@@ -3290,9 +4102,26 @@ export function createCommerce(config: CommerceConfig): Commerce {
     if (!catalog.grantsPro(targetPlan)) return false
     if (targetPlan?.repeatable === true) return false
     const currentActivePlan = await resolveActivePlan(env, user.account, true)
-    // Only block duplicate purchase of the exact same active plan; allow upgrading to annual/higher tier/lifetime!
+    // Block duplicate purchase of the same active plan, AND block Lifetime/one-time Pro holders
+    // from double-billing into any recurring subscription Pro plan. Still allow subscription
+    // upgrades such as pro_monthly -> pro_annual or pro_monthly -> lifetime!
     if (currentActivePlan) {
-      return currentActivePlan === targetPlanId
+      if (currentActivePlan === targetPlanId) return true
+      const normalizedCurrent = catalog.normalize(currentActivePlan) ?? currentActivePlan
+      if (normalizedCurrent === targetPlanId) return true
+      const currentPlan = catalog.byId.get(normalizedCurrent)
+      const currentMode = currentPlan?.mode as string | undefined
+      const isActiveLifetimePro = currentPlan
+        ? catalog.grantsPro(currentPlan) &&
+          currentPlan.repeatable !== true &&
+          (currentMode === 'one_time' ||
+            currentMode === 'payment' ||
+            normalizedCurrent.toLowerCase() === 'lifetime')
+        : normalizedCurrent.toLowerCase() === 'lifetime'
+      if (isActiveLifetimePro && targetPlan?.mode === 'subscription') {
+        return true
+      }
+      return false
     }
     // Legacy fallback when active plan cannot be determined: block only if target is the default subscription plan
     return targetPlan?.mode === 'subscription' && targetPlanId === catalog.defaultPlan
@@ -4556,7 +5385,34 @@ export function createCommerce(config: CommerceConfig): Commerce {
           : typeof obj.amount_paid === 'number'
             ? Math.round(obj.amount_paid)
             : (planDef?.amountCents ?? 0)
-      const currency = (nonEmpty(obj.currency) ?? 'USD').toUpperCase()
+      const rawStripeCurrency = nonEmpty(obj.currency)
+      const currency = (rawStripeCurrency ?? 'UNKNOWN').toUpperCase()
+      const stripeFeeMinor = parseMinorUnitsInt(
+        typeof obj.application_fee_amount === 'number' ? obj.application_fee_amount : undefined,
+      )
+      const firstStripeLine = (() => {
+        const lines = obj.lines && typeof obj.lines === 'object' ? (obj.lines as Record<string, unknown>).data : null
+        return Array.isArray(lines) && lines[0] && typeof lines[0] === 'object'
+          ? (lines[0] as Record<string, unknown>)
+          : null
+      })()
+      const stripeRecurring = (() => {
+        const priceObj =
+          firstStripeLine?.price && typeof firstStripeLine.price === 'object'
+            ? (firstStripeLine.price as Record<string, unknown>)
+            : null
+        const recurringObj =
+          priceObj?.recurring && typeof priceObj.recurring === 'object'
+            ? (priceObj.recurring as Record<string, unknown>)
+            : firstStripeLine?.plan && typeof firstStripeLine.plan === 'object'
+              ? (firstStripeLine.plan as Record<string, unknown>)
+              : null
+        return recurringObj
+      })()
+      const stripePeriod =
+        firstStripeLine?.period && typeof firstStripeLine.period === 'object'
+          ? (firstStripeLine.period as Record<string, unknown>)
+          : null
 
       const stmts = [
         db
@@ -4629,37 +5485,73 @@ export function createCommerce(config: CommerceConfig): Commerce {
           status: 'paid',
           createdAt: Date.now(),
         })
-        const billingInterval: DashboardPaymentFactInterval = subscriptionId
-          ? (planDef?.interval ?? 'month')
-          : 'one_time'
-        forwardPaymentFact(c, env, {
-          provider: 'stripe',
-          event_id: eventId,
-          order_id: txnId,
-          ...(subscriptionId ? { subscription_id: subscriptionId } : {}),
-          actor_key: `user:${accountId}`,
-          fact_type: subscriptionId ? 'subscription_charge' : 'one_time_charge',
-          billing_interval: billingInterval,
-          gross_usd: Math.round(amountCents) / 100,
-          currency,
-          status: 'paid',
-          occurred_at: occurredAt,
-        })
-        await runHook('onPaymentConfirmed', hooks.onPaymentConfirmed, {
-          env,
-          db,
-          provider: 'stripe',
-          accountId,
+        const intervalInfo = deriveBillingIntervalInfo({
+          isSubscription: Boolean(subscriptionId),
+          planDef,
           planId: plan,
-          plan: planDef,
-          transactionId: txnId,
-          subscriptionId,
-          amountCents,
-          currency,
-          eventId,
-          occurredAt,
-          ...(affiliateRef ? { affiliateRef } : {}),
+          rawInterval: nonEmpty(stripeRecurring?.interval),
+          rawIntervalCount:
+            typeof stripeRecurring?.interval_count === 'number' ? stripeRecurring.interval_count : null,
+          periodStartsAt: typeof stripePeriod?.start === 'number' ? stripePeriod.start : null,
+          periodEndsAt: typeof stripePeriod?.end === 'number' ? stripePeriod.end : null,
         })
+        forwardPaymentFact(
+          c,
+          env,
+          buildDashboardPaymentFact({
+            provider: 'stripe',
+            event_id: eventId,
+            order_id: txnId,
+            ...(subscriptionId ? { subscription_id: subscriptionId } : {}),
+            actor_key: `user:${accountId}`,
+            fact_type: subscriptionId ? 'subscription_charge' : 'one_time_charge',
+            plan_mode: intervalInfo.plan_mode,
+            billing_interval: intervalInfo.billing_interval,
+            billing_interval_months: intervalInfo.billing_interval_months,
+            gross_minor: amountCents,
+            ...(stripeFeeMinor !== null ? { fee_minor: stripeFeeMinor } : {}),
+            currency: rawStripeCurrency,
+            status: 'paid',
+            occurred_at: occurredAt,
+          }),
+          'stripe',
+        )
+        const hookErr = await runWebhookPaymentHook(
+          c,
+          {
+            env,
+            db,
+            provider: 'stripe',
+            accountId,
+            planId: plan,
+            plan: planDef,
+            transactionId: txnId,
+            subscriptionId,
+            amountCents,
+            currency,
+            eventId,
+            occurredAt,
+            ...(affiliateRef ? { affiliateRef } : {}),
+          },
+          async () => {
+            await db
+              .prepare('DELETE FROM stripe_webhook_events WHERE event_id=?')
+              .bind(eventId)
+              .run()
+            await db
+              .prepare('UPDATE paddle_orders SET status=? WHERE transaction_id=?')
+              .bind(order?.status ?? 'pending', txnId)
+              .run()
+            if (paymentIntentId && paymentIntentId !== txnId) {
+              await db
+                .prepare("UPDATE paddle_orders SET status='pending' WHERE transaction_id=? AND status='paid'")
+                .bind(paymentIntentId)
+                .run()
+            }
+            await recomputeAccountPro(db, env, accountId)
+          },
+        )
+        if (hookErr) return hookErr
       }
       return c.text('OK')
     }
@@ -4820,10 +5712,13 @@ export function createCommerce(config: CommerceConfig): Commerce {
         // ignore missing table in minimal custom test DBs
       }
 
-      const currency = (nonEmpty(obj.currency) ?? 'USD').toUpperCase()
-      const billingInterval: DashboardPaymentFactInterval = metaRow?.subscription_id
-        ? (planDef?.interval ?? 'month')
-        : 'one_time'
+      const rawStripeRefundCurrency = nonEmpty(obj.currency)
+      const currency = (rawStripeRefundCurrency ?? 'UNKNOWN').toUpperCase()
+      const refundIntervalInfo = deriveBillingIntervalInfo({
+        isSubscription: Boolean(metaRow?.subscription_id),
+        planDef,
+        planId: plan,
+      })
 
       if (isPartial) {
         await transitionBillingOrderStatus(env, {
@@ -4831,35 +5726,53 @@ export function createCommerce(config: CommerceConfig): Commerce {
           status: 'partially_refunded',
           fromStatus: 'paid',
         })
-        forwardPaymentFact(c, env, {
-          provider: 'stripe',
-          event_id: eventId,
-          order_id: orderId,
-          ...(metaRow?.subscription_id ? { subscription_id: metaRow.subscription_id } : {}),
-          actor_key: `user:${accountId}`,
-          fact_type: 'refund',
-          billing_interval: billingInterval,
-          refund_usd: Math.round(refundCents) / 100,
-          currency,
-          status: 'refunded',
-          occurred_at: occurredAt,
-        })
-        await runHook('onRefund', hooks.onRefund, {
+        forwardPaymentFact(
+          c,
           env,
-          db,
-          provider: 'stripe',
-          accountId,
-          planId: plan,
-          plan: planDef,
-          transactionId: orderId,
-          subscriptionId: metaRow?.subscription_id ?? null,
-          amountCents: refundCents,
-          currency,
-          eventId,
-          occurredAt,
-          partial: true,
-          chargeback: false,
-        })
+          buildDashboardPaymentFact({
+            provider: 'stripe',
+            event_id: eventId,
+            order_id: orderId,
+            ...(metaRow?.subscription_id ? { subscription_id: metaRow.subscription_id } : {}),
+            actor_key: `user:${accountId}`,
+            fact_type: 'refund',
+            plan_mode: refundIntervalInfo.plan_mode,
+            billing_interval: refundIntervalInfo.billing_interval,
+            billing_interval_months: refundIntervalInfo.billing_interval_months,
+            refund_minor: refundCents,
+            currency: rawStripeRefundCurrency,
+            status: 'refunded',
+            occurred_at: occurredAt,
+          }),
+          'stripe',
+        )
+        const hookErr = await runWebhookRefundHook(
+          c,
+          {
+            env,
+            db,
+            provider: 'stripe',
+            accountId,
+            planId: plan,
+            plan: planDef,
+            transactionId: orderId,
+            subscriptionId: metaRow?.subscription_id ?? null,
+            amountCents: refundCents,
+            currency,
+            eventId,
+            occurredAt,
+            partial: true,
+            chargeback: false,
+          },
+          async () => {
+            await db
+              .prepare('DELETE FROM stripe_webhook_events WHERE event_id=?')
+              .bind(eventId)
+              .run()
+            await restorePriorRefundLedger(db, orderId, priorRefundedRow, priorStoredRefunded)
+          },
+        )
+        if (hookErr) return hookErr
         return c.json({ ok: true, partial_refund: true })
       }
 
@@ -4889,35 +5802,60 @@ export function createCommerce(config: CommerceConfig): Commerce {
         status: billingStatus,
         createdAt: Date.now(),
       })
-      forwardPaymentFact(c, env, {
-        provider: 'stripe',
-        event_id: eventId,
-        order_id: orderId,
-        ...(metaRow?.subscription_id ? { subscription_id: metaRow.subscription_id } : {}),
-        actor_key: `user:${accountId}`,
-        fact_type: isChargeback ? 'chargeback' : 'refund',
-        billing_interval: billingInterval,
-        refund_usd: Math.round(refundCents) / 100,
-        currency,
-        status: billingStatus,
-        occurred_at: occurredAt,
-      })
-      await runHook('onRefund', hooks.onRefund, {
+      forwardPaymentFact(
+        c,
         env,
-        db,
-        provider: 'stripe',
-        accountId,
-        planId: plan,
-        plan: planDef,
-        transactionId: orderId,
-        subscriptionId: metaRow?.subscription_id ?? null,
-        amountCents: refundCents,
-        currency,
-        eventId,
-        occurredAt,
-        partial: false,
-        chargeback: isChargeback,
-      })
+        buildDashboardPaymentFact({
+          provider: 'stripe',
+          event_id: eventId,
+          order_id: orderId,
+          ...(metaRow?.subscription_id ? { subscription_id: metaRow.subscription_id } : {}),
+          actor_key: `user:${accountId}`,
+          fact_type: isChargeback ? 'chargeback' : 'refund',
+          plan_mode: refundIntervalInfo.plan_mode,
+          billing_interval: refundIntervalInfo.billing_interval,
+          billing_interval_months: refundIntervalInfo.billing_interval_months,
+          refund_minor: refundCents,
+          currency: rawStripeRefundCurrency,
+          status: billingStatus,
+          occurred_at: occurredAt,
+        }),
+        'stripe',
+      )
+      const fullHookErr = await runWebhookRefundHook(
+        c,
+        {
+          env,
+          db,
+          provider: 'stripe',
+          accountId,
+          planId: plan,
+          plan: planDef,
+          transactionId: orderId,
+          subscriptionId: metaRow?.subscription_id ?? null,
+          amountCents: refundCents,
+          currency,
+          eventId,
+          occurredAt,
+          partial: false,
+          chargeback: isChargeback,
+        },
+        async () => {
+          await db
+            .prepare('DELETE FROM stripe_webhook_events WHERE event_id=?')
+            .bind(eventId)
+            .run()
+          await restorePriorRefundLedger(db, orderId, priorRefundedRow, priorStoredRefunded)
+          if (matchedTxnId && matchedOrder) {
+            await db
+              .prepare('UPDATE paddle_orders SET status=? WHERE transaction_id=?')
+              .bind(matchedOrder.status, matchedTxnId)
+              .run()
+          }
+          await recomputeAccountPro(db, env, accountId)
+        },
+      )
+      if (fullHookErr) return fullHookErr
       return c.text('OK')
     }
 
@@ -5172,7 +6110,11 @@ export function createCommerce(config: CommerceConfig): Commerce {
         asFiniteInt(data.net_amount) ??
         planDef?.amountCents ??
         0
-      const currency = (nonEmpty(data.currency) ?? 'USD').toUpperCase()
+      const rawPolarCurrency = nonEmpty(data.currency)
+      const currency = (rawPolarCurrency ?? 'UNKNOWN').toUpperCase()
+      const polarFeeMinor = parseMinorUnitsInt(
+        asFiniteInt(data.platform_fee_amount) ?? asFiniteInt(data.fee_amount),
+      )
 
       const stmts = [
         db
@@ -5230,37 +6172,74 @@ export function createCommerce(config: CommerceConfig): Commerce {
           status: 'paid',
           createdAt: Date.now(),
         })
-        const billingInterval: DashboardPaymentFactInterval = subscriptionId
-          ? (planDef?.interval ?? 'month')
-          : 'one_time'
-        forwardPaymentFact(c, env, {
-          provider: 'polar',
-          event_id: eventId,
-          order_id: orderId,
-          ...(subscriptionId ? { subscription_id: subscriptionId } : {}),
-          actor_key: `user:${accountId}`,
-          fact_type: subscriptionId ? 'subscription_charge' : 'one_time_charge',
-          billing_interval: billingInterval,
-          gross_usd: Math.round(amountCents) / 100,
-          currency,
-          status: 'paid',
-          occurred_at: occurredAt,
-        })
-        await runHook('onPaymentConfirmed', hooks.onPaymentConfirmed, {
-          env,
-          db,
-          provider: 'polar',
-          accountId,
+        const polarIntervalInfo = deriveBillingIntervalInfo({
+          isSubscription: Boolean(subscriptionId),
+          planDef,
           planId: plan,
-          plan: planDef,
-          transactionId: orderId,
-          subscriptionId,
-          amountCents,
-          currency,
-          eventId,
-          occurredAt,
-          ...(affiliateRef ? { affiliateRef } : {}),
+          rawInterval: nonEmpty(subscriptionObj?.recurring_interval) ?? nonEmpty(data.recurring_interval),
+          rawIntervalCount:
+            asFiniteInt(subscriptionObj?.recurring_interval_count) ??
+            asFiniteInt(data.recurring_interval_count),
+          periodStartsAt: nonEmpty(subscriptionObj?.current_period_start),
+          periodEndsAt: nonEmpty(subscriptionObj?.current_period_end),
         })
+        forwardPaymentFact(
+          c,
+          env,
+          buildDashboardPaymentFact({
+            provider: 'polar',
+            event_id: eventId,
+            order_id: orderId,
+            ...(subscriptionId ? { subscription_id: subscriptionId } : {}),
+            actor_key: `user:${accountId}`,
+            fact_type: subscriptionId ? 'subscription_charge' : 'one_time_charge',
+            plan_mode: polarIntervalInfo.plan_mode,
+            billing_interval: polarIntervalInfo.billing_interval,
+            billing_interval_months: polarIntervalInfo.billing_interval_months,
+            gross_minor: amountCents,
+            ...(polarFeeMinor !== null ? { fee_minor: polarFeeMinor } : {}),
+            currency: rawPolarCurrency,
+            status: 'paid',
+            occurred_at: occurredAt,
+          }),
+          'polar',
+        )
+        const hookErr = await runWebhookPaymentHook(
+          c,
+          {
+            env,
+            db,
+            provider: 'polar',
+            accountId,
+            planId: plan,
+            plan: planDef,
+            transactionId: orderId,
+            subscriptionId,
+            amountCents,
+            currency,
+            eventId,
+            occurredAt,
+            ...(affiliateRef ? { affiliateRef } : {}),
+          },
+          async () => {
+            await db
+              .prepare('DELETE FROM polar_webhook_events WHERE event_id=?')
+              .bind(eventId)
+              .run()
+            await db
+              .prepare('UPDATE paddle_orders SET status=? WHERE transaction_id=?')
+              .bind(order?.status ?? 'pending', orderId)
+              .run()
+            if (checkoutId && checkoutId !== orderId) {
+              await db
+                .prepare("UPDATE paddle_orders SET status='pending' WHERE transaction_id=? AND status='superseded'")
+                .bind(checkoutId)
+                .run()
+            }
+            await recomputeAccountPro(db, env, accountId)
+          },
+        )
+        if (hookErr) return hookErr
       }
       return c.text('OK')
     }
@@ -5360,10 +6339,17 @@ export function createCommerce(config: CommerceConfig): Commerce {
         totalAmount > 0 &&
         nextCumulative > 0 &&
         nextCumulative < totalAmount
-      const currency = (nonEmpty(data.currency) ?? 'USD').toUpperCase()
-      const billingInterval: DashboardPaymentFactInterval = effectiveSubId
-        ? (planDef?.interval ?? 'month')
-        : 'one_time'
+      const rawPolarRefundCurrency = nonEmpty(data.currency)
+      const currency = (rawPolarRefundCurrency ?? 'UNKNOWN').toUpperCase()
+      const polarRefundInterval = deriveBillingIntervalInfo({
+        isSubscription: Boolean(effectiveSubId),
+        planDef,
+        planId: plan,
+        rawInterval: nonEmpty(subscriptionObj?.recurring_interval) ?? nonEmpty(data.recurring_interval),
+        rawIntervalCount:
+          asFiniteInt(subscriptionObj?.recurring_interval_count) ??
+          asFiniteInt(data.recurring_interval_count),
+      })
 
       if (isPartial) {
         await transitionBillingOrderStatus(env, {
@@ -5371,35 +6357,53 @@ export function createCommerce(config: CommerceConfig): Commerce {
           status: 'partially_refunded',
           fromStatus: 'paid',
         })
-        forwardPaymentFact(c, env, {
-          provider: 'polar',
-          event_id: eventId,
-          order_id: orderId,
-          ...(effectiveSubId ? { subscription_id: effectiveSubId } : {}),
-          actor_key: `user:${accountId}`,
-          fact_type: 'refund',
-          billing_interval: billingInterval,
-          refund_usd: Math.round(refundCents) / 100,
-          currency,
-          status: 'refunded',
-          occurred_at: occurredAt,
-        })
-        await runHook('onRefund', hooks.onRefund, {
+        forwardPaymentFact(
+          c,
           env,
-          db,
-          provider: 'polar',
-          accountId,
-          planId: plan,
-          plan: planDef,
-          transactionId: orderId,
-          subscriptionId: effectiveSubId,
-          amountCents: refundCents,
-          currency,
-          eventId,
-          occurredAt,
-          partial: true,
-          chargeback: false,
-        })
+          buildDashboardPaymentFact({
+            provider: 'polar',
+            event_id: eventId,
+            order_id: orderId,
+            ...(effectiveSubId ? { subscription_id: effectiveSubId } : {}),
+            actor_key: `user:${accountId}`,
+            fact_type: 'refund',
+            plan_mode: polarRefundInterval.plan_mode,
+            billing_interval: polarRefundInterval.billing_interval,
+            billing_interval_months: polarRefundInterval.billing_interval_months,
+            refund_minor: refundCents,
+            currency: rawPolarRefundCurrency,
+            status: 'refunded',
+            occurred_at: occurredAt,
+          }),
+          'polar',
+        )
+        const hookErr = await runWebhookRefundHook(
+          c,
+          {
+            env,
+            db,
+            provider: 'polar',
+            accountId,
+            planId: plan,
+            plan: planDef,
+            transactionId: orderId,
+            subscriptionId: effectiveSubId,
+            amountCents: refundCents,
+            currency,
+            eventId,
+            occurredAt,
+            partial: true,
+            chargeback: false,
+          },
+          async () => {
+            await db
+              .prepare('DELETE FROM polar_webhook_events WHERE event_id=?')
+              .bind(eventId)
+              .run()
+            await restorePriorRefundLedger(db, orderId, priorRefundedRow, priorStoredRefunded)
+          },
+        )
+        if (hookErr) return hookErr
         return c.json({ ok: true, partial_refund: true })
       }
 
@@ -5428,35 +6432,60 @@ export function createCommerce(config: CommerceConfig): Commerce {
         status: 'refunded',
         createdAt: Date.now(),
       })
-      forwardPaymentFact(c, env, {
-        provider: 'polar',
-        event_id: eventId,
-        order_id: orderId,
-        ...(effectiveSubId ? { subscription_id: effectiveSubId } : {}),
-        actor_key: `user:${accountId}`,
-        fact_type: 'refund',
-        billing_interval: billingInterval,
-        refund_usd: Math.round(refundCents) / 100,
-        currency,
-        status: 'refunded',
-        occurred_at: occurredAt,
-      })
-      await runHook('onRefund', hooks.onRefund, {
+      forwardPaymentFact(
+        c,
         env,
-        db,
-        provider: 'polar',
-        accountId,
-        planId: plan,
-        plan: planDef,
-        transactionId: orderId,
-        subscriptionId: effectiveSubId,
-        amountCents: refundCents,
-        currency,
-        eventId,
-        occurredAt,
-        partial: false,
-        chargeback: false,
-      })
+        buildDashboardPaymentFact({
+          provider: 'polar',
+          event_id: eventId,
+          order_id: orderId,
+          ...(effectiveSubId ? { subscription_id: effectiveSubId } : {}),
+          actor_key: `user:${accountId}`,
+          fact_type: 'refund',
+          plan_mode: polarRefundInterval.plan_mode,
+          billing_interval: polarRefundInterval.billing_interval,
+          billing_interval_months: polarRefundInterval.billing_interval_months,
+          refund_minor: refundCents,
+          currency: rawPolarRefundCurrency,
+          status: 'refunded',
+          occurred_at: occurredAt,
+        }),
+        'polar',
+      )
+      const fullHookErr = await runWebhookRefundHook(
+        c,
+        {
+          env,
+          db,
+          provider: 'polar',
+          accountId,
+          planId: plan,
+          plan: planDef,
+          transactionId: orderId,
+          subscriptionId: effectiveSubId,
+          amountCents: refundCents,
+          currency,
+          eventId,
+          occurredAt,
+          partial: false,
+          chargeback: false,
+        },
+        async () => {
+          await db
+            .prepare('DELETE FROM polar_webhook_events WHERE event_id=?')
+            .bind(eventId)
+            .run()
+          await restorePriorRefundLedger(db, orderId, priorRefundedRow, priorStoredRefunded)
+          if (matchedTxnId && matchedOrder) {
+            await db
+              .prepare('UPDATE paddle_orders SET status=? WHERE transaction_id=?')
+              .bind(matchedOrder.status, matchedTxnId)
+              .run()
+          }
+          await recomputeAccountPro(db, env, accountId)
+        },
+      )
+      if (fullHookErr) return fullHookErr
       return c.text('OK')
     }
 
@@ -5705,12 +6734,12 @@ export function createCommerce(config: CommerceConfig): Commerce {
         asFiniteInt(prodObj?.price) ??
         planDef?.amountCents ??
         0
-      const currency = (
+      const rawCreemCurrency =
         nonEmpty(orderObj?.currency) ??
         nonEmpty(obj.currency) ??
-        nonEmpty(prodObj?.currency) ??
-        'USD'
-      ).toUpperCase()
+        nonEmpty(prodObj?.currency)
+      const currency = (rawCreemCurrency ?? 'UNKNOWN').toUpperCase()
+      const creemFeeMinor = parseMinorUnitsInt(asFiniteInt(orderObj?.fee) ?? asFiniteInt(obj.fee))
 
       const stmts = [
         db
@@ -5768,37 +6797,74 @@ export function createCommerce(config: CommerceConfig): Commerce {
           status: 'paid',
           createdAt: Date.now(),
         })
-        const billingInterval: DashboardPaymentFactInterval = subscriptionId
-          ? (planDef?.interval ?? 'month')
-          : 'one_time'
-        forwardPaymentFact(c, env, {
-          provider: 'creem',
-          event_id: eventId,
-          order_id: txnId,
-          ...(subscriptionId ? { subscription_id: subscriptionId } : {}),
-          actor_key: `user:${accountId}`,
-          fact_type: subscriptionId ? 'subscription_charge' : 'one_time_charge',
-          billing_interval: billingInterval,
-          gross_usd: Math.round(amountCents) / 100,
-          currency,
-          status: 'paid',
-          occurred_at: occurredAt,
-        })
-        await runHook('onPaymentConfirmed', hooks.onPaymentConfirmed, {
-          env,
-          db,
-          provider: 'creem',
-          accountId,
+        const creemIntervalInfo = deriveBillingIntervalInfo({
+          isSubscription: Boolean(subscriptionId),
+          planDef,
           planId: plan,
-          plan: planDef,
-          transactionId: txnId,
-          subscriptionId,
-          amountCents,
-          currency,
-          eventId,
-          occurredAt,
-          ...(affiliateRef ? { affiliateRef } : {}),
+          rawInterval:
+            nonEmpty(prodObj?.billing_period) ??
+            nonEmpty(subObj?.billing_period) ??
+            nonEmpty(obj.billing_period),
+          periodStartsAt: nonEmpty(subObj?.current_period_start_date),
+          periodEndsAt: nonEmpty(subObj?.current_period_end_date),
         })
+        forwardPaymentFact(
+          c,
+          env,
+          buildDashboardPaymentFact({
+            provider: 'creem',
+            event_id: eventId,
+            order_id: txnId,
+            ...(subscriptionId ? { subscription_id: subscriptionId } : {}),
+            actor_key: `user:${accountId}`,
+            fact_type: subscriptionId ? 'subscription_charge' : 'one_time_charge',
+            plan_mode: creemIntervalInfo.plan_mode,
+            billing_interval: creemIntervalInfo.billing_interval,
+            billing_interval_months: creemIntervalInfo.billing_interval_months,
+            gross_minor: amountCents,
+            ...(creemFeeMinor !== null ? { fee_minor: creemFeeMinor } : {}),
+            currency: rawCreemCurrency,
+            status: 'paid',
+            occurred_at: occurredAt,
+          }),
+          'creem',
+        )
+        const hookErr = await runWebhookPaymentHook(
+          c,
+          {
+            env,
+            db,
+            provider: 'creem',
+            accountId,
+            planId: plan,
+            plan: planDef,
+            transactionId: txnId,
+            subscriptionId,
+            amountCents,
+            currency,
+            eventId,
+            occurredAt,
+            ...(affiliateRef ? { affiliateRef } : {}),
+          },
+          async () => {
+            await db
+              .prepare('DELETE FROM creem_webhook_events WHERE event_id=?')
+              .bind(eventId)
+              .run()
+            await db
+              .prepare('UPDATE paddle_orders SET status=? WHERE transaction_id=?')
+              .bind(order?.status ?? 'pending', txnId)
+              .run()
+            if (checkoutId && checkoutId !== txnId) {
+              await db
+                .prepare("UPDATE paddle_orders SET status='pending' WHERE transaction_id=? AND status='superseded'")
+                .bind(checkoutId)
+                .run()
+            }
+            await recomputeAccountPro(db, env, accountId)
+          },
+        )
+        if (hookErr) return hookErr
       }
       return c.text('OK')
     }
@@ -5892,15 +6958,20 @@ export function createCommerce(config: CommerceConfig): Commerce {
       }
 
       const isPartial = totalAmount > 0 && nextCumulative > 0 && nextCumulative < totalAmount
-      const currency = (
+      const rawCreemRefundCurrency =
         nonEmpty(obj.refund_currency) ??
         nonEmpty(orderObj?.currency) ??
-        nonEmpty(obj.currency) ??
-        'USD'
-      ).toUpperCase()
-      const billingInterval: DashboardPaymentFactInterval = effectiveSubId
-        ? (planDef?.interval ?? 'month')
-        : 'one_time'
+        nonEmpty(obj.currency)
+      const currency = (rawCreemRefundCurrency ?? 'UNKNOWN').toUpperCase()
+      const creemRefundInterval = deriveBillingIntervalInfo({
+        isSubscription: Boolean(effectiveSubId),
+        planDef,
+        planId: plan,
+        rawInterval:
+          nonEmpty(prodObj?.billing_period) ??
+          nonEmpty(subObj?.billing_period) ??
+          nonEmpty(obj.billing_period),
+      })
 
       if (isPartial) {
         await transitionBillingOrderStatus(env, {
@@ -5908,35 +6979,53 @@ export function createCommerce(config: CommerceConfig): Commerce {
           status: 'partially_refunded',
           fromStatus: 'paid',
         })
-        forwardPaymentFact(c, env, {
-          provider: 'creem',
-          event_id: eventId,
-          order_id: orderId,
-          ...(effectiveSubId ? { subscription_id: effectiveSubId } : {}),
-          actor_key: `user:${accountId}`,
-          fact_type: 'refund',
-          billing_interval: billingInterval,
-          refund_usd: Math.round(refundCents) / 100,
-          currency,
-          status: 'refunded',
-          occurred_at: occurredAt,
-        })
-        await runHook('onRefund', hooks.onRefund, {
+        forwardPaymentFact(
+          c,
           env,
-          db,
-          provider: 'creem',
-          accountId,
-          planId: plan,
-          plan: planDef,
-          transactionId: orderId,
-          subscriptionId: effectiveSubId,
-          amountCents: refundCents,
-          currency,
-          eventId,
-          occurredAt,
-          partial: true,
-          chargeback: false,
-        })
+          buildDashboardPaymentFact({
+            provider: 'creem',
+            event_id: eventId,
+            order_id: orderId,
+            ...(effectiveSubId ? { subscription_id: effectiveSubId } : {}),
+            actor_key: `user:${accountId}`,
+            fact_type: 'refund',
+            plan_mode: creemRefundInterval.plan_mode,
+            billing_interval: creemRefundInterval.billing_interval,
+            billing_interval_months: creemRefundInterval.billing_interval_months,
+            refund_minor: refundCents,
+            currency: rawCreemRefundCurrency,
+            status: 'refunded',
+            occurred_at: occurredAt,
+          }),
+          'creem',
+        )
+        const hookErr = await runWebhookRefundHook(
+          c,
+          {
+            env,
+            db,
+            provider: 'creem',
+            accountId,
+            planId: plan,
+            plan: planDef,
+            transactionId: orderId,
+            subscriptionId: effectiveSubId,
+            amountCents: refundCents,
+            currency,
+            eventId,
+            occurredAt,
+            partial: true,
+            chargeback: false,
+          },
+          async () => {
+            await db
+              .prepare('DELETE FROM creem_webhook_events WHERE event_id=?')
+              .bind(eventId)
+              .run()
+            await restorePriorRefundLedger(db, orderId, priorRefundedRow, priorStoredRefunded)
+          },
+        )
+        if (hookErr) return hookErr
         return c.json({ ok: true, partial_refund: true })
       }
 
@@ -5965,35 +7054,60 @@ export function createCommerce(config: CommerceConfig): Commerce {
         status: 'refunded',
         createdAt: Date.now(),
       })
-      forwardPaymentFact(c, env, {
-        provider: 'creem',
-        event_id: eventId,
-        order_id: orderId,
-        ...(effectiveSubId ? { subscription_id: effectiveSubId } : {}),
-        actor_key: `user:${accountId}`,
-        fact_type: 'refund',
-        billing_interval: billingInterval,
-        refund_usd: Math.round(refundCents) / 100,
-        currency,
-        status: 'refunded',
-        occurred_at: occurredAt,
-      })
-      await runHook('onRefund', hooks.onRefund, {
+      forwardPaymentFact(
+        c,
         env,
-        db,
-        provider: 'creem',
-        accountId,
-        planId: plan,
-        plan: planDef,
-        transactionId: orderId,
-        subscriptionId: effectiveSubId,
-        amountCents: refundCents,
-        currency,
-        eventId,
-        occurredAt,
-        partial: false,
-        chargeback: false,
-      })
+        buildDashboardPaymentFact({
+          provider: 'creem',
+          event_id: eventId,
+          order_id: orderId,
+          ...(effectiveSubId ? { subscription_id: effectiveSubId } : {}),
+          actor_key: `user:${accountId}`,
+          fact_type: 'refund',
+          plan_mode: creemRefundInterval.plan_mode,
+          billing_interval: creemRefundInterval.billing_interval,
+          billing_interval_months: creemRefundInterval.billing_interval_months,
+          refund_minor: refundCents,
+          currency: rawCreemRefundCurrency,
+          status: 'refunded',
+          occurred_at: occurredAt,
+        }),
+        'creem',
+      )
+      const fullHookErr = await runWebhookRefundHook(
+        c,
+        {
+          env,
+          db,
+          provider: 'creem',
+          accountId,
+          planId: plan,
+          plan: planDef,
+          transactionId: orderId,
+          subscriptionId: effectiveSubId,
+          amountCents: refundCents,
+          currency,
+          eventId,
+          occurredAt,
+          partial: false,
+          chargeback: false,
+        },
+        async () => {
+          await db
+            .prepare('DELETE FROM creem_webhook_events WHERE event_id=?')
+            .bind(eventId)
+            .run()
+          await restorePriorRefundLedger(db, orderId, priorRefundedRow, priorStoredRefunded)
+          if (matchedTxnId && matchedOrder) {
+            await db
+              .prepare('UPDATE paddle_orders SET status=? WHERE transaction_id=?')
+              .bind(matchedOrder.status, matchedTxnId)
+              .run()
+          }
+          await recomputeAccountPro(db, env, accountId)
+        },
+      )
+      if (fullHookErr) return fullHookErr
       return c.text('OK')
     }
 
@@ -6298,11 +7412,73 @@ export function createCommerce(config: CommerceConfig): Commerce {
       existingMeta?.plan,
     )
     const planDef = catalog.byId.get(plan) ?? null
-    const billingInterval: DashboardPaymentFactInterval = effectiveSubscriptionId
-      ? (planDef?.interval ?? 'month')
-      : 'one_time'
-    const currency = (data.currency_code ?? 'USD').toUpperCase()
-    const feeUsd = minorUnitsToUsd(data.details?.totals?.fee ?? data.totals?.fee ?? data.payout_totals?.fee)
+    const firstBillingCycle = (() => {
+      for (const item of data.items ?? []) {
+        const bc = item.price?.billing_cycle
+        if (bc && typeof bc === 'object' && !Array.isArray(bc)) {
+          return bc as { interval?: unknown; frequency?: unknown }
+        }
+      }
+      return null
+    })()
+    const billingPeriod = data.billing_period ?? data.current_billing_period ?? null
+    const paddleIntervalInfo = deriveBillingIntervalInfo({
+      isSubscription: Boolean(effectiveSubscriptionId),
+      planDef,
+      planId: plan,
+      billingCycle: firstBillingCycle,
+      periodStartsAt: billingPeriod?.starts_at ?? null,
+      periodEndsAt: billingPeriod?.ends_at ?? null,
+    })
+
+    let existingOrderAmountCents: number | null = null
+    let existingOrderCurrency: string | null = null
+    if (revoked) {
+      if (hasCustomAccountStore) {
+        try {
+          const storeOrders = await loadBillingOrders(env, order.account)
+          const matchedOrder = storeOrders.find((o) => o.id === id)
+          if (matchedOrder) {
+            if (Number.isFinite(matchedOrder.amount_cents)) {
+              existingOrderAmountCents = matchedOrder.amount_cents
+            }
+            if (nonEmpty(matchedOrder.currency)) {
+              existingOrderCurrency = nonEmpty(matchedOrder.currency)
+            }
+          }
+        } catch {
+          existingOrderAmountCents = null
+        }
+      } else {
+        try {
+          const orderRow = await first<{ amount_cents: number; currency?: string | null }>(
+            db.prepare('SELECT amount_cents, currency FROM billing_orders WHERE id=?').bind(id),
+          )
+          if (orderRow) {
+            if (Number.isFinite(orderRow.amount_cents)) existingOrderAmountCents = orderRow.amount_cents
+            if (nonEmpty(orderRow.currency)) existingOrderCurrency = nonEmpty(orderRow.currency)
+          }
+        } catch {
+          existingOrderAmountCents = null
+        }
+      }
+    }
+
+    const rawCurrency =
+      nonEmpty(data.currency_code) ??
+      (existingOrderCurrency && existingOrderCurrency.toUpperCase() !== 'UNKNOWN'
+        ? existingOrderCurrency
+        : null)
+    const currency = (rawCurrency ?? 'UNKNOWN').toUpperCase()
+    const payoutTotalsMatchesCurrency = isPayoutTotalsCurrencyCompatible(
+      data.payout_totals?.currency_code,
+      rawCurrency,
+    )
+    const feeMinor = parseMinorUnitsInt(
+      data.details?.totals?.fee ??
+        data.totals?.fee ??
+        (payoutTotalsMatchesCurrency ? data.payout_totals?.fee : undefined),
+    )
     const paymentEventBase = {
       env,
       db,
@@ -6319,29 +7495,7 @@ export function createCommerce(config: CommerceConfig): Commerce {
 
     // Partial refund: record idempotently and forward the refund fact WITHOUT revoking order or entitlement.
     if (revoked) {
-      let existingOrderAmountCents: number | null = null
-      if (hasCustomAccountStore) {
-        try {
-          const storeOrders = await loadBillingOrders(env, order.account)
-          const matchedOrder = storeOrders.find((o) => o.id === id)
-          if (matchedOrder && Number.isFinite(matchedOrder.amount_cents)) {
-            existingOrderAmountCents = matchedOrder.amount_cents
-          }
-        } catch {
-          existingOrderAmountCents = null
-        }
-      } else {
-        try {
-          const orderRow = await first<{ amount_cents: number }>(
-            db.prepare('SELECT amount_cents FROM billing_orders WHERE id=?').bind(id),
-          )
-          if (orderRow && Number.isFinite(orderRow.amount_cents)) existingOrderAmountCents = orderRow.amount_cents
-        } catch {
-          existingOrderAmountCents = null
-        }
-      }
-
-      if (isPartialRefundWebhook(data, existingOrderAmountCents)) {
+      if (isPartialRefundWebhook(data, existingOrderAmountCents, rawCurrency)) {
         // Atomic INSERT OR IGNORE INTO paddle_events + changes === 1 check BEFORE forwardPaymentFact / hooks!
         const claimedPartial = await claimUniqueWebhookEvent(
           db,
@@ -6351,7 +7505,7 @@ export function createCommerce(config: CommerceConfig): Commerce {
           event_id,
         )
         if (!claimedPartial) return c.text('OK')
-        const refundCents = extractRefundAmountCents(data) ?? 0
+        const refundCents = extractRefundAmountCents(data, rawCurrency) ?? 0
         await transitionBillingOrderStatus(
           env,
           { id, status: 'partially_refunded', fromStatus: 'paid' },
@@ -6366,26 +7520,40 @@ export function createCommerce(config: CommerceConfig): Commerce {
             createdAt: Date.now(),
           },
         )
-        forwardPaymentFact(c, env, {
-          provider: 'paddle',
-          event_id,
-          order_id: id,
-          ...(effectiveSubscriptionId ? { subscription_id: effectiveSubscriptionId } : {}),
-          actor_key: `user:${order.account}`,
-          fact_type: 'refund',
-          billing_interval: billingInterval,
-          refund_usd: Math.round(refundCents) / 100,
-          ...(feeUsd !== undefined ? { fee_usd: feeUsd } : {}),
-          currency,
-          status: 'refunded',
-          occurred_at,
-        })
-        await runHook('onRefund', hooks.onRefund, {
-          ...paymentEventBase,
-          amountCents: Math.round(refundCents),
-          partial: true,
-          chargeback: false,
-        })
+        forwardPaymentFact(
+          c,
+          env,
+          buildDashboardPaymentFact({
+            provider: 'paddle',
+            event_id,
+            order_id: id,
+            ...(effectiveSubscriptionId ? { subscription_id: effectiveSubscriptionId } : {}),
+            actor_key: `user:${order.account}`,
+            fact_type: 'refund',
+            plan_mode: paddleIntervalInfo.plan_mode,
+            billing_interval: paddleIntervalInfo.billing_interval,
+            billing_interval_months: paddleIntervalInfo.billing_interval_months,
+            refund_minor: refundCents,
+            ...(feeMinor !== null ? { fee_minor: feeMinor } : {}),
+            currency: rawCurrency,
+            status: 'refunded',
+            occurred_at,
+          }),
+          'paddle',
+        )
+        const hookErr = await runWebhookRefundHook(
+          c,
+          {
+            ...paymentEventBase,
+            amountCents: Math.round(refundCents),
+            partial: true,
+            chargeback: false,
+          },
+          async () => {
+            await db.prepare('DELETE FROM paddle_events WHERE event_id=?').bind(event_id).run()
+          },
+        )
+        if (hookErr) return hookErr
         return c.json({ ok: true, partial_refund: true })
       }
     }
@@ -6528,11 +7696,17 @@ export function createCommerce(config: CommerceConfig): Commerce {
     )
     const expectedStatus = paid ? 'paid' : 'revoked'
     if (currentOrder?.status === expectedStatus && order.status !== expectedStatus) {
-      const amountUsd =
-        minorUnitsToUsd(data.details?.totals?.total ?? data.totals?.total ?? data.payout_totals?.total) ?? 0
+      const amountMinor =
+        parseMinorUnitsInt(
+          data.details?.totals?.total ??
+            data.totals?.total ??
+            (payoutTotalsMatchesCurrency ? data.payout_totals?.total : undefined),
+        ) ??
+        (!paid ? extractRefundAmountCents(data, rawCurrency) : null) ??
+        0
       const isChargeback = !paid && data.action === 'chargeback'
       const billingStatus = paid ? 'paid' : isChargeback ? 'disputed' : 'refunded'
-      const amountCents = Math.round(amountUsd * 100)
+      const amountCents = amountMinor
       const store = storeOf(env)
       if (!paid && hasCustomAccountStore && store && !store.upsertBillingOrder && store.updateBillingOrderStatus) {
         await store.updateBillingOrderStatus({ id, status: billingStatus })
@@ -6548,40 +7722,71 @@ export function createCommerce(config: CommerceConfig): Commerce {
           createdAt: Date.now(),
         })
       }
-      forwardPaymentFact(c, env, {
-        provider: 'paddle',
-        event_id,
-        order_id: id,
-        ...(effectiveSubscriptionId ? { subscription_id: effectiveSubscriptionId } : {}),
-        actor_key: `user:${order.account}`,
-        fact_type: paid
-          ? effectiveSubscriptionId
-            ? 'subscription_charge'
-            : 'one_time_charge'
-          : isChargeback
-            ? 'chargeback'
-            : 'refund',
-        billing_interval: billingInterval,
-        ...(paid ? { gross_usd: amountUsd } : { refund_usd: amountUsd }),
-        ...(feeUsd !== undefined ? { fee_usd: feeUsd } : {}),
-        currency,
-        status: billingStatus,
-        occurred_at,
-      })
+      forwardPaymentFact(
+        c,
+        env,
+        buildDashboardPaymentFact({
+          provider: 'paddle',
+          event_id,
+          order_id: id,
+          ...(effectiveSubscriptionId ? { subscription_id: effectiveSubscriptionId } : {}),
+          actor_key: `user:${order.account}`,
+          fact_type: paid
+            ? effectiveSubscriptionId
+              ? 'subscription_charge'
+              : 'one_time_charge'
+            : isChargeback
+              ? 'chargeback'
+              : 'refund',
+          plan_mode: paddleIntervalInfo.plan_mode,
+          billing_interval: paddleIntervalInfo.billing_interval,
+          billing_interval_months: paddleIntervalInfo.billing_interval_months,
+          ...(paid ? { gross_minor: amountMinor } : { refund_minor: amountMinor }),
+          ...(feeMinor !== null ? { fee_minor: feeMinor } : {}),
+          currency: rawCurrency,
+          status: billingStatus,
+          occurred_at,
+        }),
+        'paddle',
+      )
       if (paid) {
         const affiliateRef = extractCustomDataString(data.custom_data, ['affiliate_ref', 'via', 'ref'])
-        await runHook('onPaymentConfirmed', hooks.onPaymentConfirmed, {
-          ...paymentEventBase,
-          amountCents,
-          ...(affiliateRef ? { affiliateRef } : {}),
-        })
+        const hookErr = await runWebhookPaymentHook(
+          c,
+          {
+            ...paymentEventBase,
+            amountCents,
+            ...(affiliateRef ? { affiliateRef } : {}),
+          },
+          async () => {
+            await db.prepare('DELETE FROM paddle_events WHERE event_id=?').bind(event_id).run()
+            await db
+              .prepare('UPDATE paddle_orders SET status=? WHERE transaction_id=?')
+              .bind(order.status, id)
+              .run()
+            await recomputeAccountPro(db, env, order.account)
+          },
+        )
+        if (hookErr) return hookErr
       } else {
-        await runHook('onRefund', hooks.onRefund, {
-          ...paymentEventBase,
-          amountCents,
-          partial: false,
-          chargeback: isChargeback,
-        })
+        const hookErr = await runWebhookRefundHook(
+          c,
+          {
+            ...paymentEventBase,
+            amountCents,
+            partial: false,
+            chargeback: isChargeback,
+          },
+          async () => {
+            await db.prepare('DELETE FROM paddle_events WHERE event_id=?').bind(event_id).run()
+            await db
+              .prepare('UPDATE paddle_orders SET status=? WHERE transaction_id=?')
+              .bind(order.status, id)
+              .run()
+            await recomputeAccountPro(db, env, order.account)
+          },
+        )
+        if (hookErr) return hookErr
       }
     }
     return c.text('OK')
@@ -6605,6 +7810,23 @@ export function createCommerce(config: CommerceConfig): Commerce {
     })
     app.post('/api/billing/sandbox-activate', handleSandboxActivate)
     app.post('/api/billing/sandbox-refund', handleSandboxRefund)
+    app.use('/api/billing/checkout', async (c: CommerceContext, next: () => Promise<void>) => {
+      const method = (c.req.method ?? 'POST').toUpperCase()
+      if (method === 'OPTIONS') {
+        await next()
+        const existingRes = (c as { res?: Response }).res
+        if (existingRes && existingRes.status !== 404) {
+          return
+        }
+        c.header('Allow', 'POST, OPTIONS')
+        return new Response(null, { status: 204 })
+      }
+      if (method !== 'POST') {
+        c.header('Allow', 'POST')
+        return c.json({ error: 'method_not_allowed', allowed: ['POST'] }, 405)
+      }
+      await next()
+    })
     app.post('/api/billing/checkout', handleCheckout)
     app.post('/api/billing/portal', handlePortal)
     app.get('/api/billing/pay', handlePay)

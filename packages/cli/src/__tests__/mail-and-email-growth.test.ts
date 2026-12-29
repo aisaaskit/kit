@@ -2,10 +2,10 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { CliEnvelopeSchema, EXIT_CODES } from '@aisaaskit/core/contracts'
+import { CliEnvelopeSchema, EXIT_CODES } from '@aisaaskit/contracts'
 import { runCli } from '../index.js'
-import { MAIL_USER_AGENT } from '../services/mail.js'
-import type { OutreachLedger } from '../services/email-growth.js'
+import { MAIL_USER_AGENT } from '../services/growth/mail.js'
+import { isValidEmailAddress, type OutreachLedger } from '../services/growth/email-growth.js'
 
 const tempDirs: string[] = []
 function makeTempDir(prefix: string): string {
@@ -125,12 +125,12 @@ function createMockFetch(opts?: {
       return new Response(
         JSON.stringify(
           opts?.seoPayload ?? {
-            domain: 'shopguard.com',
+            domain: 'dtcshield.com',
             openseo: {
               third_party_sources: [
-                { domain: 'saashub.com', citations: 14, dr: 78, url: 'https://www.saashub.com/shopguard' },
+                { domain: 'saashub.com', citations: 14, dr: 78, url: 'https://www.saashub.com/dtcshield' },
                 { domain: 'shopifyblog.example.com', citations: 9, dr: 65, sample_url: 'https://shopifyblog.example.com/chargebacks' },
-                { domain: 'shopguard.com', citations: 50, dr: 40 },
+                { domain: 'dtcshield.com', citations: 50, dr: 40 },
               ],
               ai_sources: [
                 { domain: 'chargebackguide.io', ai_citations: 18, authority: 72, url: 'https://chargebackguide.io/tools' },
@@ -159,7 +159,7 @@ function createMockFetch(opts?: {
     if (url === 'https://gmail.googleapis.com/gmail/v1/users/me/profile') {
       return new Response(
         JSON.stringify({
-          emailAddress: 'founder@shopguard.com',
+          emailAddress: 'founder@dtcshield.com',
           messagesTotal: 142,
           threadsTotal: 89,
           historyId: '987654',
@@ -187,8 +187,8 @@ function createMockFetch(opts?: {
           payload: {
             headers: [
               { name: 'From', value: 'hello@saashub.com' },
-              { name: 'To', value: 'founder@shopguard.com' },
-              { name: 'Subject', value: 'ShopGuard is now listed' },
+              { name: 'To', value: 'founder@dtcshield.com' },
+              { name: 'Subject', value: 'DTCShield is now listed' },
               { name: 'Date', value: 'Tue, 22 Dec 2026 10:00:00 +0000' },
               { name: 'Message-ID', value: '<orig-101@saashub.com>' },
             ],
@@ -208,15 +208,15 @@ function createMockFetch(opts?: {
             mimeType: 'multipart/alternative',
             headers: [
               { name: 'From', value: 'hello@saashub.com' },
-              { name: 'To', value: 'founder@shopguard.com' },
-              { name: 'Subject', value: 'ShopGuard is now listed' },
+              { name: 'To', value: 'founder@dtcshield.com' },
+              { name: 'Subject', value: 'DTCShield is now listed' },
               { name: 'Date', value: 'Tue, 22 Dec 2026 10:00:00 +0000' },
               { name: 'Message-ID', value: '<orig-101@saashub.com>' },
             ],
             parts: [
               {
                 mimeType: 'text/plain',
-                body: { data: b64url('Congrats! ShopGuard is live at https://www.saashub.com/shopguard') },
+                body: { data: b64url('Congrats! DTCShield is live at https://www.saashub.com/dtcshield') },
               },
             ],
           },
@@ -233,7 +233,7 @@ function createMockFetch(opts?: {
           id,
           threadId: id.replace('msg_', 'thr_'),
           payload: {
-            headers: [{ name: 'Message-ID', value: `<${id}@shopguard.com>` }],
+            headers: [{ name: 'Message-ID', value: `<${id}@dtcshield.com>` }],
           },
         }),
         { status: 200, headers: { 'content-type': 'application/json' } },
@@ -323,23 +323,33 @@ describe('Native mail, growth outreach, and growth email CLI commands', () => {
     const catalogRes = await runCli(['schema', '--json'])
     expect(catalogRes.exitCode).toBe(EXIT_CODES.OK)
     const catalog = CliEnvelopeSchema.parse(JSON.parse(catalogRes.stdout)).data as {
-      services: Array<{ service: string }>
+      services: Array<{ service: string; groups?: string[] }>
     }
-    expect(catalog.services.map((s) => s.service)).toContain('mail')
+    const growthService = catalog.services.find((s) => s.service === 'growth')
+    expect(growthService).toBeDefined()
+    expect(growthService?.groups).toContain('mail')
+    expect(growthService?.groups).toContain('outreach')
+    expect(growthService?.groups).toContain('email')
 
-    const mailSchemaRes = await runCli(['schema', 'mail', '--json'])
+    const mailSchemaRes = await runCli(['schema', 'growth mail', '--json'])
     expect(mailSchemaRes.exitCode).toBe(EXIT_CODES.OK)
-    const mailGroups = (JSON.parse(mailSchemaRes.stdout).data as {
-      groups: Array<{ commands: Array<{ id: string }> }>
-    }).groups
-    const mailIds = mailGroups.flatMap((g) => g.commands.map((c) => c.id)).sort()
+    const mailData = JSON.parse(mailSchemaRes.stdout).data as {
+      level: string
+      service: string
+      resource: string
+      commands: Array<{ id: string }>
+    }
+    expect(mailData.level).toBe('resource')
+    expect(mailData.service).toBe('growth')
+    expect(mailData.resource).toBe('growth mail')
+    const mailIds = mailData.commands.map((c) => c.id).sort()
     expect(mailIds).toEqual([
-      'mail.draft',
-      'mail.list',
-      'mail.modify',
-      'mail.profile',
-      'mail.read',
-      'mail.send',
+      'growth.mail.draft',
+      'growth.mail.list',
+      'growth.mail.modify',
+      'growth.mail.profile',
+      'growth.mail.read',
+      'growth.mail.send',
     ])
 
     const outreachSchemaRes = await runCli(['schema', 'growth outreach', '--json'])
@@ -374,10 +384,10 @@ describe('Native mail, growth outreach, and growth email CLI commands', () => {
     const authFlags = ['--url', CONSOLE_URL, '--token', CONSOLE_TOKEN, '--env', 'production', '--json']
 
     // 1. mail profile
-    const profRes = await runCli(['mail', 'profile', ...authFlags])
+    const profRes = await runCli(['growth', 'mail', 'profile', ...authFlags])
     expect(profRes.exitCode).toBe(EXIT_CODES.OK)
     const profData = JSON.parse(profRes.stdout).data as { email: string; messages_total: number }
-    expect(profData.email).toBe('founder@shopguard.com')
+    expect(profData.email).toBe('founder@dtcshield.com')
     expect(profData.messages_total).toBe(142)
 
     // Verify vault resolve sent AISaaSKit-CLI/1.0 User-Agent and exact keys payload
@@ -392,29 +402,29 @@ describe('Native mail, growth outreach, and growth email CLI commands', () => {
     expect(profRes.stdout).not.toContain(OAUTH_ACCESS_TOKEN)
 
     // 2. mail list with -q, -n, --label
-    const listRes = await runCli(['mail', 'list', '-q', 'from:saashub', '-n', '5', '--label', 'INBOX', ...authFlags])
+    const listRes = await runCli(['growth', 'mail', 'list', '-q', 'from:saashub', '-n', '5', '--label', 'INBOX', ...authFlags])
     expect(listRes.exitCode).toBe(EXIT_CODES.OK)
     const listEnv = JSON.parse(listRes.stdout) as { notices: string[]; data: { count: number; messages: Array<{ id: string; subject: string }> } }
     expect(listEnv.notices).toEqual([])
     expect(listEnv.data.count).toBe(1)
-    expect(listEnv.data.messages[0]?.subject).toBe('ShopGuard is now listed')
+    expect(listEnv.data.messages[0]?.subject).toBe('DTCShield is now listed')
 
     // 3. mail read positional + --max-chars
-    const readRes = await runCli(['mail', 'read', 'msg_101', '--max-chars', '25', ...authFlags])
+    const readRes = await runCli(['growth', 'mail', 'read', 'msg_101', '--max-chars', '25', ...authFlags])
     expect(readRes.exitCode).toBe(EXIT_CODES.OK)
     const readData = JSON.parse(readRes.stdout).data as { id: string; body: string }
     expect(readData.id).toBe('msg_101')
-    expect(readData.body).toContain('Congrats! ShopGuard is li')
+    expect(readData.body).toContain('Congrats! DTCShield is li')
     expect(readData.body).toContain('[truncated]')
 
     // 4. mail draft with --reply-to
     const draftRes = await runCli([
-      'mail',
+      'growth', 'mail',
       'draft',
       '--to',
       'hello@saashub.com',
       '--subject',
-      'Re: ShopGuard is now listed',
+      'Re: DTCShield is now listed',
       '--body',
       'Thanks for listing us!',
       '--reply-to',
@@ -430,8 +440,8 @@ describe('Native mail, growth outreach, and growth email CLI commands', () => {
     // 5. mail send --dry-run makes zero additional HTTP calls
     const callCountBeforeDryRun = calls.length
     const drySendRes = await runCli([
-      'mail',
-      'send',
+      'growth', 'mail',
+      'send', '--env', 'production',
       '--to',
       'editor@example.com',
       '--subject',
@@ -449,8 +459,8 @@ describe('Native mail, growth outreach, and growth email CLI commands', () => {
 
     // 6. mail send live
     const liveSendRes = await runCli([
-      'mail',
-      'send',
+      'growth', 'mail',
+      'send', '--env', 'production',
       '--to',
       'editor@example.com',
       '--subject',
@@ -466,7 +476,7 @@ describe('Native mail, growth outreach, and growth email CLI commands', () => {
 
     // 7. mail modify
     const modRes = await runCli([
-      'mail',
+      'growth', 'mail',
       'modify',
       'msg_101',
       '--add-label',
@@ -492,7 +502,7 @@ describe('Native mail, growth outreach, and growth email CLI commands', () => {
               id: 'msg_sent_1',
               threadId: 'thr_sent_1',
               labelIds: ['SENT'],
-              payload: { headers: [{ name: 'From', value: 'founder@shopguard.com' }] },
+              payload: { headers: [{ name: 'From', value: 'founder@dtcshield.com' }] },
             },
             {
               id: 'msg_reply_1',
@@ -514,7 +524,7 @@ describe('Native mail, growth outreach, and growth email CLI commands', () => {
               id: 'msg_sent_2',
               threadId: 'thr_sent_2',
               labelIds: ['SENT'],
-              payload: { headers: [{ name: 'From', value: 'founder@shopguard.com' }] },
+              payload: { headers: [{ name: 'From', value: 'founder@dtcshield.com' }] },
             },
           ],
         },
@@ -526,7 +536,7 @@ describe('Native mail, growth outreach, and growth email CLI commands', () => {
 
     // 1. growth outreach targets
     const targetsRes = await runCli(
-      ['growth', 'outreach', 'targets', '--project', 'shopguard', ...authFlags],
+      ['growth', 'outreach', 'targets', '--project', 'dtcshield', ...authFlags],
       { cwd },
     )
     expect(targetsRes.exitCode).toBe(EXIT_CODES.OK)
@@ -535,7 +545,7 @@ describe('Native mail, growth outreach, and growth email CLI commands', () => {
       targets: Array<{ domain: string; suggested_angle: string; utm_preview: string }>
     }
     expect(targetsData.total_found).toBe(4)
-    expect(targetsData.targets.map((t) => t.domain)).not.toContain('shopguard.com')
+    expect(targetsData.targets.map((t) => t.domain)).not.toContain('dtcshield.com')
     expect(targetsData.targets[0]?.domain).toBe('chargebackguide.io')
     expect(targetsData.targets[0]?.suggested_angle).toBe('geo_citation')
     expect(targetsData.targets[0]?.utm_preview).toContain('utm_source=email_outreach')
@@ -549,7 +559,7 @@ describe('Native mail, growth outreach, and growth email CLI commands', () => {
         'outreach',
         'draft',
         '--project',
-        'shopguard',
+        'dtcshield',
         '--to',
         'editor@chargebackguide.io',
         '--domain',
@@ -582,9 +592,9 @@ describe('Native mail, growth outreach, and growth email CLI commands', () => {
       [
         'growth',
         'outreach',
-        'send',
+        'send', '--env', 'production',
         '--project',
-        'shopguard',
+        'dtcshield',
         '--to',
         'editor@chargebackguide.io',
         '--domain',
@@ -606,16 +616,16 @@ describe('Native mail, growth outreach, and growth email CLI commands', () => {
     expect(send1Data.sent).toBe(true)
     expect(send1Data.distribution_logged).toBe(true)
     expect(send1Data.entry.thread_id).toBe('thr_sent_1')
-    expect(calls.some((c) => c.url.endsWith('/v1/projects/shopguard/environments/production/distributions'))).toBe(true)
+    expect(calls.some((c) => c.url.endsWith('/v1/projects/dtcshield/environments/production/distributions'))).toBe(true)
 
     // 4. Duplicate send blocked
     const dupRes = await runCli(
       [
         'growth',
         'outreach',
-        'send',
+        'send', '--env', 'production',
         '--project',
-        'shopguard',
+        'dtcshield',
         '--to',
         'editor@chargebackguide.io',
         '--campaign',
@@ -632,9 +642,9 @@ describe('Native mail, growth outreach, and growth email CLI commands', () => {
       [
         'growth',
         'outreach',
-        'send',
+        'send', '--env', 'production',
         '--project',
-        'shopguard',
+        'dtcshield',
         '--to',
         'ops@saashub.com',
         '--domain',
@@ -654,9 +664,9 @@ describe('Native mail, growth outreach, and growth email CLI commands', () => {
       [
         'growth',
         'outreach',
-        'send',
+        'send', '--env', 'production',
         '--project',
-        'shopguard',
+        'dtcshield',
         '--to',
         'hello@ecommercenews.org',
         '--campaign',
@@ -685,7 +695,7 @@ describe('Native mail, growth outreach, and growth email CLI commands', () => {
         'outreach',
         'status',
         '--project',
-        'shopguard',
+        'dtcshield',
         '--sync-replies',
         '--followup-days',
         '4',
@@ -706,7 +716,7 @@ describe('Native mail, growth outreach, and growth email CLI commands', () => {
 
     // 8. growth outreach followup preview (default without --send)
     const previewFuRes = await runCli(
-      ['growth', 'outreach', 'followup', '--project', 'shopguard', '--followup-days', '4', '--json'],
+      ['growth', 'outreach', 'followup', '--env', 'production', '--project', 'dtcshield', '--followup-days', '4', '--json'],
       { cwd },
     )
     expect(previewFuRes.exitCode).toBe(EXIT_CODES.OK)
@@ -727,9 +737,9 @@ describe('Native mail, growth outreach, and growth email CLI commands', () => {
       [
         'growth',
         'outreach',
-        'followup',
+        'followup', '--env', 'production',
         '--project',
-        'shopguard',
+        'dtcshield',
         '--followup-days',
         '4',
         '--send',
@@ -771,11 +781,11 @@ describe('Native mail, growth outreach, and growth email CLI commands', () => {
         '--kind',
         'welcome',
         '--project',
-        'shopguard',
+        'dtcshield',
         '--name',
-        'ShopGuard',
+        'DTCShield',
         '--url',
-        'https://shopguard.com',
+        'https://dtcshield.com',
         '--json',
       ],
       { cwd },
@@ -788,10 +798,10 @@ describe('Native mail, growth outreach, and growth email CLI commands', () => {
     expect(tplData.template.cta_url).toContain('utm_source=email')
     expect(tplData.template.cta_url).toContain('utm_medium=lifecycle')
     expect(tplData.template.cta_url).toContain('utm_campaign=welcome')
-    expect(tplData.template.html_body).toContain('ShopGuard')
+    expect(tplData.template.html_body).toContain('DTCShield')
 
     // 2. growth email templates (all 4 when --kind omitted)
-    const allTplRes = await runCli(['growth', 'email', 'templates', '--project', 'shopguard', '--json'], { cwd })
+    const allTplRes = await runCli(['growth', 'email', 'templates', '--project', 'dtcshield', '--json'], { cwd })
     expect(allTplRes.exitCode).toBe(EXIT_CODES.OK)
     const allKinds = (JSON.parse(allTplRes.stdout).data as { templates: Array<{ kind: string }> }).templates.map(
       (t) => t.kind,
@@ -799,7 +809,7 @@ describe('Native mail, growth outreach, and growth email CLI commands', () => {
     expect(allKinds).toEqual(['welcome', 'activation_nudge', 'export_delivery', 'winback'])
 
     // 3. growth email subscribers (unprovisioned directory -> setup guidance pointing to @aisaaskit/kit/email)
-    const subRes = await runCli(['growth', 'email', 'subscribers', '--project', 'shopguard', '--json'], { cwd })
+    const subRes = await runCli(['growth', 'email', 'subscribers', '--project', 'dtcshield', '--json'], { cwd })
     expect(subRes.exitCode).toBe(EXIT_CODES.OK)
     const subData = JSON.parse(subRes.stdout).data as {
       provisioned: boolean
@@ -820,9 +830,9 @@ describe('Native mail, growth outreach, and growth email CLI commands', () => {
       [
         'growth',
         'email',
-        'campaign',
+        'campaign', '--env', 'production',
         '--project',
-        'shopguard',
+        'dtcshield',
         '--kind',
         'activation_nudge',
         '--to',
@@ -830,7 +840,7 @@ describe('Native mail, growth outreach, and growth email CLI commands', () => {
         '--campaign',
         'dec-nudge',
         '--site-url',
-        'https://shopguard.com',
+        'https://dtcshield.com',
         '--dry-run',
         '--json',
       ],
@@ -854,9 +864,9 @@ describe('Native mail, growth outreach, and growth email CLI commands', () => {
       [
         'growth',
         'email',
-        'campaign',
+        'campaign', '--env', 'production',
         '--project',
-        'shopguard',
+        'dtcshield',
         '--kind',
         'activation_nudge',
         '--to',
@@ -889,9 +899,9 @@ describe('Native mail, growth outreach, and growth email CLI commands', () => {
       [
         'growth',
         'email',
-        'campaign',
+        'campaign', '--env', 'production',
         '--project',
-        'shopguard',
+        'dtcshield',
         '--kind',
         'activation_nudge',
         '--to',
@@ -921,9 +931,9 @@ describe('Native mail, growth outreach, and growth email CLI commands', () => {
       [
         'growth',
         'email',
-        'campaign',
+        'campaign', '--env', 'production',
         '--project',
-        'shopguard',
+        'dtcshield',
         '--kind',
         'newsletter',
         '--to',
@@ -950,5 +960,473 @@ describe('Native mail, growth outreach, and growth email CLI commands', () => {
     expect(resendData.sent_count).toBe(1)
     expect(resendData.delivered[0]?.message_id).toMatch(/^re_msg_/)
     expect(calls.some((c) => c.url === 'https://api.resend.com/emails')).toBe(true)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// C03 — one campaign identity shared by text, HTML, preview, ledger & attribution
+// ---------------------------------------------------------------------------
+describe('C03 email campaign attribution & preview/submit parity', () => {
+  const KINDS = ['welcome', 'activation_nudge', 'export_delivery', 'winback'] as const
+
+  function utmCampaigns(text: string): string[] {
+    return Array.from(text.matchAll(/utm_campaign=([A-Za-z0-9_-]+)/g)).map((m) => m[1]!)
+  }
+
+  it.each(KINDS)('%s: body, HTML, utm_url, ledger and Console attribution share utm_campaign=demo-release; preview equals what is submitted', async (kind) => {
+    const cwd = makeTempDir(`aisaas-c03-${kind}-`)
+    const { fetchMock, calls } = createMockFetch()
+    vi.stubGlobal('fetch', fetchMock)
+    const common = [
+      'growth', 'email', 'campaign',
+      '--project', 'demo',
+      '--kind', kind,
+      '--to', 'a@example.invalid,A@Example.invalid',
+      '--campaign', 'demo-release',
+      '--site-url', 'https://demo.example.com',
+      '--provider', 'resend',
+      '--from', 'hello@demo.example.com',
+    ]
+
+    const dry = await runCli([...common, '--env', 'sandbox', '--dry-run', '--json'], { cwd })
+    expect(dry.exitCode).toBe(EXIT_CODES.OK)
+    const preview = JSON.parse(dry.stdout).data as {
+      campaign: string
+      utm_url: string
+      subject: string
+      body: string
+      html_body: string | null
+      recipients_total: number
+      recipients_to_send: string[]
+      daily_cap: number
+      sent_count: number
+    }
+    expect(calls).toHaveLength(0)
+    expect(preview.sent_count).toBe(0)
+    expect(preview.recipients_total).toBe(1)
+    expect(preview.recipients_to_send).toEqual(['a@example.invalid'])
+    expect(preview.daily_cap).toBe(20)
+    expect(preview.campaign).toBe('demo-release')
+    expect(utmCampaigns(preview.utm_url)).toEqual(['demo-release'])
+    expect(utmCampaigns(preview.body).length).toBeGreaterThan(0)
+    expect(new Set(utmCampaigns(preview.body))).toEqual(new Set(['demo-release']))
+    expect(preview.html_body).toBeTruthy()
+    expect(new Set(utmCampaigns(preview.html_body!))).toEqual(new Set(['demo-release']))
+
+    const live = await runCli([...common, '--url', CONSOLE_URL, '--token', CONSOLE_TOKEN, '--env', 'sandbox', '--json'], { cwd })
+    expect(live.exitCode).toBe(EXIT_CODES.OK)
+    const sends = calls.filter((c) => c.url === 'https://api.resend.com/emails')
+    expect(sends).toHaveLength(1) // local stub only — no real provider was reached
+    const submitted = JSON.parse(sends[0]!.bodyText) as { subject: string; text: string; html?: string; to: string | string[] }
+    expect(submitted.subject).toBe(preview.subject)
+    expect(submitted.text).toBe(preview.body)
+    expect(submitted.html).toBe(preview.html_body)
+
+    const ledger = JSON.parse(readFileSync(join(cwd, '.aisaas', 'outreach-ledger.json'), 'utf8')) as OutreachLedger
+    expect(ledger.campaign_sends.map((s) => s.campaign)).toEqual(['demo-release'])
+    const dist = calls.find((c) => c.url.endsWith('/distributions'))
+    expect(dist && (JSON.parse(dist.bodyText) as { utm_campaign?: string }).utm_campaign).toBe('demo-release')
+
+    // Duplicate recipient on a re-run is counted once and not re-sent
+    const rerun = await runCli([...common, '--url', CONSOLE_URL, '--token', CONSOLE_TOKEN, '--env', 'sandbox', '--json'], { cwd })
+    const rerunData = JSON.parse(rerun.stdout).data as { sent_count: number; skipped_duplicate: string[] }
+    expect(rerunData.sent_count).toBe(0)
+    expect(rerunData.skipped_duplicate).toEqual(['a@example.invalid'])
+    expect(calls.filter((c) => c.url === 'https://api.resend.com/emails')).toHaveLength(1)
+  })
+
+  it('rejects an invalid recipient address before any network call', async () => {
+    const cwd = makeTempDir('aisaas-c03-invalid-')
+    const { fetchMock, calls } = createMockFetch()
+    vi.stubGlobal('fetch', fetchMock)
+    const res = await runCli(
+      ['growth', 'email', 'campaign', '--project', 'demo', '--env', 'sandbox', '--kind', 'welcome', '--to', 'a@example.invalid,not-an-email', '--campaign', 'demo-release', '--dry-run', '--json'],
+      { cwd },
+    )
+    expect(res.exitCode).toBe(EXIT_CODES.INVALID_ARGS)
+    expect((JSON.parse(res.stdout) as { error: { code: string } }).error.code).toBe('INVALID_RECIPIENT_EMAIL')
+    expect(calls).toHaveLength(0)
+
+    const mailInvalid = await runCli(
+      ['growth', 'mail', 'send', '--env', 'sandbox', '--to', 'not-an-email', '--subject', 'Hi', '--body', 'Body', '--dry-run', '--json'],
+      { cwd },
+    )
+    expect(mailInvalid.exitCode).toBe(EXIT_CODES.INVALID_ARGS)
+    expect((JSON.parse(mailInvalid.stdout) as { error: { code: string } }).error.code).toBe('INVALID_RECIPIENT_EMAIL')
+    expect(calls).toHaveLength(0)
+  })
+
+  it('surfaces daily_cap, remaining_today, and skipped_daily_cap in dry-run preview; sandbox subscribers guidance never suggests production migration', async () => {
+    const cwd = makeTempDir('aisaas-c03-cap-')
+    const { fetchMock, calls } = createMockFetch()
+    vi.stubGlobal('fetch', fetchMock)
+
+    const dryCap = await runCli(
+      [
+        'growth', 'email', 'campaign',
+        '--project', 'demo',
+        '--env', 'sandbox',
+        '--kind', 'welcome',
+        '--to', 'a@example.invalid,b@example.invalid',
+        '--campaign', 'demo-release',
+        '--daily-cap', '1',
+        '--dry-run',
+        '--json',
+      ],
+      { cwd },
+    )
+    expect(dryCap.exitCode).toBe(EXIT_CODES.OK)
+    const capData = JSON.parse(dryCap.stdout).data as {
+      daily_cap: number
+      sent_today: number
+      remaining_today: number
+      recipients_to_send: string[]
+      skipped_daily_cap: string[]
+      sent_count: number
+    }
+    expect(capData.daily_cap).toBe(1)
+    expect(capData.sent_today).toBe(0)
+    expect(capData.remaining_today).toBe(1)
+    expect(capData.recipients_to_send).toEqual(['a@example.invalid'])
+    expect(capData.skipped_daily_cap).toEqual(['b@example.invalid'])
+    expect(capData.sent_count).toBe(0)
+    expect(calls).toHaveLength(0)
+
+    const sandboxSub = await runCli(
+      ['growth', 'email', 'subscribers', '--project', 'demo', '--env', 'sandbox', '--json'],
+      { cwd },
+    )
+    expect(sandboxSub.exitCode).toBe(EXIT_CODES.OK)
+    const steps = (JSON.parse(sandboxSub.stdout).data as { setup_guidance: { next_steps: string[] } }).setup_guidance.next_steps.join('\n')
+    expect(steps).toContain('--env sandbox')
+    expect(steps).not.toContain('--env production')
+  })
+})
+
+describe('P0-5 header injection & unified email validation, P0-6 incremental ledger, C03 cross-command quota & preview parity', () => {
+  it('P0-5: mail.ts rejects CR/LF/NUL, angle-bracket smuggling, trailing text, empty comma items, and non-strict emails; deduplicates case-insensitively', async () => {
+    const cwd = makeTempDir('aisaas-p05-mail-')
+    const { fetchMock, calls } = createMockFetch()
+    vi.stubGlobal('fetch', fetchMock)
+
+    const badAddresses = [
+      '"Alice\r\nBcc: evil@example.com" <a@example.com>',
+      'a@example.com\r\nBcc: evil@example.com',
+      'a@example.com\n',
+      'a@example.com\0',
+      'a@example.com,',
+      ',a@example.com',
+      'a@example.com, ,b@example.com',
+      'Alice <a@example.com> <evil@example.com>',
+      'Alice <a@example.com> trailing',
+      '<>',
+      'Alice <a@example.com',
+      'a..b@example.com',
+      '.a@example.com',
+      'a@1.2',
+      'a@b.c',
+      `${'a'.repeat(65)}@example.com`,
+      `${'a'.repeat(60)}@${'b'.repeat(60)}.${'c'.repeat(60)}.${'d'.repeat(60)}.${'e'.repeat(20)}.com`,
+    ]
+
+    for (const bad of badAddresses) {
+      const res = await runCli(
+        ['growth', 'mail', 'send', '--env', 'sandbox', '--to', bad, '--subject', 'Test', '--body', 'Body', '--dry-run', '--json'],
+        { cwd },
+      )
+      expect(res.exitCode, `expected exit 2 for --to=${JSON.stringify(bad)}`).toBe(EXIT_CODES.INVALID_ARGS)
+      expect((JSON.parse(res.stdout) as { error: { code: string } }).error.code).toBe('INVALID_RECIPIENT_EMAIL')
+    }
+
+    // Valid angle-bracketed addresses deduplicate case-insensitively
+    const validRes = await runCli(
+      [
+        'growth', 'mail', 'send', '--env', 'sandbox',
+        '--to', 'Alice <alice@example.com>, "Alice Dup" <ALICE@EXAMPLE.COM>, bob@example.com',
+        '--subject', 'Hi',
+        '--body', 'Body',
+        '--dry-run',
+        '--json',
+      ],
+      { cwd },
+    )
+    expect(validRes.exitCode).toBe(EXIT_CODES.OK)
+    const validData = JSON.parse(validRes.stdout).data as { to: string }
+    expect(validData.to).toBe('Alice <alice@example.com>, bob@example.com')
+    expect(calls).toHaveLength(0)
+  })
+
+  it('P0-5: email-growth rejects CR/LF/NUL in non-@file --to, validates isValidEmailAddress before trim, and strictly validates outreach --cc & campaign --from', async () => {
+    const cwd = makeTempDir('aisaas-p05-growth-')
+    const { fetchMock, calls } = createMockFetch()
+    vi.stubGlobal('fetch', fetchMock)
+
+    expect(isValidEmailAddress('a@example.com\r\n')).toBe(false)
+    expect(isValidEmailAddress('\na@example.com')).toBe(false)
+    expect(isValidEmailAddress('a@example.com\0')).toBe(false)
+
+    // Non-@file --to containing newline must fail with exit 2 INVALID_RECIPIENT_EMAIL (not split on \n)
+    const nlTo = await runCli(
+      [
+        'growth', 'email', 'campaign', '--env', 'sandbox',
+        '--project', 'demo', '--kind', 'welcome',
+        '--to', 'a@example.com\nb@example.com',
+        '--dry-run', '--json',
+      ],
+      { cwd },
+    )
+    expect(nlTo.exitCode).toBe(EXIT_CODES.INVALID_ARGS)
+    expect((JSON.parse(nlTo.stdout) as { error: { code: string } }).error.code).toBe('INVALID_RECIPIENT_EMAIL')
+
+    // growth outreach send --cc strict validation
+    const badCc = await runCli(
+      [
+        'growth', 'outreach', 'send', '--env', 'sandbox',
+        '--project', 'demo',
+        '--to', 'editor@example.com',
+        '--cc', 'Evil <a@example.com> <b@example.com>',
+        '--dry-run', '--json',
+      ],
+      { cwd },
+    )
+    expect(badCc.exitCode).toBe(EXIT_CODES.INVALID_ARGS)
+
+    // growth email campaign --from strict validation (even on --dry-run)
+    const badFrom = await runCli(
+      [
+        'growth', 'email', 'campaign', '--env', 'sandbox',
+        '--project', 'demo', '--kind', 'welcome',
+        '--to', 'a@example.com',
+        '--provider', 'resend',
+        '--from', 'Sender <a@example.com>\r\nBcc: evil@example.com',
+        '--dry-run', '--json',
+      ],
+      { cwd },
+    )
+    expect(badFrom.exitCode).toBe(EXIT_CODES.INVALID_ARGS)
+    expect(calls).toHaveLength(0)
+  })
+
+  it('P0-6: persists ledger incrementally after each sent email in campaign & followup so mid-batch failure never causes duplicate resends', async () => {
+    const cwd = makeTempDir('aisaas-p06-ledger-')
+    const { fetchMock: baseFetch } = createMockFetch()
+
+    // 1. Campaign batch: 1st send succeeds, 2nd send returns HTTP 500
+    let resendAttempts = 0
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input) === 'https://api.resend.com/emails') {
+          resendAttempts += 1
+          if (resendAttempts === 2) {
+            return new Response(JSON.stringify({ message: 'Transient upstream 500' }), { status: 500 })
+          }
+          return new Response(JSON.stringify({ id: `re_inc_${resendAttempts}` }), { status: 200 })
+        }
+        return baseFetch(input, init)
+      }),
+    )
+
+    const authFlags = ['--url', CONSOLE_URL, '--token', CONSOLE_TOKEN, '--env', 'sandbox', '--json']
+    const firstAttempt = await runCli(
+      [
+        'growth', 'email', 'campaign',
+        '--project', 'demo', '--kind', 'welcome',
+        '--to', 'first@example.com,second@example.com',
+        '--campaign', 'inc-test',
+        '--provider', 'resend',
+        '--from', 'hello@demo.example.com',
+        ...authFlags,
+      ],
+      { cwd },
+    )
+    expect(firstAttempt.exitCode).not.toBe(EXIT_CODES.OK)
+
+    // Ledger MUST already contain first@example.com on disk
+    const ledgerPath = join(cwd, '.aisaas', 'outreach-ledger.json')
+    expect(existsSync(ledgerPath)).toBe(true)
+    const savedAfterFail = JSON.parse(readFileSync(ledgerPath, 'utf8')) as OutreachLedger
+    expect(savedAfterFail.campaign_sends.map((s) => s.to)).toEqual(['first@example.com'])
+
+    // Retry sends ONLY second@example.com and skips first@example.com as duplicate
+    const retryAttempt = await runCli(
+      [
+        'growth', 'email', 'campaign',
+        '--project', 'demo', '--kind', 'welcome',
+        '--to', 'first@example.com,second@example.com',
+        '--campaign', 'inc-test',
+        '--provider', 'resend',
+        '--from', 'hello@demo.example.com',
+        ...authFlags,
+      ],
+      { cwd },
+    )
+    expect(retryAttempt.exitCode).toBe(EXIT_CODES.OK)
+    const retryData = JSON.parse(retryAttempt.stdout).data as {
+      sent_count: number
+      skipped_duplicate: string[]
+      delivered: Array<{ to: string }>
+    }
+    expect(retryData.skipped_duplicate).toEqual(['first@example.com'])
+    expect(retryData.sent_count).toBe(1)
+    expect(retryData.delivered.map((d) => d.to)).toEqual(['second@example.com'])
+
+    // 2. Followup batch: 2 due entries, 2nd Gmail send fails -> 1st followup is already persisted
+    const fuCwd = makeTempDir('aisaas-p06-fu-')
+    const fuLedgerPath = join(fuCwd, '.aisaas', 'outreach-ledger.json')
+    mkdirSync(join(fuCwd, '.aisaas'), { recursive: true })
+    const sixDaysAgo = new Date(Date.now() - 6 * 24 * 60 * 60 * 1000).toISOString()
+    const seedLedger: OutreachLedger = {
+      version: 1,
+      entries: [
+        {
+          id: 'out_1',
+          project_id: 'demo',
+          to: 'one@example.com',
+          domain: 'example.com',
+          campaign: 'c1',
+          angle: 'geo_citation',
+          subject: 'Hello 1',
+          thread_id: 'thr_1',
+          message_id: 'msg_sent_1',
+          status: 'due_for_followup',
+          sent_at: sixDaysAgo,
+          followups: 0,
+        },
+        {
+          id: 'out_2',
+          project_id: 'demo',
+          to: 'two@example.com',
+          domain: 'example.com',
+          campaign: 'c1',
+          angle: 'geo_citation',
+          subject: 'Hello 2',
+          thread_id: 'thr_2',
+          message_id: 'msg_sent_2',
+          status: 'due_for_followup',
+          sent_at: sixDaysAgo,
+          followups: 0,
+        },
+      ],
+      campaign_sends: [],
+    }
+    writeFileSync(fuLedgerPath, JSON.stringify(seedLedger, null, 2), 'utf8')
+
+    let gmailSendAttempts = 0
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input) === 'https://gmail.googleapis.com/gmail/v1/users/me/messages/send') {
+          gmailSendAttempts += 1
+          if (gmailSendAttempts === 2) {
+            return new Response(JSON.stringify({ error: { message: 'Gmail 500' } }), { status: 500 })
+          }
+          return new Response(
+            JSON.stringify({ id: `msg_fu_${gmailSendAttempts}`, threadId: `thr_${gmailSendAttempts}`, labelIds: ['SENT'] }),
+            { status: 200 },
+          )
+        }
+        return baseFetch(input, init)
+      }),
+    )
+
+    const fuFail = await runCli(
+      ['growth', 'outreach', 'followup', '--project', 'demo', '--send', '--followup-days', '4', ...authFlags],
+      { cwd: fuCwd },
+    )
+    expect(fuFail.exitCode).not.toBe(EXIT_CODES.OK)
+
+    const fuAfterFail = JSON.parse(readFileSync(fuLedgerPath, 'utf8')) as OutreachLedger
+    expect(fuAfterFail.entries[0]?.followups).toBe(1)
+    expect(fuAfterFail.entries[0]?.last_followup_at).toBeTruthy()
+    expect(fuAfterFail.entries[1]?.followups).toBe(0)
+  })
+
+  it('C03: shares Gmail daily cap symmetrically with outreach, returns html_body=null for Gmail dry-run, appends target utm_campaign even when custom body has another utm_source, and includes --env in all 4 examples', async () => {
+    const cwd = makeTempDir('aisaas-c03-r2-')
+    const { fetchMock } = createMockFetch()
+    vi.stubGlobal('fetch', fetchMock)
+    const authFlags = ['--url', CONSOLE_URL, '--token', CONSOLE_TOKEN, '--env', 'sandbox', '--json']
+
+    // 1. Gmail campaign dry-run has html_body === null
+    const gmailDry = await runCli(
+      [
+        'growth', 'email', 'campaign', '--env', 'sandbox',
+        '--project', 'demo', '--kind', 'welcome',
+        '--provider', 'gmail',
+        '--to', 'u1@example.com',
+        '--campaign', 'camp-a',
+        '--dry-run', '--json',
+      ],
+      { cwd },
+    )
+    expect(gmailDry.exitCode).toBe(EXIT_CODES.OK)
+    expect((JSON.parse(gmailDry.stdout).data as { html_body: string | null }).html_body).toBeNull()
+
+    // 2. Custom body with other utm_source=blog&utm_campaign=old still gets target utm_campaign appended
+    const customBodyDry = await runCli(
+      [
+        'growth', 'email', 'campaign', '--env', 'sandbox',
+        '--project', 'demo', '--kind', 'newsletter',
+        '--provider', 'gmail',
+        '--to', 'u1@example.com',
+        '--subject', 'Update',
+        '--body', 'Read more at https://demo.example.com/blog?utm_source=blog&utm_campaign=old-promo',
+        '--campaign', 'target-camp',
+        '--site-url', 'https://demo.example.com',
+        '--dry-run', '--json',
+      ],
+      { cwd },
+    )
+    expect(customBodyDry.exitCode).toBe(EXIT_CODES.OK)
+    const customBodyData = JSON.parse(customBodyDry.stdout).data as { body: string }
+    expect(customBodyData.body).toContain('utm_campaign=target-camp')
+
+    // 3. Send 1 email via Gmail campaign -> consumes shared Gmail daily cap for outreach send
+    const sendGmailCmp = await runCli(
+      [
+        'growth', 'email', 'campaign',
+        '--project', 'demo', '--kind', 'welcome',
+        '--provider', 'gmail',
+        '--to', 'u1@example.com',
+        '--campaign', 'camp-a',
+        '--daily-cap', '1',
+        ...authFlags,
+      ],
+      { cwd },
+    )
+    expect(sendGmailCmp.exitCode).toBe(EXIT_CODES.OK)
+
+    const outreachBlocked = await runCli(
+      [
+        'growth', 'outreach', 'send',
+        '--project', 'demo',
+        '--to', 'editor@example.com',
+        '--campaign', 'out-a',
+        '--daily-cap', '1',
+        ...authFlags,
+      ],
+      { cwd },
+    )
+    expect(outreachBlocked.exitCode).toBe(EXIT_CODES.GATE_FAILED)
+    expect((JSON.parse(outreachBlocked.stdout) as { error: { code: string } }).error.code).toBe(
+      'OUTREACH_DAILY_CAP_REACHED',
+    )
+
+    // 4. All 4 A03-affected command examples contain explicit --env
+    for (const cmdId of [
+      'growth.mail.send',
+      'growth.outreach.send',
+      'growth.outreach.followup',
+      'growth.email.campaign',
+    ]) {
+      const schemaRes = await runCli(['schema', cmdId, '--json'], { cwd })
+      expect(schemaRes.exitCode).toBe(EXIT_CODES.OK)
+      const examples = (JSON.parse(schemaRes.stdout).data as { command: { examples: string[] } }).command.examples
+      expect(examples.length).toBeGreaterThan(0)
+      for (const ex of examples) {
+        expect(ex, `${cmdId} example missing --env: ${ex}`).toMatch(/--env\s+(?:sandbox|production)\b/)
+      }
+    }
   })
 })

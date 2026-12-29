@@ -80,7 +80,7 @@
         },
         {
           "question": "Does Rune Blocks work on mobile browsers and mini-games?",
-          "answer": "Yes. It runs via GameBridge on mobile web, WeChat, Douyin, Xiaohongshu, and HTML5 portals."
+          "answer": "Yes. The starter portal runs on mobile web and HTML5 portals, with GameBridge SDK (@aisaaskit/game-sdk) support for mobile web, WeChat, Douyin, Xiaohongshu, and HTML5 portals."
         }
       ]
     },

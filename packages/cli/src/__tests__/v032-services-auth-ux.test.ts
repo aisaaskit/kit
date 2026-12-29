@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { EXIT_CODES, type AuthMode } from '@aisaaskit/core/contracts'
+import { EXIT_CODES, type AuthMode } from '@aisaaskit/contracts'
 import { createCliRuntime, runCli } from '../index.js'
 
 const tempDirs: string[] = []
@@ -44,14 +44,9 @@ describe('v0.3.2 CommandSpec.auth declarations across owned services', () => {
 
   const OWNED_PREFIXES = [
     'project.',
-    'console.policy.',
-    'ai.',
+    'console.',
     'growth.',
     'ops.',
-    'db.',
-    'env.',
-    'deploy.',
-    'qa.',
     'discover.',
   ]
 
@@ -102,25 +97,33 @@ describe('v0.3.2 CommandSpec.auth declarations across owned services', () => {
     }
 
     // console.policy.*
-    for (const id of ['console.policy.show', 'console.policy.set', 'console.policy.sync']) {
-      expect(byId.get(id), id).toBe('required')
-    }
-
-    // ai.*
     for (const id of [
-      'ai.gateways.list',
-      'ai.gateways.set',
-      'ai.routing.show',
-      'ai.routing.set',
-      'ai.eval.harvest',
+      'console.policy.show',
+      'console.policy.set',
+      'console.policy.sync',
     ]) {
       expect(byId.get(id), id).toBe('required')
     }
-    for (const id of ['ai.eval.run', 'ai.eval.compare']) {
+
+    // console.ai.*
+    for (const id of [
+      'console.ai.gateways.list',
+      'console.ai.gateways.set',
+      'console.ai.gateways.delete',
+      'console.ai.models.list',
+      'console.ai.models.set',
+      'console.ai.models.delete',
+      'console.ai.routing.show',
+      'console.ai.routing.set',
+      'console.ai.eval.harvest',
+    ]) {
+      expect(byId.get(id), id).toBe('required')
+    }
+    for (const id of ['console.ai.eval.run', 'console.ai.eval.compare']) {
       expect(byId.get(id), id).toBe('optional')
     }
 
-    // growth.*
+    // growth.* & console.{collector,cred}.*
     for (const id of [
       'growth.audit',
       'growth.diagnose',
@@ -138,9 +141,14 @@ describe('v0.3.2 CommandSpec.auth declarations across owned services', () => {
       'growth.distribution.list',
       'growth.sync.status',
       'growth.sync.run',
-      'growth.collector.list',
-      'growth.collector.set',
-      'growth.collector.delete',
+      'console.collector.list',
+      'console.collector.set',
+      'console.collector.delete',
+      'console.cred.list',
+      'console.cred.set',
+      'console.cred.delete',
+      'console.cred.check',
+      'console.cred.exec',
       'growth.seo.verify',
       'growth.eval',
       'growth.uptime',
@@ -158,10 +166,11 @@ describe('v0.3.2 CommandSpec.auth declarations across owned services', () => {
     }
 
     // ops.*
+    for (const id of ['ops.ticket.list', 'ops.ticket.show']) {
+      expect(byId.get(id), id).toBe('optional')
+    }
     for (const id of [
-      'ops.ticket.list',
       'ops.ticket.create',
-      'ops.ticket.show',
       'ops.ticket.claim',
       'ops.ticket.handoff',
       'ops.ticket.comment',
@@ -175,15 +184,15 @@ describe('v0.3.2 CommandSpec.auth declarations across owned services', () => {
       expect(byId.get(id), id).toBe('required')
     }
 
-    // Wrangler & local/public commands never blocked by Console auth; wiki.* calls Control Plane APIs
+    // Wrangler & local/public commands never blocked by Console auth; discover.wiki.* and growth.mail.* call Control Plane APIs
     for (const [id, auth] of byId.entries()) {
-      if (id.startsWith('wiki.')) {
+      if (id.startsWith('discover.wiki.') || id.startsWith('growth.mail.')) {
         expect(auth, id).toBe('required')
       } else if (
-        id.startsWith('db.') ||
-        id.startsWith('env.') ||
-        id.startsWith('deploy.') ||
-        id.startsWith('qa.') ||
+        id.startsWith('project.db.') ||
+        id.startsWith('project.env.') ||
+        id.startsWith('project.deploy.') ||
+        id.startsWith('project.qa.') ||
         id.startsWith('discover.')
       ) {
         expect(auth, id).toBe('optional')
@@ -395,7 +404,7 @@ describe('v0.3.2 clean dws-style HTTP 401/403 error handling (no raw JSON dumps)
 
     stubFetchStatus(401, RAW_401_PAYLOAD)
     const ai401 = await runCli(
-      ['ai', 'gateways', 'list', '--env', 'sandbox', '--url', 'https://cp.test', '--token', 'tok', '--json'],
+      ['console', 'ai', 'gateways', 'list', '--env', 'sandbox', '--url', 'https://cp.test', '--token', 'tok', '--json'],
       { cwd },
     )
     expectClean401(ai401, 'sandbox')
@@ -439,7 +448,7 @@ describe('v0.3.2 project init UX fixes', () => {
     }
 
     const notices = json.notices as string[]
-    expect(notices.some((n) => n.includes('aisaaskit deploy plan'))).toBe(true)
-    expect(notices.some((n) => /\baisaas deploy plan\b/.test(n))).toBe(false)
+    expect(notices.some((n) => n.includes('aisaaskit project deploy plan'))).toBe(true)
+    expect(notices.some((n) => /\baisaas (?:project )?deploy plan\b/.test(n))).toBe(false)
   })
 })

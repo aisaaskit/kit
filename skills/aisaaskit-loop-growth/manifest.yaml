@@ -1,0 +1,87 @@
+id: aisaaskit-loop-growth
+version: 3.0.1
+layer: L1
+role_group: project_pipeline
+stage: S5
+kind: workflow
+loop_id: L3_saas_growth_conversion
+work_order_type: growth
+default_autonomy: A2
+summary: Closed-Loop 3 (L3_saas_growth_conversion) orchestrator for 8-dimension growth audits, D1 non-QA funnel forensics, SEO/GEO acquisition, unit economics, and conversion experiments
+triggers:
+  categories: [growth, analytics, seo, geo, conversion, monetization, mcp, experiments, distribution]
+  symptoms: [funnel_drop, traffic_drop, conversion_drop, low_ctr, zero_click_ctr, indexing_gap, indexing_lag, margin_compression, negative_margin, tracking_inversion, experiment_due, experiment_review, daily_digest]
+requires:
+  skills:
+    - aisaaskit-dev
+    - aisaaskit-intake-triage
+    - aisaaskit-platform-evolve
+  commands:
+    - base.whoami
+    - discover.spy
+    - project.list
+    - project.link
+    - project.freeze
+    - project.db.query
+    - project.qa.walkthrough
+    - project.qa.smoke
+    - growth.audit
+    - growth.sync.status
+    - growth.sync.run
+    - growth.diagnose
+    - growth.funnel
+    - growth.breakdown
+    - growth.economics
+    - growth.seo
+    - growth.indexnow
+    - growth.distribution.list
+    - growth.distribution.add
+    - growth.change.log
+    - growth.change.list
+    - growth.experiment.create
+    - growth.experiment.list
+    - growth.experiment.evaluate
+    - growth.experiment.stop
+    - growth.promote.kit
+    - growth.promote.radar
+    - growth.promote.gap
+    - growth.promote.roi
+    - growth.mail.profile
+    - growth.mail.list
+    - growth.mail.read
+    - growth.mail.draft
+    - growth.mail.send
+    - growth.mail.modify
+    - growth.outreach.targets
+    - growth.outreach.draft
+    - growth.outreach.send
+    - growth.outreach.status
+    - growth.outreach.followup
+    - growth.email.templates
+    - growth.email.subscribers
+    - growth.email.campaign
+    - console.cred.list
+    - console.cred.exec
+    - ops.ticket.list
+    - ops.ticket.close
+    - ops.memory.search
+  permissions: [dashboard.read, workspace.write, growth.write, logs.read, usage.read, network.read, db.read, mail.read, qa.run]
+  permission_map:
+    workspace.read: workspace.write
+  step_permissions:
+    project.freeze: [dashboard.write]
+    growth.audit: [dashboard.write]
+    growth.sync.run: [dashboard.write]
+    growth.indexnow: [network.write]
+    growth.distribution.add: [dashboard.write]
+    growth.change.log: [dashboard.write]
+    growth.experiment.create: [dashboard.write]
+    growth.experiment.stop: [dashboard.write]
+    growth.mail.draft: [mail.write]
+    growth.mail.send: [mail.send]
+    growth.mail.modify: [mail.write]
+    growth.outreach.draft: [mail.write]
+    growth.outreach.send: [mail.send, dashboard.write]
+    growth.outreach.followup: [mail.send]
+    growth.email.campaign: [mail.send, dashboard.write]
+    ops.ticket.close: [dashboard.write]

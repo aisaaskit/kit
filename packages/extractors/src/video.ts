@@ -1099,7 +1099,41 @@ export function createVideoExtractor(options: VideoExtractorOptions): VideoExtra
     async extract(url: string, extractOptions: VideoExtractOptions = {}): Promise<VideoExtractionResult> {
       const startedAt = Date.now()
       const operationId = extractOptions.operationId ?? generateOperationId('vid')
-      const parsed = parseVideoUrl(url)
+      let parsed: ParsedVideoUrl
+      try {
+        parsed = parseVideoUrl(url)
+      } catch (err) {
+        const errorMessage = err instanceof Error ? err.message : String(err)
+        const totalLatency = Math.max(0, Date.now() - startedAt)
+        const rawTrimmed = typeof url === 'string' ? url.trim() : ''
+        const fallbackParsed: ParsedVideoUrl = {
+          platform: 'unknown',
+          videoId: null,
+          canonicalUrl: rawTrimmed,
+          originalUrl: rawTrimmed,
+          isShortLink: false,
+        }
+        safeEmitEvent(options.onEvent, {
+          type: 'video.failed',
+          module: 'video',
+          operation_id: operationId,
+          latency_ms: totalLatency,
+          ok: false,
+          error: errorMessage,
+          occurred_at: new Date().toISOString(),
+          data: { platform: 'unknown', attempts: 0 },
+        })
+        return {
+          ok: false,
+          video: null,
+          parsed: fallbackParsed,
+          cached: false,
+          operationId,
+          attempts: [],
+          latencyMs: totalLatency,
+          error: errorMessage,
+        }
+      }
       const cacheKey = `video:${parsed.platform}:${parsed.videoId ?? parsed.canonicalUrl}`
 
       if (options.cache && !extractOptions.bypassCache) {

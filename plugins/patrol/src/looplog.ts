@@ -9,7 +9,7 @@ import {
   LoopLogEntry,
   LoopLogEntrySchema,
   LoopPhase,
-} from '@aisaaskit/core'
+} from '@aisaaskit/contracts'
 import { OrchestratorStore } from './store.js'
 
 export interface LoopLogEmitterOptions {

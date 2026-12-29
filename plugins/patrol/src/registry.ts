@@ -7,7 +7,7 @@ import {
   GlobalLockKind,
   TargetEnv,
   TargetEnvSchema,
-} from '@aisaaskit/core'
+} from '@aisaaskit/contracts'
 import { OrchestratorStore } from './store.js'
 
 // 9 standard roles across 4 functional tiers (with evaluator supported alongside validator)
@@ -48,12 +48,38 @@ export interface RoleDefinition {
   requires_independence: boolean
 }
 
+export const ROLE_ALIASES: Readonly<Record<string, StandardRoleId>> = {
+  coder: 'repairer',
+  debugger: 'diagnostician',
+  architect: 'planner',
+  researcher: 'planner',
+  analyst: 'growth-analyst',
+  growth: 'growth-analyst',
+  seo: 'growth-analyst',
+  ops: 'triage',
+  qa: 'inspector',
+}
+
+export function normalizeStandardRoleAlias(role: string): StandardRoleId | null {
+  const key = role.trim().toLowerCase()
+  if (!key) return null
+  if ((StandardRoleIdSchema.options as readonly string[]).includes(key)) {
+    return key as StandardRoleId
+  }
+  return ROLE_ALIASES[key] ?? null
+}
+
 export const STANDARD_ROLES: Record<StandardRoleId, RoleDefinition> = {
   triage: {
     role_id: 'triage',
     tier: 'fast',
     allowed_runtimes: ['stateless-api', 'workspace-cli'],
-    allowed_skills: ['aisaaskit-intake-triage', 'aisaaskit-app-walkthrough', 'wf-meta-skill-workflow-evolve'],
+    allowed_skills: [
+      'aisaaskit-intake-triage',
+      'aisaaskit-project-lifecycle',
+      'aisaaskit-project-walkthrough',
+      'aisaaskit-platform-evolve',
+    ],
     tool_permissions: ['logs.read', 'findings.write'],
     required_modalities: ['text'],
     read_only: true,
@@ -63,7 +89,7 @@ export const STANDARD_ROLES: Record<StandardRoleId, RoleDefinition> = {
     role_id: 'growth-analyst',
     tier: 'fast',
     allowed_runtimes: ['stateless-api', 'workspace-cli'],
-    allowed_skills: ['wf-saas-growth-conversion', 'seo-geo-component-guard', 'aisaaskit-site-discovery'],
+    allowed_skills: ['aisaaskit-loop-growth', 'aisaaskit-seo-geo', 'aisaaskit-site-discovery', 'aisaaskit-research'],
     tool_permissions: ['analytics.read', 'growth.read'],
     required_modalities: ['text'],
     read_only: true,
@@ -73,7 +99,14 @@ export const STANDARD_ROLES: Record<StandardRoleId, RoleDefinition> = {
     role_id: 'planner',
     tier: 'reasoning',
     allowed_runtimes: ['stateless-api', 'workspace-cli'],
-    allowed_skills: ['aisaaskit-dev', 'aisaaskit-site-discovery', 'wf-saas-growth-conversion', 'wf-meta-skill-workflow-evolve'],
+    allowed_skills: [
+      'aisaaskit-project-lifecycle',
+      'aisaaskit-dev',
+      'aisaaskit-site-discovery',
+      'aisaaskit-loop-growth',
+      'aisaaskit-platform-evolve',
+      'aisaaskit-research',
+    ],
     tool_permissions: ['workspace.read', 'dag.write'],
     required_modalities: ['text'],
     read_only: true,
@@ -83,7 +116,12 @@ export const STANDARD_ROLES: Record<StandardRoleId, RoleDefinition> = {
     role_id: 'diagnostician',
     tier: 'reasoning',
     allowed_runtimes: ['workspace-cli'],
-    allowed_skills: ['aisaaskit-app-walkthrough', 'wf-sdk-cli-qa-repair', 'aisaaskit-dev'],
+    allowed_skills: [
+      'aisaaskit-project-walkthrough',
+      'aisaaskit-loop-qa',
+      'aisaaskit-loop-sdk',
+      'aisaaskit-dev',
+    ],
     tool_permissions: ['logs.read', 'db.read', 'workspace.read'],
     required_modalities: ['text'],
     read_only: true,
@@ -93,7 +131,7 @@ export const STANDARD_ROLES: Record<StandardRoleId, RoleDefinition> = {
     role_id: 'builder',
     tier: 'engineering',
     allowed_runtimes: ['workspace-cli'],
-    allowed_skills: ['aisaaskit-dev', 'aisaaskit-ui-craft', 'seo-geo-component-guard', 'aisaaskit-game-release'],
+    allowed_skills: ['aisaaskit-dev', 'aisaaskit-ui-craft', 'aisaaskit-seo-geo', 'aisaaskit-game-release'],
     tool_permissions: ['workspace.read', 'workspace.write', 'tests.run'],
     required_modalities: ['text'],
     read_only: false,
@@ -105,9 +143,10 @@ export const STANDARD_ROLES: Record<StandardRoleId, RoleDefinition> = {
     allowed_runtimes: ['workspace-cli'],
     allowed_skills: [
       'aisaaskit-dev',
+      'aisaaskit-loop-qa',
       'aisaaskit-ui-craft',
-      'wf-sdk-cli-qa-repair',
-      'seo-geo-component-guard',
+      'aisaaskit-loop-sdk',
+      'aisaaskit-seo-geo',
       'aisaaskit-ml-loop',
     ],
     tool_permissions: ['workspace.read', 'workspace.write', 'tests.run'],
@@ -119,8 +158,8 @@ export const STANDARD_ROLES: Record<StandardRoleId, RoleDefinition> = {
     role_id: 'inspector',
     tier: 'multimodal',
     allowed_runtimes: ['workspace-cli'],
-    allowed_skills: ['aisaaskit-app-walkthrough', 'aisaaskit-ui-craft', 'seo-geo-component-guard', 'aisaaskit-game-release'],
-    tool_permissions: ['browser.playwright', 'qa.walkthrough'],
+    allowed_skills: ['aisaaskit-project-walkthrough', 'aisaaskit-ui-craft', 'aisaaskit-seo-geo', 'aisaaskit-game-release'],
+    tool_permissions: ['browser.playwright', 'project.qa.walkthrough'],
     required_modalities: ['text', 'vision'],
     read_only: true,
     requires_independence: false,
@@ -129,7 +168,7 @@ export const STANDARD_ROLES: Record<StandardRoleId, RoleDefinition> = {
     role_id: 'reviewer',
     tier: 'judge',
     allowed_runtimes: ['workspace-cli', 'stateless-api'],
-    allowed_skills: ['wf-sdk-cli-qa-repair', 'seo-geo-component-guard', 'aisaaskit-dev'],
+    allowed_skills: ['aisaaskit-loop-sdk', 'aisaaskit-seo-geo', 'aisaaskit-dev'],
     tool_permissions: ['workspace.read', 'diff.read'],
     required_modalities: ['text'],
     read_only: true,
@@ -139,8 +178,13 @@ export const STANDARD_ROLES: Record<StandardRoleId, RoleDefinition> = {
     role_id: 'validator',
     tier: 'judge',
     allowed_runtimes: ['workspace-cli', 'stateless-api'],
-    allowed_skills: ['aisaaskit-app-walkthrough', 'wf-sdk-cli-qa-repair', 'wf-meta-skill-workflow-evolve'],
-    tool_permissions: ['qa.walkthrough', 'patrol.eval.run'],
+    allowed_skills: [
+      'aisaaskit-project-walkthrough',
+      'aisaaskit-loop-qa',
+      'aisaaskit-loop-sdk',
+      'aisaaskit-platform-evolve',
+    ],
+    tool_permissions: ['project.qa.walkthrough', 'ops.patrol.eval.run'],
     required_modalities: ['text'],
     read_only: true,
     requires_independence: true,
@@ -149,8 +193,8 @@ export const STANDARD_ROLES: Record<StandardRoleId, RoleDefinition> = {
     role_id: 'evaluator',
     tier: 'judge',
     allowed_runtimes: ['workspace-cli', 'stateless-api'],
-    allowed_skills: ['wf-meta-skill-workflow-evolve', 'wf-saas-growth-conversion', 'aisaaskit-ml-loop'],
-    tool_permissions: ['patrol.eval.run', 'patrol.eval.compare'],
+    allowed_skills: ['aisaaskit-platform-evolve', 'aisaaskit-loop-growth', 'aisaaskit-ml-loop'],
+    tool_permissions: ['ops.patrol.eval.run', 'ops.patrol.eval.compare'],
     required_modalities: ['text'],
     read_only: true,
     requires_independence: true,
@@ -1067,11 +1111,40 @@ export class AgentRegistry {
         return agent
       }
       const nextRev = agent.revision + 1
-      this.store.db
-        .prepare(
-          `UPDATE agent_instances SET status = 'disabled', revision = ?, updated_at = ? WHERE agent_id = ?`,
-        )
-        .run(nextRev, now, agentId)
+      if (agent.pending_config) {
+        const pending = agent.pending_config
+        const nextDigest = computeInstanceConfigDigest(pending)
+        this.store.db
+          .prepare(
+            `UPDATE agent_instances
+             SET runner_id = ?, model_profile_id = ?, roles_json = ?, quota_group_id = ?,
+                 slots = ?, credential_ref = ?, runtime = ?, tags_json = ?, allowed_envs_json = ?,
+                 config_digest = ?, pending_config_json = NULL,
+                 status = 'disabled', revision = ?, updated_at = ?
+             WHERE agent_id = ?`,
+          )
+          .run(
+            pending.runner_id,
+            pending.model_profile_id,
+            JSON.stringify(pending.roles),
+            pending.quota_group_id,
+            pending.slots,
+            pending.credential_ref,
+            pending.runtime,
+            JSON.stringify(pending.tags),
+            JSON.stringify(pending.allowed_envs),
+            nextDigest,
+            nextRev,
+            now,
+            agentId,
+          )
+      } else {
+        this.store.db
+          .prepare(
+            `UPDATE agent_instances SET status = 'disabled', revision = ?, updated_at = ? WHERE agent_id = ?`,
+          )
+          .run(nextRev, now, agentId)
+      }
       this.store.appendStateEvent({
         aggregate_type: 'agent',
         aggregate_id: agentId,

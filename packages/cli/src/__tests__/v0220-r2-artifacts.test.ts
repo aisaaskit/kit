@@ -9,22 +9,23 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { CliEnvelopeSchema, EXIT_CODES, type LoopLogEntry } from '@aisaaskit/core/contracts'
+import { CliEnvelopeSchema, EXIT_CODES, type LoopLogEntry } from '@aisaaskit/contracts'
 import { runCli } from '../index.js'
 import {
   inferArtifactContentType,
   uploadArtifactToDashboard,
   uploadLocalFileArtifact,
-} from '../services/artifacts.js'
+} from '../services/ops/artifacts.js'
 import {
   selectPriorityWalkthroughScreenshots,
   type PlaywrightWalkthroughResult,
-} from '../services/qa.js'
+} from '../services/project/qa/index.js'
 
 const tempDirs: string[] = []
 const originalHome = process.env.AISAAS_HOME_DIR
 const originalControlUrl = process.env.AISAAS_CONTROL_URL
 const originalApiToken = process.env.AISAAS_API_TOKEN
+const originalNoTelemetry = process.env.AISAAS_NO_TELEMETRY
 
 function makeTempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix))
@@ -36,6 +37,7 @@ beforeEach(() => {
   process.env.AISAAS_HOME_DIR = makeTempDir('aisaas-v0220-home-')
   delete process.env.AISAAS_CONTROL_URL
   delete process.env.AISAAS_API_TOKEN
+  delete process.env.AISAAS_NO_TELEMETRY
 })
 
 afterEach(() => {
@@ -46,6 +48,8 @@ afterEach(() => {
   else process.env.AISAAS_CONTROL_URL = originalControlUrl
   if (originalApiToken === undefined) delete process.env.AISAAS_API_TOKEN
   else process.env.AISAAS_API_TOKEN = originalApiToken
+  if (originalNoTelemetry === undefined) delete process.env.AISAAS_NO_TELEMETRY
+  else process.env.AISAAS_NO_TELEMETRY = originalNoTelemetry
   while (tempDirs.length > 0) {
     rmSync(tempDirs.pop()!, { recursive: true, force: true })
   }
@@ -524,7 +528,7 @@ writeFileSync(process.env.AISAAS_AGENT_EVAL_OUT, ${JSON.stringify(JSON.stringify
 
     const res = await runCli(
       [
-        'ai',
+        'console', 'ai',
         'eval',
         'run',
         '--project',
@@ -578,7 +582,7 @@ writeFileSync(process.env.AISAAS_AGENT_EVAL_OUT, ${JSON.stringify(JSON.stringify
     expect(existsSync(loopLogPath)).toBe(true)
     const lines = readFileSync(loopLogPath, 'utf8').trim().split('\n')
     const lastEntry = JSON.parse(lines[lines.length - 1]!) as LoopLogEntry
-    expect(lastEntry.command).toBe('ai.eval.run')
+    expect(lastEntry.command).toBe('console.ai.eval.run')
     expect(lastEntry.artifact_refs).toContain(expectedRef)
   })
 
@@ -633,7 +637,7 @@ writeFileSync(process.env.AISAAS_AGENT_EVAL_OUT, ${JSON.stringify(JSON.stringify
 
     const res = await runCli(
       [
-        'ai',
+        'console', 'ai',
         'eval',
         'run',
         '--project',
@@ -658,7 +662,7 @@ writeFileSync(process.env.AISAAS_AGENT_EVAL_OUT, ${JSON.stringify(JSON.stringify
     expect(data.artifact_ref).toBeUndefined()
   })
 
-  it('qa walkthrough uploads summary JSON to R2 when Dashboard credentials are configured and records r2_artifact_refs + LoopLog artifact_refs', async () => {
+  it('qa walkthrough uploads summary JSON to R2 only when explicitly opted in (--upload-artifacts) on matched env and records accurate remote_applied + r2_artifact_refs + LoopLog artifact_refs', async () => {
     const dir = makeTempDir('aisaas-r2-walkthrough-')
     mkdirSync(join(dir, '.aisaas'), { recursive: true })
     writeFileSync(
@@ -699,7 +703,18 @@ writeFileSync(process.env.AISAAS_AGENT_EVAL_OUT, ${JSON.stringify(JSON.stringify
     )
 
     const res = await runCli(
-      ['qa', 'walkthrough', '--project', 'r2-wt-demo', '--env', 'sandbox', '--dir', dir, '--json'],
+      [
+        'project', 'qa',
+        'walkthrough',
+        '--project',
+        'r2-wt-demo',
+        '--env',
+        'sandbox',
+        '--upload-artifacts',
+        '--dir',
+        dir,
+        '--json',
+      ],
       { cwd: dir },
     )
     // Even if static SEO guard fails on minimal fixture, R2 upload & LoopLog artifact_refs must still succeed
@@ -707,6 +722,15 @@ writeFileSync(process.env.AISAAS_AGENT_EVAL_OUT, ${JSON.stringify(JSON.stringify
     const data = env.data as {
       r2_artifact_refs?: string[]
       evidence_refs: string[]
+      remote_applied?: boolean
+      artifact_upload?: {
+        enabled: boolean
+        authorized: boolean
+        destination_env: string | null
+        attempted: number
+        succeeded: number
+        failed: number
+      }
     }
     expect(uploadCalls.length).toBeGreaterThanOrEqual(1)
     expect(uploadCalls[0]!.url).toBe('https://cp.example.test/v1/control/artifacts/upload')
@@ -716,6 +740,16 @@ writeFileSync(process.env.AISAAS_AGENT_EVAL_OUT, ${JSON.stringify(JSON.stringify
       kind: 'raw_log',
       content_type: 'application/json',
       encoding: 'utf8',
+    })
+    expect(env.execution?.remote_applied).toBe(true)
+    expect(data.remote_applied).toBe(true)
+    expect(data.artifact_upload).toMatchObject({
+      enabled: true,
+      authorized: true,
+      destination_env: 'sandbox',
+      attempted: 1,
+      succeeded: 1,
+      failed: 0,
     })
     expect(Array.isArray(data.r2_artifact_refs)).toBe(true)
     expect(data.r2_artifact_refs!.length).toBe(1)
@@ -727,7 +761,7 @@ writeFileSync(process.env.AISAAS_AGENT_EVAL_OUT, ${JSON.stringify(JSON.stringify
     expect(existsSync(loopLogPath)).toBe(true)
     const lines = readFileSync(loopLogPath, 'utf8').trim().split('\n')
     const lastEntry = JSON.parse(lines[lines.length - 1]!) as LoopLogEntry
-    expect(lastEntry.command).toBe('qa.walkthrough')
+    expect(lastEntry.command).toBe('project.qa.walkthrough')
     expect(lastEntry.artifact_refs).toContain(data.r2_artifact_refs![0])
   })
 })

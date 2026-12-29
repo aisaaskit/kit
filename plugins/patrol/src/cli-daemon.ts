@@ -3,7 +3,7 @@ import { execFile, spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { accessSync, chmodSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir, hostname, tmpdir } from 'node:os'
-import { basename, dirname, join, relative, resolve } from 'node:path'
+import { basename, delimiter, dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { parse as parseYaml } from 'yaml'
@@ -11,30 +11,38 @@ import {
   ALWAYS_REQUIRE_HUMAN,
   AlwaysRequireHumanAction,
   AutonomyLevel,
+  compareSemver,
+  FailureCategory,
   GlobalLockLease,
   HandoffPacket,
   LoopId,
   LoopIdSchema,
   LoopLogEntry,
+  parseSemver,
+  satisfiesSemverRange,
   TargetEnv,
   TargetEnvSchema,
   Verdict,
   VerdictSchema,
-} from '@aisaaskit/core'
+} from '@aisaaskit/contracts'
 import {
   ActiveExperiment,
   ArbitrationOutcome,
   AutonomyDecision,
   CanaryKind,
+  checkReadOnlyProtectionZone,
   CrossLoopArbitrator,
   deriveArbitrationWorkKind,
   evaluateAutonomyDecision,
   GLOBAL_PRIORITY_SCORE,
+  ModifiedFileStatusEntry,
+  resolveAllowedScopedRepairTestPaths,
 } from './arbitration.js'
 import {
   AgentsSnapshotPayload,
   ClusterCategoryConfig,
   ClusterDispatchResult,
+  ConsoleSdkPolicyResponse,
   ControlActionItem,
   ControlProjectSummary,
   ControlTicket,
@@ -44,6 +52,12 @@ import {
   OpportunityWikiQueryPage,
   RunnerSkillHeartbeatItem,
 } from './dashboard-http-client.js'
+import {
+  deliverTenantBranchAsPullRequest,
+  prepareEphemeralTenantClone,
+  redactGitHubTokens,
+  resolveTenantRepoUrl,
+} from './github-app-delivery.js'
 import { CloudLockClient } from './locks.js'
 import { LoopLogEmitter } from './looplog.js'
 import { AgentRegistry, extractVendorModelFamily, StandardRoleId } from './registry.js'
@@ -57,7 +71,8 @@ export function resolveDaemonHomeDir(): string {
   return process.env.AISAAS_HOME_DIR?.trim() || homedir()
 }
 
-export const DEFAULT_SMOKE_URL = 'https://aisaas-demo-sandbox.example-org.workers.dev'
+export const DEFAULT_SMOKE_URL =
+  process.env.AISAAS_SMOKE_URL?.trim() || 'http://127.0.0.1:8787'
 export const DEFAULT_PROJECT_ID = 'aisaas-demo-sandbox'
 export const DEFAULT_STATE_DIR = join(resolveDaemonHomeDir(), '.config', 'aisaas', 'patrol-daemon')
 export const DEFAULT_AISAAS_BIN = existsSync(join(resolveDaemonHomeDir(), '.local', 'bin', 'aisaaskit'))
@@ -88,13 +103,36 @@ export const DEFAULT_CLAUDE_MODEL = 'claude-sonnet-4-6'
 export const DEFAULT_CODEX_MODEL = 'gpt-5-codex'
 export const DEFAULT_AGY_EFFORT = 'medium'
 export const DEFAULT_AGY_PRINT_TIMEOUT = '15m'
-export const DEFAULT_WORKTREE_BASE_DIR = '/var/tmp'
+export function resolveWritableWorktreeBaseDir(opts?: {
+  preferredDir?: string
+  fallbackDir?: string
+  checkAccess?: (dir: string) => void
+}): string {
+  const preferred = opts?.preferredDir ?? '/var/tmp'
+  const fallback = opts?.fallbackDir ?? tmpdir()
+  const check =
+    opts?.checkAccess ??
+    ((dir: string) => {
+      accessSync(dir, constants.W_OK | constants.X_OK)
+    })
+  try {
+    check(preferred)
+    return preferred
+  } catch {
+    return fallback
+  }
+}
+
+export const DEFAULT_WORKTREE_BASE_DIR = resolveWritableWorktreeBaseDir()
 export const DEFAULT_CLI_REBUILD_TIMEOUT_MS = 180_000
+export const DEFAULT_SKILL_SYNC_TIMEOUT_MS = 60_000
 export const DEFAULT_ORPHAN_WORKTREE_MAX_AGE_MS = 6 * 60 * 60 * 1000
 export const DEFAULT_ORPHAN_WORKTREE_SWEEP_INTERVAL_MS = 60 * 60 * 1000
 export const DEFAULT_MAX_CONCURRENT = 2
 export const DEFAULT_HEARTBEAT_INTERVAL_MS = 120_000
-export const DEFAULT_WIKI_QUERY_TIMEOUT_MS = 3000
+export const DEFAULT_WIKI_QUERY_TIMEOUT_MS = 5000
+export const DEFAULT_WIKI_RAG_CACHE_TTL_MS = 5 * 60 * 1000
+export const DEFAULT_BLOCKED_TICKET_COOLDOWN_MS = 5 * 60 * 1000
 export const DEFAULT_WIKI_PROMPT_MAX_CHARS = 1200
 export const DEFAULT_PROJECT_PLAYBOOK_MAX_CHARS = 3200
 
@@ -104,8 +142,371 @@ export const RESEARCH_TICKET_TYPES = new Set<string>(['idea', 'research', 'compe
 export type CodingCliHarness = 'agy' | 'claude' | 'codex'
 export type DaemonExecutor = 'smoke' | CodingCliHarness
 export type DaemonPollEnv = TargetEnv | 'all'
-export type AgyDaemonMode = 'read_only_diagnose' | 'scoped_repair' | 'research_analysis'
+export type AgyDaemonMode =
+  | 'read_only_diagnose'
+  | 'scoped_repair'
+  | 'research_analysis'
+  | 'remote_api_ops'
 export type AgyResolution = 'fixed' | 'needs_review' | 'blocked'
+
+export type RemoteApiOpsVerificationKind =
+  | 'wiki_eval_judge'
+  | 'wiki_curate'
+  | 'research_analysis'
+  | 'generic_remote_api_ops'
+
+export interface RemoteApiOpsClassification {
+  isRemoteApiOps: boolean
+  isResearch: boolean
+  kind?: RemoteApiOpsVerificationKind
+}
+
+export interface RemoteApiOpsVerificationResult {
+  verified: boolean
+  kind: RemoteApiOpsVerificationKind
+  autoCloseEligible: boolean
+  reason: string
+  verifiedEvidenceRefs: string[]
+}
+
+const WIKI_EVAL_JUDGE_TITLE_RE = /\[Wiki Eval Judge\]/i
+const WEEKLY_WIKI_GOVERNANCE_TITLE_RE = /\[周度知识库治理\]/i
+const OPPORTUNITY_PRE_RESEARCH_TITLE_RE = /\[机会预研/i
+const WIKI_CURATE_TITLE_RE = /(?:wiki[_\s-]?curate|知识库治理|wiki\s+lint)/i
+
+export function classifyRemoteApiOpsWorkItem(params: {
+  executionMode?: string | null
+  analysisMode?: string | null
+  ticketType?: string | null
+  assignedSkillId?: string | null
+  title?: string | null
+  payload?: Record<string, unknown> | null
+}): RemoteApiOpsClassification {
+  const execMode = String(params.executionMode ?? params.payload?.execution_mode ?? '').trim()
+  const analysisMode = String(params.analysisMode ?? params.payload?.analysis_mode ?? '').trim()
+  const ticketType = String(params.ticketType ?? params.payload?.ticket_type ?? '').trim().toLowerCase()
+  const skillId = String(params.assignedSkillId ?? params.payload?.assigned_skill_id ?? '').trim()
+  const title = String(params.title ?? '').trim()
+  const payloadKind = String(params.payload?.kind ?? '').trim().toLowerCase()
+  const meta =
+    params.payload?.meta && typeof params.payload.meta === 'object' && !Array.isArray(params.payload.meta)
+      ? (params.payload.meta as Record<string, unknown>)
+      : null
+  const evalRole = String(meta?.eval_role ?? params.payload?.eval_role ?? '').trim().toLowerCase()
+
+  const isWikiEvalJudge =
+    WIKI_EVAL_JUDGE_TITLE_RE.test(title) ||
+    payloadKind === 'wiki_eval_judge' ||
+    ticketType === 'wiki_eval_judge' ||
+    evalRole === 'judge'
+
+  const isWikiCurate =
+    ticketType === 'wiki_curate' ||
+    WEEKLY_WIKI_GOVERNANCE_TITLE_RE.test(title) ||
+    (skillId === 'aisaaskit-platform-evolve' && WIKI_CURATE_TITLE_RE.test(title))
+
+  const isResearch =
+    execMode === 'research_analysis' ||
+    analysisMode === 'research_analysis' ||
+    RESEARCH_TICKET_TYPES.has(ticketType) ||
+    OPPORTUNITY_PRE_RESEARCH_TITLE_RE.test(title)
+
+  if (isWikiEvalJudge) {
+    return { isRemoteApiOps: true, isResearch: false, kind: 'wiki_eval_judge' }
+  }
+  if (isWikiCurate) {
+    return { isRemoteApiOps: true, isResearch: false, kind: 'wiki_curate' }
+  }
+  if (execMode === 'remote_api_ops') {
+    return { isRemoteApiOps: true, isResearch: false, kind: 'generic_remote_api_ops' }
+  }
+  if (isResearch) {
+    return { isRemoteApiOps: false, isResearch: true, kind: 'research_analysis' }
+  }
+  return { isRemoteApiOps: false, isResearch: false }
+}
+
+const WER_RUN_ID_RE = /\b(wer-[a-zA-Z0-9_-]{3,})\b/i
+const WIKI_SLUG_REF_RE =
+  /(?:wiki(?:_page)?|slug)\s*[:=]\s*([a-z0-9][a-z0-9/_-]{2,120})/gi
+const WIKI_PREFIXED_SLUG_RE =
+  /\b((?:site|competitor|niche|opportunity|research|playbook|guide|trend|brief|market|incident|eval)\/[a-z0-9][a-z0-9/_-]{1,100})\b/gi
+
+function extractCandidateWikiSlugs(texts: string[]): string[] {
+  const found = new Set<string>()
+  for (const text of texts) {
+    if (!text) continue
+    for (const re of [WIKI_SLUG_REF_RE, WIKI_PREFIXED_SLUG_RE]) {
+      re.lastIndex = 0
+      let match: RegExpExecArray | null
+      while ((match = re.exec(text)) !== null) {
+        const slug = (match[1] ?? '').trim().replace(/[),.;:`'"]+$/, '')
+        if (slug.length >= 3) found.add(slug)
+      }
+    }
+  }
+  return [...found]
+}
+
+function parseTimestampMs(raw?: string | null): number | null {
+  if (!raw) return null
+  const ms = Date.parse(raw)
+  return Number.isFinite(ms) ? ms : null
+}
+
+/**
+ * Deterministic Remote Verifier for non-git `remote_api_ops` / `research_analysis` runs.
+ * Reads back authoritative Console API state instead of requiring git commits.
+ */
+export async function verifyRemoteApiOpsEvidence(params: {
+  client: Pick<
+    DashboardHttpClient,
+    | 'getWikiEvalRun'
+    | 'listWikiEvalRuns'
+    | 'lintOpportunityWiki'
+    | 'getOpportunityWikiPage'
+    | 'listOpportunityWikiPages'
+  >
+  mode: AgyDaemonMode
+  ticketTitle?: string
+  ticketDescription?: string
+  ticketType?: string
+  assignedSkillId?: string
+  payload?: Record<string, unknown> | null
+  agyRes: AgyExecutionResult
+  runStartedAtMs: number
+}): Promise<RemoteApiOpsVerificationResult> {
+  const classification = classifyRemoteApiOpsWorkItem({
+    executionMode: params.mode,
+    ticketType: params.ticketType,
+    assignedSkillId: params.assignedSkillId,
+    title: params.ticketTitle,
+    payload: params.payload,
+  })
+  const kind: RemoteApiOpsVerificationKind =
+    classification.kind ??
+    (params.mode === 'research_analysis' ? 'research_analysis' : 'generic_remote_api_ops')
+
+  const openBlockers = params.agyRes.open_blockers ?? []
+  if (!params.agyRes.ok || params.agyRes.verdict !== 'passed' || params.agyRes.resolution === 'blocked' || openBlockers.length > 0) {
+    return {
+      verified: false,
+      kind,
+      autoCloseEligible: false,
+      reason: `Remote verifier skipped: worker did not finish cleanly (ok=${params.agyRes.ok}, verdict=${params.agyRes.verdict}, blockers=${openBlockers.length}).`,
+      verifiedEvidenceRefs: [],
+    }
+  }
+
+  const searchableTexts = [
+    params.ticketTitle ?? '',
+    params.ticketDescription ?? '',
+    params.agyRes.summary ?? '',
+    ...params.agyRes.verified_facts,
+    ...params.agyRes.completed_steps,
+    ...params.agyRes.evidence_refs,
+  ]
+
+  // 1. [Wiki Eval Judge]: read back Console API to verify wer-* run is `status === 'judged'`
+  if (kind === 'wiki_eval_judge') {
+    const explicitRunId =
+      (typeof params.payload?.eval_run_id === 'string' && params.payload.eval_run_id.trim()) ||
+      (typeof params.payload?.run_id === 'string' && /^wer-/i.test(params.payload.run_id.trim())
+        ? params.payload.run_id.trim()
+        : '') ||
+      searchableTexts
+        .map((t) => WER_RUN_ID_RE.exec(t)?.[1] ?? '')
+        .find((id) => id.length > 0) ||
+      ''
+
+    if (explicitRunId) {
+      const run = await params.client.getWikiEvalRun(explicitRunId)
+      if (run && run.status.toLowerCase() === 'judged') {
+        return {
+          verified: true,
+          kind,
+          autoCloseEligible: true,
+          reason: `Console readback confirmed Wiki Eval run ${run.run_id} status=judged.`,
+          verifiedEvidenceRefs: [`remote_verify:wiki_eval_run:${run.run_id}:judged`],
+        }
+      }
+      return {
+        verified: false,
+        kind,
+        autoCloseEligible: false,
+        reason: run
+          ? `[Remote Verifier] Wiki Eval run ${run.run_id} has status='${run.status}' (expected 'judged'); routing to in_review.`
+          : `[Remote Verifier] Could not confirm Wiki Eval run ${explicitRunId} status='judged' from Console API; routing to in_review.`,
+        verifiedEvidenceRefs: [],
+      }
+    }
+
+    const recentRuns = await params.client.listWikiEvalRuns(5)
+    const judgedRecent = recentRuns.find((r) => {
+      if (r.status.toLowerCase() !== 'judged') return false
+      const ts = parseTimestampMs(r.judged_at ?? r.updated_at)
+      return ts === null || ts >= params.runStartedAtMs - 120_000
+    })
+    if (judgedRecent) {
+      return {
+        verified: true,
+        kind,
+        autoCloseEligible: true,
+        reason: `Console readback confirmed recent Wiki Eval run ${judgedRecent.run_id} status=judged.`,
+        verifiedEvidenceRefs: [`remote_verify:wiki_eval_run:${judgedRecent.run_id}:judged`],
+      }
+    }
+    return {
+      verified: false,
+      kind,
+      autoCloseEligible: false,
+      reason: '[Remote Verifier] No recently judged wer-* Wiki Eval run confirmed via Console API; routing to in_review.',
+      verifiedEvidenceRefs: [],
+    }
+  }
+
+  // 2. wiki_curate / [周度知识库治理]: confirm valid Wiki write or healthy wiki lint via Console API
+  if (kind === 'wiki_curate') {
+    const candidateSlugs = extractCandidateWikiSlugs(searchableTexts)
+    const freshThresholdMs = params.runStartedAtMs - 120_000
+
+    for (const slug of candidateSlugs.slice(0, 5)) {
+      const page = await params.client.getOpportunityWikiPage(slug)
+      if (page) {
+        const updatedMs = parseTimestampMs(page.updated_at)
+        if (updatedMs === null || updatedMs >= freshThresholdMs) {
+          return {
+            verified: true,
+            kind,
+            autoCloseEligible: true,
+            reason: `Console readback confirmed Wiki page '${page.slug}' persisted during wiki_curate run.`,
+            verifiedEvidenceRefs: [`remote_verify:wiki_write:${page.slug}`],
+          }
+        }
+      }
+    }
+
+    const pages = await params.client.listOpportunityWikiPages(30)
+    const recentlyWritten = pages.filter((p) => {
+      const ms = parseTimestampMs(p.updated_at)
+      return ms !== null && ms >= freshThresholdMs
+    })
+    if (recentlyWritten.length > 0) {
+      return {
+        verified: true,
+        kind,
+        autoCloseEligible: true,
+        reason: `Console readback confirmed ${recentlyWritten.length} Wiki page write(s) during run (${recentlyWritten.slice(0, 3).map((p) => p.slug).join(', ')}).`,
+        verifiedEvidenceRefs: recentlyWritten
+          .slice(0, 3)
+          .map((p) => `remote_verify:wiki_write:${p.slug}`),
+      }
+    }
+
+    const lintRes = await params.client.lintOpportunityWiki()
+    if (lintRes && lintRes.healthy) {
+      return {
+        verified: true,
+        kind,
+        autoCloseEligible: true,
+        reason: `Console readback confirmed Wiki lint healthy=true (issues=${lintRes.issues_count}${lintRes.total_pages !== undefined ? `, pages=${lintRes.total_pages}` : ''}).`,
+        verifiedEvidenceRefs: [`remote_verify:wiki_lint:healthy:issues=${lintRes.issues_count}`],
+      }
+    }
+
+    return {
+      verified: false,
+      kind,
+      autoCloseEligible: false,
+      reason:
+        '[Remote Verifier] Neither a fresh Wiki write nor a healthy Console wiki lint could be verified; routing to in_review.',
+      verifiedEvidenceRefs: [],
+    }
+  }
+
+  // 3. research_analysis / [机会预研: require substantial handoff report AND confirmed Wiki persistence
+  if (kind === 'research_analysis') {
+    const summaryLen = (params.agyRes.summary ?? '').trim().length
+    const isSubstantialReport =
+      summaryLen >= 60 &&
+      (params.agyRes.verified_facts.length >= 2 || params.agyRes.completed_steps.length >= 2)
+    if (!isSubstantialReport) {
+      return {
+        verified: false,
+        kind,
+        autoCloseEligible: false,
+        reason: `[Remote Verifier] Research handoff report is not substantial enough for auto-close (summary_len=${summaryLen}, facts=${params.agyRes.verified_facts.length}, steps=${params.agyRes.completed_steps.length}).`,
+        verifiedEvidenceRefs: [],
+      }
+    }
+
+    const candidateSlugs = extractCandidateWikiSlugs(searchableTexts)
+    const freshThresholdMs = params.runStartedAtMs - 120_000
+    for (const slug of candidateSlugs.slice(0, 5)) {
+      const page = await params.client.getOpportunityWikiPage(slug)
+      if (page) {
+        const mdLen = (page.markdown ?? '').trim().length
+        const updatedMs = parseTimestampMs(page.updated_at)
+        if (mdLen >= 80 || updatedMs === null || updatedMs >= freshThresholdMs) {
+          return {
+            verified: true,
+            kind,
+            autoCloseEligible: true,
+            reason: `Substantial research report verified and persisted to Console Wiki page '${page.slug}'.`,
+            verifiedEvidenceRefs: [`remote_verify:wiki_research:${page.slug}`],
+          }
+        }
+      }
+    }
+
+    const pages = await params.client.listOpportunityWikiPages(30)
+    const recentlyWritten = pages.filter((p) => {
+      const ms = parseTimestampMs(p.updated_at)
+      return ms !== null && ms >= freshThresholdMs
+    })
+    if (recentlyWritten.length > 0) {
+      return {
+        verified: true,
+        kind,
+        autoCloseEligible: true,
+        reason: `Substantial research report verified with fresh Console Wiki page '${recentlyWritten[0]!.slug}'.`,
+        verifiedEvidenceRefs: [`remote_verify:wiki_research:${recentlyWritten[0]!.slug}`],
+      }
+    }
+
+    return {
+      verified: false,
+      kind,
+      autoCloseEligible: false,
+      reason:
+        '[Remote Verifier] Research analysis completed, but no persisted Console Wiki page could be confirmed; routing to in_review.',
+      verifiedEvidenceRefs: [],
+    }
+  }
+
+  // 4. Generic remote_api_ops: check substantial verified facts + evidence_refs or recent wiki write
+  const hasSubstantialRemoteDelivery =
+    (params.agyRes.summary ?? '').trim().length >= 40 &&
+    params.agyRes.verified_facts.length >= 1 &&
+    params.agyRes.evidence_refs.length >= 1
+  if (hasSubstantialRemoteDelivery) {
+    return {
+      verified: true,
+      kind,
+      autoCloseEligible: true,
+      reason: 'Remote API operation completed with verified facts and evidence references.',
+      verifiedEvidenceRefs: ['remote_verify:generic_remote_api_ops:passed'],
+    }
+  }
+  return {
+    verified: false,
+    kind,
+    autoCloseEligible: false,
+    reason:
+      '[Remote Verifier] Remote API operation lacked verifiable facts or evidence_refs; routing to in_review.',
+    verifiedEvidenceRefs: [],
+  }
+}
 
 export function isCodingCliExecutor(executor: DaemonExecutor): executor is CodingCliHarness {
   return executor === 'agy' || executor === 'claude' || executor === 'codex'
@@ -120,6 +521,140 @@ export function detectCodingHarnessFromCommand(
   if (base === 'codex' || base.startsWith('codex-')) return 'codex'
   if (base === 'agy' || base.startsWith('agy-')) return 'agy'
   return fallback
+}
+
+export const CODING_CLI_PROBE_ORDER: readonly CodingCliHarness[] = ['agy', 'claude', 'codex']
+
+export function isExecutableBinaryAvailable(
+  commandOrPath: string,
+  envVars: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const trimmed = commandOrPath.trim()
+  if (!trimmed) return false
+  const home = envVars.AISAAS_HOME_DIR?.trim() || envVars.HOME?.trim() || homedir()
+  const expanded =
+    trimmed === '~' ? home : trimmed.startsWith('~/') ? join(home, trimmed.slice(2)) : trimmed
+
+  const isExecFile = (candidatePath: string): boolean => {
+    try {
+      const st = statSync(candidatePath)
+      if (!st.isFile()) return false
+      accessSync(candidatePath, constants.X_OK)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  if (expanded.includes('/') || expanded.includes('\\')) {
+    return isExecFile(expanded)
+  }
+
+  const rawPath = envVars.PATH ?? envVars.Path ?? ''
+  const pathDirs = rawPath.split(delimiter).filter(Boolean)
+  const exts =
+    process.platform === 'win32'
+      ? (envVars.PATHEXT ?? '.EXE;.CMD;.BAT;.COM')
+          .split(';')
+          .map((e) => e.trim())
+          .filter(Boolean)
+      : ['']
+
+  for (const dir of pathDirs) {
+    for (const ext of exts) {
+      if (isExecFile(join(dir, `${expanded}${ext}`))) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+export type CodingCliProbeResult =
+  | {
+      available: true
+      harness: CodingCliHarness
+      command: string
+      fallbackUsed: boolean
+      tried: string[]
+    }
+  | {
+      available: false
+      tried: string[]
+    }
+
+export function probeAvailableCodingCli(opts?: {
+  preferred?: string
+  envVars?: NodeJS.ProcessEnv
+}): CodingCliProbeResult {
+  const envVars = opts?.envVars ?? process.env
+  const tried: string[] = []
+  const candidates: Array<{ command: string; harness: CodingCliHarness; isPreferred: boolean }> = []
+
+  const preferred = opts?.preferred?.trim()
+  if (preferred) {
+    const harness = detectCodingHarnessFromCommand(preferred, 'agy')
+    candidates.push({ command: preferred, harness, isPreferred: true })
+  }
+
+  for (const harness of CODING_CLI_PROBE_ORDER) {
+    const bin =
+      harness === 'claude'
+        ? DEFAULT_CLAUDE_BIN
+        : harness === 'codex'
+          ? DEFAULT_CODEX_BIN
+          : DEFAULT_AGY_BIN
+    if (!candidates.some((c) => c.command === bin)) {
+      candidates.push({ command: bin, harness, isPreferred: !preferred && harness === 'agy' })
+    }
+  }
+
+  for (const cand of candidates) {
+    tried.push(cand.command)
+    if (isExecutableBinaryAvailable(cand.command, envVars)) {
+      return {
+        available: true,
+        harness: cand.harness,
+        command: cand.command,
+        fallbackUsed: Boolean(preferred && cand.command !== preferred),
+        tried,
+      }
+    }
+  }
+
+  return { available: false, tried }
+}
+
+export function resolveEffectiveDaemonExecutor(opts?: {
+  requestedExecutor?: DaemonExecutor | 'auto'
+  envVars?: NodeJS.ProcessEnv
+}): {
+  executor: DaemonExecutor
+  probedCommand?: string
+  fallbackFrom?: string
+} {
+  const envVars = opts?.envVars ?? process.env
+  const req = opts?.requestedExecutor ?? 'smoke'
+  if (req === 'smoke') {
+    return { executor: 'smoke' }
+  }
+  if (req === 'auto') {
+    const probed = probeAvailableCodingCli({ envVars })
+    return probed.available
+      ? { executor: probed.harness, probedCommand: probed.command }
+      : { executor: 'smoke', fallbackFrom: 'auto' }
+  }
+  const preferredBin =
+    req === 'claude' ? DEFAULT_CLAUDE_BIN : req === 'codex' ? DEFAULT_CODEX_BIN : DEFAULT_AGY_BIN
+  const probed = probeAvailableCodingCli({ preferred: preferredBin, envVars })
+  if (probed.available) {
+    return {
+      executor: probed.harness,
+      probedCommand: probed.command,
+      ...(probed.fallbackUsed ? { fallbackFrom: req } : {}),
+    }
+  }
+  return { executor: 'smoke', fallbackFrom: req }
 }
 
 export interface QaSmokeCheck {
@@ -168,6 +703,7 @@ export interface AgyDaemonInvocationAllowed {
   command: string
   args: string[]
   env: Record<string, string>
+  ephemeralConfigDir?: string
   cwd?: string
   prompt: string
   model: string
@@ -180,6 +716,8 @@ export type AgyDaemonInvocation = AgyDaemonInvocationBlocked | AgyDaemonInvocati
 
 export interface AgyExecutionResult {
   ok: boolean
+  process_ok?: boolean
+  domain_verdict_failed?: boolean
   verdict: Verdict
   resolution?: AgyResolution
   timed_out?: boolean
@@ -217,6 +755,11 @@ export interface IsolatedWorktreeHandle {
   defaultBranch: string
   baseCommit: string
   createdSymlinks: string[]
+  ephemeralClone?: boolean
+  githubRepo?: string
+  installationId?: number
+  deliveryMode?: 'direct_push' | 'pull_request'
+  ephemeralRemoteUrl?: string
 }
 
 export interface WorktreeCleanupResult {
@@ -245,7 +788,12 @@ export interface BuildAgyDaemonInvocationInput {
   isolatedWorktree?: Pick<
     IsolatedWorktreeHandle,
     'worktreePath' | 'mainRepoPath' | 'effectiveWorkdir' | 'baseRef' | 'defaultBranch'
-  > & { worktreeBranch?: string }
+  > & {
+    worktreeBranch?: string
+    ephemeralClone?: boolean
+    githubRepo?: string
+    deliveryMode?: 'direct_push' | 'pull_request'
+  }
   agentsConfigPath?: string
   agentsConfig?: Record<string, unknown>
   harness?: CodingCliHarness
@@ -260,6 +808,7 @@ export interface BuildAgyDaemonInvocationInput {
   skillGuidance?: string
   ticketContext?: DashboardTicketContext | null
   wikiPages?: OpportunityWikiQueryPage[]
+  wikiEvalRole?: WikiEvalRole | null
   baseEnv?: NodeJS.ProcessEnv
 }
 
@@ -282,6 +831,7 @@ export interface DaemonCliOptions {
   envFilePath?: string
   maxItems: number
   maxConcurrent: number
+  hostDeploy: boolean
   help?: boolean
 }
 
@@ -375,6 +925,11 @@ export interface DaemonTickSummary {
   items_polled: number
   tickets_polled?: number
   items_processed: number
+  polled?: number
+  processed?: number
+  host_cli_blocked?: boolean
+  host_cli_version?: string
+  host_cli_min_required?: string
   budget_guard?: {
     date_utc: string
     daily_cap_usd: number | null
@@ -394,27 +949,27 @@ export interface DaemonTickSummary {
 }
 
 export const AISAAS_RUNNER_SKILL_IDS = [
-  'aisaaskit-dev',
-  'aisaaskit-ui-craft',
-  'aisaaskit-app-walkthrough',
+  'aisaaskit-project-lifecycle',
+  'aisaaskit-platform-evolve',
   'aisaaskit-site-discovery',
-  'seo-geo-component-guard',
+  'aisaaskit-dev',
+  'aisaaskit-project-walkthrough',
+  'aisaaskit-loop-growth',
+  'aisaaskit-intake-triage',
+  'aisaaskit-loop-qa',
+  'aisaaskit-loop-sdk',
+  'aisaaskit-ui-craft',
+  'aisaaskit-seo-geo',
+  'aisaaskit-research',
   'aisaaskit-game-release',
   'aisaaskit-ml-loop',
-  'aisaaskit-intake-triage',
-  'aisaaskit-topic-research',
-  'aisaaskit-competitor-research',
-  'wf-saas-qa-repair',
-  'wf-sdk-cli-qa-repair',
-  'wf-saas-growth-conversion',
-  'wf-meta-skill-workflow-evolve',
 ] as const
 
 const RUNNER_GLOBAL_AGENT_SKILL_REL_DIRS: Record<string, string> = {
   agents: '.agents/skills',
   codex: '.codex/skills',
   claude: '.claude/skills',
-  antigravity: '.gemini/antigravity/skills',
+  antigravity: '.gemini/config/skills',
   cursor: '.cursor/skills',
   windsurf: '.windsurf/skills',
 }
@@ -573,27 +1128,65 @@ export function collectLocalRunnerSkillsAndPlugins(
   }
 
   // Detect installed @aisaaskit/cli & @aisaaskit/plugin-* versions if available
-  let cliVersion = '0.1.0'
+  let cliVersion = 'unknown'
   let monorepoRoot: string | null = null
+  let resolvedCliPkgPath: string | null = null
   const cliPkgCandidates: string[] = []
   if (opts.cliPackageJsonPath) {
     cliPkgCandidates.push(opts.cliPackageJsonPath)
   }
+  const addCliCandidatesFromBin = (binPath: string) => {
+    try {
+      if (!existsSync(binPath)) return
+      const realBin = realpathSync(binPath)
+      const realBinDir = dirname(realBin)
+      cliPkgCandidates.push(
+        resolve(realBinDir, '..', 'package.json'),
+        join(realBinDir, 'node_modules', '@aisaaskit', 'cli', 'package.json'),
+        resolve(realBinDir, '..', '@aisaaskit', 'cli', 'package.json'),
+      )
+    } catch {
+      // ignore
+    }
+  }
   for (const binPath of [
+    join(home, '.local', 'bin', 'aisaaskit'),
+    join(home, '.local', 'bin', 'aisaas'),
     DEFAULT_AISAAS_BIN,
     '/usr/local/bin/aisaaskit',
     '/usr/bin/aisaaskit',
     '/usr/local/bin/aisaas',
     '/usr/bin/aisaas',
   ]) {
-    try {
-      if (existsSync(binPath)) {
-        const realBin = realpathSync(binPath)
-        cliPkgCandidates.push(resolve(dirname(realBin), '..', 'package.json'))
-      }
-    } catch {
-      // ignore
+    addCliCandidatesFromBin(binPath)
+  }
+  let localPkgRoot: string | null = null
+  let localOrchPlugins: string | null = null
+  try {
+    const hereDir = dirname(fileURLToPath(import.meta.url))
+    localPkgRoot = resolve(hereDir, '..')
+    cliPkgCandidates.push(
+      resolve(hereDir, '..', '..', '..', 'packages', 'cli', 'package.json'),
+      resolve(hereDir, '..', '..', 'cli', 'package.json'),
+      resolve(hereDir, '..', 'node_modules', '@aisaaskit', 'cli', 'package.json'),
+      resolve(
+        hereDir,
+        '..',
+        '..',
+        '..',
+        'aisaaskit',
+        'node_modules',
+        '@aisaaskit',
+        'cli',
+        'package.json',
+      ),
+    )
+    const nestedPlugins = resolve(hereDir, '..', 'plugins')
+    if (existsSync(nestedPlugins)) {
+      localOrchPlugins = nestedPlugins
     }
+  } catch {
+    // ignore
   }
   cliPkgCandidates.push(
     '/usr/lib/node_modules/@aisaaskit/cli/package.json',
@@ -601,12 +1194,17 @@ export function collectLocalRunnerSkillsAndPlugins(
     resolve(dirname(FALLBACK_AISAAS_CLI_JS), '..', 'package.json'),
   )
 
-  for (const pkgPath of cliPkgCandidates) {
+  for (const pkgPath of new Set(cliPkgCandidates)) {
     if (!existsSync(pkgPath)) continue
     try {
       const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as { name?: string; version?: string }
+      const isExplicitOverride = Boolean(opts.cliPackageJsonPath && pkgPath === opts.cliPackageJsonPath)
+      if (!isExplicitOverride && pkg.name !== '@aisaaskit/cli') {
+        continue
+      }
       if (typeof pkg.version === 'string' && pkg.version.trim()) {
         cliVersion = pkg.version.trim()
+        resolvedCliPkgPath = pkgPath
         const parentRoot = resolve(dirname(pkgPath), '..', '..')
         if (existsSync(join(parentRoot, 'plugins'))) {
           monorepoRoot = parentRoot
@@ -615,6 +1213,29 @@ export function collectLocalRunnerSkillsAndPlugins(
       }
     } catch {
       // ignore
+    }
+  }
+
+  const appendPnpmAncestorScopeRoot = (dirPath: string, target: string[]) => {
+    const startPaths = [dirPath]
+    try {
+      const rp = realpathSync(dirPath)
+      if (rp !== dirPath) startPaths.push(rp)
+    } catch {
+      // ignore
+    }
+    for (const startPath of startPaths) {
+      let cur = resolve(startPath)
+      for (let depth = 0; depth < 12; depth += 1) {
+        if (basename(cur) === '.pnpm') {
+          const enclosingNodeModules = dirname(cur)
+          target.push(join(enclosingNodeModules, '@aisaaskit'))
+          break
+        }
+        const parent = dirname(cur)
+        if (parent === cur) break
+        cur = parent
+      }
     }
   }
 
@@ -628,15 +1249,36 @@ export function collectLocalRunnerSkillsAndPlugins(
   if (monorepoRoot) {
     pluginRoots.push(join(monorepoRoot, 'plugins'))
   }
-  pluginRoots.push('/usr/lib/node_modules/@aisaaskit', '/usr/local/lib/node_modules/@aisaaskit')
-  try {
-    const hereDir = dirname(fileURLToPath(import.meta.url))
-    const localOrchPlugins = resolve(hereDir, '..', 'plugins')
-    if (existsSync(localOrchPlugins)) {
-      pluginRoots.push(localOrchPlugins)
+  if (resolvedCliPkgPath) {
+    const cliDir = dirname(resolvedCliPkgPath)
+    const cliParent = resolve(cliDir, '..')
+    pluginRoots.push(cliParent)
+    appendPnpmAncestorScopeRoot(cliDir, pluginRoots)
+    if (basename(cliParent) === '@aisaaskit') {
+      const innerNm = resolve(cliParent, '..')
+      const outerNm = resolve(innerNm, '..', '..')
+      if (basename(innerNm) === 'node_modules' && basename(outerNm) === 'node_modules') {
+        pluginRoots.push(join(outerNm, '@aisaaskit'))
+      }
     }
-  } catch {
-    // ignore
+  }
+  if (localPkgRoot) {
+    if (
+      existsSync(join(localPkgRoot, 'package.json')) ||
+      existsSync(join(localPkgRoot, 'plugin.json'))
+    ) {
+      pluginRoots.push(localPkgRoot)
+    }
+    const localParent = resolve(localPkgRoot, '..')
+    const localParentBase = basename(localParent)
+    if (localParentBase === 'plugins' || localParentBase === '@aisaaskit') {
+      pluginRoots.push(localParent)
+    }
+    appendPnpmAncestorScopeRoot(localPkgRoot, pluginRoots)
+  }
+  pluginRoots.push('/usr/lib/node_modules/@aisaaskit', '/usr/local/lib/node_modules/@aisaaskit')
+  if (localOrchPlugins) {
+    pluginRoots.push(localOrchPlugins)
   }
 
   const inspectPluginDir = (dir: string) => {
@@ -678,9 +1320,11 @@ export function collectLocalRunnerSkillsAndPlugins(
         if (!ver) continue
         const key = pid.startsWith('@aisaaskit/plugin-')
           ? pid
-          : svc
-            ? `@aisaaskit/plugin-${svc}`
-            : ''
+          : pid.startsWith('aisaaskit-plugin-')
+            ? `@aisaaskit/${pid.slice('aisaaskit-'.length)}`
+            : svc
+              ? `@aisaaskit/plugin-${svc.includes('.') ? svc.split('.').at(-1)! : svc}`
+              : ''
         if (key && !plugins[key]) {
           plugins[key] = ver
         }
@@ -691,7 +1335,7 @@ export function collectLocalRunnerSkillsAndPlugins(
     }
   }
 
-  for (const root of pluginRoots) {
+  for (const root of new Set(pluginRoots)) {
     if (!existsSync(root)) continue
     try {
       const st = statSync(root)
@@ -750,8 +1394,8 @@ export function resolveAisaasCommand(): { cmd: string; prefixArgs: string[]; ava
 
 export async function runLiveQaSmoke(url: string): Promise<QaSmokeResult> {
   const { cmd, prefixArgs } = resolveAisaasCommand()
-  const args = [...prefixArgs, 'qa', 'smoke', '--url', url, '--json']
-  const displayCommand = `aisaaskit qa smoke --url ${url} --json`
+  const args = [...prefixArgs, 'project', 'qa', 'smoke', '--url', url, '--json']
+  const displayCommand = `aisaaskit project qa smoke --url ${url} --json`
   const started = Date.now()
 
   let stdout = ''
@@ -768,7 +1412,7 @@ export async function runLiveQaSmoke(url: string): Promise<QaSmokeResult> {
       stdout = execErr.stdout
     } else {
       throw new Error(
-        `qa.smoke execution failed: ${execErr.stderr?.trim() || execErr.message || String(err)}`,
+        `project.qa.smoke execution failed: ${execErr.stderr?.trim() || execErr.message || String(err)}`,
       )
     }
   }
@@ -786,7 +1430,7 @@ export async function runLiveQaSmoke(url: string): Promise<QaSmokeResult> {
 
   return {
     schema_version: typeof raw.schema_version === 'number' ? raw.schema_version : 1,
-    command_id: String(raw.command_id ?? 'qa.smoke'),
+    command_id: String(raw.command_id ?? 'project.qa.smoke'),
     run_id: raw.run_id ? String(raw.run_id) : undefined,
     ok: Boolean(raw.ok ?? passed),
     status: String(raw.status ?? (passed ? 'completed' : 'failed')),
@@ -914,6 +1558,40 @@ export function getActiveWorktreePaths(): ReadonlySet<string> {
   return activeWorktreePaths
 }
 
+const repoWorktreeMutexChains = new Map<string, Promise<void>>()
+
+async function withRepoWorktreeMutex<T>(repoPath: string, fn: () => Promise<T>): Promise<T> {
+  let key = resolve(repoPath)
+  try {
+    key = realpathSync(repoPath)
+  } catch {
+    // keep resolved path
+  }
+  const prev = repoWorktreeMutexChains.get(key) ?? Promise.resolve()
+  let release!: () => void
+  const gate = new Promise<void>((r) => {
+    release = r
+  })
+  const tail = prev.then(() => gate, () => gate)
+  repoWorktreeMutexChains.set(key, tail)
+  await prev
+  try {
+    return await fn()
+  } finally {
+    release()
+    if (repoWorktreeMutexChains.get(key) === tail) {
+      repoWorktreeMutexChains.delete(key)
+    }
+  }
+}
+
+function isTransientGitLockError(stderr: string, stdout: string): boolean {
+  const combined = `${stderr}\n${stdout}`
+  return /could not lock config file|unable to create .*\.lock['"]?: file exists|another git process seems to be running/i.test(
+    combined,
+  )
+}
+
 export async function prepareIsolatedWorktree(opts: {
   workdir: string
   ticketId: string
@@ -936,41 +1614,6 @@ export async function prepareIsolatedWorktree(opts: {
     // keep git rev-parse output
   }
 
-  // Best-effort git fetch origin (safe in offline or local-only test repos)
-  await runGitCommand(['-C', mainRepoPath, 'fetch', 'origin'], { timeoutMs: 30_000 })
-
-  // Probe remote default branch: origin/main -> origin/master -> HEAD
-  let baseRef: string | null = null
-  let defaultBranch = 'main'
-  const candidates: Array<{ ref: string; verifyRef: string; branch: string }> = [
-    { ref: 'origin/main', verifyRef: 'refs/remotes/origin/main', branch: 'main' },
-    { ref: 'origin/master', verifyRef: 'refs/remotes/origin/master', branch: 'master' },
-    { ref: 'HEAD', verifyRef: 'HEAD', branch: 'HEAD' },
-  ]
-  for (const cand of candidates) {
-    const check = await runGitCommand([
-      '-C',
-      mainRepoPath,
-      'rev-parse',
-      '--verify',
-      '--quiet',
-      cand.verifyRef,
-    ])
-    if (check.ok && check.stdout) {
-      baseRef = cand.ref
-      if (cand.branch === 'HEAD') {
-        const sym = await runGitCommand(['-C', mainRepoPath, 'symbolic-ref', '--short', 'HEAD'])
-        defaultBranch = sym.ok && sym.stdout && sym.stdout !== 'HEAD' ? sym.stdout : 'main'
-      } else {
-        defaultBranch = cand.branch
-      }
-      break
-    }
-  }
-  if (!baseRef) {
-    return null
-  }
-
   const baseDir = opts.baseDir?.trim() || DEFAULT_WORKTREE_BASE_DIR
   mkdirSync(baseDir, { recursive: true })
   const safeTicketId = opts.ticketId.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 48) || 'ticket'
@@ -978,18 +1621,89 @@ export async function prepareIsolatedWorktree(opts: {
   const worktreePath = join(baseDir, `wt-tk-${safeTicketId}-${shortTs}`)
   const worktreeBranch = `patrol/tk-${safeTicketId}`
   const resolvedWorktreePath = resolve(worktreePath)
-  activeWorktreePaths.add(resolvedWorktreePath)
 
-  const addRes = await runGitCommand(
-    ['-C', mainRepoPath, 'worktree', 'add', '-B', worktreeBranch, worktreePath, baseRef],
-    { timeoutMs: 60_000 },
-  )
-  if (!addRes.ok) {
-    activeWorktreePaths.delete(resolvedWorktreePath)
-    throw new Error(
-      `Failed to create isolated git worktree at ${worktreePath} on ${worktreeBranch} from ${baseRef}: ${addRes.stderr || addRes.stdout}`,
+  const gitPrep = await withRepoWorktreeMutex(mainRepoPath, async () => {
+    // Best-effort git fetch origin (safe in offline or local-only test repos)
+    await runGitCommand(['-C', mainRepoPath, 'fetch', 'origin'], { timeoutMs: 30_000 })
+
+    // Probe remote default branch: origin/main -> origin/master -> HEAD
+    let resolvedBaseRef: string | null = null
+    let resolvedDefaultBranch = 'main'
+    const candidates: Array<{ ref: string; verifyRef: string; branch: string }> = [
+      { ref: 'origin/main', verifyRef: 'refs/remotes/origin/main', branch: 'main' },
+      { ref: 'origin/master', verifyRef: 'refs/remotes/origin/master', branch: 'master' },
+      { ref: 'HEAD', verifyRef: 'HEAD', branch: 'HEAD' },
+    ]
+    for (const cand of candidates) {
+      const check = await runGitCommand([
+        '-C',
+        mainRepoPath,
+        'rev-parse',
+        '--verify',
+        '--quiet',
+        cand.verifyRef,
+      ])
+      if (check.ok && check.stdout) {
+        resolvedBaseRef = cand.ref
+        if (cand.branch === 'HEAD') {
+          const sym = await runGitCommand(['-C', mainRepoPath, 'symbolic-ref', '--short', 'HEAD'])
+          resolvedDefaultBranch =
+            sym.ok && sym.stdout && sym.stdout !== 'HEAD' ? sym.stdout : 'main'
+        } else {
+          resolvedDefaultBranch = cand.branch
+        }
+        break
+      }
+    }
+    if (!resolvedBaseRef) {
+      return null
+    }
+
+    activeWorktreePaths.add(resolvedWorktreePath)
+    let addRes = await runGitCommand(
+      [
+        '-C',
+        mainRepoPath,
+        'worktree',
+        'add',
+        '--no-track',
+        '-B',
+        worktreeBranch,
+        worktreePath,
+        resolvedBaseRef,
+      ],
+      { timeoutMs: 60_000 },
     )
+    for (const backoffMs of [75, 200]) {
+      if (addRes.ok || !isTransientGitLockError(addRes.stderr, addRes.stdout)) break
+      await new Promise((r) => setTimeout(r, backoffMs))
+      addRes = await runGitCommand(
+        [
+          '-C',
+          mainRepoPath,
+          'worktree',
+          'add',
+          '--no-track',
+          '-B',
+          worktreeBranch,
+          worktreePath,
+          resolvedBaseRef,
+        ],
+        { timeoutMs: 60_000 },
+      )
+    }
+    if (!addRes.ok) {
+      activeWorktreePaths.delete(resolvedWorktreePath)
+      throw new Error(
+        `Failed to create isolated git worktree at ${worktreePath} on ${worktreeBranch} from ${resolvedBaseRef}: ${addRes.stderr || addRes.stdout}`,
+      )
+    }
+    return { baseRef: resolvedBaseRef, defaultBranch: resolvedDefaultBranch }
+  })
+  if (!gitPrep) {
+    return null
   }
+  const { baseRef, defaultBranch } = gitPrep
 
   const createdSymlinks: string[] = []
   try {
@@ -1013,11 +1727,16 @@ export async function prepareIsolatedWorktree(opts: {
     // Safely symlink node_modules for test/build reuse unless pnpm workspace conflict
     const isPnpmWorkspace = existsSync(join(mainRepoPath, 'pnpm-workspace.yaml'))
     if (!isPnpmWorkspace) {
-      const nmRelCandidates = new Set<string>([
-        'node_modules',
-        'amazon-listing-audit/node_modules',
-        'fable5.1/node_modules',
-      ])
+      const nmRelCandidates = new Set<string>(['node_modules'])
+      const fallbackNmEnv = process.env.AISAAS_PATROL_FALLBACK_NODE_MODULES?.trim()
+      if (fallbackNmEnv) {
+        for (const rawEntry of fallbackNmEnv.split(':')) {
+          const cleaned = rawEntry.trim().replace(/^\/+|\/+$/g, '')
+          if (cleaned && !cleaned.startsWith('..') && !cleaned.includes('/../')) {
+            nmRelCandidates.add(cleaned)
+          }
+        }
+      }
       if (relSubDir) {
         nmRelCandidates.add(join(relSubDir, 'node_modules'))
       }
@@ -1079,6 +1798,8 @@ export interface PostWorktreeMainRepoSyncResult {
   headAdvanced: boolean
   cliRebuilt: boolean
   cliBuildOk?: boolean
+  skillsSynced?: boolean
+  skillsSyncOk?: boolean
   error?: string
 }
 
@@ -1091,6 +1812,10 @@ export interface SyncMainRepoDeps {
     repoDir: string,
     timeoutMs: number,
   ) => Promise<{ ok: boolean; stdout: string; stderr: string }>
+  runSkillSync?: (
+    repoDir: string,
+    timeoutMs: number,
+  ) => Promise<{ ok: boolean; stdout: string; stderr: string; skipped?: boolean }>
   exists?: (p: string) => boolean
   log?: (msg: string) => void
 }
@@ -1104,7 +1829,7 @@ async function runPnpmRecursiveBuild(
       cwd: repoDir,
       timeout: timeoutMs,
       maxBuffer: 8 * 1024 * 1024,
-      env: { ...process.env, TMPDIR: '/var/tmp' },
+      env: { ...process.env, TMPDIR: DEFAULT_WORKTREE_BASE_DIR },
     })
     return { ok: true, stdout: res.stdout.trim(), stderr: res.stderr.trim() }
   } catch (err) {
@@ -1117,17 +1842,112 @@ async function runPnpmRecursiveBuild(
   }
 }
 
+export async function runGlobalSkillSyncFromRepo(
+  repoDir: string,
+  timeoutMs = DEFAULT_SKILL_SYNC_TIMEOUT_MS,
+  opts?: {
+    envVars?: NodeJS.ProcessEnv
+    execFileFn?: (
+      file: string,
+      args: string[],
+      options: { cwd: string; timeout: number; maxBuffer: number; env: NodeJS.ProcessEnv },
+    ) => Promise<{ stdout: string; stderr: string }>
+  },
+): Promise<{ ok: boolean; stdout: string; stderr: string; skipped?: boolean }> {
+  const cliBin = join(repoDir, 'packages', 'cli', 'dist', 'bin.js')
+  const skillsDir = join(repoDir, 'skills')
+  if (!existsSync(cliBin) || !existsSync(skillsDir)) {
+    return { ok: true, stdout: '', stderr: '', skipped: true }
+  }
+  const envVars = opts?.envVars ?? process.env
+  const forceSkillSync = envVars.AISAAS_PATROL_FORCE_SKILL_SYNC?.trim() === '1'
+  const cliArgs = [
+    cliBin,
+    'skill',
+    'install',
+    '--global',
+    '--agent',
+    'all',
+    ...(forceSkillSync ? ['--force'] : []),
+    '--json',
+  ]
+  const runExec = opts?.execFileFn ?? execFileAsync
+  try {
+    const res = await runExec(process.execPath, cliArgs, {
+      cwd: repoDir,
+      timeout: timeoutMs,
+      maxBuffer: 8 * 1024 * 1024,
+      env: { ...envVars, TMPDIR: DEFAULT_WORKTREE_BASE_DIR },
+    })
+    return { ok: true, stdout: res.stdout.trim(), stderr: res.stderr.trim() }
+  } catch (err) {
+    const e = err as { stdout?: string; stderr?: string; message?: string }
+    return {
+      ok: false,
+      stdout: (e.stdout ?? '').trim(),
+      stderr: (e.stderr ?? e.message ?? String(err)).trim(),
+    }
+  }
+}
+
+function summarizeSkillSyncStdout(stdout: string): string {
+  try {
+    const parsed = JSON.parse(stdout) as {
+      data?: { installed_count?: number; unchanged_count?: number; pruned_legacy_count?: number }
+    }
+    const d = parsed?.data
+    if (d && typeof d.installed_count === 'number') {
+      return ` (updated=${d.installed_count}, unchanged=${d.unchanged_count ?? 0}, pruned=${d.pruned_legacy_count ?? 0})`
+    }
+  } catch {
+    // non-JSON stdout from custom mocks
+  }
+  return ''
+}
+
+export function summarizeSkillSyncFailure(stderr: string, stdout: string): string {
+  const raw = (stderr || stdout || 'unknown_error').trim()
+  for (const candidate of [stdout, stderr]) {
+    const trimmed = (candidate ?? '').trim()
+    if (!trimmed.startsWith('{')) continue
+    try {
+      const parsed = JSON.parse(trimmed) as {
+        error?: { code?: string; reason?: string }
+        data?: { conflicting_skills?: string[]; conflicts?: unknown[] }
+      }
+      const code = parsed?.error?.code
+      const reason = parsed?.error?.reason
+      const skills = Array.isArray(parsed?.data?.conflicting_skills)
+        ? parsed.data.conflicting_skills
+        : []
+      if (code || reason) {
+        const skillSample =
+          skills.length > 0
+            ? ` skills=[${skills.slice(0, 6).join(',')}${skills.length > 6 ? `,+${skills.length - 6}` : ''}]`
+            : ''
+        return `${code ?? 'SKILL_SYNC_ERROR'}: ${String(reason ?? 'sync failed').slice(0, 220)}${skillSample}`
+      }
+    } catch {
+      // fall through to concise plain-text truncation
+    }
+  }
+  const singleLine = raw.replace(/\s+/g, ' ')
+  return singleLine.length > 320 ? `${singleLine.slice(0, 317)}...` : singleLine
+}
+
 export async function syncMainRepoAfterWorktreePush(
   opts: {
     mainRepoPath: string | undefined
     projectId?: string
     buildTimeoutMs?: number
+    skillSyncTimeoutMs?: number
   },
   deps?: SyncMainRepoDeps,
 ): Promise<PostWorktreeMainRepoSyncResult> {
   const exists = deps?.exists ?? existsSync
   const git = deps?.runGit ?? runGitCommand
   const build = deps?.runBuild ?? runPnpmRecursiveBuild
+  const skillSync = deps?.runSkillSync ?? runGlobalSkillSyncFromRepo
   const log =
     deps?.log ??
     ((msg: string) => {
@@ -1204,6 +2024,33 @@ export async function syncMainRepoAfterWorktreePush(
           log(
             `[patrol-daemon] post-worktree CLI rebuild succeeded for ${repoDir} (${prevHead!.slice(0, 7)}..${newHead!.slice(0, 7)})`,
           )
+          const skillSyncTimeoutMs = opts.skillSyncTimeoutMs ?? DEFAULT_SKILL_SYNC_TIMEOUT_MS
+          const skillRes = await skillSync(repoDir, skillSyncTimeoutMs)
+          if (!skillRes.skipped) {
+            if (skillRes.ok) {
+              log(
+                `[patrol-daemon] post-worktree global skills sync succeeded for ${repoDir} (${prevHead!.slice(0, 7)}..${newHead!.slice(0, 7)})${summarizeSkillSyncStdout(skillRes.stdout)}`,
+              )
+            } else {
+              log(
+                `[patrol-daemon] post-worktree global skills sync failed for ${repoDir}: ${skillRes.stderr || skillRes.stdout}`,
+              )
+            }
+          }
+          return {
+            synced: true,
+            prevHead,
+            newHead,
+            headAdvanced: true,
+            cliRebuilt: true,
+            cliBuildOk: true,
+            ...(!skillRes.skipped
+              ? { skillsSynced: true, skillsSyncOk: skillRes.ok }
+              : {}),
+            ...(!skillRes.skipped && !skillRes.ok
+              ? { error: skillRes.stderr || skillRes.stdout }
+              : {}),
+          }
         } else {
           log(
             `[patrol-daemon] post-worktree CLI rebuild failed for ${repoDir}: ${buildRes.stderr || buildRes.stdout}`,
@@ -1215,8 +2062,8 @@ export async function syncMainRepoAfterWorktreePush(
           newHead,
           headAdvanced: true,
           cliRebuilt: true,
-          cliBuildOk: buildRes.ok,
-          ...(buildRes.ok ? {} : { error: buildRes.stderr || buildRes.stdout }),
+          cliBuildOk: false,
+          error: buildRes.stderr || buildRes.stdout,
         }
       }
 
@@ -1353,58 +2200,71 @@ export async function cleanupIsolatedWorktree(
       }
     }
 
-    try {
-      await runGitCommand(
-        ['-C', handle.mainRepoPath, 'worktree', 'remove', '--force', handle.worktreePath],
-        { timeoutMs: 30_000 },
-      )
-    } catch {
-      // ignore
-    }
-    try {
-      if (existsSync(handle.worktreePath)) {
-        rmSync(handle.worktreePath, { recursive: true, force: true })
-      }
-    } catch {
-      // ignore
-    }
-    // Sweep any extra sibling worktrees created by the worker for the same ticket (e.g. wt-tk-<id>-aisaas)
-    const safeTicketId = extraCleanup?.ticketId
-      ? extraCleanup.ticketId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32)
-      : ''
-    if (safeTicketId) {
-      const parentDir = extraCleanup?.baseDir ?? dirname(handle.worktreePath)
-      const prefix = `wt-tk-${safeTicketId}-`
+    if (handle.ephemeralClone) {
       try {
-        for (const entry of readdirSync(parentDir)) {
-          if (!entry.startsWith(prefix)) continue
-          const siblingPath = join(parentDir, entry)
-          if (siblingPath === handle.worktreePath) continue
-          try {
-            rmSync(siblingPath, { recursive: true, force: true })
-          } catch {
-            // ignore
-          }
+        if (existsSync(handle.worktreePath)) {
+          rmSync(handle.worktreePath, { recursive: true, force: true })
         }
       } catch {
         // ignore
       }
+      return preservedResult
     }
-    try {
-      await runGitCommand(['-C', handle.mainRepoPath, 'worktree', 'prune'], { timeoutMs: 15_000 })
-    } catch {
-      // ignore
-    }
-    if (handle.worktreeBranch) {
+
+    await withRepoWorktreeMutex(handle.mainRepoPath, async () => {
       try {
         await runGitCommand(
-          ['-C', handle.mainRepoPath, 'branch', '-D', handle.worktreeBranch],
-          { timeoutMs: 10_000 },
+          ['-C', handle.mainRepoPath, 'worktree', 'remove', '--force', handle.worktreePath],
+          { timeoutMs: 30_000 },
         )
       } catch {
         // ignore
       }
-    }
+      try {
+        if (existsSync(handle.worktreePath)) {
+          rmSync(handle.worktreePath, { recursive: true, force: true })
+        }
+      } catch {
+        // ignore
+      }
+      // Sweep any extra sibling worktrees created by the worker for the same ticket (e.g. wt-tk-<id>-aisaas)
+      const safeTicketId = extraCleanup?.ticketId
+        ? extraCleanup.ticketId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32)
+        : ''
+      if (safeTicketId) {
+        const parentDir = extraCleanup?.baseDir ?? dirname(handle.worktreePath)
+        const prefix = `wt-tk-${safeTicketId}-`
+        try {
+          for (const entry of readdirSync(parentDir)) {
+            if (!entry.startsWith(prefix)) continue
+            const siblingPath = join(parentDir, entry)
+            if (siblingPath === handle.worktreePath) continue
+            try {
+              rmSync(siblingPath, { recursive: true, force: true })
+            } catch {
+              // ignore
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+      try {
+        await runGitCommand(['-C', handle.mainRepoPath, 'worktree', 'prune'], { timeoutMs: 15_000 })
+      } catch {
+        // ignore
+      }
+      if (handle.worktreeBranch) {
+        try {
+          await runGitCommand(
+            ['-C', handle.mainRepoPath, 'branch', '-D', handle.worktreeBranch],
+            { timeoutMs: 10_000 },
+          )
+        } catch {
+          // ignore
+        }
+      }
+    })
     const aisaasRepo = join(DEFAULT_REPOS_ROOT_DIR, 'aisaas')
     if (aisaasRepo !== handle.mainRepoPath && existsSync(join(aisaasRepo, '.git'))) {
       try {
@@ -1547,7 +2407,12 @@ export async function sweepOrphanWorktrees(
     }
 
     for (const entry of entries) {
-      if (!entry.name.startsWith('wt-') || !entry.isDirectory()) continue
+      if (
+        (!entry.name.startsWith('wt-') && !entry.name.startsWith('ephemeral-tk-')) ||
+        !entry.isDirectory()
+      ) {
+        continue
+      }
       result.scanned += 1
       const fullPath = resolve(worktreeRoot, entry.name)
 
@@ -1904,14 +2769,27 @@ export function loadProjectPlaybookLines(opts: {
   }
 }
 
-function getCrossRunnerSkipReason(
+const CLUSTER_DISPATCH_SKIP_REASON_PREFIXES = [
+  'already_dispatched_to_other_runner:',
+  'human_owner_ticket_protected',
+  'ticket_in_backlog_or_wip_gated',
+  'repo_circuit_breaker_open',
+  'active_experiment_observation_window:',
+  'observation_window_locked:',
+  'stale_data_freshness:',
+] as const
+
+export function getCrossRunnerSkipReason(
   clusterDispatch: ClusterDispatchResult | null,
   runnerId: string,
 ): string | null {
   if (!clusterDispatch) return null
   if (
     clusterDispatch.dispatched === false &&
-    clusterDispatch.reason?.startsWith('already_dispatched_to_other_runner:')
+    clusterDispatch.reason &&
+    CLUSTER_DISPATCH_SKIP_REASON_PREFIXES.some((prefix) =>
+      clusterDispatch.reason!.startsWith(prefix),
+    )
   ) {
     return clusterDispatch.reason
   }
@@ -1958,7 +2836,7 @@ export function getPreDispatchRunnerSkipReason(
   if (explicitRunnerIdMatch?.[1] && explicitRunnerIdMatch[1] !== runnerLower) {
     return `already_dispatched_to_other_runner:${explicitRunnerIdMatch[1]}`
   }
-  const knownHostPrefixMatch = /^(mac|mini|cloud-runner|vps|cloud|laptop|desktop)-/i.exec(assigneeLower)
+  const knownHostPrefixMatch = /^(mac|mini|netcup|vps|cloud|laptop|desktop)-/i.exec(assigneeLower)
   if (knownHostPrefixMatch?.[1] && knownHostPrefixMatch[1] !== myPrefix) {
     return `already_dispatched_to_other_runner:${assignee}`
   }
@@ -1978,16 +2856,193 @@ export class LeaseLostError extends Error {
   }
 }
 
+export function throwIfLeaseSignalAborted(
+  signal?: AbortSignal,
+  lockKey = 'global_lock',
+  fencingToken = 0,
+): void {
+  if (!signal?.aborted) return
+  if (signal.reason instanceof LeaseLostError) {
+    throw signal.reason
+  }
+  if (signal.reason instanceof Error) {
+    throw signal.reason
+  }
+  throw new LeaseLostError(
+    'LEASE_EXPIRED_TTL_GUARD',
+    String(signal.reason ?? `Global lock '${lockKey}' lease lost or aborted`),
+    lockKey,
+    fencingToken,
+  )
+}
+
+const POST_COMMIT_SCHEMA_MIGRATION_RE =
+  /(?:^|\/)(?:migrations?|prisma\/migrations|drizzle|db\/migrations)(?:\/|$)|\.sql$/i
+
+function extractPayloadAutoReleaseAllowlist(
+  payload?: Record<string, unknown> | null,
+): { enabled: boolean; paths: string[]; require_independent_verify: true; allow_schema_migrations: false } | undefined {
+  const raw = payload?.auto_release_allowlist
+  if (!raw) return undefined
+  if (Array.isArray(raw)) {
+    return {
+      enabled: true,
+      paths: raw.map(String).filter(Boolean),
+      require_independent_verify: true,
+      allow_schema_migrations: false,
+    }
+  }
+  if (typeof raw === 'object') {
+    const obj = raw as Record<string, unknown>
+    return {
+      enabled: obj.enabled !== false,
+      paths: Array.isArray(obj.paths) ? obj.paths.map(String).filter(Boolean) : [],
+      require_independent_verify: true,
+      allow_schema_migrations: false,
+    }
+  }
+  return undefined
+}
+
+export function evaluatePostCommitScopedRepairPolicy(params: {
+  modifiedPaths: string[]
+  modifiedFiles?: ModifiedFileStatusEntry[]
+  ticketType?: string | null
+  autonomyLevel: AutonomyLevel
+  actionKind: 'diagnose' | 'sandbox_repair' | 'production_release'
+  touchedSymbols: string[]
+  triggeredA4: AlwaysRequireHumanAction[]
+  payload?: Record<string, unknown> | null
+  isPrDelivery: boolean
+}): {
+  allowed: boolean
+  blockedStatus?: 'blocked' | 'in_review'
+  reason?: string
+  allowPrOnly?: boolean
+  exemptTestPaths?: string[]
+  autoReleaseAllowlist?: {
+    enabled: boolean
+    paths: string[]
+    require_independent_verify: true
+    allow_schema_migrations: false
+  }
+} {
+  const autoReleaseAllowlist = extractPayloadAutoReleaseAllowlist(params.payload)
+  if (params.modifiedPaths.length === 0) {
+    return { allowed: true, autoReleaseAllowlist }
+  }
+
+  const effectiveTicketType =
+    params.ticketType ??
+    (typeof params.payload?.ticket_type === 'string' ? params.payload.ticket_type : undefined)
+  const exemptTestPaths =
+    params.modifiedFiles && params.modifiedFiles.length > 0
+      ? resolveAllowedScopedRepairTestPaths({
+          modifiedFiles: params.modifiedFiles,
+          ticketType: effectiveTicketType,
+        })
+      : new Set<string>()
+
+  // 1. Always enforce global read-only protection zones on actual git diff paths
+  // (allowing brand-new or directly paired non-security feature/growth/bug unit tests)
+  const zoneCheck = checkReadOnlyProtectionZone(
+    params.modifiedPaths,
+    params.touchedSymbols,
+    exemptTestPaths.size > 0 ? { exemptTestPaths } : undefined,
+  )
+  if (!zoneCheck.allowed) {
+    return {
+      allowed: false,
+      blockedStatus: 'blocked',
+      reason: `POST_COMMIT_READ_ONLY_PROTECTION_ZONE_VIOLATION: modified protected paths [${zoneCheck.violations.join(', ')}]`,
+      autoReleaseAllowlist,
+    }
+  }
+
+  // 2. Re-evaluate autonomy policy & A3 allowlist against actual modifiedPaths
+  const hasSchemaMigrations = params.modifiedPaths.some((p) =>
+    POST_COMMIT_SCHEMA_MIGRATION_RE.test(p),
+  )
+  const effectiveCheckActionKind: 'diagnose' | 'sandbox_repair' | 'production_release' =
+    params.actionKind === 'production_release' ||
+    (params.autonomyLevel === 'A3' && Boolean(autoReleaseAllowlist))
+      ? 'production_release'
+      : params.actionKind
+
+  const decision = evaluateAutonomyDecision({
+    policy: {
+      level: params.autonomyLevel,
+      ...(autoReleaseAllowlist ? { auto_release_allowlist: autoReleaseAllowlist } : {}),
+    },
+    action_kind: effectiveCheckActionKind,
+    changed_paths: params.modifiedPaths,
+    touched_symbols: params.touchedSymbols,
+    ...(exemptTestPaths.size > 0 ? { exempt_test_paths: exemptTestPaths } : {}),
+    triggered_a4_actions: params.triggeredA4,
+    independent_verified: true,
+    has_schema_migrations: hasSchemaMigrations,
+  })
+
+  if (!decision.allowed) {
+    if (params.isPrDelivery && decision.decision === 'sandbox_only_awaiting_human') {
+      return {
+        allowed: true,
+        allowPrOnly: true,
+        ...(exemptTestPaths.size > 0 ? { exemptTestPaths: [...exemptTestPaths] } : {}),
+        autoReleaseAllowlist,
+      }
+    }
+    const blockedStatus =
+      decision.decision === 'blocked_readonly' || decision.decision === 'require_human'
+        ? 'blocked'
+        : 'in_review'
+    return {
+      allowed: false,
+      blockedStatus,
+      reason: `POST_COMMIT_AUTONOMY_POLICY_BLOCKED: ${decision.reasons.join('; ')}`,
+      autoReleaseAllowlist,
+    }
+  }
+
+  return {
+    allowed: true,
+    ...(exemptTestPaths.size > 0 ? { exemptTestPaths: [...exemptTestPaths] } : {}),
+    autoReleaseAllowlist,
+  }
+}
+
 export async function withLeaseRenewal<T>(
   client: Pick<DashboardHttpClient, 'renewGlobalLock'>,
   lease: Pick<GlobalLockLease, 'lock_key' | 'lease_id' | 'fencing_token'> | null | undefined,
   fn: (signal: AbortSignal) => Promise<T>,
-  opts?: { intervalMs?: number; ttlSeconds?: number; safetyMarginSeconds?: number },
+  opts?: {
+    intervalMs?: number
+    ttlSeconds?: number
+    safetyMarginSeconds?: number
+    parentSignal?: AbortSignal
+  },
 ): Promise<T> {
   const controller = new AbortController()
+  const parentSignal = opts?.parentSignal
+
   if (!lease) {
-    return await fn(controller.signal)
+    if (parentSignal?.aborted) {
+      controller.abort(parentSignal.reason)
+      throw parentSignal.reason instanceof Error
+        ? parentSignal.reason
+        : new Error(String(parentSignal.reason ?? 'Execution aborted'))
+    }
+    const onParentAbortNoLease = () => {
+      controller.abort(parentSignal?.reason)
+    }
+    parentSignal?.addEventListener('abort', onParentAbortNoLease, { once: true })
+    try {
+      return await fn(controller.signal)
+    } finally {
+      parentSignal?.removeEventListener('abort', onParentAbortNoLease)
+    }
   }
+
   const intervalMs = opts?.intervalMs ?? 90_000
   const ttlSeconds = opts?.ttlSeconds ?? 300
   const safetyMarginMs = (opts?.safetyMarginSeconds ?? 45) * 1000
@@ -1998,21 +3053,67 @@ export async function withLeaseRenewal<T>(
 
   let lastRenewedAtMs = Date.now()
   let consecutiveFailures = 0
+  let renewInFlight = false
   let stopped = false
-  let rejectAbort: ((err: LeaseLostError) => void) | null = null
+  let deadlineTimer: ReturnType<typeof setTimeout> | null = null
+  let rejectAbort: ((err: Error) => void) | null = null
   const abortPromise = new Promise<never>((_resolve, reject) => {
     rejectAbort = reject
   })
 
-  const triggerAbort = (err: LeaseLostError) => {
+  const clearDeadlineTimer = () => {
+    if (deadlineTimer) {
+      clearTimeout(deadlineTimer)
+      deadlineTimer = null
+    }
+  }
+
+  const triggerAbort = (err: Error) => {
     if (stopped || controller.signal.aborted) return
     stopped = true
+    clearDeadlineTimer()
     controller.abort(err)
     rejectAbort?.(err)
   }
 
-  const timer = setInterval(() => {
+  const scheduleDeadlineTimer = () => {
+    clearDeadlineTimer()
     if (stopped) return
+    const remainingMs = Math.max(0, maxStaleMs - (Date.now() - lastRenewedAtMs))
+    deadlineTimer = setTimeout(() => {
+      if (stopped) return
+      const elapsedWithoutRenewal = Date.now() - lastRenewedAtMs
+      triggerAbort(
+        new LeaseLostError(
+          'LEASE_EXPIRED_TTL_GUARD',
+          `Global lock '${lease.lock_key}' deadline expired without renewal (${elapsedWithoutRenewal}ms >= ${maxStaleMs}ms)`,
+          lease.lock_key,
+          lease.fencing_token,
+        ),
+      )
+    }, remainingMs)
+    if (typeof (deadlineTimer as { unref?: () => void }).unref === 'function') {
+      ;(deadlineTimer as { unref: () => void }).unref()
+    }
+  }
+
+  const onParentAbort = () => {
+    const reason = parentSignal?.reason
+    triggerAbort(
+      reason instanceof Error ? reason : new Error(String(reason ?? 'Daemon shutdown requested')),
+    )
+  }
+  if (parentSignal?.aborted) {
+    onParentAbort()
+    throw controller.signal.reason
+  }
+  parentSignal?.addEventListener('abort', onParentAbort, { once: true })
+
+  scheduleDeadlineTimer()
+
+  const timer = setInterval(() => {
+    if (stopped || renewInFlight) return
+    renewInFlight = true
     void (async () => {
       try {
         const res = await client.renewGlobalLock({
@@ -2025,6 +3126,7 @@ export async function withLeaseRenewal<T>(
         if (res.ok) {
           lastRenewedAtMs = Date.now()
           consecutiveFailures = 0
+          scheduleDeadlineTimer()
           return
         }
         consecutiveFailures += 1
@@ -2080,6 +3182,8 @@ export async function withLeaseRenewal<T>(
             ),
           )
         }
+      } finally {
+        renewInFlight = false
       }
     })()
   }, intervalMs)
@@ -2094,11 +3198,133 @@ export async function withLeaseRenewal<T>(
   } finally {
     stopped = true
     clearInterval(timer)
+    clearDeadlineTimer()
+    parentSignal?.removeEventListener('abort', onParentAbort)
   }
 }
 
-const PLATFORM_CLI_WORKITEM_RE =
-  /(\bcli\b|@aisaaskit\/|packages\/(?:cli|kit|core)|skill\.md|\bdiscover\s+(?:brief|serp|spy|pain|keywords)\b|\bwiki\s+(?:query|write|eval)\b|\bqa\s+(?:walkthrough|billing|smoke|seo)\b|\bproject\s+(?:init|add|verify|upgrade)\b|\bgrowth\s+keyword-expand\b|\bdb\s+migrate\b|\bdeploy\s+(?:plan|push|ship)\b|aisaas-plugin-|aisaaskit-ui-craft|aisaaskit-dev|aisaaskit-site-discovery)/i
+export const PLATFORM_CLI_WORKITEM_RE =
+  /(\bcli\b|@aisaaskit\/|packages\/(?:cli|kit|core|contracts|agent|game-sdk|extractors|aisaaskit|create-aisaaskit)|services\/(?:sandbox-runner|game(?![-\w])|ml(?![-\w]))|plugins\/(?:patrol|game|ml)|skill\.md|\bdiscover\s+(?:brief|serp|spy|pain|keywords|wiki)\b|\bwiki\s+(?:query|write|eval)\b|\bqa\s+(?:walkthrough|billing|smoke|seo)\b|\bproject\s+(?:init|add|verify|upgrade)\b|\bgrowth\s+keyword-expand\b|\bdb\s+migrate\b|\bdeploy\s+(?:plan|push|ship)\b|aisaas-plugin-|aisaaskit-ui-craft|aisaaskit-dev|aisaaskit-site-discovery)/i
+
+export type WikiEvalRole = 'judge' | 'optimizer'
+
+export function inferWikiEvalRoleForTicket(
+  ticket:
+    | {
+        title?: string | null
+        type?: string | null
+        category?: string | null
+        meta?: Record<string, unknown> | null
+      }
+    | null
+    | undefined,
+): WikiEvalRole | null {
+  if (!ticket) return null
+
+  const metaRole =
+    typeof ticket.meta?.eval_role === 'string'
+      ? ticket.meta.eval_role.trim().toLowerCase()
+      : ''
+  if (metaRole === 'judge' || metaRole === 'optimizer') {
+    return metaRole
+  }
+
+  for (const rawKind of [ticket.type, ticket.category]) {
+    const kind = typeof rawKind === 'string' ? rawKind.trim().toLowerCase() : ''
+    if (kind === 'wiki_eval_judge') return 'judge'
+    if (kind === 'wiki_eval_optimize') return 'optimizer'
+  }
+
+  const title = typeof ticket.title === 'string' ? ticket.title.trim() : ''
+  if (/^\[Wiki Eval Judge\]/i.test(title)) return 'judge'
+  if (/^\[Wiki Eval Optimize\]/i.test(title)) return 'optimizer'
+
+  return null
+}
+
+function extractEvalMetaFromPayload(
+  payload?: Record<string, unknown> | null,
+): Record<string, unknown> | null {
+  if (!payload || typeof payload !== 'object') return null
+  const nested =
+    payload.meta && typeof payload.meta === 'object' && !Array.isArray(payload.meta)
+      ? (payload.meta as Record<string, unknown>)
+      : null
+  if (nested && nested.eval_role !== undefined) return nested
+  if (payload.eval_role !== undefined) {
+    return { ...(nested ?? {}), eval_role: payload.eval_role }
+  }
+  return nested
+}
+
+function extractCategoryFromPayload(
+  payload?: Record<string, unknown> | null,
+  clusterCategory?: ClusterCategoryConfig | null,
+): string | null {
+  const candidates = [
+    clusterCategory?.category_key,
+    clusterCategory?.category_id,
+    payload?.category,
+    payload?.category_key,
+    payload?.category_id,
+    payload?.cluster_category_id,
+  ]
+  for (const c of candidates) {
+    if (typeof c === 'string' && c.trim()) return c.trim()
+  }
+  return null
+}
+
+function inferWikiEvalRoleFromWorkItem(
+  item: ControlActionItem,
+  ticket?: ControlTicket | null,
+  clusterCategory?: ClusterCategoryConfig | null,
+): WikiEvalRole | null {
+  const fromItem = inferWikiEvalRoleForTicket({
+    title: item.title,
+    type:
+      typeof item.payload?.ticket_type === 'string'
+        ? item.payload.ticket_type
+        : item.kind,
+    category: extractCategoryFromPayload(item.payload, clusterCategory),
+    meta: extractEvalMetaFromPayload(item.payload),
+  })
+  if (fromItem) return fromItem
+  if (ticket) {
+    return inferWikiEvalRoleFromControlTicket(ticket, clusterCategory)
+  }
+  return null
+}
+
+function inferWikiEvalRoleFromControlTicket(
+  ticket: ControlTicket,
+  clusterCategory?: ClusterCategoryConfig | null,
+): WikiEvalRole | null {
+  return inferWikiEvalRoleForTicket({
+    title: ticket.title,
+    type: ticket.type,
+    category: extractCategoryFromPayload(ticket.payload, clusterCategory),
+    meta: extractEvalMetaFromPayload(ticket.payload),
+  })
+}
+
+function withWikiEvalRoleClient(
+  client: DashboardHttpClient,
+  evalRole: WikiEvalRole | null,
+): DashboardHttpClient {
+  if (!evalRole) return client
+  const baseHeaders = (client as unknown as { headers?: () => Record<string, string> }).headers
+  if (typeof baseHeaders !== 'function') return client
+  const scoped = Object.create(client) as DashboardHttpClient
+  ;(scoped as unknown as { headers: () => Record<string, string> }).headers = function () {
+    const h = baseHeaders.call(client)
+    if (!Object.keys(h).some((k) => k.toLowerCase() === 'x-wiki-eval-role')) {
+      h['x-wiki-eval-role'] = evalRole
+    }
+    return h
+  }
+  return scoped
+}
 
 const MARKETING_SITE_WORKITEM_RE =
   /(aisaaskit-site(?![-\w])|aisaaskit\.app|landing\s*page|docs\s*site|marketing\s*site|官网)/i
@@ -2109,10 +3335,20 @@ export function isPlatformCliWorkItem(input: {
   title?: string
   summary?: string
   description?: string
+  symptoms?: string[]
 }): boolean {
   const pid = (input.project_id ?? '').trim().toLowerCase()
   if (pid === '_platform') return true
   if (pid !== 'aisaaskit') return false
+  if (/^\[SDK Upgrade\]/i.test((input.title ?? '').trim())) {
+    return false
+  }
+  if (
+    Array.isArray(input.symptoms) &&
+    input.symptoms.some((s) => typeof s === 'string' && s.trim().toLowerCase() === 'sdk_upgrade')
+  ) {
+    return false
+  }
   const text = [input.title ?? '', input.summary ?? '', input.description ?? ''].join('\n')
   if (MARKETING_SITE_WORKITEM_RE.test(text) && (input.type ?? '').trim().toLowerCase() !== 'sdk_bug') {
     return false
@@ -2133,6 +3369,7 @@ export function resolveProjectLocalDir(
       title?: string
       summary?: string
       description?: string
+      symptoms?: string[]
     }
   },
 ): string | undefined {
@@ -2791,12 +4028,444 @@ export function stripPrivilegedEnvForReadOnly(
   return sanitized
 }
 
-function buildWikiQueryForWorkItem(projectId: string, title: string): string {
-  const parts = [
-    projectId && projectId !== '_platform' && projectId !== '_console' ? projectId.trim() : '',
-    title.trim(),
-  ].filter(Boolean)
-  return parts.join(' ').slice(0, 240).trim()
+export function cleanupEphemeralReadOnlyConfigDir(
+  target?: string | Pick<AgyDaemonInvocationAllowed, 'ephemeralConfigDir' | 'env'> | null,
+): void {
+  if (!target) return
+  const candidate =
+    typeof target === 'string'
+      ? target
+      : target.ephemeralConfigDir ?? target.env?.AISAAS_CONFIG_DIR
+  if (!candidate || !basename(candidate).startsWith('patrol-ro-config-')) return
+  try {
+    rmSync(candidate, { recursive: true, force: true })
+  } catch {
+    // Best-effort cleanup of ephemeral read-only config dir
+  }
+}
+
+const WIKI_QUERY_NOISY_BRACKET_TAG_RE =
+  /^(?:daily\s+(?:report|patrol|check|audit|digest|brief|summary)|weekly\s+(?:report|patrol|check|audit|digest|governance|review)|monthly\s+(?:report|patrol|audit)|(?:geo|seo|growth|qa|ops|patrol|site)\s+auto[-_\s]?evo|auto[-_\s]?(?:evo|patrol|heal|monitor|triage|report|alert|audit)|patrol(?:\s+alert)?|uptime(?:\s+alert)?|console\s+uptime|cron(?:\s+job)?|monitor(?:ing)?|alert|p[0-3]|sev[0-3]|自动化监控|自动监控|自动巡检|每日巡检|每日报告|日报|周报|周度(?:知识库治理|巡检|报告|复盘)|机会预研(?:\s*[a-z0-9#_-]+)?|站点巡检|wiki\s+eval(?:\s+judge)?)$/i
+
+const WIKI_QUERY_NOISY_PLAIN_PREFIX_RE =
+  /^(?:daily\s+(?:report|patrol)|weekly\s+(?:report|patrol)|(?:geo|seo|growth|qa)\s+auto[-_\s]?evo|自动化监控|自动监控|自动巡检|每日巡检|每日报告|机会预研(?:\s*[a-z0-9#_-]+)?)\s*[:：\-—–|]*\s+/i
+
+const WIKI_QUERY_GENERIC_PROJECT_IDS = new Set([
+  '_platform',
+  '_console',
+  'global',
+  'default',
+  'unknown',
+])
+
+const WIKI_QUERY_ENTITY_STOPWORDS = new Set([
+  'the',
+  'and',
+  'for',
+  'with',
+  'from',
+  'into',
+  'that',
+  'this',
+  'over',
+  'under',
+  'after',
+  'before',
+  'when',
+  'only',
+  'more',
+  'less',
+  'fix',
+  'bug',
+  'error',
+  'errors',
+  'issue',
+  'issues',
+  'fail',
+  'failed',
+  'failure',
+  'check',
+  'audit',
+  'report',
+  'patrol',
+  'daily',
+  'weekly',
+  'monthly',
+  'review',
+  'update',
+  'test',
+  'tests',
+  'auto',
+  'automated',
+  'alert',
+  'monitor',
+  'monitoring',
+  'site',
+  'page',
+  'pages',
+  'ticket',
+  'task',
+  'run',
+  'runs',
+  'qa',
+  'http',
+  'https',
+  'www',
+  'com',
+  'app',
+  'org',
+  'net',
+  'io',
+  'dev',
+])
+
+const WIKI_QUERY_HIGH_SIGNAL_ENTITIES = new Set([
+  'paddle',
+  'stripe',
+  'polar',
+  'creem',
+  'cloudflare',
+  'workers',
+  'wrangler',
+  'd1',
+  'r2',
+  'kv',
+  'mcp',
+  'seo',
+  'geo',
+  'cls',
+  'csp',
+  'ssr',
+  'fouc',
+  'oauth',
+  'hreflang',
+  'canonical',
+  'sitemap',
+  'indexnow',
+  'gsc',
+  'bing',
+  'adsense',
+  'adsterra',
+  'shopify',
+  'tiktok',
+  'amazon',
+  'youtube',
+  'reddit',
+  'github',
+  'openseo',
+  'playwright',
+  'astro',
+  'credits',
+  'billing',
+  'checkout',
+  'webhook',
+  'migration',
+  'quota',
+  'funnel',
+  'paywall',
+  'pricing',
+  'retention',
+  'solver',
+  'onboarding',
+  'subscription',
+  'csv',
+  'pdf',
+  'wcag',
+  'dmarc',
+  'spf',
+  'b2b',
+  'saas',
+  'wiki',
+  'rag',
+  'lora',
+  'llms',
+  'robots',
+  'schema',
+  'json-ld',
+  'jsonld',
+])
+
+const WIKI_QUERY_CJK_NOISE_RE =
+  /^(?:排查|优化|修复|异常|告警|问题|失败|任务|处理|分析|治理|汇总|检查|更新|监控|巡检|报告|日报|周报|复盘|自动|自动化|验证|跟进|清理|升级|提升|引用率|需求|拆解)$/
+
+function stripNoisyWikiTitlePrefixes(rawTitle: string): string {
+  let text = rawTitle.trim()
+  if (!text) return ''
+
+  // Repeatedly strip noisy leading [tag] / 【tag】 template prefixes; unwrap meaningful tags like [Shopify].
+  for (let i = 0; i < 6; i += 1) {
+    const bracketMatch = /^\s*(?:\[([^\]]{1,64})\]|【([^】]{1,64})】)\s*[-:|—–：]*\s*/.exec(text)
+    if (!bracketMatch) break
+    const inner = (bracketMatch[1] ?? bracketMatch[2] ?? '').trim()
+    const rest = text.slice(bracketMatch[0].length)
+    if (WIKI_QUERY_NOISY_BRACKET_TAG_RE.test(inner)) {
+      text = rest
+    } else {
+      text = `${inner} ${rest}`.trim()
+      break
+    }
+  }
+
+  // Strip unbracketed noisy template prefixes (e.g. "Daily Patrol: ...", "机会预研 03: ...")
+  for (let i = 0; i < 3; i += 1) {
+    const next = text.replace(WIKI_QUERY_NOISY_PLAIN_PREFIX_RE, '').trim()
+    if (next === text) break
+    text = next
+  }
+
+  // Strip pure ISO date tokens like "(2026-12-28)" or "2026-12-28"
+  text = text
+    .replace(/\(\s*\d{4}-\d{2}-\d{2}\s*\)/g, ' ')
+    .replace(/\b\d{4}-\d{2}-\d{2}\b/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+
+  if (!text) {
+    return rawTitle.replace(/[[\]【】]/g, ' ').replace(/\s+/g, ' ').trim()
+  }
+  return text
+}
+
+function extractCoreBusinessEntities(
+  cleanedTitle: string,
+  normalizedProject: string,
+  maxEntities = 3,
+): string[] {
+  const seen = new Set<string>()
+  const projectLower = normalizedProject.toLowerCase()
+  if (projectLower) seen.add(projectLower)
+  const scored: Array<{ token: string; score: number; order: number }> = []
+  let order = 0
+
+  // 1. Domain/file identifiers & technical/business Latin tokens
+  const latinMatches =
+    cleanedTitle.match(/[A-Za-z0-9][A-Za-z0-9._-]{1,40}/g) ?? []
+  for (const rawTok of latinMatches) {
+    const tok = rawTok.replace(/^[._-]+|[._-]+$/g, '')
+    if (!tok || tok.length < 2) continue
+    const lower = tok.toLowerCase()
+    if (/^\d+(?:\.\d+)?$/.test(tok)) continue
+    if (WIKI_QUERY_ENTITY_STOPWORDS.has(lower) || seen.has(lower)) continue
+    if (projectLower && (lower === `${projectLower}.com` || lower === `${projectLower}.app`)) {
+      // Domain matching project_id already carries project identity; boost once as domain only if helpful
+      seen.add(lower)
+      scored.push({ token: tok, score: 6, order: order++ })
+      continue
+    }
+
+    let score = 0
+    if (WIKI_QUERY_HIGH_SIGNAL_ENTITIES.has(lower)) {
+      score = 10
+    } else if (/\.[a-z]{2,6}$/i.test(tok) && !/^\d/.test(tok)) {
+      // File or domain like llms.txt, wrangler.jsonc, robots.txt, anglecue.app
+      score = 9
+    } else if (/^[A-Z0-9]{2,8}$/.test(tok) && /[A-Z]/.test(tok)) {
+      // Acronym like MCP, SEO, GEO, CLS, D1, B2B, CSV
+      score = 8
+    } else if (/^[A-Z][a-z]+[A-Z][A-Za-z0-9]*$/.test(tok) || /[-_]/.test(tok)) {
+      // PascalCase/camelCase or kebab/snake identifier
+      score = 7
+    } else if (/^[A-Z][a-z]{2,}$/.test(tok)) {
+      // Proper noun / product name (e.g. Paddle, Shopify, Karpathy)
+      score = 6
+    } else if (tok.length >= 4) {
+      score = 3
+    }
+
+    if (score >= 6) {
+      seen.add(lower)
+      scored.push({ token: tok, score, order: order++ })
+    }
+  }
+
+  // 2. Meaningful CJK business terms (2-6 chars) if Latin entity slots remain
+  const cjkSegments = cleanedTitle.match(/[\u4e00-\u9fff]{2,8}/g) ?? []
+  for (const seg of cjkSegments) {
+    if (WIKI_QUERY_CJK_NOISE_RE.test(seg) || seen.has(seg)) continue
+    // Trim common trailing/leading generic ops verbs from longer CJK chunks
+    const trimmed = seg
+      .replace(/^(?:关于|针对|进行|完成|自动|每日|周度)/, '')
+      .replace(/(?:排查|优化|修复|异常|告警|问题|失败|任务|处理|分析|治理|汇总|检查|更新|验证|拆解|引用率)$/, '')
+    const candidate = trimmed.length >= 2 ? trimmed : seg
+    if (candidate.length < 2 || WIKI_QUERY_CJK_NOISE_RE.test(candidate) || seen.has(candidate)) {
+      continue
+    }
+    seen.add(candidate)
+    scored.push({ token: candidate, score: 5, order: order++ })
+  }
+
+  return scored
+    .sort((a, b) => b.score - a.score || a.order - b.order)
+    .slice(0, maxEntities)
+    .map((item) => item.token)
+}
+
+export function buildWikiQueryForWorkItem(projectId: string, title: string): string {
+  const rawProject = projectId.trim()
+  const normalizedProject =
+    rawProject && !WIKI_QUERY_GENERIC_PROJECT_IDS.has(rawProject.toLowerCase()) ? rawProject : ''
+  const cleanedTitle = stripNoisyWikiTitlePrefixes(title)
+
+  const parts: string[] = []
+  if (normalizedProject) {
+    const projectRegex = new RegExp(
+      `\\b${normalizedProject.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`,
+      'i',
+    )
+    // Ensure project_id receives 2x lexical weight (once if already in cleanedTitle, twice otherwise)
+    parts.push(normalizedProject)
+    if (!projectRegex.test(cleanedTitle)) {
+      parts.push(normalizedProject)
+    }
+  }
+
+  const coreEntities = extractCoreBusinessEntities(cleanedTitle, normalizedProject, 3)
+  const entityBoost = coreEntities.join(' ')
+
+  if (cleanedTitle) {
+    // Reserve room for entity boost tokens if cleanedTitle is very long
+    const prefixLen = parts.join(' ').length + (parts.length > 0 ? 1 : 0)
+    const boostReserve = entityBoost ? Math.min(entityBoost.length + 1, 72) : 0
+    const maxTitleChars = Math.max(40, 240 - prefixLen - boostReserve)
+    parts.push(cleanedTitle.slice(0, maxTitleChars).trim())
+  }
+
+  if (entityBoost) {
+    parts.push(entityBoost)
+  }
+
+  return parts.filter(Boolean).join(' ').replace(/\s+/g, ' ').slice(0, 240).trim()
+}
+
+export function formatWikiRagTelemetryLine(params: {
+  ticketId?: string | null
+  projectId?: string | null
+  hits: number
+  timedOut: boolean
+  latencyMs: number
+  slugs: string[]
+}): string {
+  const ticket = (params.ticketId ?? '').trim() || 'none'
+  const project = (params.projectId ?? '').trim() || 'none'
+  const hits = Math.max(0, Math.floor(params.hits))
+  const timeout = params.timedOut ? 'true' : 'false'
+  const latencyMs = Math.max(0, Math.round(params.latencyMs))
+  const cleanedSlugs = params.slugs
+    .map((s) => s.trim().replace(/\s+/g, '_'))
+    .filter(Boolean)
+  const slugs = cleanedSlugs.length > 0 ? cleanedSlugs.join(',') : 'none'
+  return `[patrol-daemon] wiki_rag ticket=${ticket} project=${project} hits=${hits} timeout=${timeout} latency_ms=${latencyMs} slugs=${slugs}`
+}
+
+const wikiRagClientCache = new WeakMap<
+  object,
+  Map<string, { expiresAtMs: number; pages: OpportunityWikiQueryPage[] }>
+>()
+
+export async function hydrateWikiKnowledgeForWorkItem(params: {
+  client: Pick<DashboardHttpClient, 'queryOpportunityWiki'> &
+    Partial<Pick<DashboardHttpClient, 'queryOpportunityWikiWithMeta'>>
+  ticketId?: string | null
+  projectId: string
+  title: string
+  limit?: number
+  timeoutMs?: number
+  bypassCache?: boolean
+  cacheTtlMs?: number
+  nowMs?: number
+  onLog?: (line: string) => void
+}): Promise<{
+  query: string
+  pages: OpportunityWikiQueryPage[]
+  timedOut: boolean
+  latencyMs: number
+  cacheHit?: boolean
+  logLine: string
+}> {
+  const query = buildWikiQueryForWorkItem(params.projectId, params.title)
+  const limit = params.limit ?? 4
+  const envWikiTimeoutRaw = Number(process.env.AISAAS_WIKI_RAG_TIMEOUT_MS)
+  const envWikiTimeoutMs =
+    Number.isFinite(envWikiTimeoutRaw) && envWikiTimeoutRaw >= 500 && envWikiTimeoutRaw <= 30_000
+      ? Math.round(envWikiTimeoutRaw)
+      : undefined
+  const timeoutMs = params.timeoutMs ?? envWikiTimeoutMs ?? DEFAULT_WIKI_QUERY_TIMEOUT_MS
+  const cacheTtlMs = params.cacheTtlMs ?? DEFAULT_WIKI_RAG_CACHE_TTL_MS
+  const nowMs = params.nowMs ?? Date.now()
+  const cacheKey = `${params.projectId}|${limit}|${query}`
+  let pages: OpportunityWikiQueryPage[] = []
+  let timedOut = false
+  let latencyMs = 0
+  let cacheHit = false
+
+  if (!params.bypassCache && cacheTtlMs > 0 && typeof params.client === 'object' && params.client !== null) {
+    const clientBucket = wikiRagClientCache.get(params.client)
+    const cached = clientBucket?.get(cacheKey)
+    if (cached && cached.expiresAtMs > nowMs) {
+      pages = cached.pages
+      cacheHit = true
+    } else if (cached) {
+      clientBucket?.delete(cacheKey)
+    }
+  }
+
+  if (!cacheHit) {
+    if (typeof params.client.queryOpportunityWikiWithMeta === 'function') {
+      const res = await params.client.queryOpportunityWikiWithMeta({ query, limit, timeoutMs })
+      pages = res.pages
+      timedOut = res.timedOut
+      latencyMs = res.latencyMs
+    } else {
+      const startedAt = Date.now()
+      try {
+        pages = await params.client.queryOpportunityWiki({ query, limit, timeoutMs })
+      } catch (err) {
+        const errName = err instanceof Error ? err.name : ''
+        const errMsg = err instanceof Error ? err.message : String(err ?? '')
+        timedOut =
+          errName === 'TimeoutError' ||
+          errName === 'AbortError' ||
+          /\b(timeout|timed out|aborted)\b/i.test(errMsg)
+        pages = []
+      }
+      latencyMs = Math.max(0, Date.now() - startedAt)
+    }
+
+    if (
+      !params.bypassCache &&
+      cacheTtlMs > 0 &&
+      !timedOut &&
+      pages.length > 0 &&
+      typeof params.client === 'object' &&
+      params.client !== null
+    ) {
+      let clientBucket = wikiRagClientCache.get(params.client)
+      if (!clientBucket) {
+        clientBucket = new Map()
+        wikiRagClientCache.set(params.client, clientBucket)
+      }
+      if (clientBucket.size >= 64) {
+        const oldestKey = clientBucket.keys().next().value
+        if (oldestKey !== undefined) clientBucket.delete(oldestKey)
+      }
+      clientBucket.set(cacheKey, { expiresAtMs: nowMs + cacheTtlMs, pages })
+    }
+  }
+
+  const logLine = formatWikiRagTelemetryLine({
+    ticketId: params.ticketId,
+    projectId: params.projectId,
+    hits: pages.length,
+    timedOut,
+    latencyMs,
+    slugs: pages.map((p) => p.slug || p.title),
+  })
+  if (params.onLog) {
+    params.onLog(logLine)
+  } else {
+    process.stderr.write(`${logLine}\n`)
+  }
+  return { query, pages, timedOut, latencyMs, cacheHit, logLine }
 }
 
 export function buildAgyDaemonInvocation(
@@ -2852,29 +4521,43 @@ export function buildAgyDaemonInvocation(
   const ticketType =
     typeof item.payload?.ticket_type === 'string' && item.payload.ticket_type.trim()
       ? item.payload.ticket_type.trim()
-      : undefined
+      : item.kind?.trim() || undefined
   const payloadExecutionMode =
     item.payload?.execution_mode === 'research_analysis' ||
     item.payload?.execution_mode === 'scoped_repair' ||
-    item.payload?.execution_mode === 'read_only_diagnose'
+    item.payload?.execution_mode === 'read_only_diagnose' ||
+    item.payload?.execution_mode === 'remote_api_ops'
       ? item.payload.execution_mode
       : undefined
   const explicitExecutionMode = input.executionMode ?? payloadExecutionMode
-  const isResearchMode =
-    explicitExecutionMode === 'research_analysis' ||
-    (!explicitExecutionMode &&
-      (item.payload?.analysis_mode === 'research_analysis' ||
-        Boolean(ticketType && RESEARCH_TICKET_TYPES.has(ticketType))))
+  const remoteOpsClass = classifyRemoteApiOpsWorkItem({
+    executionMode: explicitExecutionMode,
+    analysisMode:
+      typeof item.payload?.analysis_mode === 'string' ? item.payload.analysis_mode : undefined,
+    ticketType,
+    assignedSkillId:
+      input.assignedSkillId ??
+      (typeof item.payload?.assigned_skill_id === 'string'
+        ? item.payload.assigned_skill_id
+        : undefined),
+    title: item.title,
+    payload: item.payload,
+  })
 
-  const mode: AgyDaemonMode = explicitExecutionMode
-    ? explicitExecutionMode === 'scoped_repair' && effectiveAutonomy === 'A1'
+  const mode: AgyDaemonMode =
+    explicitExecutionMode === 'read_only_diagnose'
       ? 'read_only_diagnose'
-      : explicitExecutionMode
-    : isResearchMode
-      ? 'research_analysis'
-      : effectiveAutonomy === 'A1' || actionKind === 'diagnose'
-        ? 'read_only_diagnose'
-        : 'scoped_repair'
+      : remoteOpsClass.isRemoteApiOps
+        ? 'remote_api_ops'
+        : remoteOpsClass.isResearch
+          ? 'research_analysis'
+          : explicitExecutionMode
+            ? explicitExecutionMode === 'scoped_repair' && effectiveAutonomy === 'A1'
+              ? 'read_only_diagnose'
+              : explicitExecutionMode
+            : effectiveAutonomy === 'A1' || actionKind === 'diagnose'
+              ? 'read_only_diagnose'
+              : 'scoped_repair'
 
   const requiredRole =
     typeof item.payload?.required_role === 'string' && item.payload.required_role.trim()
@@ -2925,16 +4608,27 @@ export function buildAgyDaemonInvocation(
     (typeof item.source_ref === 'string' && item.source_ref.trim()) ||
     ''
   const shouldUseFallbackSmokeUrl =
-    item.project_id !== '_platform' && item.project_id !== '_console' && mode !== 'research_analysis'
+    item.project_id !== '_platform' &&
+    item.project_id !== '_console' &&
+    mode !== 'research_analysis' &&
+    mode !== 'remote_api_ops'
   const targetUrl =
     explicitTargetUrl || (shouldUseFallbackSmokeUrl ? input.smokeUrl?.trim() || '' : '')
 
   const guardrailHeader =
-    mode === 'research_analysis'
+    mode === 'remote_api_ops'
+      ? [
+          `AUTONOMY GUARDRAIL: REMOTE API OPS MODE (NO GIT WORKTREE — CONSOLE/REMOTE API EXECUTION).`,
+          `- Ticket type is '${ticketType ?? 'wiki_curate'}'. Do NOT create local code commits, do NOT run \`git push\`, and do NOT deploy Cloudflare Workers.`,
+          '- Execute the task via `aisaaskit` CLI / Console API (e.g. `aisaaskit discover wiki ...`), verify remote state readback, and cite exact run IDs (e.g. `wer-*`) or Wiki slugs (`wiki:<slug>`) in `evidence_refs`.',
+          '- Return structured JSON: { "verdict": "passed"|"failed"|"inconclusive", "resolution": "fixed"|"needs_review"|"blocked", "summary": string, "verified_facts": string[], "completed_steps": string[], "dead_ends": string[], "next_actions": string[], "open_blockers": string[], "evidence_refs": string[] }.',
+          '- Set "resolution": "fixed" when remote API operations succeeded and are verifiable via Console readback.',
+        ]
+      : mode === 'research_analysis'
       ? [
           `AUTONOMY GUARDRAIL: RESEARCH & ANALYSIS MODE (READ-ONLY — NO CODE EDITS).`,
           `- Ticket type is '${ticketType ?? 'research'}'. Do NOT make blind code edits, NEVER mutate production, NEVER commit, push, or deploy.`,
-          '- PRIVILEGE SEPARATION: Deploy/cloud secrets are stripped and `AISAAS_EXECUTION_MODE=read_only` is active; NEVER invoke `aisaaskit growth cred exec` or modify any workspace file.',
+          '- PRIVILEGE SEPARATION: Deploy/cloud secrets are stripped and `AISAAS_EXECUTION_MODE=read_only` is active; NEVER invoke `aisaaskit console cred exec` or modify any workspace file.',
           '- Research and analyze the idea/topic thoroughly: market & SEO demand, competitor strengths/weaknesses/pricing/SEO gaps, technical feasibility, and concrete recommended next steps.',
           '- Return structured JSON: { "verdict": "passed"|"failed"|"inconclusive", "resolution": "needs_review"|"blocked", "summary": string, "verified_facts": string[], "completed_steps": string[], "dead_ends": string[], "next_actions": string[], "open_blockers": string[], "evidence_refs": string[] }.',
           '- Always set "resolution": "needs_review" when analysis is complete so a human can review the report (never auto-close research/idea tickets).',
@@ -2943,7 +4637,7 @@ export function buildAgyDaemonInvocation(
         ? [
             'AUTONOMY GUARDRAIL: A1 READ-ONLY DIAGNOSTIC MODE.',
             '- You MUST operate strictly in read-only diagnostic mode.',
-            '- NEVER edit files, NEVER mutate production, NEVER deploy, NEVER commit or push changes, and NEVER invoke `aisaaskit growth cred exec` (`AISAAS_EXECUTION_MODE=read_only`).',
+            '- NEVER edit files, NEVER mutate production, NEVER deploy, NEVER commit or push changes, and NEVER invoke `aisaaskit console cred exec` (`AISAAS_EXECUTION_MODE=read_only`).',
             '- Gather read-only evidence and return structured JSON findings: { "verdict": "passed"|"failed"|"inconclusive", "resolution": "needs_review"|"blocked", "summary": string, "verified_facts": string[], "completed_steps": string[], "dead_ends": string[], "next_actions": string[], "open_blockers": string[], "evidence_refs": string[] }.',
           ]
         : [
@@ -2951,7 +4645,9 @@ export function buildAgyDaemonInvocation(
             `- Operate within the scoped project workdir/branch${workdir ? ` (${workdir})` : ''}${branch ? ` on branch '${branch}'` : ''}.`,
             ...(input.isolatedWorktree
               ? [
-                  `- ISOLATED GIT WORKTREE: 当前已位于隔离 worktree（${workdir}，隔离分支 ${input.isolatedWorktree.worktreeBranch ?? `patrol/tk-${input.ticketId ?? 'work'}`}，基于 ${input.isolatedWorktree.baseRef}）。请直接在当前隔离分支完成改码、本地测试与 git commit，严禁修改原主仓目录（${input.isolatedWorktree.mainRepoPath}）。`,
+                  input.isolatedWorktree.deliveryMode === 'pull_request'
+                    ? `- EPHEMERAL TENANT REPO CLONE: 当前已位于基于 GitHub App 短效令牌克隆的临时目录（${workdir}，修复分支 ${input.isolatedWorktree.worktreeBranch ?? `aisaas/tk-${input.ticketId ?? 'work'}`}，目标仓库 ${input.isolatedWorktree.githubRepo ?? 'tenant repo'}，基于 ${input.isolatedWorktree.baseRef}）。请直接在当前分支完成改码、本地测试与 git commit，严禁自行 git push 或修改远端 URL（推送与 Pull Request 交付由 Orchestrator Host 统一通过 GIT_ASKPASS 完成）。`
+                    : `- ISOLATED GIT WORKTREE: 当前已位于隔离 worktree（${workdir}，隔离分支 ${input.isolatedWorktree.worktreeBranch ?? `patrol/tk-${input.ticketId ?? 'work'}`}，基于 ${input.isolatedWorktree.baseRef}）。请直接在当前隔离分支完成改码、本地测试与 git commit，严禁修改原主仓目录（${input.isolatedWorktree.mainRepoPath}）。`,
                 ]
               : []),
             '- ACTION-FIRST DEFAULT: Execute safe local edits, builds, tests, and worktree branch commits autonomously without pausing for routine confirmation.',
@@ -3109,10 +4805,25 @@ export function buildAgyDaemonInvocation(
   rawEnv.SSH_CONNECTION = 'local'
   rawEnv.TMPDIR = DEFAULT_WORKTREE_BASE_DIR
 
-  const env =
-    mode === 'research_analysis' || mode === 'read_only_diagnose'
-      ? stripPrivilegedEnvForReadOnly(rawEnv)
+  const isReadOnlyMode = mode === 'research_analysis' || mode === 'read_only_diagnose'
+  const env = isReadOnlyMode
+    ? stripPrivilegedEnvForReadOnly(rawEnv)
+    : mode === 'remote_api_ops'
+      ? { ...rawEnv, AISAAS_EXECUTION_MODE: 'remote_api_ops', GIT_TERMINAL_PROMPT: '0' }
       : { ...rawEnv, AISAAS_EXECUTION_MODE: 'scoped_repair' }
+  const resolvedWikiEvalRole =
+    input.wikiEvalRole !== undefined
+      ? input.wikiEvalRole
+      : inferWikiEvalRoleFromWorkItem(item, input.ticketContext?.ticket)
+  if (resolvedWikiEvalRole) {
+    env.AISAAS_WIKI_EVAL_ROLE = resolvedWikiEvalRole
+  } else {
+    delete env.AISAAS_WIKI_EVAL_ROLE
+  }
+  const ephemeralConfigDir =
+    isReadOnlyMode && env.AISAAS_CONFIG_DIR && basename(env.AISAAS_CONFIG_DIR).startsWith('patrol-ro-config-')
+      ? env.AISAAS_CONFIG_DIR
+      : undefined
 
   const vendorFamily = extractVendorModelFamily(effectiveModel, effectiveHarness)
 
@@ -3126,6 +4837,7 @@ export function buildAgyDaemonInvocation(
     command,
     args,
     env,
+    ...(ephemeralConfigDir ? { ephemeralConfigDir } : {}),
     cwd: workdir,
     prompt,
     model: effectiveModel,
@@ -3138,6 +4850,226 @@ export function buildAgyDaemonInvocation(
 function toStringArray(value: unknown): string[] {
   if (!Array.isArray(value)) return []
   return value.map((v) => String(v)).filter((s) => s.trim().length > 0)
+}
+
+function isAgyStructuredJsonObject(obj: Record<string, unknown>): boolean {
+  return 'verdict' in obj || 'resolution' in obj || 'summary' in obj
+}
+
+function scanBalancedJsonObjects(text: string): Array<Record<string, unknown>> {
+  const found: Array<Record<string, unknown>> = []
+  let i = 0
+  while (i < text.length) {
+    const start = text.indexOf('{', i)
+    if (start < 0) break
+    let depth = 0
+    let inString = false
+    let escaped = false
+    let end = -1
+    for (let j = start; j < text.length; j++) {
+      const ch = text[j]
+      if (inString) {
+        if (escaped) {
+          escaped = false
+        } else if (ch === '\\') {
+          escaped = true
+        } else if (ch === '"') {
+          inString = false
+        }
+        continue
+      }
+      if (ch === '"') {
+        inString = true
+      } else if (ch === '{') {
+        depth++
+      } else if (ch === '}') {
+        depth--
+        if (depth === 0) {
+          end = j
+          break
+        }
+      }
+    }
+    if (end > start) {
+      const slice = text.slice(start, end + 1)
+      try {
+        const obj = JSON.parse(slice) as unknown
+        if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+          found.push(obj as Record<string, unknown>)
+          i = end + 1
+          continue
+        }
+      } catch {
+        // Not valid JSON (e.g., prose `{foo}` or JS snippet); continue after start
+      }
+    }
+    i = start + 1
+  }
+  return found
+}
+
+function extractStructuredJsonObjectFromText(
+  rawResultText: string,
+): Record<string, unknown> | undefined {
+  // 1. Try fenced markdown blocks first (scanning from last to first), preferring objects with verdict/resolution/summary
+  const fencedObjects: Array<Record<string, unknown>> = []
+  const fenceRegex = /```(?:json)?\s*([\s\S]*?)```/gi
+  let match: RegExpExecArray | null
+  while ((match = fenceRegex.exec(rawResultText)) !== null) {
+    const block = (match[1] ?? '').trim()
+    if (!block) continue
+    try {
+      const obj = JSON.parse(block) as unknown
+      if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+        fencedObjects.push(obj as Record<string, unknown>)
+        continue
+      }
+    } catch {
+      // fall through to balanced scan within block
+    }
+    const nested = scanBalancedJsonObjects(block)
+    for (const obj of nested) {
+      fencedObjects.push(obj)
+    }
+  }
+  for (let idx = fencedObjects.length - 1; idx >= 0; idx--) {
+    if (isAgyStructuredJsonObject(fencedObjects[idx]!)) {
+      return fencedObjects[idx]
+    }
+  }
+
+  // 2. Scan balanced top-level `{...}` blocks across the full text (preferring the last structured domain object)
+  const balancedObjects = scanBalancedJsonObjects(rawResultText)
+  for (let idx = balancedObjects.length - 1; idx >= 0; idx--) {
+    if (isAgyStructuredJsonObject(balancedObjects[idx]!)) {
+      return balancedObjects[idx]
+    }
+  }
+
+  // 3. Fallback to last valid plain JSON object from fenced blocks, then full text
+  if (fencedObjects.length > 0) {
+    return fencedObjects[fencedObjects.length - 1]
+  }
+  if (balancedObjects.length > 0) {
+    return balancedObjects[balancedObjects.length - 1]
+  }
+  return undefined
+}
+
+function isAgyProcessOk(agyRes: AgyExecutionResult): boolean {
+  if (typeof agyRes.process_ok === 'boolean') return agyRes.process_ok
+  if (agyRes.timed_out) return false
+  if (agyRes.exit_code !== 0) return false
+  if (agyRes.error && agyRes.error.trim().length > 0) return false
+  return true
+}
+
+export function classifyAgyExecutionOutcome(
+  agyRes: AgyExecutionResult,
+  activeHarness: CodingCliHarness,
+): {
+  processOk: boolean
+  domainVerdictFailed: boolean
+  failureCategory: FailureCategory | null
+  failureCode: string | null
+  runReason: string
+  handoffOpenBlockers: string[]
+} {
+  const processOk = isAgyProcessOk(agyRes)
+  const domainVerdictFailed =
+    typeof agyRes.domain_verdict_failed === 'boolean'
+      ? agyRes.domain_verdict_failed
+      : !agyRes.ok && processOk && agyRes.verdict === 'failed'
+
+  if (agyRes.ok) {
+    return {
+      processOk: true,
+      domainVerdictFailed: false,
+      failureCategory: null,
+      failureCode: null,
+      runReason: 'agy_execution_passed',
+      handoffOpenBlockers: agyRes.open_blockers ?? agyRes.dead_ends,
+    }
+  }
+
+  if (processOk && domainVerdictFailed) {
+    const explicitBlockers =
+      agyRes.open_blockers && agyRes.open_blockers.length > 0
+        ? agyRes.open_blockers
+        : agyRes.dead_ends.length > 0
+          ? agyRes.dead_ends
+          : agyRes.summary.trim()
+            ? [agyRes.summary.trim().slice(0, 300)]
+            : []
+    return {
+      processOk: true,
+      domainVerdictFailed: true,
+      failureCategory:
+        agyRes.resolution === 'blocked' ? 'permission_or_budget_blocked' : 'evaluation_drift',
+      failureCode: 'agent_verdict_failed',
+      runReason: 'agent_verdict_failed',
+      handoffOpenBlockers: explicitBlockers,
+    }
+  }
+
+  const errText = `${agyRes.error ?? ''} ${agyRes.summary ?? ''}`
+  if (/POST_COMMIT_READ_ONLY_PROTECTION_ZONE_VIOLATION/i.test(errText)) {
+    return {
+      processOk: false,
+      domainVerdictFailed: false,
+      failureCategory: 'permission_or_budget_blocked',
+      failureCode: 'POST_COMMIT_READ_ONLY_PROTECTION_ZONE_VIOLATION',
+      runReason: 'post_commit_protection_zone_violation',
+      handoffOpenBlockers: [
+        agyRes.error ?? 'POST_COMMIT_READ_ONLY_PROTECTION_ZONE_VIOLATION',
+        ...(agyRes.open_blockers ?? agyRes.dead_ends),
+      ],
+    }
+  }
+  if (/READ_ONLY_PROTECTION_ZONE_VIOLATION/i.test(errText)) {
+    return {
+      processOk: false,
+      domainVerdictFailed: false,
+      failureCategory: 'permission_or_budget_blocked',
+      failureCode: 'READ_ONLY_PROTECTION_ZONE_VIOLATION',
+      runReason: 'protection_zone_violation',
+      handoffOpenBlockers: [
+        agyRes.error ?? 'READ_ONLY_PROTECTION_ZONE_VIOLATION',
+        ...(agyRes.open_blockers ?? agyRes.dead_ends),
+      ],
+    }
+  }
+  if (/Observation-Window Guard|active_experiment_observation_window|observation_window_locked/i.test(errText)) {
+    return {
+      processOk: false,
+      domainVerdictFailed: false,
+      failureCategory: 'permission_or_budget_blocked',
+      failureCode: 'OBSERVATION_WINDOW_GUARD',
+      runReason: 'observation_window_guard',
+      handoffOpenBlockers: [
+        agyRes.error ?? 'OBSERVATION_WINDOW_GUARD',
+        ...(agyRes.open_blockers ?? agyRes.dead_ends),
+      ],
+    }
+  }
+
+  const failureCode = agyRes.timed_out
+    ? `${activeHarness}_timeout`
+    : agyRes.exit_code === 0
+      ? `${activeHarness}_output_error`
+      : `${activeHarness}_exit_${agyRes.exit_code}`
+
+  return {
+    processOk: false,
+    domainVerdictFailed: false,
+    failureCategory: 'tool_or_cli_error',
+    failureCode,
+    runReason: agyRes.timed_out ? 'agy_execution_timed_out' : 'agy_execution_failed',
+    handoffOpenBlockers: [
+      agyRes.error ?? (agyRes.timed_out ? 'agy_execution_timed_out' : 'agy_execution_failed'),
+      ...(agyRes.open_blockers ?? agyRes.dead_ends),
+    ],
+  }
 }
 
 export function parseAgyJsonOutput(
@@ -3230,21 +5162,7 @@ export function parseAgyJsonOutput(
             ? parsed.message
             : undefined
   if (rawResultText) {
-    const fencedMatch = rawResultText.match(/```(?:json)?\s*(\{[\s\S]*?\})\s*```/i)
-    const candidates = [fencedMatch?.[1], rawResultText.trim().match(/\{[\s\S]*\}/)?.[0]].filter(
-      (c): c is string => Boolean(c),
-    )
-    for (const candidate of candidates) {
-      try {
-        const obj = JSON.parse(candidate) as unknown
-        if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
-          inner = obj as Record<string, unknown>
-          break
-        }
-      } catch {
-        // try next candidate
-      }
-    }
+    inner = extractStructuredJsonObjectFromText(rawResultText)
   }
 
   const usage =
@@ -3273,10 +5191,34 @@ export function parseAgyJsonOutput(
         : fallback.durationMs
 
   const parsedStatus = typeof parsed?.status === 'string' ? parsed.status.toUpperCase() : ''
-  const parsedErrorText =
-    typeof parsed?.error === 'string' && parsed.error.trim()
-      ? parsed.error.trim()
-      : undefined
+  const parsedErrorText = (() => {
+    if (typeof parsed?.error === 'string' && parsed.error.trim()) {
+      return parsed.error.trim()
+    }
+    if (parsed?.error && typeof parsed.error === 'object' && !Array.isArray(parsed.error)) {
+      const errObj = parsed.error as Record<string, unknown>
+      const msg =
+        typeof errObj.message === 'string' && errObj.message.trim()
+          ? errObj.message.trim()
+          : typeof errObj.error === 'string' && errObj.error.trim()
+            ? errObj.error.trim()
+            : typeof errObj.detail === 'string' && errObj.detail.trim()
+              ? errObj.detail.trim()
+              : undefined
+      const code =
+        typeof errObj.code === 'string' && errObj.code.trim() ? errObj.code.trim() : undefined
+      if (code && msg) return `${code}: ${msg}`
+      if (msg) return msg
+      if (code) return code
+      try {
+        const serialized = JSON.stringify(errObj)
+        if (serialized && serialized !== '{}') return serialized
+      } catch {
+        // ignore
+      }
+    }
+    return undefined
+  })()
   const isError =
     Boolean(parsed?.is_error) ||
     parsedStatus === 'ERROR' ||
@@ -3302,6 +5244,7 @@ export function parseAgyJsonOutput(
         : `agy exited with code ${fallback.exitCode}`
   }
 
+  const processOk = !isError && fallback.exitCode === 0
   const rawVerdict = inner?.verdict ?? parsed?.verdict
   const parsedVerdict = VerdictSchema.safeParse(rawVerdict)
   const verdict: Verdict = parsedVerdict.success
@@ -3309,7 +5252,8 @@ export function parseAgyJsonOutput(
     : isError
       ? 'failed'
       : 'passed'
-  const ok = !isError && verdict !== 'failed'
+  const domainVerdictFailed = processOk && verdict === 'failed'
+  const ok = processOk && verdict !== 'failed'
 
   const summary =
     (typeof inner?.summary === 'string' && inner.summary.trim()) ||
@@ -3347,6 +5291,8 @@ export function parseAgyJsonOutput(
 
   return {
     ok,
+    process_ok: processOk,
+    domain_verdict_failed: domainVerdictFailed,
     verdict,
     ...(resolution ? { resolution } : {}),
     duration_ms: Number.isFinite(durationMs) && durationMs > 0 ? Math.round(durationMs) : fallback.durationMs,
@@ -3377,13 +5323,106 @@ export async function runLiveAgyExecutor(
   const started = Date.now()
   const timeoutMs = opts?.timeoutMs ?? 930_000
   const killGraceMs = opts?.killGraceMs ?? 2_000
-  const harness = invocation.harness ?? detectCodingHarnessFromCommand(invocation.command, 'agy')
+
+  let effectiveCommand = invocation.command
+  let effectiveHarness: CodingCliHarness =
+    invocation.harness ?? detectCodingHarnessFromCommand(invocation.command, 'agy')
+  let effectiveModel = invocation.model
+  let effectiveArgs = invocation.args
+
+  if (!isExecutableBinaryAvailable(effectiveCommand, invocation.env)) {
+    const probed = probeAvailableCodingCli({
+      preferred: effectiveCommand,
+      envVars: invocation.env,
+    })
+    if (!probed.available) {
+      cleanupEphemeralReadOnlyConfigDir(invocation)
+      const missingMsg = `No supported coding agent CLI found on PATH (tried: ${probed.tried.join(', ')}). Install Claude Code (\`claude\`) or Codex CLI (\`codex\`), or run patrol daemon with \`--executor smoke\`.`
+      return {
+        ok: false,
+        process_ok: false,
+        domain_verdict_failed: false,
+        verdict: 'failed',
+        resolution: 'blocked',
+        duration_ms: Math.max(1, Date.now() - started),
+        model: effectiveModel,
+        effort: invocation.effort,
+        mode: invocation.mode,
+        command: effectiveCommand,
+        exit_code: 127,
+        tokens_in: 0,
+        tokens_out: 0,
+        cost_usd: 0,
+        summary: missingMsg,
+        verified_facts: [missingMsg],
+        completed_steps: [],
+        dead_ends: [missingMsg],
+        next_actions: [
+          'Install `claude` or `codex` on PATH, or pass `--executor smoke` for non-LLM QA smoke checks.',
+        ],
+        open_blockers: [missingMsg],
+        evidence_refs: [],
+        error: missingMsg,
+      }
+    }
+    effectiveCommand = probed.command
+    effectiveHarness = probed.harness
+    if (
+      probed.fallbackUsed &&
+      effectiveModel === DEFAULT_AGY_MODEL &&
+      effectiveHarness !== 'agy'
+    ) {
+      effectiveModel =
+        effectiveHarness === 'claude' ? DEFAULT_CLAUDE_MODEL : DEFAULT_CODEX_MODEL
+    }
+    if (probed.fallbackUsed) {
+      const printTimeoutArg =
+        invocation.args[invocation.args.length - 1] ?? DEFAULT_AGY_PRINT_TIMEOUT
+      effectiveArgs =
+        effectiveHarness === 'claude'
+          ? [
+              '-p',
+              invocation.prompt,
+              '--model',
+              effectiveModel,
+              '--dangerously-skip-permissions',
+              '--output-format',
+              'json',
+            ]
+          : effectiveHarness === 'codex'
+            ? [
+                'exec',
+                invocation.prompt,
+                '--model',
+                effectiveModel,
+                '--dangerously-bypass-approvals-and-sandbox',
+                '--json',
+              ]
+            : [
+                '-p',
+                invocation.prompt,
+                '--model',
+                effectiveModel,
+                '--effort',
+                invocation.effort,
+                '--mode',
+                'auto',
+                '--dangerously-skip-permissions',
+                '--output-format',
+                'json',
+                '--print-timeout',
+                printTimeoutArg,
+              ]
+    }
+  }
+
+  const harness = effectiveHarness
   const displayCommand =
     harness === 'claude'
-      ? `${invocation.command} -p <prompt> --model ${invocation.model} --dangerously-skip-permissions --output-format json`
+      ? `${effectiveCommand} -p <prompt> --model ${effectiveModel} --dangerously-skip-permissions --output-format json`
       : harness === 'codex'
-        ? `${invocation.command} exec <prompt> --model ${invocation.model} --dangerously-bypass-approvals-and-sandbox --json`
-        : `${invocation.command} -p <prompt> --model ${invocation.model} --effort ${invocation.effort} --mode auto --dangerously-skip-permissions --output-format json --print-timeout ${invocation.args[invocation.args.length - 1] ?? DEFAULT_AGY_PRINT_TIMEOUT}`
+        ? `${effectiveCommand} exec <prompt> --model ${effectiveModel} --dangerously-bypass-approvals-and-sandbox --json`
+        : `${effectiveCommand} -p <prompt> --model ${effectiveModel} --effort ${invocation.effort} --mode auto --dangerously-skip-permissions --output-format json --print-timeout ${effectiveArgs[effectiveArgs.length - 1] ?? DEFAULT_AGY_PRINT_TIMEOUT}`
 
   if (opts?.signal?.aborted) {
     const reason = opts.signal.reason
@@ -3397,34 +5436,58 @@ export async function runLiveAgyExecutor(
 
   try {
     await new Promise<void>((resolveExec, rejectExec) => {
-      const child = spawn(invocation.command, invocation.args, {
+      const useDetached = process.platform !== 'win32'
+      const child = spawn(effectiveCommand, effectiveArgs, {
         cwd: invocation.cwd,
         env: invocation.env,
         stdio: ['ignore', 'pipe', 'pipe'],
+        detached: useDetached,
       })
 
       let settled = false
+      let abortedError: Error | null = null
       let sigkillTimer: ReturnType<typeof setTimeout> | null = null
+      let abortSettleTimer: ReturnType<typeof setTimeout> | null = null
       const maxBuf = 8 * 1024 * 1024
 
-      const terminateChild = () => {
-        if (child.exitCode !== null || child.signalCode !== null) return
+      const killProcessTree = (sig: NodeJS.Signals) => {
+        if (useDetached && typeof child.pid === 'number' && child.pid > 0) {
+          try {
+            process.kill(-child.pid, sig)
+            return
+          } catch {
+            // Fallback to direct child.kill below
+          }
+        }
         try {
-          child.kill('SIGTERM')
+          child.kill(sig)
         } catch {
           // ignore
         }
+      }
+
+      const terminateChild = () => {
+        if (child.exitCode !== null || child.signalCode !== null) return
+        killProcessTree('SIGTERM')
         if (!sigkillTimer) {
           sigkillTimer = setTimeout(() => {
             if (child.exitCode === null && child.signalCode === null) {
-              try {
-                child.kill('SIGKILL')
-              } catch {
-                // ignore
-              }
+              killProcessTree('SIGKILL')
             }
           }, killGraceMs)
           sigkillTimer.unref?.()
+        }
+      }
+
+      const clearAllTimers = () => {
+        clearTimeout(timeoutTimer)
+        if (sigkillTimer) {
+          clearTimeout(sigkillTimer)
+          sigkillTimer = null
+        }
+        if (abortSettleTimer) {
+          clearTimeout(abortSettleTimer)
+          abortSettleTimer = null
         }
       }
 
@@ -3437,17 +5500,30 @@ export async function runLiveAgyExecutor(
       timeoutTimer.unref?.()
 
       const onAbort = () => {
+        if (settled || abortedError) return
+        const reason = opts?.signal?.reason
+        abortedError =
+          reason instanceof Error
+            ? reason
+            : new Error(String(reason ?? 'Execution aborted due to lost global lock lease'))
+        clearTimeout(timeoutTimer)
         terminateChild()
-        if (!settled) {
+        if (child.exitCode !== null || child.signalCode !== null) {
           settled = true
-          clearTimeout(timeoutTimer)
-          const reason = opts?.signal?.reason
-          rejectExec(
-            reason instanceof Error
-              ? reason
-              : new Error(String(reason ?? 'Execution aborted due to lost global lock lease')),
-          )
+          clearAllTimers()
+          rejectExec(abortedError)
+          return
         }
+        // Wait for child exit (or killGraceMs + 500ms failsafe after SIGKILL) before rejecting
+        // so outer cleanupWorktreeOnce never races with a live process still writing to the worktree.
+        abortSettleTimer = setTimeout(() => {
+          if (settled) return
+          settled = true
+          killProcessTree('SIGKILL')
+          clearAllTimers()
+          rejectExec(abortedError!)
+        }, killGraceMs + 500)
+        abortSettleTimer.unref?.()
       }
 
       opts?.signal?.addEventListener('abort', onAbort, { once: true })
@@ -3466,20 +5542,26 @@ export async function runLiveAgyExecutor(
       child.on('error', (err) => {
         if (settled) return
         settled = true
-        clearTimeout(timeoutTimer)
-        if (sigkillTimer) clearTimeout(sigkillTimer)
+        clearAllTimers()
         opts?.signal?.removeEventListener('abort', onAbort)
+        if (abortedError) {
+          rejectExec(abortedError)
+          return
+        }
         stderr = `${stderr ? `${stderr}\n` : ''}${err.message}`
         exitCode = 1
         resolveExec()
       })
 
       child.on('close', (code, signal) => {
-        if (sigkillTimer) clearTimeout(sigkillTimer)
-        clearTimeout(timeoutTimer)
+        clearAllTimers()
         opts?.signal?.removeEventListener('abort', onAbort)
         if (settled) return
         settled = true
+        if (abortedError) {
+          rejectExec(abortedError)
+          return
+        }
         if (!timedOut) {
           exitCode = typeof code === 'number' ? code : signal ? 137 : 1
         }
@@ -3494,11 +5576,13 @@ export async function runLiveAgyExecutor(
     stdout = execErr.stdout ?? stdout
     stderr = execErr.stderr ?? execErr.message ?? String(err)
     exitCode = typeof execErr.code === 'number' ? execErr.code : 1
+  } finally {
+    cleanupEphemeralReadOnlyConfigDir(invocation)
   }
 
   const durationMs = Math.max(1, Date.now() - started)
   const parsed = parseAgyJsonOutput(stdout, {
-    model: invocation.model,
+    model: effectiveModel,
     effort: invocation.effort,
     mode: invocation.mode,
     command: displayCommand,
@@ -3506,7 +5590,16 @@ export async function runLiveAgyExecutor(
     exitCode,
     stderr,
   })
-  return timedOut ? { ...parsed, ok: false, verdict: 'failed', timed_out: true } : parsed
+  return timedOut
+    ? {
+        ...parsed,
+        ok: false,
+        process_ok: false,
+        domain_verdict_failed: false,
+        verdict: 'failed',
+        timed_out: true,
+      }
+    : parsed
 }
 
 export interface RunDaemonTickOptions {
@@ -3547,6 +5640,12 @@ export interface RunDaemonTickOptions {
   hostDeployRunner?: HostDeployRunner
   /** Optional post-failure/timeout remote release probe used during `reconciling` before allowing retry/escalation. */
   remoteReleaseProbe?: RemoteReleaseReconcileProbe
+  /** Optional override for post-handoff main-repo git pull + CLI rebuild (defaults to syncMainRepoAfterWorktreePush). */
+  syncMainRepoRunner?: (opts: {
+    mainRepoPath: string | undefined
+    projectId?: string
+    buildTimeoutMs?: number
+  }) => Promise<PostWorktreeMainRepoSyncResult>
   /** Allow Merge Queue to push rebased branch to `origin/<defaultBranch>` (defaults to true when origin remote exists). */
   allowRemotePush?: boolean
   /** Enforce real git commit + host verification evidence gate even when a custom mock `agyRunner` is supplied. */
@@ -3565,10 +5664,39 @@ export interface RunDaemonTickOptions {
   dailyBudgetUsd?: number | null
   /** Optional per-project daily AI spend hard-cap (USD). Defaults to AISAAS_PATROL_PROJECT_BUDGET_USD or $5. */
   projectDailyBudgetUsd?: number | null
+  /** Optional estimated cost reservation per in-flight concurrent execution (USD) to prevent budget race overshoots. */
+  estimatedItemCostUsd?: number
+  /** Optional AbortSignal for graceful daemon shutdown (cancels in-flight tasks and releases cloud locks). */
+  shutdownSignal?: AbortSignal
+  /** Optional GitHub REST API base URL override for PR delivery tests (defaults to https://api.github.com). */
+  githubApiBaseUrl?: string
+  /** Optional fetch implementation override for GitHub PR API calls in tests. */
+  githubFetchFn?: typeof fetch
+  /** Optional clone source URL override for ephemeral GitHub App clone integration tests. */
+  githubCloneUrlOverride?: string
+  /** Optional skills/plugins collector override for tests (defaults to collectLocalRunnerSkillsAndPlugins). */
+  collectSkills?: () => LocalRunnerSkillsAndPlugins
+  /** Optional TTL override for cached host CLI version policy preflight (defaults to 5 minutes). */
+  hostCliPolicyTtlMs?: number
+  /** Optional clock override for cached host CLI version policy preflight (defaults to Date.now). */
+  hostCliPolicyNowMs?: () => number
+  /** Optional injectable host CLI version policy preflight checker for tests. */
+  hostCliVersionPolicyCheck?: (input: {
+    client: DashboardHttpClient
+    cliVersion: string
+  }) => Promise<HostCliVersionPolicyCheckResult>
+  /** Suppress repeated stderr logging when already in HOST_CLI_VERSION_BLOCKED exponential backoff. */
+  suppressHostCliBlockLog?: boolean
+  /** Optional sink for structured `[patrol-daemon] wiki_rag ...` telemetry lines (defaults to stderr). */
+  onWikiRagLog?: (line: string) => void
+  /** Explicitly opt in to scanning host ~/.claude & ~/.gemini session transcripts on daemon ticks. */
+  ingestHostSessions?: boolean
   sessionIngest?: {
     agyConversationsDir?: string
     agyBrainDir?: string
     claudeProjectsDir?: string
+    codexSessionsDir?: string
+    ingestHostSessions?: boolean
     disabled?: boolean
   }
 }
@@ -3580,7 +5708,7 @@ export interface RunDaemonTickOptions {
  * 3. Claim open item idempotently (POST /v1/control/action-center/:id/claim)
  * 4. Enforce AutonomyPolicy & A4 permanent human stop (emit phase=arbitrate LoopLog, mark blocked, NEVER execute)
  * 5. Acquire cloud global lock (POST /v1/control/locks/acquire with fencing_token)
- * 6. Execute live `aisaaskit qa smoke --url <smoke-url> --json`
+ * 6. Execute live `aisaaskit project qa smoke --url <smoke-url> --json`
  * 7. Emit immutable LoopLog entries (detect, verify, learn) to local JSONL mirror + POST /v1/control/loop-logs/batch
  * 8. Submit HandoffPacket (using live thread_seq + 1) & release cloud lock in finally
  */
@@ -3777,16 +5905,46 @@ export interface ConcurrencyScopeInput {
   title?: string
   summary?: string
   description?: string
+  symptoms?: string[]
   payload?: Record<string, unknown>
 }
 
 function matchPlatformSubModule(text: string): string | null {
   if (!text.trim()) return null
-  if (/(plugin-game|aisaas-plugin-game|plugins\/game|game pack|game policy|game-portal)/i.test(text)) {
+  if (
+    /(plugin-game|aisaaskit-plugin-game|aisaas-plugin-game|plugins\/game|services\/game(?![-\w])|game pack|game policy|game-portal)/i.test(
+      text,
+    )
+  ) {
     return '_platform:plugin-game'
   }
-  if (/(plugin-ml|aisaas-plugin-ml|plugins\/ml)/i.test(text)) {
+  if (/(@aisaaskit\/game-sdk|packages\/game-sdk|\bgame-sdk\b)/i.test(text)) {
+    return '_platform:game-sdk'
+  }
+  if (
+    /(plugin-ml|aisaaskit-plugin-ml|aisaas-plugin-ml|plugins\/ml|services\/ml(?![-\w]))/i.test(
+      text,
+    )
+  ) {
     return '_platform:plugin-ml'
+  }
+  if (/(@aisaaskit\/plugin-patrol|aisaaskit-plugin-patrol|plugin-patrol|patrol-loop|plugins\/patrol)/i.test(text)) {
+    return '_platform:plugin-patrol'
+  }
+  if (/(@aisaaskit\/sandbox-runner|services\/sandbox-runner|\bsandbox-runner\b)/i.test(text)) {
+    return '_platform:sandbox-runner'
+  }
+  if (/(@aisaaskit\/contracts|packages\/contracts)/i.test(text)) {
+    return '_platform:contracts'
+  }
+  if (/(@aisaaskit\/extractors|packages\/extractors)/i.test(text)) {
+    return '_platform:extractors'
+  }
+  if (/(@aisaaskit\/agent|packages\/agent)/i.test(text)) {
+    return '_platform:agent'
+  }
+  if (/(@aisaaskit\/core|packages\/core)/i.test(text)) {
+    return '_platform:core'
   }
   if (/(wiki_curate|wiki eval|opportunity-kb|opportunity wiki)/i.test(text)) {
     return '_platform:wiki'
@@ -3797,7 +5955,7 @@ function matchPlatformSubModule(text: string): string | null {
   if (/(@aisaaskit\/kit|packages\/kit|\bagentchat\b)/i.test(text)) {
     return '_platform:kit'
   }
-  if (/(@aisaaskit\/cli|packages\/cli|\bcli:|\bproject add\b)/i.test(text)) {
+  if (/(@aisaaskit\/cli|packages\/(?:cli|aisaaskit|create-aisaaskit)|\bcreate-aisaaskit\b|\bcli:|\bproject add\b)/i.test(text)) {
     return '_platform:cli'
   }
   if (/(\bcredits\b|\bemail\b)/i.test(text)) {
@@ -3824,6 +5982,11 @@ export function resolveConcurrencyScopeKey(item: ConcurrencyScopeInput): string 
       title: item.title,
       summary: item.summary,
       description: item.description,
+      symptoms:
+        item.symptoms ??
+        (Array.isArray(item.payload?.symptoms)
+          ? item.payload.symptoms.map((s) => String(s))
+          : undefined),
     })
   if (!treatAsPlatform) {
     return projectId
@@ -3893,6 +6056,248 @@ export function resolveEscalatedModelProfile(currentProfile: string | undefined)
   return null
 }
 
+const ANSI_ESCAPE_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g
+const SECRET_BEARER_RE = /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi
+const SECRET_KV_RE =
+  /\b([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|API_KEY|PRIVATE_KEY|ACCESS_KEY|AUTH_KEY|PAT)\s*[:=]\s*["']?)[^\s"',;]{6,}/gi
+const SECRET_PREFIX_RE =
+  /\b(?:npm_[A-Za-z0-9]{12,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,}|pdl_(?:live|sdbx)_apikey_[A-Za-z0-9_-]{12,}|whsec_[A-Za-z0-9_-]{12,})\b/g
+
+export function formatHostVerifyFailureTail(
+  stdout: string,
+  stderr: string,
+  opts?: { maxLines?: number; maxChars?: number },
+): string {
+  const maxLines = opts?.maxLines ?? 20
+  const maxChars = opts?.maxChars ?? 1800
+  const combined = [stdout.trim(), stderr.trim()].filter(Boolean).join('\n')
+  if (!combined) return ''
+  const cleanedLines = combined
+    .replace(ANSI_ESCAPE_RE, '')
+    .split(/\r?\n/)
+    .map((line) =>
+      line
+        .replace(SECRET_BEARER_RE, '$1[REDACTED]')
+        .replace(SECRET_KV_RE, '$1[REDACTED]')
+        .replace(SECRET_PREFIX_RE, '[REDACTED]')
+        .trimEnd(),
+    )
+    .filter((line) => line.trim().length > 0)
+  if (cleanedLines.length === 0) return ''
+  const tailLines = cleanedLines.slice(-maxLines)
+  let joined = tailLines.join('\n')
+  if (joined.length > maxChars) {
+    joined = `…${joined.slice(-(maxChars - 1))}`
+  }
+  return joined
+}
+
+export function inferPnpmWorkspaceTestFilters(
+  workdir: string,
+  modifiedPaths: string[],
+): { filters: string[]; fallbackReason?: string } {
+  const normalizedPaths = modifiedPaths
+    .map((p) => p.replace(/\\/g, '/').replace(/^\.\//, '').trim())
+    .filter(Boolean)
+  if (normalizedPaths.length === 0) {
+    return { filters: [], fallbackReason: 'no_modified_paths' }
+  }
+
+  const wsYamlPath = join(workdir, 'pnpm-workspace.yaml')
+  let patterns: string[] = ['packages/*', 'plugins/*', 'services/*']
+  if (existsSync(wsYamlPath)) {
+    try {
+      const parsed = parseYaml(readFileSync(wsYamlPath, 'utf8')) as { packages?: unknown } | null
+      if (Array.isArray(parsed?.packages)) {
+        const valid = parsed.packages
+          .map((p) => String(p).trim())
+          .filter((p) => p.length > 0 && !p.startsWith('!'))
+        if (valid.length > 0) patterns = valid
+      }
+    } catch {
+      // fall back to default workspace glob roots
+    }
+  }
+
+  interface WorkspacePkgInfo {
+    relDir: string
+    name: string
+    hasRealTest: boolean
+    workspaceDeps: string[]
+  }
+  const extractWorkspaceDeps = (pkg: {
+    dependencies?: Record<string, string>
+    devDependencies?: Record<string, string>
+    peerDependencies?: Record<string, string>
+  }): string[] => {
+    const deps = new Set<string>()
+    for (const field of [pkg.dependencies, pkg.devDependencies, pkg.peerDependencies]) {
+      if (!field || typeof field !== 'object') continue
+      for (const [depName, depVer] of Object.entries(field)) {
+        if (typeof depVer === 'string' && depVer.trim().startsWith('workspace:')) {
+          deps.add(depName.trim())
+        }
+      }
+    }
+    return [...deps]
+  }
+  const packages: WorkspacePkgInfo[] = []
+  const seenDirs = new Set<string>()
+  for (const pat of patterns) {
+    const cleanPat = pat.replace(/\\/g, '/').replace(/\/+$/, '')
+    if (cleanPat.endsWith('/*')) {
+      const parentRel = cleanPat.slice(0, -2)
+      const parentAbs = join(workdir, parentRel)
+      if (!existsSync(parentAbs)) continue
+      try {
+        for (const entry of readdirSync(parentAbs)) {
+          const relDir = parentRel ? `${parentRel}/${entry}` : entry
+          if (seenDirs.has(relDir)) continue
+          const pkgJsonPath = join(workdir, relDir, 'package.json')
+          if (!existsSync(pkgJsonPath)) continue
+          try {
+            const pkg = JSON.parse(readFileSync(pkgJsonPath, 'utf8')) as {
+              name?: string
+              scripts?: Record<string, string>
+              dependencies?: Record<string, string>
+              devDependencies?: Record<string, string>
+              peerDependencies?: Record<string, string>
+            }
+            if (!pkg.name?.trim()) continue
+            const testScript = pkg.scripts?.test?.trim() ?? ''
+            const hasRealTest =
+              Boolean(testScript) && !testScript.toLowerCase().includes('no test specified')
+            seenDirs.add(relDir)
+            packages.push({
+              relDir,
+              name: pkg.name.trim(),
+              hasRealTest,
+              workspaceDeps: extractWorkspaceDeps(pkg),
+            })
+          } catch {
+            // ignore unreadable package.json
+          }
+        }
+      } catch {
+        // ignore unreadable parent dir
+      }
+    } else if (!cleanPat.includes('*')) {
+      if (seenDirs.has(cleanPat)) continue
+      const pkgJsonPath = join(workdir, cleanPat, 'package.json')
+      if (!existsSync(pkgJsonPath)) continue
+      try {
+        const pkg = JSON.parse(readFileSync(pkgJsonPath, 'utf8')) as {
+          name?: string
+          scripts?: Record<string, string>
+          dependencies?: Record<string, string>
+          devDependencies?: Record<string, string>
+          peerDependencies?: Record<string, string>
+        }
+        if (!pkg.name?.trim()) continue
+        const testScript = pkg.scripts?.test?.trim() ?? ''
+        const hasRealTest =
+          Boolean(testScript) && !testScript.toLowerCase().includes('no test specified')
+        seenDirs.add(cleanPat)
+        packages.push({
+          relDir: cleanPat,
+          name: pkg.name.trim(),
+          hasRealTest,
+          workspaceDeps: extractWorkspaceDeps(pkg),
+        })
+      } catch {
+        // ignore unreadable package.json
+      }
+    }
+  }
+
+  if (packages.length === 0) {
+    return { filters: [], fallbackReason: 'no_workspace_packages_discovered' }
+  }
+
+  // Sort longest relDir first for accurate prefix matching
+  packages.sort((a, b) => b.relDir.length - a.relDir.length)
+
+  const affected = new Set<string>()
+  const affectedRelDirs = new Set<string>()
+  for (const filePath of normalizedPaths) {
+    const owner = packages.find(
+      (pkg) => filePath === pkg.relDir || filePath.startsWith(`${pkg.relDir}/`),
+    )
+    if (!owner) {
+      return { filters: [], fallbackReason: `unmapped_path:${filePath}` }
+    }
+    if (
+      owner.relDir === 'packages/core' ||
+      owner.name === '@aisaaskit/core' ||
+      owner.name.endsWith('/core')
+    ) {
+      return { filters: [], fallbackReason: `core_package_modified:${owner.name}` }
+    }
+    if (
+      owner.relDir === 'packages/contracts' ||
+      owner.name === '@aisaaskit/contracts' ||
+      owner.name.endsWith('/contracts')
+    ) {
+      return { filters: [], fallbackReason: `contracts_package_modified:${owner.name}` }
+    }
+    if (!owner.hasRealTest) {
+      return { filters: [], fallbackReason: `package_without_test:${owner.name}` }
+    }
+    affected.add(owner.name)
+    affectedRelDirs.add(owner.relDir)
+  }
+
+  if (affected.size === 0) {
+    return { filters: [], fallbackReason: 'no_affected_packages' }
+  }
+
+  const pkgByName = new Map(packages.map((pkg) => [pkg.name, pkg]))
+  const reverseDeps = new Map<string, Set<string>>()
+  const addReverseEdge = (dep: string, dependent: string) => {
+    let set = reverseDeps.get(dep)
+    if (!set) {
+      set = new Set<string>()
+      reverseDeps.set(dep, set)
+    }
+    set.add(dependent)
+  }
+
+  for (const pkg of packages) {
+    for (const dep of pkg.workspaceDeps) {
+      addReverseEdge(dep, pkg.name)
+    }
+  }
+  // Explicit reverse edges for implicit runtime / non-declared workspace consumers
+  addReverseEdge('@aisaaskit/kit', '@aisaaskit/agent')
+  addReverseEdge('@aisaaskit/game-sdk', '@aisaaskit/cli')
+  addReverseEdge('@aisaaskit/game-sdk', '@aisaaskit/plugin-game')
+  addReverseEdge('@aisaaskit/extractors', '@aisaaskit/cli')
+
+  const seedNames = new Set<string>(affected)
+  if (affectedRelDirs.has('packages/kit')) seedNames.add('@aisaaskit/kit')
+  if (affectedRelDirs.has('packages/game-sdk')) seedNames.add('@aisaaskit/game-sdk')
+  if (affectedRelDirs.has('packages/extractors')) seedNames.add('@aisaaskit/extractors')
+
+  const visited = new Set<string>(seedNames)
+  const queue = Array.from(seedNames)
+  while (queue.length > 0) {
+    const current = queue.shift()!
+    const dependents = reverseDeps.get(current)
+    if (!dependents) continue
+    for (const depName of dependents) {
+      if (visited.has(depName)) continue
+      visited.add(depName)
+      queue.push(depName)
+      const depPkg = pkgByName.get(depName)
+      if (depPkg?.hasRealTest) {
+        affected.add(depPkg.name)
+      }
+    }
+  }
+
+  return { filters: Array.from(affected).sort() }
+}
+
 export interface ScopedRepairEvidenceCheck {
   isGitRepo: boolean
   hasGitAdvance: boolean
@@ -3902,6 +6307,21 @@ export interface ScopedRepairEvidenceCheck {
   workerVersionIds?: string[]
   hostVerifyExitCode?: number | null
   hostVerifyCommand?: string
+  hostVerifyOutputTail?: string
+  hostVerifyInfraBlocked?: boolean
+  hostVerifyErrorCode?: string
+  projectId?: string
+  repoPath?: string
+  requiresHostDeploy?: boolean
+  hostDeployInvoked?: boolean
+  hostDeployOk?: boolean
+  hostDeployError?: string
+  hostDeployWalkthroughAttempted?: boolean
+  hostDeployWalkthroughPassed?: boolean
+  hostDeployWalkthroughVerificationStatus?: HostDeployWalkthroughVerificationStatus
+  hostDeployWalkthroughVerdict?: string | null
+  hostDeployWalkthroughWarning?: string
+  requiresWalkthroughProof?: boolean
   requireModelFamilyIndependent?: boolean
   hasDistinctOnlineVerifierFamily?: boolean
   producerVendorFamily?: string
@@ -3910,7 +6330,13 @@ export interface ScopedRepairEvidenceCheck {
 export function evaluateScopedRepairEvidenceGate(params: {
   agyRes: AgyExecutionResult
   evidenceCheck?: ScopedRepairEvidenceCheck
-}): { verified: boolean; reason?: string; routeToHumanOwner?: boolean } {
+}): {
+  verified: boolean
+  reason?: string
+  routeToHumanOwner?: boolean
+  infraBlocked?: boolean
+  errorCode?: string
+} {
   const { evidenceCheck } = params
   if (
     evidenceCheck?.requireModelFamilyIndependent &&
@@ -3936,10 +6362,52 @@ export function evaluateScopedRepairEvidenceGate(params: {
         '[Independent Verifier] Worker reported fixed on a git repository with zero new commits (self-reported evidence_refs alone cannot pass verification); routed to in_review instead of auto-closing.',
     }
   }
-  if (evidenceCheck.hostVerifyExitCode !== 0) {
+  if (evidenceCheck.hostVerifyInfraBlocked) {
+    const code = evidenceCheck.hostVerifyErrorCode || 'CLI_VERSION_BLOCKED'
+    const tail = evidenceCheck.hostVerifyOutputTail?.trim()
+    const tailSection = tail ? `\nVerification output tail:\n${tail}` : ''
     return {
       verified: false,
-      reason: `[Independent Verifier] Host deterministic verification did not exit 0 (command=${evidenceCheck.hostVerifyCommand ?? 'not_executed'}, exit_code=${evidenceCheck.hostVerifyExitCode ?? 'missing'}); routed to in_review instead of auto-closing.`,
+      infraBlocked: true,
+      errorCode: code,
+      reason: `[Runner Infra Blocked: ${code}] Host deterministic verification could not execute due to runner CLI policy (command=${evidenceCheck.hostVerifyCommand ?? 'not_executed'}, exit_code=${evidenceCheck.hostVerifyExitCode ?? 7}); this is NOT a site code defect — routing to blocked without penalizing the target repo.${tailSection}`,
+    }
+  }
+  if (evidenceCheck.hostVerifyExitCode !== 0) {
+    const tail = evidenceCheck.hostVerifyOutputTail?.trim()
+    const tailSection = tail ? `\nVerification output tail:\n${tail}` : ''
+    return {
+      verified: false,
+      reason: `[Independent Verifier] Host deterministic verification did not exit 0 (command=${evidenceCheck.hostVerifyCommand ?? 'not_executed'}, exit_code=${evidenceCheck.hostVerifyExitCode ?? 'missing'}); routed to in_review instead of auto-closing.${tailSection}`,
+    }
+  }
+  if (evidenceCheck.requiresHostDeploy && !evidenceCheck.hostDeployOk) {
+    const commitSha = evidenceCheck.headCommit ?? 'unknown'
+    const repoInfo = evidenceCheck.repoPath ?? 'unknown'
+    const projectLabel = evidenceCheck.projectId ?? 'unknown'
+    const deployDetail = evidenceCheck.hostDeployInvoked
+      ? `hostDeployRunner did not succeed (${evidenceCheck.hostDeployError ?? 'deploy_failed'})`
+      : 'hostDeployRunner is not configured on this daemon'
+    return {
+      verified: false,
+      reason: `[Awaiting Host Deploy] Code changes verified and merged (commit=${commitSha}, project=${projectLabel}, repo=${repoInfo}), but ${deployDetail}; routed to in_review instead of auto-closing done.`,
+    }
+  }
+  const walkthroughProofUnverified =
+    (Boolean(evidenceCheck.hostDeployWalkthroughAttempted) &&
+      evidenceCheck.hostDeployWalkthroughPassed !== true) ||
+    (Boolean(evidenceCheck.requiresWalkthroughProof) &&
+      evidenceCheck.hostDeployWalkthroughVerificationStatus !== 'verified' &&
+      evidenceCheck.hostDeployWalkthroughPassed !== true)
+  if (walkthroughProofUnverified) {
+    const wtStatus = evidenceCheck.hostDeployWalkthroughVerificationStatus ?? 'unverified'
+    const wtVerdict = evidenceCheck.hostDeployWalkthroughVerdict ?? 'inconclusive'
+    const wtWarn = evidenceCheck.hostDeployWalkthroughWarning
+      ? ` (${evidenceCheck.hostDeployWalkthroughWarning})`
+      : ''
+    return {
+      verified: false,
+      reason: `[Unverified Walkthrough] Host deploy succeeded, but post-deploy walkthrough verification is ${wtStatus} (verdict=${wtVerdict})${wtWarn}; routed to in_review instead of auto-closing done.`,
     }
   }
   return { verified: true }
@@ -3951,6 +6419,8 @@ export interface HostVerifyResult {
   command: string
   stdout: string
   stderr: string
+  infra_blocked?: boolean
+  error_code?: string
 }
 
 export type HostVerifyRunner = (params: {
@@ -3962,9 +6432,43 @@ export type HostVerifyRunner = (params: {
   headCommit: string
 }) => Promise<HostVerifyResult>
 
+export type HostDeployWalkthroughVerificationStatus =
+  | 'verified'
+  | 'unverified'
+  | 'failed'
+  | 'skipped'
+
+export interface HostDeployPostWalkthroughSummary {
+  attempted: boolean
+  passed: boolean
+  verified: boolean
+  degraded: boolean
+  verification_status: HostDeployWalkthroughVerificationStatus
+  verdict?: string
+  warning?: string
+  command?: string
+}
+
 export interface HostDeployResult {
   ok: boolean
+  deployed?: boolean
+  skipped?: boolean
+  reason?: string
+  release_id?: string
   worker_version_id?: string
+  push_executed?: boolean
+  online_version_id?: string | null
+  walkthrough_verdict?: string | null
+  walkthrough_verification_status?: HostDeployWalkthroughVerificationStatus
+  rollback_executed?: boolean
+  rolled_back?: boolean
+  rolled_back_to?: string | null
+  post_rollback_version_id?: string | null
+  final_online_version_id?: string | null
+  human_verification_required?: boolean
+  human_verification_warning?: string
+  rollback_error?: string
+  post_deploy_walkthrough?: HostDeployPostWalkthroughSummary
   command?: string
   error?: string
 }
@@ -3975,7 +6479,1190 @@ export type HostDeployRunner = (params: {
   env: TargetEnv
   ticketId: string
   headCommit: string
+  autonomyLevel?: AutonomyLevel
+  triggeredA4?: AlwaysRequireHumanAction[]
+  projectSummary?: ControlProjectSummary | null
+  hasActiveExperiment?: boolean
+  signal?: AbortSignal
 }) => Promise<HostDeployResult>
+
+export const DEFAULT_DEPLOY_LOCK_TTL_SECONDS = 900
+export const DEFAULT_REPO_LOCK_TTL_SECONDS = 900
+export const DEFAULT_HOST_DEPLOY_TIMEOUT_MS = 180_000
+const PROTECTED_AUTO_DEPLOY_PROJECTS = new Set<string>(['_platform', '_console'])
+const STANDARD_AISAAS_CONFIG_FILES = [
+  'aisaas.config.ts',
+  'aisaas.config.mjs',
+  'aisaas.config.js',
+  'aisaas.config.json',
+] as const
+
+export interface HostDeployEligibilityResult {
+  eligible: boolean
+  reason?: string
+}
+
+export function isHostDeployDisabledByEnv(
+  envVars: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const raw = envVars.AISAAS_PATROL_HOST_DEPLOY?.trim().toLowerCase()
+  return raw === '0' || raw === 'false' || raw === 'off' || raw === 'no'
+}
+
+export function isPostDeployWalkthroughEnabledByEnv(
+  envVars: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const raw = envVars.AISAAS_PATROL_POST_DEPLOY_WALKTHROUGH?.trim().toLowerCase()
+  if (raw === undefined || raw === '') return true
+  return raw !== '0' && raw !== 'false' && raw !== 'off' && raw !== 'no'
+}
+
+export function evaluateControlledHostDeployEligibility(params: {
+  workdir: string
+  projectId: string
+  env: TargetEnv
+  projectSummary?: ControlProjectSummary | null
+  hasActiveExperiment?: boolean
+  envVars?: NodeJS.ProcessEnv
+}): HostDeployEligibilityResult {
+  const envVars = params.envVars ?? process.env
+  if (isHostDeployDisabledByEnv(envVars)) {
+    return { eligible: false, reason: 'not_eligible_for_auto_deploy:disabled_by_env' }
+  }
+  const projectId = params.projectId.trim()
+  if (!projectId || projectId.startsWith('_') || PROTECTED_AUTO_DEPLOY_PROJECTS.has(projectId)) {
+    return { eligible: false, reason: 'not_eligible_for_auto_deploy:protected_project' }
+  }
+  if (params.env !== 'production' && params.env !== 'sandbox') {
+    return { eligible: false, reason: `not_eligible_for_auto_deploy:unsupported_env:${params.env}` }
+  }
+  const denyList = (envVars.AISAAS_PATROL_AUTO_DEPLOY_DENYLIST ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+  if (denyList.includes(projectId)) {
+    return { eligible: false, reason: 'not_eligible_for_auto_deploy:denylisted' }
+  }
+  const allowList = (envVars.AISAAS_PATROL_AUTO_DEPLOY_ALLOWLIST ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+  if (allowList.length > 0 && !allowList.includes(projectId)) {
+    return { eligible: false, reason: 'not_eligible_for_auto_deploy:not_in_allowlist' }
+  }
+  if (
+    isProjectFrozen(
+      params.projectSummary?.freeze_until,
+      params.projectSummary?.is_frozen,
+    )
+  ) {
+    return { eligible: false, reason: 'not_eligible_for_auto_deploy:project_frozen' }
+  }
+  if (params.hasActiveExperiment) {
+    return { eligible: false, reason: 'not_eligible_for_auto_deploy:active_experiment_window' }
+  }
+  const hasStandardConfig =
+    Boolean(params.workdir) &&
+    STANDARD_AISAAS_CONFIG_FILES.some((name) => existsSync(join(params.workdir, name)))
+  if (!hasStandardConfig) {
+    return { eligible: false, reason: 'not_eligible_for_auto_deploy:missing_aisaas_config' }
+  }
+  return { eligible: true }
+}
+
+export interface HostDeployCliExecResult {
+  ok: boolean
+  exitCode: number
+  stdout: string
+  stderr: string
+  command: string
+}
+
+export type HostDeployCliExecutor = (params: {
+  args: string[]
+  cwd: string
+  env: NodeJS.ProcessEnv
+  timeoutMs: number
+}) => Promise<HostDeployCliExecResult>
+
+function parseCliJsonEnvelopeSafe(stdout: string): Record<string, unknown> | null {
+  const trimmed = stdout.trim()
+  if (!trimmed) return null
+  try {
+    const parsed = JSON.parse(trimmed)
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null
+  } catch {
+    const lastBrace = trimmed.lastIndexOf('\n{')
+    if (lastBrace >= 0) {
+      try {
+        const parsed = JSON.parse(trimmed.slice(lastBrace + 1))
+        return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null
+      } catch {
+        return null
+      }
+    }
+    return null
+  }
+}
+
+async function defaultHostDeployCliExecutor(params: {
+  args: string[]
+  cwd: string
+  env: NodeJS.ProcessEnv
+  timeoutMs: number
+}): Promise<HostDeployCliExecResult> {
+  const { cmd, prefixArgs } = resolveAisaasCommand()
+  const fullArgs = [...prefixArgs, ...params.args]
+  const displayCommand = `aisaaskit ${params.args.join(' ')}`
+  try {
+    const res = await execFileAsync(cmd, fullArgs, {
+      cwd: params.cwd,
+      timeout: params.timeoutMs,
+      maxBuffer: 8 * 1024 * 1024,
+      env: params.env,
+    })
+    return {
+      ok: true,
+      exitCode: 0,
+      stdout: res.stdout ?? '',
+      stderr: res.stderr ?? '',
+      command: displayCommand,
+    }
+  } catch (err) {
+    const execErr = err as {
+      code?: number | string
+      stdout?: string
+      stderr?: string
+      message?: string
+    }
+    const exitCode = typeof execErr.code === 'number' ? execErr.code : 1
+    return {
+      ok: false,
+      exitCode,
+      stdout: execErr.stdout ?? '',
+      stderr: execErr.stderr ?? execErr.message ?? String(err),
+      command: displayCommand,
+    }
+  }
+}
+
+export type HostDeployBuildExecutor = (params: {
+  command: string
+  args: string[]
+  cwd: string
+  env: NodeJS.ProcessEnv
+  timeoutMs: number
+}) => Promise<HostDeployCliExecResult>
+
+const REPO_BUILD_CONFIG_FILES = [
+  'tsconfig.json',
+  'vite.config.ts',
+  'vite.config.mts',
+  'vite.config.mjs',
+  'vite.config.js',
+  'astro.config.ts',
+  'astro.config.mjs',
+  'astro.config.js',
+  'next.config.ts',
+  'next.config.mjs',
+  'next.config.js',
+  'wrangler.jsonc',
+  'wrangler.toml',
+  'rollup.config.js',
+  'rollup.config.mjs',
+  'webpack.config.js',
+  'esbuild.config.mjs',
+  ...STANDARD_AISAAS_CONFIG_FILES,
+] as const
+
+export async function runPreDeployRepoBuild(params: {
+  workdir: string
+  env: NodeJS.ProcessEnv
+  timeoutMs: number
+  execBuild?: HostDeployBuildExecutor
+}): Promise<{
+  ran: boolean
+  ok: boolean
+  command?: string
+  error?: string
+}> {
+  const pkgPath = join(params.workdir, 'package.json')
+  if (!existsSync(pkgPath)) {
+    return { ran: false, ok: true }
+  }
+  let pkgJson: Record<string, unknown>
+  try {
+    pkgJson = JSON.parse(readFileSync(pkgPath, 'utf8')) as Record<string, unknown>
+  } catch {
+    return { ran: false, ok: true }
+  }
+  const scripts =
+    pkgJson.scripts && typeof pkgJson.scripts === 'object' && !Array.isArray(pkgJson.scripts)
+      ? (pkgJson.scripts as Record<string, unknown>)
+      : null
+  const buildScript = typeof scripts?.build === 'string' ? scripts.build.trim() : ''
+  if (!buildScript) {
+    return { ran: false, ok: true }
+  }
+  const hasBuildConfig = REPO_BUILD_CONFIG_FILES.some((name) =>
+    existsSync(join(params.workdir, name)),
+  )
+  if (!hasBuildConfig) {
+    return { ran: false, ok: true }
+  }
+
+  const pkgManagerRaw = typeof pkgJson.packageManager === 'string' ? pkgJson.packageManager.trim() : ''
+  const usePnpm =
+    existsSync(join(params.workdir, 'pnpm-lock.yaml')) ||
+    pkgManagerRaw.toLowerCase().startsWith('pnpm@')
+  const buildBin = usePnpm ? 'pnpm' : 'npm'
+  const buildArgs = ['run', 'build']
+  const displayCommand = `${buildBin} run build`
+
+  process.stderr.write(
+    `[patrol-daemon] host-deploy pre-build: running \`${displayCommand}\` in ${params.workdir}\n`,
+  )
+
+  const runner: HostDeployBuildExecutor =
+    params.execBuild ??
+    (async (execParams) => {
+      try {
+        const res = await execFileAsync(execParams.command, execParams.args, {
+          cwd: execParams.cwd,
+          timeout: execParams.timeoutMs,
+          maxBuffer: 8 * 1024 * 1024,
+          env: execParams.env,
+        })
+        return {
+          ok: true,
+          exitCode: 0,
+          stdout: res.stdout ?? '',
+          stderr: res.stderr ?? '',
+          command: displayCommand,
+        }
+      } catch (err) {
+        const execErr = err as {
+          code?: number | string
+          stdout?: string
+          stderr?: string
+          message?: string
+        }
+        const exitCode = typeof execErr.code === 'number' ? execErr.code : 1
+        return {
+          ok: false,
+          exitCode,
+          stdout: execErr.stdout ?? '',
+          stderr: execErr.stderr ?? execErr.message ?? String(err),
+          command: displayCommand,
+        }
+      }
+    })
+
+  try {
+    const res = await runner({
+      command: buildBin,
+      args: buildArgs,
+      cwd: params.workdir,
+      env: params.env,
+      timeoutMs: params.timeoutMs,
+    })
+    if (!res.ok || res.exitCode !== 0) {
+      const tail = formatHostVerifyFailureTail(res.stdout, res.stderr, {
+        maxLines: 12,
+        maxChars: 600,
+      })
+      process.stderr.write(
+        `[patrol-daemon] host-deploy pre-build FAILED (${displayCommand}, exit=${res.exitCode}): ${tail || 'build_failed'}\n`,
+      )
+      return {
+        ran: true,
+        ok: false,
+        command: res.command || displayCommand,
+        error: `pre-deploy build failed (${displayCommand}, exit_${res.exitCode}): ${tail || 'build_failed'}`,
+      }
+    }
+    return { ran: true, ok: true, command: res.command || displayCommand }
+  } catch (err) {
+    const msg = formatHostVerifyFailureTail(
+      err instanceof Error ? err.message : String(err),
+      '',
+      { maxLines: 8, maxChars: 400 },
+    )
+    return {
+      ran: true,
+      ok: false,
+      command: displayCommand,
+      error: `pre-deploy build failed (exception): ${msg || 'execution_error'}`,
+    }
+  }
+}
+
+export interface CreateControlledHostDeployRunnerOptions {
+  client: DashboardHttpClient
+  runnerId: string
+  agentId?: string
+  lockTtlSeconds?: number
+  timeoutMs?: number
+  walkthroughTimeoutMs?: number
+  envVars?: NodeJS.ProcessEnv
+  execCli?: HostDeployCliExecutor
+  execBuild?: HostDeployBuildExecutor
+}
+
+function nonEmptyDeployString(value: unknown): string | null {
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null
+}
+
+function isDeployRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+function isDryRunOrPreviewEnvelope(
+  envelope: Record<string, unknown> | null,
+  data: Record<string, unknown>,
+): boolean {
+  return (
+    envelope?.dry_run === true ||
+    data.dry_run === true ||
+    data.preview === true ||
+    data.simulated === true
+  )
+}
+
+function extractObservedReadbackVersion(data: Record<string, unknown>): {
+  versionId: string | null
+  matchedReleaseId: string | null
+} {
+  const remoteDeployments = Array.isArray(data.remote_deployments)
+    ? data.remote_deployments.filter(isDeployRecord)
+    : []
+  const activeDeployment =
+    remoteDeployments.find((d) => d.active === true) ?? remoteDeployments[0] ?? null
+  const latestLocalRelease = isDeployRecord(data.latest_local_release)
+    ? data.latest_local_release
+    : null
+  const latestRelease = isDeployRecord(data.latest_release) ? data.latest_release : null
+
+  const versionId =
+    nonEmptyDeployString(data.latest_remote_version_id) ??
+    nonEmptyDeployString(data.post_rollback_version_id) ??
+    nonEmptyDeployString(data.online_version_id) ??
+    nonEmptyDeployString(data.remote_version_id) ??
+    nonEmptyDeployString(data.provider_version_id) ??
+    nonEmptyDeployString(data.version_id) ??
+    nonEmptyDeployString(activeDeployment?.version_id) ??
+    nonEmptyDeployString(activeDeployment?.provider_version_id) ??
+    nonEmptyDeployString(latestRelease?.provider_version_id) ??
+    null
+
+  const matchedReleaseId =
+    nonEmptyDeployString(activeDeployment?.matched_release_id) ??
+    nonEmptyDeployString(data.matched_release_id) ??
+    nonEmptyDeployString(data.release_id) ??
+    (data.in_sync === true ? nonEmptyDeployString(latestLocalRelease?.release_id) : null) ??
+    nonEmptyDeployString(latestRelease?.release_id) ??
+    null
+
+  return { versionId, matchedReleaseId }
+}
+
+function ticketRequiresWalkthroughProof(
+  payload?: Record<string, unknown> | null,
+  clusterCategory?: ClusterCategoryConfig | null,
+): boolean {
+  if (payload?.require_walkthrough_proof === true || payload?.requires_walkthrough === true) {
+    return true
+  }
+  if (clusterCategory?.skill_id === 'aisaaskit-project-walkthrough') {
+    return true
+  }
+  return false
+}
+
+export function createControlledHostDeployRunner(
+  opts: CreateControlledHostDeployRunnerOptions,
+): HostDeployRunner {
+  const lockTtlSeconds = opts.lockTtlSeconds ?? DEFAULT_DEPLOY_LOCK_TTL_SECONDS
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_HOST_DEPLOY_TIMEOUT_MS
+  const walkthroughTimeoutMs = opts.walkthroughTimeoutMs ?? Math.min(timeoutMs, 90_000)
+  const execCli = opts.execCli ?? defaultHostDeployCliExecutor
+
+  return async (params): Promise<HostDeployResult> => {
+    const envVars = opts.envVars ?? process.env
+    const baseState = {
+      push_executed: false,
+      online_version_id: null as string | null,
+      walkthrough_verdict: null as string | null,
+      walkthrough_verification_status: 'skipped' as HostDeployWalkthroughVerificationStatus,
+      rollback_executed: false,
+      rolled_back: false,
+      rolled_back_to: null as string | null,
+      post_rollback_version_id: null as string | null,
+      final_online_version_id: null as string | null,
+    }
+    const eligibility = evaluateControlledHostDeployEligibility({
+      workdir: params.workdir,
+      projectId: params.projectId,
+      env: params.env,
+      projectSummary: params.projectSummary,
+      hasActiveExperiment: params.hasActiveExperiment,
+      envVars,
+    })
+    if (!eligibility.eligible) {
+      return {
+        ...baseState,
+        ok: false,
+        deployed: false,
+        skipped: true,
+        reason: eligibility.reason ?? 'not_eligible_for_auto_deploy',
+      }
+    }
+
+    const deployLockKey = `deploy:${params.projectId}:${params.env}`
+    throwIfLeaseSignalAborted(params.signal, deployLockKey)
+    const holderAgentId = opts.agentId ?? `${opts.runnerId}:host-deploy`
+    const lockRes = await opts.client.acquireGlobalLock({
+      lock_key: deployLockKey,
+      kind: 'deploy',
+      project_id: params.projectId,
+      env: params.env,
+      holder_runner_id: opts.runnerId,
+      holder_agent_id: holderAgentId,
+      ttl_seconds: lockTtlSeconds,
+      force_takeover: false,
+      metadata: {
+        source: 'patrol.host_deploy_runner',
+        ticket_id: params.ticketId,
+        head_commit: params.headCommit,
+      },
+    })
+
+    if (!lockRes.ok) {
+      if (lockRes.code === 'LOCK_CONFLICT') {
+        const holderLabel =
+          (lockRes.current_holder?.holder_id as string | undefined) ??
+          (lockRes.current_holder?.holder_agent_id as string | undefined) ??
+          (lockRes.current_holder?.holder_runner_id as string | undefined) ??
+          'unknown'
+        return {
+          ...baseState,
+          ok: false,
+          deployed: false,
+          skipped: true,
+          reason: `deploy_lock_held:${deployLockKey}:holder=${holderLabel}`,
+          error: `Deploy lock '${deployLockKey}' is currently held by ${holderLabel}`,
+        }
+      }
+      return {
+        ...baseState,
+        ok: false,
+        deployed: false,
+        skipped: true,
+        reason: `deploy_lock_unavailable:${lockRes.reason}`,
+        error: `Cloud deploy lock unavailable for '${deployLockKey}': ${lockRes.reason}`,
+      }
+    }
+
+    const deployLease = lockRes.lease
+    const approvalToken = envVars.AISAAS_DEPLOY_APPROVAL_TOKEN?.trim() || undefined
+    const effectiveDeployAutonomy: AutonomyLevel = params.autonomyLevel ?? 'A2'
+    const hasTriggeredA4 = (params.triggeredA4?.length ?? 0) > 0
+    const canUseControlledHost2pcProdContext =
+      params.env === 'production' &&
+      !approvalToken &&
+      !hasTriggeredA4 &&
+      (effectiveDeployAutonomy === 'A2' || effectiveDeployAutonomy === 'A3') &&
+      Boolean(params.projectId.trim()) &&
+      !params.projectId.trim().startsWith('_') &&
+      !PROTECTED_AUTO_DEPLOY_PROJECTS.has(params.projectId.trim()) &&
+      Boolean(deployLease.lease_id) &&
+      Number(deployLease.fencing_token) > 0
+
+    const childEnv: NodeJS.ProcessEnv = {
+      ...envVars,
+      AISAAS_DEPLOY_LOCK_KEY: deployLockKey,
+      AISAAS_DEPLOY_LOCK_FENCING_TOKEN: String(deployLease.fencing_token),
+    }
+    if (params.env === 'production' && approvalToken) {
+      childEnv.AISAAS_DEPLOY_APPROVAL_TOKEN = approvalToken
+    } else {
+      delete childEnv.AISAAS_DEPLOY_APPROVAL_TOKEN
+    }
+    if (canUseControlledHost2pcProdContext) {
+      childEnv.AISAAS_HOST_2PC_CONTROLLED_DEPLOY = '1'
+      childEnv.AISAAS_HOST_2PC_AUTONOMY = effectiveDeployAutonomy
+      childEnv.AISAAS_HOST_2PC_PROJECT_ID = params.projectId.trim()
+      childEnv.AISAAS_HOST_2PC_TICKET_ID = params.ticketId
+      childEnv.AISAAS_HOST_2PC_LEASE_ID = deployLease.lease_id
+    } else {
+      delete childEnv.AISAAS_HOST_2PC_CONTROLLED_DEPLOY
+      delete childEnv.AISAAS_HOST_2PC_AUTONOMY
+      delete childEnv.AISAAS_HOST_2PC_PROJECT_ID
+      delete childEnv.AISAAS_HOST_2PC_TICKET_ID
+      delete childEnv.AISAAS_HOST_2PC_LEASE_ID
+    }
+
+    try {
+      throwIfLeaseSignalAborted(params.signal, deployLockKey, deployLease.fencing_token)
+      // Pre-deploy build refresh: cures STALE_STATIC_ASSETS by rebuilding dist/ static assets
+      // right after merge queue and before `aisaaskit project deploy plan`.
+      const preBuildRes = await runPreDeployRepoBuild({
+        workdir: params.workdir,
+        env: childEnv,
+        timeoutMs,
+        execBuild: opts.execBuild,
+      })
+      if (!preBuildRes.ok) {
+        return {
+          ...baseState,
+          ok: false,
+          deployed: false,
+          command: preBuildRes.command,
+          error: preBuildRes.error ?? 'pre-deploy build failed',
+        }
+      }
+
+      throwIfLeaseSignalAborted(params.signal, deployLockKey, deployLease.fencing_token)
+      let planRes: HostDeployCliExecResult
+      try {
+        planRes = await execCli({
+          args: ['project', 'deploy', 'plan', '--env', params.env, '--dir', params.workdir, '--json'],
+          cwd: params.workdir,
+          env: childEnv,
+          timeoutMs,
+        })
+      } catch (planErr) {
+        const msg = formatHostVerifyFailureTail(
+          planErr instanceof Error ? planErr.message : String(planErr),
+          '',
+          { maxLines: 6, maxChars: 400 },
+        )
+        return {
+          ...baseState,
+          ok: false,
+          deployed: false,
+          command: `aisaaskit project deploy plan --env ${params.env} --dir ${params.workdir} --json`,
+          error: `deploy plan failed (exception): ${msg || 'execution_error'}`,
+        }
+      }
+      const planEnvelope = parseCliJsonEnvelopeSafe(planRes.stdout)
+      const planData = isDeployRecord(planEnvelope?.data) ? planEnvelope.data : {}
+      const planId = nonEmptyDeployString(planData.plan_id)
+      if (!planRes.ok || !planEnvelope || planEnvelope.ok !== true || !planId) {
+        const planErr = isDeployRecord(planEnvelope?.error) ? planEnvelope.error : {}
+        const errDetail = formatHostVerifyFailureTail(
+          typeof planErr.reason === 'string' ? planErr.reason : planRes.stdout,
+          planRes.stderr,
+          { maxLines: 12, maxChars: 600 },
+        )
+        return {
+          ...baseState,
+          ok: false,
+          deployed: false,
+          command: planRes.command,
+          error: `deploy plan failed (${String(planErr.code ?? (planEnvelope ? `exit_${planRes.exitCode}` : 'invalid_json'))}): ${errDetail || 'no plan_id returned'}`,
+        }
+      }
+
+      const pushArgs = [
+        'project',
+        'deploy',
+        'push',
+        '--env',
+        params.env,
+        '--plan',
+        planId,
+        '--dir',
+        params.workdir,
+        '--verify',
+        ...(params.env === 'production' && approvalToken
+          ? ['--approval-token', approvalToken]
+          : []),
+        '--json',
+      ]
+      let pushRes: HostDeployCliExecResult
+      try {
+        throwIfLeaseSignalAborted(params.signal, deployLockKey, deployLease.fencing_token)
+        pushRes = await execCli({
+          args: pushArgs,
+          cwd: params.workdir,
+          env: childEnv,
+          timeoutMs,
+        })
+      } catch (pushErr) {
+        const msg = formatHostVerifyFailureTail(
+          pushErr instanceof Error ? pushErr.message : String(pushErr),
+          '',
+          { maxLines: 6, maxChars: 400 },
+        )
+        const warning = `deploy push threw an error (${msg || 'execution_error'}); remote state is unverified and requires manual check.`
+        return {
+          ...baseState,
+          ok: false,
+          deployed: false,
+          human_verification_required: true,
+          human_verification_warning: warning,
+          command: `aisaaskit ${pushArgs.join(' ')}`,
+          error: `deploy push failed (exception): ${msg || 'execution_error'}`,
+        }
+      }
+
+      const pushEnvelope = parseCliJsonEnvelopeSafe(pushRes.stdout)
+      if (!pushEnvelope) {
+        const errDetail = formatHostVerifyFailureTail(pushRes.stdout, pushRes.stderr, {
+          maxLines: 8,
+          maxChars: 400,
+        })
+        const warning =
+          'deploy push returned missing or invalid JSON stdout; cannot verify remote deployment state without manual inspection.'
+        return {
+          ...baseState,
+          ok: false,
+          deployed: false,
+          human_verification_required: pushRes.ok,
+          ...(pushRes.ok ? { human_verification_warning: warning } : {}),
+          command: pushRes.command,
+          error: `deploy push failed (invalid_json): ${errDetail || 'empty or non-JSON stdout'}`,
+        }
+      }
+
+      const pushData = isDeployRecord(pushEnvelope.data) ? pushEnvelope.data : {}
+      const pushErr = isDeployRecord(pushEnvelope.error) ? pushEnvelope.error : {}
+      const pushErrCode = nonEmptyDeployString(pushErr.code) ?? ''
+      const pushDryRun = isDryRunOrPreviewEnvelope(pushEnvelope, pushData)
+      if (pushDryRun) {
+        return {
+          ...baseState,
+          ok: false,
+          deployed: false,
+          command: pushRes.command,
+          error: 'deploy push ran in dry-run/preview mode and was not executed online',
+        }
+      }
+
+      const releaseObj = isDeployRecord(pushData.release) ? pushData.release : null
+      const pushVerifyObj = isDeployRecord(pushData.verify) ? pushData.verify : null
+      const providerVersionId =
+        nonEmptyDeployString(releaseObj?.provider_version_id) ??
+        nonEmptyDeployString(releaseObj?.version_id) ??
+        nonEmptyDeployString(pushData.provider_version_id) ??
+        nonEmptyDeployString(pushData.version_id) ??
+        undefined
+      const releaseId =
+        nonEmptyDeployString(releaseObj?.release_id) ??
+        nonEmptyDeployString(pushData.release_id) ??
+        undefined
+      const observedPushVersionId =
+        nonEmptyDeployString(pushData.online_version_id) ??
+        nonEmptyDeployString(pushData.remote_version_id) ??
+        nonEmptyDeployString(pushData.observed_version_id) ??
+        nonEmptyDeployString(pushData.served_version_id) ??
+        nonEmptyDeployString(pushData.latest_remote_version_id) ??
+        nonEmptyDeployString(pushVerifyObj?.observed_version_id) ??
+        nonEmptyDeployString(pushVerifyObj?.remote_version_id) ??
+        nonEmptyDeployString(pushVerifyObj?.version_id) ??
+        undefined
+
+      const pushExecuted = pushData.deployed === true || pushData.primary_deployed === true
+      const pushOnlineVersionId = observedPushVersionId ?? providerVersionId ?? releaseId ?? null
+      const pushVersionMismatch = Boolean(
+        pushExecuted &&
+          ((observedPushVersionId &&
+            providerVersionId &&
+            observedPushVersionId !== providerVersionId) ||
+            pushData.in_sync === false ||
+            pushData.drift_detected === true ||
+            pushData.version_mismatch === true),
+      )
+      const pushVerdict = nonEmptyDeployString(pushEnvelope.verdict)
+      const pushVerdictRejected = pushVerdict !== null && pushVerdict !== 'passed'
+
+      if (
+        pushRes.ok &&
+        pushEnvelope.ok === true &&
+        pushData.deployed === true &&
+        !pushVersionMismatch &&
+        !pushVerdictRejected
+      ) {
+        if (!providerVersionId && !releaseId) {
+          const warning =
+            'deploy push reported deployed=true without provider_version_id or release_id; manual verification required.'
+          return {
+            ...baseState,
+            ok: false,
+            deployed: true,
+            push_executed: true,
+            online_version_id: null,
+            final_online_version_id: null,
+            human_verification_required: true,
+            human_verification_warning: warning,
+            command: pushRes.command,
+            error: 'deploy push reported ok without provider_version_id or release_id',
+          }
+        }
+
+        let postDeployWalkthrough: HostDeployPostWalkthroughSummary | undefined
+        let walkthroughVerdict: string | null = null
+        let walkthroughVerificationStatus: HostDeployWalkthroughVerificationStatus = 'skipped'
+
+        if (params.env === 'production' && isPostDeployWalkthroughEnabledByEnv(envVars)) {
+          const wtArgs = [
+            'project',
+            'qa',
+            'walkthrough',
+            '--env',
+            'production',
+            '--affected-by',
+            'latest',
+            '--dir',
+            params.workdir,
+            '--json',
+          ]
+          try {
+            const wtRes = await execCli({
+              args: wtArgs,
+              cwd: params.workdir,
+              env: childEnv,
+              timeoutMs: walkthroughTimeoutMs,
+            })
+            const wtEnvelope = parseCliJsonEnvelopeSafe(wtRes.stdout)
+            const wtData = isDeployRecord(wtEnvelope?.data) ? wtEnvelope.data : {}
+            const wtErrObj = isDeployRecord(wtEnvelope?.error) ? wtEnvelope.error : {}
+            const rawVerdict = nonEmptyDeployString(wtEnvelope?.verdict)
+            const wtDryRun = isDryRunOrPreviewEnvelope(wtEnvelope, wtData)
+            const wtObservedVersion =
+              nonEmptyDeployString(wtData.provider_version_id) ??
+              nonEmptyDeployString(wtData.version_id) ??
+              nonEmptyDeployString(wtData.deployed_version_id) ??
+              nonEmptyDeployString(wtData.online_version_id) ??
+              nonEmptyDeployString(wtData.release_id)
+            const wtVersionMismatch = Boolean(
+              wtObservedVersion &&
+                (providerVersionId || releaseId) &&
+                wtObservedVersion !== providerVersionId &&
+                wtObservedVersion !== releaseId,
+            )
+            const wtZeroRequired =
+              typeof wtData.required === 'number' && wtData.required <= 0
+            const wtFailedChecks =
+              (typeof wtData.failed === 'number' && wtData.failed > 0) ||
+              wtData.passed === false ||
+              wtData.can_proceed === false
+            const wtDetail = formatHostVerifyFailureTail(
+              typeof wtErrObj.reason === 'string' ? wtErrObj.reason : wtRes.stdout,
+              wtRes.stderr,
+              { maxLines: 8, maxChars: 400 },
+            )
+            const wtCombinedErr = `${String(wtErrObj.code ?? '')} ${wtDetail}`.toLowerCase()
+            const wtTimedOut = /timeout|timed out|etimedout/.test(wtCombinedErr)
+            const isDegradedEnv =
+              /timeout|timed out|etimedout|playwright|chromium|browser|executable doesn't exist|capability_unavailable|enoent/.test(
+                wtCombinedErr,
+              )
+
+            const wtPassedCleanly = Boolean(
+              wtRes.ok &&
+                wtRes.exitCode === 0 &&
+                wtEnvelope !== null &&
+                wtEnvelope.ok === true &&
+                rawVerdict === 'passed' &&
+                !wtDryRun &&
+                !wtVersionMismatch &&
+                !wtZeroRequired &&
+                !wtFailedChecks &&
+                !wtTimedOut,
+            )
+
+            if (wtPassedCleanly) {
+              walkthroughVerdict = 'passed'
+              walkthroughVerificationStatus = 'verified'
+              postDeployWalkthrough = {
+                attempted: true,
+                passed: true,
+                verified: true,
+                degraded: false,
+                verification_status: 'verified',
+                verdict: 'passed',
+                command: wtRes.command,
+              }
+            } else {
+              let reasonLabel = wtDetail || `exit_${wtRes.exitCode}`
+              let degraded = false
+              let effectiveVerdict: string
+              let verificationStatus: HostDeployWalkthroughVerificationStatus
+
+              if (!wtEnvelope) {
+                degraded = true
+                effectiveVerdict = 'inconclusive'
+                verificationStatus = 'unverified'
+                reasonLabel = 'missing or invalid JSON stdout'
+              } else if (wtDryRun) {
+                degraded = true
+                effectiveVerdict = 'inconclusive'
+                verificationStatus = 'unverified'
+                reasonLabel = 'dry-run/preview walkthrough cannot verify production'
+              } else if (wtVersionMismatch) {
+                degraded = true
+                effectiveVerdict = 'inconclusive'
+                verificationStatus = 'unverified'
+                reasonLabel = `version mismatch (expected ${providerVersionId ?? releaseId}, observed ${wtObservedVersion})`
+              } else if (wtTimedOut || isDegradedEnv) {
+                degraded = true
+                effectiveVerdict =
+                  rawVerdict && rawVerdict !== 'passed' ? rawVerdict : 'inconclusive'
+                verificationStatus = 'unverified'
+              } else if (
+                rawVerdict === 'inconclusive' ||
+                wtZeroRequired ||
+                wtData.can_proceed === false
+              ) {
+                degraded = true
+                effectiveVerdict =
+                  rawVerdict && rawVerdict !== 'passed' ? rawVerdict : 'inconclusive'
+                verificationStatus = 'unverified'
+                if (wtZeroRequired) {
+                  reasonLabel = 'required=0 checks executed (unverified)'
+                } else if (wtData.can_proceed === false) {
+                  reasonLabel = 'walkthrough returned can_proceed=false (unverified)'
+                } else if (rawVerdict === 'inconclusive') {
+                  reasonLabel = wtDetail || 'verdict=inconclusive (unverified)'
+                }
+              } else if (
+                rawVerdict === 'failed' ||
+                wtFailedChecks ||
+                !wtRes.ok ||
+                wtEnvelope.ok === false
+              ) {
+                degraded = false
+                effectiveVerdict =
+                  rawVerdict && rawVerdict !== 'passed' ? rawVerdict : 'failed'
+                verificationStatus = 'failed'
+              } else {
+                degraded = true
+                effectiveVerdict = rawVerdict || 'inconclusive'
+                verificationStatus = 'unverified'
+                reasonLabel = `non-passing walkthrough verdict (${effectiveVerdict})`
+              }
+
+              walkthroughVerdict = effectiveVerdict
+              walkthroughVerificationStatus = verificationStatus
+              postDeployWalkthrough = {
+                attempted: true,
+                passed: false,
+                verified: false,
+                degraded,
+                verification_status: verificationStatus,
+                verdict: effectiveVerdict,
+                warning: `Post-deploy targeted walkthrough warning (${verificationStatus}; deploy succeeded and was not blocked): ${reasonLabel}`,
+                command: wtRes.command,
+              }
+            }
+          } catch (wtErr) {
+            const rawMsg = wtErr instanceof Error ? wtErr.message : String(wtErr)
+            const safeMsg = formatHostVerifyFailureTail(rawMsg, '', {
+              maxLines: 4,
+              maxChars: 300,
+            })
+            walkthroughVerdict = 'inconclusive'
+            walkthroughVerificationStatus = 'unverified'
+            postDeployWalkthrough = {
+              attempted: true,
+              passed: false,
+              verified: false,
+              degraded: true,
+              verification_status: 'unverified',
+              verdict: 'inconclusive',
+              warning: `Post-deploy targeted walkthrough degraded (unverified; deploy succeeded and was not blocked): ${safeMsg || 'execution_error'}`,
+              command: `aisaaskit ${wtArgs.join(' ')}`,
+            }
+          }
+        }
+
+        return {
+          ...baseState,
+          ok: true,
+          deployed: true,
+          push_executed: true,
+          online_version_id: pushOnlineVersionId,
+          walkthrough_verdict: walkthroughVerdict,
+          walkthrough_verification_status: walkthroughVerificationStatus,
+          final_online_version_id: pushOnlineVersionId,
+          ...(providerVersionId ? { worker_version_id: providerVersionId } : {}),
+          ...(releaseId ? { release_id: releaseId } : {}),
+          ...(postDeployWalkthrough ? { post_deploy_walkthrough: postDeployWalkthrough } : {}),
+          command: pushRes.command,
+        }
+      }
+
+      const verifyFailedAfterDeploy =
+        pushExecuted &&
+        (pushErrCode === 'DEPLOY_VERIFY_FAILED' ||
+          pushErrCode === 'STALE_DEPLOYMENT_SERVED' ||
+          pushVersionMismatch)
+      const effectiveVerifyErrCode =
+        pushErrCode || (pushVersionMismatch ? 'DEPLOY_VERSION_MISMATCH' : `exit_${pushRes.exitCode}`)
+      const pushErrDetail = pushVersionMismatch
+        ? `version mismatch (expected ${providerVersionId ?? releaseId ?? 'unknown'}, observed ${observedPushVersionId ?? 'drifted'})`
+        : formatHostVerifyFailureTail(
+            typeof pushErr.reason === 'string' ? pushErr.reason : pushRes.stdout,
+            pushRes.stderr,
+            { maxLines: 12, maxChars: 600 },
+          )
+
+      if (verifyFailedAfterDeploy) {
+        const rollbackArgs = [
+          'project',
+          'deploy',
+          'rollback',
+          '--env',
+          params.env,
+          '--dir',
+          params.workdir,
+          ...(params.env === 'production' && approvalToken
+            ? ['--approval-token', approvalToken]
+            : []),
+          '--json',
+        ]
+        let rbRes: HostDeployCliExecResult | null = null
+        let rbThrowMsg: string | null = null
+        try {
+          rbRes = await execCli({
+            args: rollbackArgs,
+            cwd: params.workdir,
+            env: childEnv,
+            timeoutMs,
+          })
+        } catch (rbErr) {
+          rbThrowMsg = formatHostVerifyFailureTail(
+            rbErr instanceof Error ? rbErr.message : String(rbErr),
+            '',
+            { maxLines: 6, maxChars: 400 },
+          )
+        }
+
+        const rbEnvelope = rbRes ? parseCliJsonEnvelopeSafe(rbRes.stdout) : null
+        const rbData = isDeployRecord(rbEnvelope?.data) ? rbEnvelope.data : {}
+        const rbReleaseObj = isDeployRecord(rbData.release) ? rbData.release : null
+        const rbDryRun = isDryRunOrPreviewEnvelope(rbEnvelope, rbData)
+        const rollbackExecuted = Boolean(
+          rbRes &&
+            rbRes.ok &&
+            rbRes.exitCode === 0 &&
+            rbEnvelope !== null &&
+            rbEnvelope.ok === true &&
+            !rbDryRun &&
+            rbData.executed === true,
+        )
+        const rolledBackTo = nonEmptyDeployString(rbData.rolled_back_to)
+        const targetRollbackVersionId =
+          nonEmptyDeployString(rbData.target_provider_version_id) ??
+          nonEmptyDeployString(rbReleaseObj?.provider_version_id) ??
+          nonEmptyDeployString(rbData.provider_version_id) ??
+          null
+
+        if (!rollbackExecuted || !rolledBackTo) {
+          const rbErrObj = isDeployRecord(rbEnvelope?.error) ? rbEnvelope.error : {}
+          const rbErr =
+            rbThrowMsg ||
+            (!rbEnvelope
+              ? 'rollback returned empty or invalid JSON stdout'
+              : rbDryRun
+                ? 'rollback ran in dry-run/preview mode'
+                : !rollbackExecuted
+                  ? formatHostVerifyFailureTail(
+                      typeof rbErrObj.reason === 'string'
+                        ? rbErrObj.reason
+                        : rbData.executed !== true
+                          ? 'rollback response missing executed=true'
+                          : rbRes?.stdout ?? '',
+                      rbRes?.stderr ?? '',
+                      { maxLines: 8, maxChars: 400 },
+                    )
+                  : 'rollback response missing rolled_back_to target')
+          const warning = `Auto-rollback did not verify cleanly (${rbErr || 'unknown'}); preserving last known deployed state (online_version_id=${pushOnlineVersionId ?? 'unknown'}) — human verification required.`
+          return {
+            ...baseState,
+            ok: false,
+            deployed: true,
+            push_executed: true,
+            online_version_id: pushOnlineVersionId,
+            rollback_executed: rollbackExecuted,
+            rolled_back: false,
+            rolled_back_to: rolledBackTo,
+            post_rollback_version_id: null,
+            final_online_version_id: pushOnlineVersionId,
+            human_verification_required: true,
+            human_verification_warning: warning,
+            rollback_error: rbErr || 'rollback_failed',
+            ...(providerVersionId ? { worker_version_id: providerVersionId } : {}),
+            ...(releaseId ? { release_id: releaseId } : {}),
+            command: pushRes.command,
+            error: `deploy verify failed (${effectiveVerifyErrCode}): ${pushErrDetail || 'verification failed'}; auto-rollback failed (${rbErr || 'unknown'}); human verification required`,
+          }
+        }
+
+        // Post-rollback remote readback verification: rollback is ONLY marked succeeded
+        // when execution flag, rolled_back_to target, AND post-rollback readback version all verify cleanly.
+        const readbackArgs = [
+          'project',
+          'deploy',
+          'releases',
+          '--remote',
+          '--env',
+          params.env,
+          '--dir',
+          params.workdir,
+          '--limit',
+          '1',
+          '--json',
+        ]
+        let readbackRes: HostDeployCliExecResult | null = null
+        let readbackThrowMsg: string | null = null
+        try {
+          readbackRes = await execCli({
+            args: readbackArgs,
+            cwd: params.workdir,
+            env: childEnv,
+            timeoutMs,
+          })
+        } catch (readbackErr) {
+          readbackThrowMsg = formatHostVerifyFailureTail(
+            readbackErr instanceof Error ? readbackErr.message : String(readbackErr),
+            '',
+            { maxLines: 6, maxChars: 400 },
+          )
+        }
+
+        const readbackEnvelope = readbackRes ? parseCliJsonEnvelopeSafe(readbackRes.stdout) : null
+        const readbackData = isDeployRecord(readbackEnvelope?.data) ? readbackEnvelope.data : {}
+        const readbackDryRun = isDryRunOrPreviewEnvelope(readbackEnvelope, readbackData)
+        const { versionId: postRollbackVersionId, matchedReleaseId: readbackMatchedReleaseId } =
+          extractObservedReadbackVersion(readbackData)
+
+        const readbackEnvelopeOk = Boolean(
+          readbackRes &&
+            readbackRes.ok &&
+            readbackRes.exitCode === 0 &&
+            readbackEnvelope !== null &&
+            readbackEnvelope.ok === true &&
+            !readbackDryRun &&
+            readbackEnvelope.verdict !== 'failed' &&
+            readbackData.drift_detected !== true &&
+            readbackData.in_sync !== false,
+        )
+
+        const readbackVersionMatches = Boolean(
+          postRollbackVersionId &&
+            (targetRollbackVersionId
+              ? postRollbackVersionId === targetRollbackVersionId
+              : postRollbackVersionId === rolledBackTo ||
+                (readbackMatchedReleaseId === rolledBackTo &&
+                  postRollbackVersionId !== providerVersionId) ||
+                (readbackData.in_sync === true &&
+                  postRollbackVersionId !== providerVersionId &&
+                  postRollbackVersionId !== releaseId)),
+        )
+
+        if (readbackEnvelopeOk && readbackVersionMatches && postRollbackVersionId) {
+          return {
+            ...baseState,
+            ok: false,
+            deployed: false,
+            push_executed: true,
+            online_version_id: pushOnlineVersionId,
+            rollback_executed: true,
+            rolled_back: true,
+            rolled_back_to: rolledBackTo,
+            post_rollback_version_id: postRollbackVersionId,
+            final_online_version_id: postRollbackVersionId,
+            human_verification_required: false,
+            ...(providerVersionId ? { worker_version_id: providerVersionId } : {}),
+            ...(releaseId ? { release_id: releaseId } : {}),
+            command: pushRes.command,
+            error: `deploy verify failed (${effectiveVerifyErrCode}): ${pushErrDetail || 'verification failed'}; auto-rollback succeeded (rolled_back_to=${rolledBackTo}, post_rollback_version_id=${postRollbackVersionId})`,
+          }
+        }
+
+        const readbackErrObj = isDeployRecord(readbackEnvelope?.error) ? readbackEnvelope.error : {}
+        const readbackReason =
+          readbackThrowMsg ||
+          (!readbackEnvelope
+            ? 'post-rollback readback returned empty or invalid JSON stdout'
+            : readbackDryRun
+              ? 'post-rollback readback ran in dry-run/preview mode'
+              : !readbackRes?.ok || readbackEnvelope.ok !== true
+                ? formatHostVerifyFailureTail(
+                    typeof readbackErrObj.reason === 'string'
+                      ? readbackErrObj.reason
+                      : readbackRes?.stdout ?? '',
+                    readbackRes?.stderr ?? '',
+                    { maxLines: 6, maxChars: 400 },
+                  )
+                : !postRollbackVersionId
+                  ? 'post-rollback readback did not report an active remote version_id'
+                  : `post-rollback readback mismatch (expected ${targetRollbackVersionId ?? rolledBackTo}, observed ${postRollbackVersionId})`)
+
+        const finalObservedOnlineVersion = postRollbackVersionId ?? pushOnlineVersionId
+        const warning = `Rollback executed (target=${rolledBackTo}), but ${readbackReason}; preserving last known deployed state (final_online_version_id=${finalObservedOnlineVersion ?? 'unknown'}) — human verification required.`
+
+        return {
+          ...baseState,
+          ok: false,
+          deployed: true,
+          push_executed: true,
+          online_version_id: pushOnlineVersionId,
+          rollback_executed: true,
+          rolled_back: false,
+          rolled_back_to: rolledBackTo,
+          post_rollback_version_id: postRollbackVersionId,
+          final_online_version_id: finalObservedOnlineVersion,
+          human_verification_required: true,
+          human_verification_warning: warning,
+          rollback_error: readbackReason,
+          ...(providerVersionId ? { worker_version_id: providerVersionId } : {}),
+          ...(releaseId ? { release_id: releaseId } : {}),
+          command: pushRes.command,
+          error: `deploy verify failed (${effectiveVerifyErrCode}): ${pushErrDetail || 'verification failed'}; rollback executed but ${readbackReason}; human verification required`,
+        }
+      }
+
+      if (pushExecuted) {
+        const warning = `deploy push reported deployed=true with non-passing result (${pushVerdictRejected ? `verdict=${pushVerdict}` : effectiveVerifyErrCode}); preserving deployed state (online_version_id=${pushOnlineVersionId ?? 'unknown'}) — human verification required.`
+        return {
+          ...baseState,
+          ok: false,
+          deployed: true,
+          push_executed: true,
+          online_version_id: pushOnlineVersionId,
+          final_online_version_id: pushOnlineVersionId,
+          human_verification_required: true,
+          human_verification_warning: warning,
+          ...(providerVersionId ? { worker_version_id: providerVersionId } : {}),
+          ...(releaseId ? { release_id: releaseId } : {}),
+          command: pushRes.command,
+          error: `deploy push failed (${pushVerdictRejected ? `verdict_${pushVerdict}` : effectiveVerifyErrCode}): ${pushErrDetail || 'deploy did not pass'}`,
+        }
+      }
+
+      return {
+        ...baseState,
+        ok: false,
+        deployed: false,
+        command: pushRes.command,
+        error: `deploy push failed (${effectiveVerifyErrCode}): ${pushErrDetail || 'deploy failed'}`,
+      }
+    } finally {
+      await opts.client
+        .releaseGlobalLock({
+          lock_key: deployLease.lock_key,
+          lease_id: deployLease.lease_id,
+          fencing_token: deployLease.fencing_token,
+          holder_runner_id: opts.runnerId,
+        })
+        .catch(() => {})
+    }
+  }
+}
 
 export interface RemoteReleaseReconcileResult {
   state: 'clean' | 'drifted' | 'unknown'
@@ -3992,6 +7679,38 @@ export type RemoteReleaseReconcileProbe = (params: {
   hasDirtyWorktree: boolean
 }) => Promise<RemoteReleaseReconcileResult>
 
+function normalizeHostVerifyResult(res: HostVerifyResult): HostVerifyResult {
+  if (res.ok) return res
+  if (res.infra_blocked) {
+    return {
+      ...res,
+      infra_blocked: true,
+      error_code: res.error_code ?? 'CLI_VERSION_BLOCKED',
+    }
+  }
+  const envelope =
+    parseCliJsonEnvelopeSafe(res.stdout) ?? parseCliJsonEnvelopeSafe(res.stderr)
+  const envelopeError =
+    envelope && typeof envelope.error === 'object' && envelope.error !== null
+      ? (envelope.error as Record<string, unknown>)
+      : null
+  const errorCode =
+    typeof envelopeError?.code === 'string' && envelopeError.code.trim()
+      ? envelopeError.code.trim()
+      : res.error_code
+  const isCliVersionBlocked =
+    errorCode === 'CLI_VERSION_BLOCKED' ||
+    (res.exit_code === 7 && /CLI_VERSION_BLOCKED/i.test(`${res.stdout}\n${res.stderr}`))
+  if (isCliVersionBlocked) {
+    return {
+      ...res,
+      infra_blocked: true,
+      error_code: 'CLI_VERSION_BLOCKED',
+    }
+  }
+  return errorCode && errorCode !== res.error_code ? { ...res, error_code: errorCode } : res
+}
+
 export async function runHostDeterministicVerification(params: {
   workdir?: string
   mainRepoPath?: string
@@ -3999,8 +7718,11 @@ export async function runHostDeterministicVerification(params: {
   projectId: string
   baseCommit: string
   headCommit: string
+  modifiedPaths?: string[]
   customRunner?: HostVerifyRunner
+  signal?: AbortSignal
 }): Promise<HostVerifyResult> {
+  throwIfLeaseSignalAborted(params.signal)
   const workdir = params.workdir
   if (!workdir || !existsSync(workdir)) {
     return {
@@ -4012,7 +7734,7 @@ export async function runHostDeterministicVerification(params: {
     }
   }
   if (params.customRunner) {
-    return params.customRunner({
+    const customRes = await params.customRunner({
       workdir,
       mainRepoPath: params.mainRepoPath,
       ticketId: params.ticketId,
@@ -4020,6 +7742,7 @@ export async function runHostDeterministicVerification(params: {
       baseCommit: params.baseCommit,
       headCommit: params.headCommit,
     })
+    return normalizeHostVerifyResult(customRes)
   }
 
   const hasAisaasConfig =
@@ -4048,13 +7771,13 @@ export async function runHostDeterministicVerification(params: {
         }
       } catch (err) {
         const e = err as { code?: number; stdout?: string; stderr?: string; message?: string }
-        return {
+        return normalizeHostVerifyResult({
           ok: false,
           exit_code: typeof e.code === 'number' ? e.code : 1,
           command: display,
           stdout: (e.stdout ?? '').trim(),
           stderr: (e.stderr ?? e.message ?? String(err)).trim(),
-        }
+        })
       }
     }
   }
@@ -4067,25 +7790,90 @@ export async function runHostDeterministicVerification(params: {
       }
       const testScript = pkg.scripts?.test?.trim() ?? ''
       const typecheckScript = pkg.scripts?.typecheck?.trim() ?? ''
+      const buildScript = pkg.scripts?.build?.trim() ?? ''
       const hasRealTest =
         Boolean(testScript) && !testScript.toLowerCase().includes('no test specified')
       if (hasRealTest || Boolean(typecheckScript)) {
         const usePnpm =
           existsSync(join(workdir, 'pnpm-lock.yaml')) ||
           (params.mainRepoPath ? existsSync(join(params.mainRepoPath, 'pnpm-lock.yaml')) : false)
+        const isPnpmWorkspace = usePnpm && existsSync(join(workdir, 'pnpm-workspace.yaml'))
+        const verifyEnv = { ...process.env, CI: '1', TMPDIR: DEFAULT_WORKTREE_BASE_DIR }
+        if (isPnpmWorkspace) {
+          if (!existsSync(join(workdir, 'node_modules'))) {
+            try {
+              await execFileAsync('pnpm', ['install', '--frozen-lockfile', '--prefer-offline'], {
+                cwd: workdir,
+                timeout: 120_000,
+                maxBuffer: 8 * 1024 * 1024,
+                env: verifyEnv,
+              })
+            } catch (err) {
+              const e = err as { code?: number; stdout?: string; stderr?: string; message?: string }
+              return {
+                ok: false,
+                exit_code: typeof e.code === 'number' ? e.code : 1,
+                command: 'pnpm install --frozen-lockfile --prefer-offline',
+                stdout: (e.stdout ?? '').trim(),
+                stderr: (e.stderr ?? e.message ?? String(err)).trim(),
+              }
+            }
+          }
+          if (hasRealTest && Boolean(buildScript)) {
+            try {
+              await execFileAsync('pnpm', ['build'], {
+                cwd: workdir,
+                timeout: 180_000,
+                maxBuffer: 8 * 1024 * 1024,
+                env: verifyEnv,
+              })
+            } catch (err) {
+              const e = err as { code?: number; stdout?: string; stderr?: string; message?: string }
+              return {
+                ok: false,
+                exit_code: typeof e.code === 'number' ? e.code : 1,
+                command: 'pnpm build',
+                stdout: (e.stdout ?? '').trim(),
+                stderr: (e.stderr ?? e.message ?? String(err)).trim(),
+              }
+            }
+          }
+        }
         const bin = usePnpm ? 'pnpm' : 'npm'
-        const args = hasRealTest
+        let args: string[] = hasRealTest
           ? ['test']
           : usePnpm
             ? ['typecheck']
             : ['run', 'typecheck']
+        if (isPnpmWorkspace && hasRealTest) {
+          let changedFiles =
+            params.modifiedPaths && params.modifiedPaths.length > 0
+              ? params.modifiedPaths
+              : []
+          if (changedFiles.length === 0 && params.baseCommit && params.baseCommit !== 'unknown') {
+            const diffFiles = await runGitCommand(
+              ['-C', workdir, 'diff', '--name-only', `${params.baseCommit}..HEAD`],
+              { timeoutMs: 10_000 },
+            )
+            if (diffFiles.ok && diffFiles.stdout) {
+              changedFiles = diffFiles.stdout
+                .split(/\r?\n/)
+                .map((l) => l.trim())
+                .filter(Boolean)
+            }
+          }
+          const inferred = inferPnpmWorkspaceTestFilters(workdir, changedFiles)
+          if (inferred.filters.length > 0) {
+            args = [...inferred.filters.flatMap((pkgName) => ['--filter', pkgName]), 'test']
+          }
+        }
         const display = `${bin} ${args.join(' ')}`
         try {
           const res = await execFileAsync(bin, args, {
             cwd: workdir,
-            timeout: 180_000,
+            timeout: 360_000,
             maxBuffer: 8 * 1024 * 1024,
-            env: { ...process.env, CI: '1' },
+            env: verifyEnv,
           })
           return {
             ok: true,
@@ -4168,65 +7956,191 @@ export interface SerializedRepoMergeResult {
   error?: string
 }
 
+export interface SerializedRepoMergeCloudLockOptions {
+  client: DashboardHttpClient
+  projectId: string
+  runnerId: string
+  agentId?: string
+  ticketId?: string
+  ttlSeconds?: number
+  retryDelayMs?: number
+  maxConflictRetries?: number
+}
+
 export async function runSerializedRepoMergeQueue(params: {
   handle: IsolatedWorktreeHandle
   allowRemotePush?: boolean
   onRebasedVerify?: (newHeadCommit: string) => Promise<HostVerifyResult>
+  cloudLock?: SerializedRepoMergeCloudLockOptions
+  signal?: AbortSignal
 }): Promise<SerializedRepoMergeResult> {
-  const { handle, allowRemotePush = true, onRebasedVerify } = params
+  const { handle, allowRemotePush = true, onRebasedVerify, cloudLock, signal } = params
   return withRepoMergeLock(handle.mainRepoPath, async () => {
+    throwIfLeaseSignalAborted(signal)
     const readHeadShort = async (): Promise<string> => {
       const r = await runGitCommand(['-C', handle.worktreePath, 'rev-parse', '--short', 'HEAD'])
       return r.ok && r.stdout ? r.stdout : handle.baseCommit
     }
 
-    const originCheck = await runGitCommand(
-      ['-C', handle.worktreePath, 'remote', 'get-url', 'origin'],
-      { timeoutMs: 10_000 },
-    )
-    if (!originCheck.ok || !originCheck.stdout) {
-      const headCommit = await readHeadShort()
-      return {
-        ok: true,
-        merged: false,
-        pushed: false,
-        rebasedOntoNewOrigin: false,
-        headCommit,
-        gitRef: `${handle.worktreeBranch}@${headCommit}`,
+    let acquiredRepoLease: GlobalLockLease | null = null
+    if (cloudLock && cloudLock.projectId.trim()) {
+      const lockKey = `repo:${cloudLock.projectId.trim()}`
+      const maxRetries = Math.max(0, cloudLock.maxConflictRetries ?? 2)
+      const retryDelayMs = Math.max(10, cloudLock.retryDelayMs ?? 1500)
+      const ttlSeconds = cloudLock.ttlSeconds ?? DEFAULT_REPO_LOCK_TTL_SECONDS
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        throwIfLeaseSignalAborted(signal, lockKey)
+        let lockRes: Awaited<ReturnType<DashboardHttpClient['acquireGlobalLock']>>
+        try {
+          lockRes = await cloudLock.client.acquireGlobalLock({
+            lock_key: lockKey,
+            kind: 'write_scope',
+            project_id: cloudLock.projectId.trim(),
+            holder_runner_id: cloudLock.runnerId,
+            holder_agent_id: cloudLock.agentId ?? cloudLock.runnerId,
+            ttl_seconds: ttlSeconds,
+            force_takeover: false,
+            metadata: {
+              source: 'patrol.merge_queue',
+              ...(cloudLock.ticketId ? { ticket_id: cloudLock.ticketId } : {}),
+              worktree_branch: handle.worktreeBranch,
+              default_branch: handle.defaultBranch,
+            },
+          })
+        } catch {
+          // Graceful degradation when Console is offline / unreachable
+          break
+        }
+
+        if (lockRes.ok) {
+          acquiredRepoLease = lockRes.lease
+          break
+        }
+        if (lockRes.code === 'CLOUD_UNREACHABLE') {
+          // Graceful degradation on network outage / older mock servers
+          break
+        }
+        // Explicit 409 lock_held conflict: backoff & retry, then safely abort merge
+        if (attempt < maxRetries) {
+          await new Promise((r) => setTimeout(r, retryDelayMs * (attempt + 1)))
+          continue
+        }
+        const holderLabel =
+          (lockRes.current_holder?.holder_id as string | undefined) ??
+          (lockRes.current_holder?.holder_agent_id as string | undefined) ??
+          (lockRes.current_holder?.holder_runner_id as string | undefined) ??
+          'unknown'
+        const expiresLabel =
+          typeof lockRes.current_holder?.expires_at === 'string'
+            ? ` (expires_at=${lockRes.current_holder.expires_at})`
+            : ''
+        const headCommit = await readHeadShort()
+        return {
+          ok: false,
+          merged: false,
+          pushed: false,
+          rebasedOntoNewOrigin: false,
+          headCommit,
+          gitRef: `${handle.worktreeBranch}@${headCommit}`,
+          error: `MERGE_QUEUE_CLOUD_LOCK_HELD: lock '${lockKey}' is held by ${holderLabel}${expiresLabel}`,
+        }
       }
     }
 
-    await runGitCommand(
-      ['-C', handle.worktreePath, 'fetch', 'origin', handle.defaultBranch],
-      { timeoutMs: 30_000 },
-    )
-    const remoteBranchRef = `origin/${handle.defaultBranch}`
-    const remoteShaRes = await runGitCommand(
-      ['-C', handle.worktreePath, 'rev-parse', '--short', remoteBranchRef],
-      { timeoutMs: 10_000 },
-    )
+    try {
+      const originCheck = await runGitCommand(
+        ['-C', handle.worktreePath, 'remote', 'get-url', 'origin'],
+        { timeoutMs: 10_000 },
+      )
+      if (!originCheck.ok || !originCheck.stdout) {
+        const headCommit = await readHeadShort()
+        return {
+          ok: true,
+          merged: false,
+          pushed: false,
+          rebasedOntoNewOrigin: false,
+          headCommit,
+          gitRef: `${handle.worktreeBranch}@${headCommit}`,
+        }
+      }
 
-    let rebasedOntoNewOrigin = false
-    if (remoteShaRes.ok && remoteShaRes.stdout) {
-      rebasedOntoNewOrigin = remoteShaRes.stdout !== handle.baseCommit
-      const rebaseRes = await runGitCommand(
-        [
-          '-c',
-          'user.name=Patrol Merge Queue',
-          '-c',
-          'user.email=patrol-merge@aisaaskit.app',
-          '-C',
-          handle.worktreePath,
-          'rebase',
-          remoteBranchRef,
-        ],
+      await runGitCommand(
+        ['-C', handle.worktreePath, 'fetch', 'origin', handle.defaultBranch],
+        { timeoutMs: 30_000 },
+      )
+      const remoteBranchRef = `origin/${handle.defaultBranch}`
+      const remoteShaRes = await runGitCommand(
+        ['-C', handle.worktreePath, 'rev-parse', '--short', remoteBranchRef],
+        { timeoutMs: 10_000 },
+      )
+
+      let rebasedOntoNewOrigin = false
+      if (remoteShaRes.ok && remoteShaRes.stdout) {
+        rebasedOntoNewOrigin = remoteShaRes.stdout !== handle.baseCommit
+        const rebaseRes = await runGitCommand(
+          [
+            '-c',
+            'user.name=Patrol Merge Queue',
+            '-c',
+            'user.email=patrol-merge@aisaaskit.app',
+            '-C',
+            handle.worktreePath,
+            'rebase',
+            remoteBranchRef,
+          ],
+          { timeoutMs: 45_000 },
+        )
+        if (!rebaseRes.ok) {
+          await runGitCommand(['-C', handle.worktreePath, 'rebase', '--abort'], {
+            timeoutMs: 15_000,
+          })
+          const headCommit = await readHeadShort()
+          return {
+            ok: false,
+            merged: false,
+            pushed: false,
+            rebasedOntoNewOrigin,
+            headCommit,
+            gitRef: `${handle.worktreeBranch}@${headCommit}`,
+            error: `MERGE_QUEUE_REBASE_CONFLICT: ${rebaseRes.stderr || rebaseRes.stdout}`,
+          }
+        }
+
+        if (rebasedOntoNewOrigin && onRebasedVerify) {
+          const rebasedHead = await readHeadShort()
+          const reverify = await onRebasedVerify(rebasedHead)
+          if (!reverify.ok) {
+            return {
+              ok: false,
+              merged: false,
+              pushed: false,
+              rebasedOntoNewOrigin: true,
+              headCommit: rebasedHead,
+              gitRef: `${handle.worktreeBranch}@${rebasedHead}`,
+              error: `MERGE_QUEUE_POST_REBASE_VERIFY_FAILED (${reverify.command} exit=${reverify.exit_code}): ${reverify.stderr || reverify.stdout}`,
+            }
+          }
+        }
+      }
+
+      const headCommit = await readHeadShort()
+      if (!allowRemotePush) {
+        return {
+          ok: true,
+          merged: true,
+          pushed: false,
+          rebasedOntoNewOrigin,
+          headCommit,
+          gitRef: `${handle.worktreeBranch}@${headCommit}`,
+        }
+      }
+
+      throwIfLeaseSignalAborted(signal)
+      const pushRes = await runGitCommand(
+        ['-C', handle.worktreePath, 'push', 'origin', `HEAD:${handle.defaultBranch}`],
         { timeoutMs: 45_000 },
       )
-      if (!rebaseRes.ok) {
-        await runGitCommand(['-C', handle.worktreePath, 'rebase', '--abort'], {
-          timeoutMs: 15_000,
-        })
-        const headCommit = await readHeadShort()
+      if (!pushRes.ok) {
         return {
           ok: false,
           merged: false,
@@ -4234,62 +8148,29 @@ export async function runSerializedRepoMergeQueue(params: {
           rebasedOntoNewOrigin,
           headCommit,
           gitRef: `${handle.worktreeBranch}@${headCommit}`,
-          error: `MERGE_QUEUE_REBASE_CONFLICT: ${rebaseRes.stderr || rebaseRes.stdout}`,
+          error: `MERGE_QUEUE_PUSH_FAILED: ${pushRes.stderr || pushRes.stdout}`,
         }
       }
 
-      if (rebasedOntoNewOrigin && onRebasedVerify) {
-        const rebasedHead = await readHeadShort()
-        const reverify = await onRebasedVerify(rebasedHead)
-        if (!reverify.ok) {
-          return {
-            ok: false,
-            merged: false,
-            pushed: false,
-            rebasedOntoNewOrigin: true,
-            headCommit: rebasedHead,
-            gitRef: `${handle.worktreeBranch}@${rebasedHead}`,
-            error: `MERGE_QUEUE_POST_REBASE_VERIFY_FAILED (${reverify.command} exit=${reverify.exit_code}): ${reverify.stderr || reverify.stdout}`,
-          }
-        }
-      }
-    }
-
-    const headCommit = await readHeadShort()
-    if (!allowRemotePush) {
       return {
         ok: true,
         merged: true,
-        pushed: false,
+        pushed: true,
         rebasedOntoNewOrigin,
         headCommit,
-        gitRef: `${handle.worktreeBranch}@${headCommit}`,
+        gitRef: `${handle.defaultBranch}@${headCommit}`,
       }
-    }
-
-    const pushRes = await runGitCommand(
-      ['-C', handle.worktreePath, 'push', 'origin', `HEAD:${handle.defaultBranch}`],
-      { timeoutMs: 45_000 },
-    )
-    if (!pushRes.ok) {
-      return {
-        ok: false,
-        merged: false,
-        pushed: false,
-        rebasedOntoNewOrigin,
-        headCommit,
-        gitRef: `${handle.worktreeBranch}@${headCommit}`,
-        error: `MERGE_QUEUE_PUSH_FAILED: ${pushRes.stderr || pushRes.stdout}`,
+    } finally {
+      if (acquiredRepoLease && cloudLock) {
+        await cloudLock.client
+          .releaseGlobalLock({
+            lock_key: acquiredRepoLease.lock_key,
+            lease_id: acquiredRepoLease.lease_id,
+            fencing_token: acquiredRepoLease.fencing_token,
+            holder_runner_id: cloudLock.runnerId,
+          })
+          .catch(() => {})
       }
-    }
-
-    return {
-      ok: true,
-      merged: true,
-      pushed: true,
-      rebasedOntoNewOrigin,
-      headCommit,
-      gitRef: `${handle.defaultBranch}@${headCommit}`,
     }
   })
 }
@@ -4631,25 +8512,44 @@ export async function verifyAndRevertReadOnlyGitWorkspace(
   }
 }
 
-async function collectModifiedPathsBetweenCommits(
+async function collectModifiedFilesWithStatusBetweenCommits(
   workdir: string | undefined,
   baseCommit: string | undefined,
-): Promise<string[]> {
+): Promise<ModifiedFileStatusEntry[]> {
   if (!workdir || !existsSync(workdir)) return []
-  const collected = new Set<string>()
+  const byPath = new Map<string, string>()
   if (baseCommit && baseCommit !== 'unknown') {
     const diffRes = await runGitCommand(
-      ['-C', workdir, 'diff', '--name-only', `${baseCommit}..HEAD`],
+      ['-C', workdir, 'diff', '--name-status', `${baseCommit}..HEAD`],
       { timeoutMs: 10_000 },
     )
     if (diffRes.ok && diffRes.stdout) {
       for (const line of diffRes.stdout.split(/\r?\n/)) {
-        const clean = line.trim()
-        if (clean) collected.add(clean)
+        const trimmed = line.trim()
+        if (!trimmed) continue
+        const parts = trimmed.split('\t')
+        const rawStatus = (parts[0] ?? '').trim().toUpperCase()
+        if (rawStatus.startsWith('R') || rawStatus.startsWith('C')) {
+          const oldPath = (parts[1] ?? '').trim()
+          const newPath = (parts[2] ?? '').trim()
+          if (oldPath) byPath.set(oldPath, rawStatus.slice(0, 1))
+          if (newPath) byPath.set(newPath, rawStatus.slice(0, 1))
+        } else {
+          const filePath = (parts[1] ?? '').trim()
+          if (filePath) byPath.set(filePath, rawStatus.slice(0, 1) || 'M')
+        }
       }
     }
   }
-  return [...collected]
+  return [...byPath.entries()].map(([path, status]) => ({ path, status }))
+}
+
+async function collectModifiedPathsBetweenCommits(
+  workdir: string | undefined,
+  baseCommit: string | undefined,
+): Promise<string[]> {
+  const entries = await collectModifiedFilesWithStatusBetweenCommits(workdir, baseCommit)
+  return entries.map((e) => e.path)
 }
 
 export async function reconcileRemoteReleaseAfterFailure(params: {
@@ -4921,6 +8821,169 @@ export function startBackgroundHeartbeatLoop(
   }
 }
 
+export const HOST_CLI_POLICY_CACHE_TTL_MS = 5 * 60 * 1000
+
+export interface HostCliVersionPolicyCheckResult {
+  allowed: boolean
+  blocked: boolean
+  cli_version: string
+  min_required?: string
+  blocked_versions?: string[]
+  reason?: string
+  warning?: string
+  cached?: boolean
+}
+
+interface HostCliPolicyCacheEntry {
+  expiresAtMs: number
+  policy: ConsoleSdkPolicyResponse
+}
+
+const hostCliPolicyCache = new Map<string, HostCliPolicyCacheEntry>()
+
+export function clearHostCliVersionPolicyCache(): void {
+  hostCliPolicyCache.clear()
+}
+
+function isHostCliVersionInBlockedList(
+  blockedVersions: readonly string[],
+  cliVersion: string,
+): boolean {
+  const parsedCli = parseSemver(cliVersion)
+  const normCli = parsedCli
+    ? `${parsedCli.major}.${parsedCli.minor}.${parsedCli.patch}${parsedCli.prerelease ? `-${parsedCli.prerelease}` : ''}`
+    : cliVersion.trim()
+  for (const entry of blockedVersions) {
+    const trimmed = String(entry ?? '').trim()
+    if (!trimmed) continue
+    if (satisfiesSemverRange(normCli, trimmed)) return true
+    const parsedEntry = parseSemver(trimmed)
+    const normEntry = parsedEntry
+      ? `${parsedEntry.major}.${parsedEntry.minor}.${parsedEntry.patch}${parsedEntry.prerelease ? `-${parsedEntry.prerelease}` : ''}`
+      : trimmed
+    if (normEntry === normCli) return true
+  }
+  return false
+}
+
+export async function checkHostCliVersionPolicy(params: {
+  client: DashboardHttpClient
+  cliVersion: string
+  ttlMs?: number
+  nowMs?: () => number
+  bypassCache?: boolean
+  cache?: Map<string, HostCliPolicyCacheEntry>
+}): Promise<HostCliVersionPolicyCheckResult> {
+  const cliVersion = (params.cliVersion ?? '').trim()
+  if (!cliVersion || cliVersion === 'unknown' || !parseSemver(cliVersion)) {
+    return {
+      allowed: true,
+      blocked: false,
+      cli_version: cliVersion || 'unknown',
+      warning: `Host CLI version '${cliVersion || 'unknown'}' is unknown or non-semver; skipping SDK policy preflight (fail-open).`,
+    }
+  }
+
+  const nowFn = params.nowMs ?? Date.now
+  const now = nowFn()
+  const ttlMs = Math.max(0, params.ttlMs ?? HOST_CLI_POLICY_CACHE_TTL_MS)
+  const cacheMap = params.cache ?? hostCliPolicyCache
+  const cacheKey = params.client.baseUrl || '__default__'
+
+  let policy: ConsoleSdkPolicyResponse | null = null
+  let cached = false
+  if (!params.bypassCache && ttlMs > 0) {
+    const hit = cacheMap.get(cacheKey)
+    if (hit && hit.expiresAtMs > now) {
+      policy = hit.policy
+      cached = true
+    }
+  }
+
+  if (!policy) {
+    if (typeof params.client.getSdkPolicy !== 'function') {
+      return {
+        allowed: true,
+        blocked: false,
+        cli_version: cliVersion,
+        warning: 'DashboardHttpClient.getSdkPolicy is unavailable; skipping SDK policy preflight (fail-open).',
+      }
+    }
+    try {
+      policy = await params.client.getSdkPolicy()
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      return {
+        allowed: true,
+        blocked: false,
+        cli_version: cliVersion,
+        warning: `Failed to fetch Console /v1/sdk-policy (${msg}); failing open for this tick.`,
+      }
+    }
+    if (!policy) {
+      return {
+        allowed: true,
+        blocked: false,
+        cli_version: cliVersion,
+        warning: 'Console /v1/sdk-policy returned 404 or empty policy; failing open for this tick.',
+      }
+    }
+    if (ttlMs > 0) {
+      cacheMap.set(cacheKey, { expiresAtMs: now + ttlMs, policy })
+    }
+  }
+
+  const cliLine = policy.packages?.['@aisaaskit/cli']
+  if (!cliLine) {
+    return {
+      allowed: true,
+      blocked: false,
+      cli_version: cliVersion,
+      cached,
+      warning: 'Console /v1/sdk-policy does not specify @aisaaskit/cli; failing open for this tick.',
+    }
+  }
+
+  const minRequired = typeof cliLine.min_required === 'string' ? cliLine.min_required.trim() : ''
+  const blockedVersions = Array.isArray(cliLine.blocked_versions)
+    ? cliLine.blocked_versions.map((v) => String(v).trim()).filter(Boolean)
+    : []
+
+  if (blockedVersions.length > 0 && isHostCliVersionInBlockedList(blockedVersions, cliVersion)) {
+    const minSuffix = minRequired ? ` (min_required=${minRequired})` : ''
+    return {
+      allowed: false,
+      blocked: true,
+      cli_version: cliVersion,
+      ...(minRequired ? { min_required: minRequired } : {}),
+      blocked_versions: blockedVersions,
+      cached,
+      reason: `HOST_CLI_VERSION_BLOCKED: host=${cliVersion} is in blocked_versions${minSuffix}`,
+    }
+  }
+
+  if (minRequired && parseSemver(minRequired) && compareSemver(cliVersion, minRequired) < 0) {
+    return {
+      allowed: false,
+      blocked: true,
+      cli_version: cliVersion,
+      min_required: minRequired,
+      blocked_versions: blockedVersions,
+      cached,
+      reason: `HOST_CLI_VERSION_BLOCKED: host=${cliVersion} < min_required=${minRequired}`,
+    }
+  }
+
+  return {
+    allowed: true,
+    blocked: false,
+    cli_version: cliVersion,
+    ...(minRequired ? { min_required: minRequired } : {}),
+    blocked_versions: blockedVersions,
+    cached,
+  }
+}
+
 export async function runDaemonTick(opts: RunDaemonTickOptions): Promise<DaemonTickSummary> {
   const startedMs = Date.now()
   const startedAt = new Date(startedMs).toISOString()
@@ -5117,8 +9180,17 @@ export async function runDaemonTick(opts: RunDaemonTickOptions): Promise<DaemonT
     }
 
     // Best-effort runner skills & plugins heartbeat right after syncAgentsSnapshot
+    let localSkills: LocalRunnerSkillsAndPlugins = {
+      cli_version: 'unknown',
+      skills: [],
+      plugins: {},
+    }
     try {
-      const localSkills = collectLocalRunnerSkillsAndPlugins()
+      localSkills = (opts.collectSkills ?? collectLocalRunnerSkillsAndPlugins)()
+    } catch {
+      // Keep default unknown skills payload if host inspection fails
+    }
+    try {
       await opts.client.reportRunnerSkillsHeartbeat({
         runner_id: opts.runnerId,
         host: hostname(),
@@ -5129,6 +9201,45 @@ export async function runDaemonTick(opts: RunDaemonTickOptions): Promise<DaemonT
       })
     } catch {
       // Best-effort: ignore on older mock servers or transient errors
+    }
+
+    // Host CLI version preflight against Console /v1/sdk-policy BEFORE polling/claiming any tickets.
+    const hostCliPolicy = opts.hostCliVersionPolicyCheck
+      ? await opts.hostCliVersionPolicyCheck({
+          client: opts.client,
+          cliVersion: localSkills.cli_version,
+        })
+      : await checkHostCliVersionPolicy({
+          client: opts.client,
+          cliVersion: localSkills.cli_version,
+          ttlMs: opts.hostCliPolicyTtlMs,
+          nowMs: opts.hostCliPolicyNowMs,
+        })
+    if (hostCliPolicy.warning) {
+      process.stderr.write(`[patrol-daemon] host CLI policy preflight warning: ${hostCliPolicy.warning}\n`)
+    }
+    if (hostCliPolicy.blocked) {
+      const reason =
+        hostCliPolicy.reason ??
+        `HOST_CLI_VERSION_BLOCKED: host=${hostCliPolicy.cli_version} < min_required=${hostCliPolicy.min_required ?? 'unknown'}`
+      if (!opts.suppressHostCliBlockLog) {
+        process.stderr.write(`[patrol-daemon] ${reason}\n`)
+      }
+      return finalize({
+        ok: false,
+        status: 'blocked',
+        agents_synced: agentsSynced,
+        items_polled: 0,
+        tickets_polled: 0,
+        items_processed: 0,
+        polled: 0,
+        processed: 0,
+        host_cli_blocked: true,
+        host_cli_version: hostCliPolicy.cli_version,
+        ...(hostCliPolicy.min_required ? { host_cli_min_required: hostCliPolicy.min_required } : {}),
+        results: [],
+        error: reason,
+      })
     }
 
     const inFlightByAgent = new Map<string, number>()
@@ -5165,10 +9276,21 @@ export async function runDaemonTick(opts: RunDaemonTickOptions): Promise<DaemonT
       }
     }
 
-    // Best-effort incremental AGY/Claude session friction ingestion -> L2/L4 LoopLogs
+    // Best-effort incremental AGY/Claude session friction ingestion -> L2/L4 LoopLogs (explicit opt-in only for host dirs)
+    const hasExplicitSessionDirs = Boolean(
+      opts.sessionIngest?.agyConversationsDir ||
+        opts.sessionIngest?.agyBrainDir ||
+        opts.sessionIngest?.claudeProjectsDir ||
+        opts.sessionIngest?.codexSessionsDir,
+    )
+    const hostSessionIngestEnabled =
+      opts.ingestHostSessions === true ||
+      opts.sessionIngest?.ingestHostSessions === true ||
+      process.env.AISAAS_PATROL_INGEST_SESSIONS === '1'
     if (
       process.env.AISAAS_DISABLE_SESSION_INGEST !== '1' &&
       !opts.sessionIngest?.disabled &&
+      (hostSessionIngestEnabled || hasExplicitSessionDirs) &&
       opts.stateDir &&
       !opts.inMemoryStore &&
       opts.client.baseUrl &&
@@ -5178,9 +9300,11 @@ export async function runDaemonTick(opts: RunDaemonTickOptions): Promise<DaemonT
         await ingestAndSyncSessionFriction({
           stateDir: opts.stateDir,
           client: opts.client,
+          ingestHostSessions: hostSessionIngestEnabled,
           agyConversationsDir: opts.sessionIngest?.agyConversationsDir,
           agyBrainDir: opts.sessionIngest?.agyBrainDir,
           claudeProjectsDir: opts.sessionIngest?.claudeProjectsDir,
+          codexSessionsDir: opts.sessionIngest?.codexSessionsDir,
         })
       } catch {
         // Non-fatal: session friction ingestion must never interrupt daemon ticks
@@ -5256,6 +9380,7 @@ export async function runDaemonTick(opts: RunDaemonTickOptions): Promise<DaemonT
 
     // Also poll standalone dispatchable tickets (`ready`/`open`/`reopened`) unless explicitly disabled
     let standaloneTickets: ControlTicket[] = []
+    const projectsById = new Map<string, ControlProjectSummary>()
     if (opts.pollTickets !== false) {
       let rawTickets: ControlTicket[] = []
       try {
@@ -5292,16 +9417,8 @@ export async function runDaemonTick(opts: RunDaemonTickOptions): Promise<DaemonT
         rawTickets = []
       }
 
-      if (rawTickets.length > 0) {
-        const polledActionItemIds = new Set(polledItems.map((i) => i.item_id))
-        const polledTicketIds = new Set(
-          polledItems
-            .map((i) => i.ticket_id)
-            .filter((id): id is string => typeof id === 'string' && id.length > 0),
-        )
-
-        // Best-effort project freeze lookup
-        const projectsById = new Map<string, ControlProjectSummary>()
+      // Best-effort project freeze lookup shared across tickets & host deploy checks
+      if (rawTickets.length > 0 || polledItems.length > 0) {
         try {
           const projects = await opts.client.listControlProjects()
           for (const p of projects) {
@@ -5310,6 +9427,15 @@ export async function runDaemonTick(opts: RunDaemonTickOptions): Promise<DaemonT
         } catch {
           // Non-fatal on older mock servers
         }
+      }
+
+      if (rawTickets.length > 0) {
+        const polledActionItemIds = new Set(polledItems.map((i) => i.item_id))
+        const polledTicketIds = new Set(
+          polledItems
+            .map((i) => i.ticket_id)
+            .filter((id): id is string => typeof id === 'string' && id.length > 0),
+        )
 
         const nowMs = Date.now()
         const priorityRank: Record<string, number> = { P0: 0, P1: 1, P2: 2, P3: 3 }
@@ -5464,6 +9590,7 @@ export async function runDaemonTick(opts: RunDaemonTickOptions): Promise<DaemonT
             project_id: ticket.project_id,
             title: ticket.title,
             summary: ticket.description,
+            symptoms: ticket.symptoms,
             payload: ticket.payload,
           }),
           env: ticket.env,
@@ -5495,21 +9622,43 @@ export async function runDaemonTick(opts: RunDaemonTickOptions): Promise<DaemonT
     const results: TickItemSummary[] = []
     const todaySpend = readTodayLocalPatrolSpend(store, startedAt)
     let runningTotalSpent = todaySpend.totalSpentUsd
+    let inFlightReservedUsd = 0
+    const inFlightReservedByProject = new Map<string, number>()
     let trippedBudgetCount = 0
     let effectiveCompleted = 0
     const inFlightProjectScopes = new Set<string>()
     const inFlightPromises = new Set<Promise<void>>()
+    const defaultReserveUsd =
+      typeof opts.estimatedItemCostUsd === 'number' && Number.isFinite(opts.estimatedItemCostUsd)
+        ? Math.max(0, opts.estimatedItemCostUsd)
+        : executor === 'smoke'
+          ? 0
+          : 0.5
+
+    const resolveEntryReserveUsd = (entry: (typeof queue)[number]): { amount: number; explicit: boolean } => {
+      const rawEst =
+        entry.kind === 'action_item'
+          ? entry.item.payload?.estimated_cost_usd
+          : entry.ticket.payload?.estimated_cost_usd
+      if (typeof rawEst === 'number' && Number.isFinite(rawEst) && rawEst >= 0) {
+        return { amount: rawEst, explicit: true }
+      }
+      return { amount: defaultReserveUsd, explicit: false }
+    }
 
     const isNonConsumingSkip = (status: TickItemSummary['status']): boolean =>
       status === 'skipped_lock_conflict' || status === 'skipped_claim_conflict'
 
     while (
-      (effectiveCompleted + inFlightPromises.size < maxItems && queue.length > 0) ||
+      (!opts.shutdownSignal?.aborted &&
+        effectiveCompleted + inFlightPromises.size < maxItems &&
+        queue.length > 0) ||
       inFlightPromises.size > 0
     ) {
       let launchedAny = false
 
       while (
+        !opts.shutdownSignal?.aborted &&
         inFlightPromises.size < maxConcurrent &&
         effectiveCompleted + inFlightPromises.size < maxItems &&
         queue.length > 0
@@ -5544,18 +9693,30 @@ export async function runDaemonTick(opts: RunDaemonTickOptions): Promise<DaemonT
           continue
         }
 
+        const { amount: reserveUsd, explicit: explicitReserve } = resolveEntryReserveUsd(entry)
         const projectSpent = todaySpend.byProject.get(entry.project_id) ?? 0
+        const projectReserved = inFlightReservedByProject.get(entry.project_id) ?? 0
+        const effectiveGlobalSpent = Number((runningTotalSpent + inFlightReservedUsd).toFixed(6))
+        const effectiveProjectSpent = Number((projectSpent + projectReserved).toFixed(6))
         const globalTripped =
-          budgetCaps.dailyCapUsd !== null && runningTotalSpent >= budgetCaps.dailyCapUsd
+          budgetCaps.dailyCapUsd !== null &&
+          (effectiveGlobalSpent >= budgetCaps.dailyCapUsd ||
+            ((inFlightReservedUsd > 0 || explicitReserve) &&
+              reserveUsd > 0 &&
+              effectiveGlobalSpent + reserveUsd > budgetCaps.dailyCapUsd))
         const projectTripped =
-          budgetCaps.projectCapUsd !== null && projectSpent >= budgetCaps.projectCapUsd
+          budgetCaps.projectCapUsd !== null &&
+          (effectiveProjectSpent >= budgetCaps.projectCapUsd ||
+            ((projectReserved > 0 || explicitReserve) &&
+              reserveUsd > 0 &&
+              effectiveProjectSpent + reserveUsd > budgetCaps.projectCapUsd))
 
         if (globalTripped || projectTripped) {
           trippedBudgetCount += 1
           effectiveCompleted += 1
           const reason = globalTripped
-            ? `Daily patrol budget circuit breaker tripped (global spent $${runningTotalSpent.toFixed(4)} >= cap $${budgetCaps.dailyCapUsd!.toFixed(2)}/d)`
-            : `Daily project budget circuit breaker tripped for ${entry.project_id} (spent $${projectSpent.toFixed(4)} >= cap $${budgetCaps.projectCapUsd!.toFixed(2)}/d)`
+            ? `Daily patrol budget circuit breaker tripped (global spent $${runningTotalSpent.toFixed(4)} + reserved $${inFlightReservedUsd.toFixed(4)} >= cap $${budgetCaps.dailyCapUsd!.toFixed(2)}/d)`
+            : `Daily project budget circuit breaker tripped for ${entry.project_id} (spent $${projectSpent.toFixed(4)} + reserved $${projectReserved.toFixed(4)} >= cap $${budgetCaps.projectCapUsd!.toFixed(2)}/d)`
           results.push({
             item_id:
               entry.kind === 'ticket' ? `ticket:${entry.ticket.ticket_id}` : entry.item.item_id,
@@ -5580,9 +9741,23 @@ export async function runDaemonTick(opts: RunDaemonTickOptions): Promise<DaemonT
         }
 
         inFlightProjectScopes.add(entry.scope_key)
+        if (reserveUsd > 0) {
+          inFlightReservedUsd = Number((inFlightReservedUsd + reserveUsd).toFixed(6))
+          inFlightReservedByProject.set(
+            entry.project_id,
+            Number(((inFlightReservedByProject.get(entry.project_id) ?? 0) + reserveUsd).toFixed(6)),
+          )
+        }
         launchedAny = true
 
         const runPromise = (async () => {
+          let trackedIncurredCost = 0
+          let recordedIncurredCost = false
+          const onIncurredCost = (costUsd: number) => {
+            if (typeof costUsd === 'number' && Number.isFinite(costUsd) && costUsd > 0) {
+              trackedIncurredCost = Number((trackedIncurredCost + costUsd).toFixed(6))
+            }
+          }
           try {
             const summary =
               entry.kind === 'action_item'
@@ -5610,7 +9785,12 @@ export async function runDaemonTick(opts: RunDaemonTickOptions): Promise<DaemonT
                     agyRunner,
                     hostVerifyRunner: opts.hostVerifyRunner,
                     hostDeployRunner: opts.hostDeployRunner,
+                    projectSummary: projectsById.get(entry.project_id) ?? null,
+                    hasActiveExperiment: (opts.activeExperiments ?? []).some(
+                      (exp) => exp.project_id === entry.project_id,
+                    ),
                     remoteReleaseProbe: opts.remoteReleaseProbe,
+                    syncMainRepoRunner: opts.syncMainRepoRunner,
                     allowRemotePush: opts.allowRemotePush,
                     enforceEvidenceGateOnMock: opts.enforceEvidenceGateOnMock,
                     requireModelFamilyIndependent: opts.requireModelFamilyIndependent,
@@ -5621,6 +9801,12 @@ export async function runDaemonTick(opts: RunDaemonTickOptions): Promise<DaemonT
                     inMemoryStore: Boolean(opts.inMemoryStore),
                     onAgentLeaseChange,
                     runBudgetUsd: budgetCaps.projectCapUsd ?? budgetCaps.dailyCapUsd ?? 15,
+                    githubApiBaseUrl: opts.githubApiBaseUrl,
+                    githubFetchFn: opts.githubFetchFn,
+                    githubCloneUrlOverride: opts.githubCloneUrlOverride,
+                    shutdownSignal: opts.shutdownSignal,
+                    onIncurredCost,
+                    onWikiRagLog: opts.onWikiRagLog,
                   })
                 : await processStandaloneTicket({
                     ticket: entry.ticket,
@@ -5646,7 +9832,12 @@ export async function runDaemonTick(opts: RunDaemonTickOptions): Promise<DaemonT
                     agyRunner,
                     hostVerifyRunner: opts.hostVerifyRunner,
                     hostDeployRunner: opts.hostDeployRunner,
+                    projectSummary: projectsById.get(entry.project_id) ?? null,
+                    hasActiveExperiment: (opts.activeExperiments ?? []).some(
+                      (exp) => exp.project_id === entry.project_id,
+                    ),
                     remoteReleaseProbe: opts.remoteReleaseProbe,
+                    syncMainRepoRunner: opts.syncMainRepoRunner,
                     allowRemotePush: opts.allowRemotePush,
                     enforceEvidenceGateOnMock: opts.enforceEvidenceGateOnMock,
                     requireModelFamilyIndependent: opts.requireModelFamilyIndependent,
@@ -5657,10 +9848,17 @@ export async function runDaemonTick(opts: RunDaemonTickOptions): Promise<DaemonT
                     inMemoryStore: Boolean(opts.inMemoryStore),
                     onAgentLeaseChange,
                     runBudgetUsd: budgetCaps.projectCapUsd ?? budgetCaps.dailyCapUsd ?? 15,
+                    githubApiBaseUrl: opts.githubApiBaseUrl,
+                    githubFetchFn: opts.githubFetchFn,
+                    githubCloneUrlOverride: opts.githubCloneUrlOverride,
+                    shutdownSignal: opts.shutdownSignal,
+                    onIncurredCost,
+                    onWikiRagLog: opts.onWikiRagLog,
                   })
 
-            const incurredCost = summary.agy_execution?.cost_usd ?? 0
+            const incurredCost = Math.max(summary.agy_execution?.cost_usd ?? 0, trackedIncurredCost)
             if (incurredCost > 0) {
+              recordedIncurredCost = true
               runningTotalSpent = Number((runningTotalSpent + incurredCost).toFixed(6))
               const curProjSpent = todaySpend.byProject.get(entry.project_id) ?? 0
               todaySpend.byProject.set(
@@ -5671,8 +9869,86 @@ export async function runDaemonTick(opts: RunDaemonTickOptions): Promise<DaemonT
             if (!isNonConsumingSkip(summary.status)) {
               effectiveCompleted += 1
             }
+            const isCooldownWorthySkip =
+              summary.status === 'blocked' ||
+              (summary.status === 'skipped_lock_conflict' &&
+                /active_experiment_observation_window|observation_window_locked|human_owner_ticket_protected|ticket_in_backlog_or_wip_gated|repo_circuit_breaker_open|stale_data_freshness/i.test(
+                  summary.error ?? '',
+                ))
+            if (isCooldownWorthySkip && entryTicketId && !opts.inMemoryStore) {
+              const existingCooldown = store.getTicketFailureCooldown(entryTicketId)
+              if (!existingCooldown || existingCooldown < Date.now() + 60_000) {
+                store.setTicketFailureCooldown(
+                  entryTicketId,
+                  Date.now() + DEFAULT_BLOCKED_TICKET_COOLDOWN_MS,
+                  `blocked:${(summary.error ?? summary.status).slice(0, 80)}`,
+                )
+              }
+            }
             results.push(summary)
+          } catch (err) {
+            if (!recordedIncurredCost && trackedIncurredCost > 0) {
+              recordedIncurredCost = true
+              runningTotalSpent = Number((runningTotalSpent + trackedIncurredCost).toFixed(6))
+              const curProjSpent = todaySpend.byProject.get(entry.project_id) ?? 0
+              todaySpend.byProject.set(
+                entry.project_id,
+                Number((curProjSpent + trackedIncurredCost).toFixed(6)),
+              )
+              try {
+                loopLogEmitter.emit({
+                  loop_id: 'L1_saas_qa_repair',
+                  workflow_id: 'wf-patrol-failed-spend-accounting',
+                  project_id: entry.project_id,
+                  env: entry.env,
+                  ticket_id: entryTicketId ?? (entry.kind === 'ticket' ? entry.ticket.ticket_id : entry.item.item_id),
+                  run_id: `run-err-${randomUUID().slice(0, 8)}`,
+                  attempt_id: `att-err-${randomUUID().slice(0, 8)}`,
+                  step_id: 'failed_execution_spend_accounting',
+                  phase: 'act',
+                  graph_node_ids: [],
+                  agent_id: entry.kind === 'ticket' ? repairerAgentId : inspectorAgentId,
+                  model_profile_id: modelProfileId,
+                  duration_ms: 1,
+                  tokens_in: 0,
+                  tokens_out: 0,
+                  cost_usd: trackedIncurredCost,
+                  outcome: 'failed',
+                  verdict: 'failed',
+                  failure_category: 'tool_or_cli_error',
+                  failure_code: 'tick_item_exception',
+                  retry_of: null,
+                  caused_by_log_id: null,
+                  artifact_refs: ['spend_accounting:error_recovery'],
+                })
+              } catch {
+                // Best-effort spend persistence
+              }
+            }
+            effectiveCompleted += 1
+            results.push({
+              item_id:
+                entry.kind === 'ticket' ? `ticket:${entry.ticket.ticket_id}` : entry.item.item_id,
+              project_id: entry.project_id,
+              env: entry.env,
+              ...(entry.kind === 'ticket' ? { ticket_id: entry.ticket.ticket_id } : {}),
+              status: 'error',
+              executed: true,
+              error: err instanceof Error ? err.message : String(err),
+            })
           } finally {
+            if (reserveUsd > 0) {
+              inFlightReservedUsd = Math.max(0, Number((inFlightReservedUsd - reserveUsd).toFixed(6)))
+              const nextProjRes = Math.max(
+                0,
+                Number(((inFlightReservedByProject.get(entry.project_id) ?? 0) - reserveUsd).toFixed(6)),
+              )
+              if (nextProjRes <= 0) {
+                inFlightReservedByProject.delete(entry.project_id)
+              } else {
+                inFlightReservedByProject.set(entry.project_id, nextProjRes)
+              }
+            }
             inFlightProjectScopes.delete(entry.scope_key)
           }
         })()
@@ -5737,7 +10013,152 @@ export async function runDaemonTick(opts: RunDaemonTickOptions): Promise<DaemonT
   }
 }
 
-async function finalizeAgyTicketStatus(params: {
+export interface InReviewHumanHandoffDecision {
+  assigneeAgentId: string
+  inReviewReason: string
+  notifyFeishu: boolean
+}
+
+/**
+ * Determines assignee + structured `in_review_reason` + Feishu card trigger when a ticket
+ * transitions to `in_review`. Forces `assignee_agent_id: 'human-owner'` whenever the ticket
+ * is a protected project (`_console` / `_platform` / `_*`), hits an A4 approval gate, fails
+ * host deploy/verification, drifts remotely, or requires explicit human review — preventing
+ * ownerless zombie `in_review` tickets.
+ */
+export function resolveInReviewHumanHandoff(params: {
+  invocation: AgyDaemonInvocationAllowed
+  agyRes: AgyExecutionResult
+  triggeredA4: AlwaysRequireHumanAction[]
+  evidenceCheck?: ScopedRepairEvidenceCheck
+  evidenceGate?: { verified: boolean; reason?: string; routeToHumanOwner?: boolean }
+  remoteEvidence?: RemoteApiOpsVerificationResult | null
+  reconcileResult?: RemoteReleaseReconcileResult | null
+  clusterCategory?: ClusterCategoryConfig | null
+}): InReviewHumanHandoffDecision {
+  const {
+    invocation,
+    agyRes,
+    triggeredA4,
+    evidenceCheck,
+    evidenceGate,
+    remoteEvidence,
+    reconcileResult,
+    clusterCategory,
+  } = params
+  const projectId = (evidenceCheck?.projectId ?? '').trim()
+  const isProtectedProject =
+    projectId === '_console' ||
+    projectId === '_platform' ||
+    projectId.startsWith('_') ||
+    Boolean(evidenceCheck?.hostDeployError?.includes('protected_project'))
+  const hasA4 =
+    triggeredA4.length > 0 ||
+    invocation.effective_autonomy === 'A4' ||
+    Boolean(evidenceCheck?.hostDeployError?.includes('PRODUCTION_APPROVAL_REQUIRED')) ||
+    (agyRes.open_blockers ?? []).some((b) =>
+      /\b(?:A4|PRODUCTION_APPROVAL_REQUIRED|S1|S2|S3|S4)\b/i.test(b),
+    )
+
+  if (reconcileResult?.state === 'drifted') {
+    return {
+      assigneeAgentId: 'human-owner',
+      inReviewReason: 'remote_release_drifted',
+      notifyFeishu: true,
+    }
+  }
+  if (hasA4) {
+    return {
+      assigneeAgentId: 'human-owner',
+      inReviewReason: 'a4_approval_required',
+      notifyFeishu: true,
+    }
+  }
+  if (evidenceGate && !evidenceGate.verified && evidenceGate.routeToHumanOwner) {
+    return {
+      assigneeAgentId: 'human-owner',
+      inReviewReason: 'cross_family_verification_required',
+      notifyFeishu: true,
+    }
+  }
+  if (isProtectedProject) {
+    return {
+      assigneeAgentId: 'human-owner',
+      inReviewReason: 'protected_project_requires_human_review',
+      notifyFeishu: true,
+    }
+  }
+  if (
+    evidenceCheck &&
+    evidenceCheck.isGitRepo &&
+    evidenceCheck.hasGitAdvance &&
+    (!evidenceCheck.isMockRunner || evidenceCheck.enforceOnMock) &&
+    evidenceCheck.requiresHostDeploy &&
+    !evidenceCheck.hostDeployOk
+  ) {
+    return {
+      assigneeAgentId: 'human-owner',
+      inReviewReason: evidenceCheck.hostDeployInvoked
+        ? 'host_deploy_failed'
+        : 'awaiting_host_deploy',
+      notifyFeishu: true,
+    }
+  }
+  if (
+    evidenceCheck &&
+    evidenceCheck.hostVerifyExitCode != null &&
+    evidenceCheck.hostVerifyExitCode !== 0
+  ) {
+    return {
+      assigneeAgentId: 'human-owner',
+      inReviewReason: 'host_verify_failed',
+      notifyFeishu: true,
+    }
+  }
+  if (evidenceGate && !evidenceGate.verified) {
+    const reasonText = evidenceGate.reason ?? ''
+    const code = reasonText.includes('[Unverified Walkthrough]')
+      ? 'walkthrough_unverified'
+      : reasonText.includes('zero new commits')
+        ? 'zero_new_commits'
+        : 'evidence_gate_failed'
+    return {
+      assigneeAgentId: 'human-owner',
+      inReviewReason: code,
+      notifyFeishu: true,
+    }
+  }
+  if (remoteEvidence && !remoteEvidence.verified) {
+    return {
+      assigneeAgentId: 'human-owner',
+      inReviewReason: `remote_evidence_unverified:${remoteEvidence.kind}`,
+      notifyFeishu: true,
+    }
+  }
+  if (
+    agyRes.resolution === 'needs_review' ||
+    (agyRes.open_blockers?.length ?? 0) > 0 ||
+    clusterCategory?.require_human_review === true ||
+    clusterCategory?.auto_close_on_pass === false ||
+    invocation.mode === 'research_analysis'
+  ) {
+    return {
+      assigneeAgentId: 'human-owner',
+      inReviewReason:
+        invocation.mode === 'research_analysis'
+          ? 'research_report_human_review'
+          : 'human_review_required',
+      notifyFeishu: true,
+    }
+  }
+  return {
+    assigneeAgentId: invocation.agent_id,
+    inReviewReason: 'readonly_diagnostic_review',
+    notifyFeishu: false,
+  }
+}
+
+export async function finalizeAgyTicketStatus(params: {
   client: DashboardHttpClient
   store?: OrchestratorStore
   ticketId: string
@@ -5747,12 +10168,18 @@ async function finalizeAgyTicketStatus(params: {
   ticketType?: string
   clusterCategory?: ClusterCategoryConfig | null
   evidenceCheck?: ScopedRepairEvidenceCheck
+  remoteEvidence?: RemoteApiOpsVerificationResult | null
   allowAutoEscalate?: boolean
   priorFailedHandoffs?: number
   fencingToken?: number
   leaseId?: string
   reconcileResult?: RemoteReleaseReconcileResult | null
-}): Promise<{ ticketStatus: 'done' | 'in_review' | 'blocked' | 'ready'; leaseReleased: boolean }> {
+}): Promise<{
+  ticketStatus: 'done' | 'in_review' | 'blocked' | 'ready'
+  leaseReleased: boolean
+  remoteUpdateOk: boolean
+  statusUpdateError?: string
+}> {
   const {
     client,
     store,
@@ -5763,6 +10190,7 @@ async function finalizeAgyTicketStatus(params: {
     ticketType,
     clusterCategory,
     evidenceCheck,
+    remoteEvidence,
     allowAutoEscalate,
     priorFailedHandoffs = 0,
     fencingToken,
@@ -5774,15 +10202,26 @@ async function finalizeAgyTicketStatus(params: {
     ...(leaseId ? { lease_id: leaseId } : {}),
   }
   const effectiveOpenBlockers = agyRes.open_blockers ?? []
+  const isRemoteApiOpsMode = invocation.mode === 'remote_api_ops'
   const isResearchTicket =
     invocation.mode === 'research_analysis' ||
-    (!clusterCategory && Boolean(ticketType && RESEARCH_TICKET_TYPES.has(ticketType)))
+    (!isRemoteApiOpsMode && !clusterCategory && Boolean(ticketType && RESEARCH_TICKET_TYPES.has(ticketType)))
 
   const categoryAllowsAutoClose = clusterCategory
     ? clusterCategory.auto_close_on_pass && !clusterCategory.require_human_review
     : true
 
-  const rawCanAutoClose =
+  const canAutoCloseViaRemoteVerifier =
+    (isRemoteApiOpsMode || invocation.mode === 'research_analysis') &&
+    Boolean(remoteEvidence?.verified && remoteEvidence.autoCloseEligible) &&
+    (isRemoteApiOpsMode || categoryAllowsAutoClose) &&
+    agyRes.ok &&
+    agyRes.verdict === 'passed' &&
+    agyRes.resolution !== 'blocked' &&
+    effectiveOpenBlockers.length === 0 &&
+    triggeredA4.length === 0
+
+  const rawCanAutoCloseScopedRepair =
     categoryAllowsAutoClose &&
     !isResearchTicket &&
     invocation.mode === 'scoped_repair' &&
@@ -5792,20 +10231,29 @@ async function finalizeAgyTicketStatus(params: {
     effectiveOpenBlockers.length === 0 &&
     triggeredA4.length === 0
 
-  const evidenceGate = rawCanAutoClose
+  const evidenceGate = rawCanAutoCloseScopedRepair
     ? evaluateScopedRepairEvidenceGate({ agyRes, evidenceCheck })
     : { verified: true }
 
-  const canAutoClose = rawCanAutoClose && evidenceGate.verified
+  const canAutoClose =
+    canAutoCloseViaRemoteVerifier || (rawCanAutoCloseScopedRepair && evidenceGate.verified)
 
   if (canAutoClose) {
     store?.clearTicketFailureCooldown(ticketId)
-    const commitTag = evidenceCheck?.headCommit ? `[Commit: ${evidenceCheck.headCommit}] ` : ''
-    const evSuffix =
-      agyRes.evidence_refs.length > 0
-        ? ` | Evidence: ${agyRes.evidence_refs.slice(0, 4).join(', ')}`
+    const remoteTag = canAutoCloseViaRemoteVerifier && remoteEvidence
+      ? `[Remote Verified: ${remoteEvidence.kind}] `
+      : ''
+    const commitTag =
+      !canAutoCloseViaRemoteVerifier && evidenceCheck?.headCommit
+        ? `[Commit: ${evidenceCheck.headCommit}] `
         : ''
-    const note = `${commitTag}${agyRes.summary || 'Verified scoped repair completed with zero open blockers.'}${evSuffix}`
+    const mergedRefs = [
+      ...agyRes.evidence_refs,
+      ...(remoteEvidence?.verifiedEvidenceRefs ?? []),
+    ]
+    const evSuffix =
+      mergedRefs.length > 0 ? ` | Evidence: ${mergedRefs.slice(0, 4).join(', ')}` : ''
+    const note = `${remoteTag}${commitTag}${agyRes.summary || remoteEvidence?.reason || 'Verified task completed with zero open blockers.'}${evSuffix}`
     try {
       const closeRes = await client.closeTicket(ticketId, {
         reason: 'fixed',
@@ -5814,9 +10262,9 @@ async function finalizeAgyTicketStatus(params: {
         author_role: 'agent',
         ...fencingFields,
       })
-      return { ticketStatus: 'done', leaseReleased: closeRes.lease_released }
+      return { ticketStatus: 'done', leaseReleased: closeRes.lease_released, remoteUpdateOk: true }
     } catch (err) {
-      // Fallback to PATCH /tickets/:id if mock server doesn't implement POST /tickets/:id/close
+      // Fallback to PATCH /tickets/:id ONLY if server returns 404 (mock/older server without POST /tickets/:id/close)
       if (err instanceof DashboardHttpError && err.status === 404) {
         try {
           await client.updateTicket(ticketId, {
@@ -5828,38 +10276,136 @@ async function finalizeAgyTicketStatus(params: {
             author_role: 'agent',
             ...fencingFields,
           })
-        } catch {
-          // Non-fatal on minimal mock servers
+          return { ticketStatus: 'done', leaseReleased: false, remoteUpdateOk: true }
+        } catch (patchErr) {
+          if (patchErr instanceof DashboardHttpError && patchErr.status === 404) {
+            return { ticketStatus: 'done', leaseReleased: false, remoteUpdateOk: true }
+          }
+          const errMsg = patchErr instanceof Error ? patchErr.message : String(patchErr)
+          return {
+            ticketStatus: 'in_review',
+            leaseReleased: false,
+            remoteUpdateOk: false,
+            statusUpdateError: `updateTicket(done) failed: ${errMsg}`,
+          }
         }
       }
-      return { ticketStatus: 'done', leaseReleased: false }
+      const errMsg = err instanceof Error ? err.message : String(err)
+      return {
+        ticketStatus: 'in_review',
+        leaseReleased: false,
+        remoteUpdateOk: false,
+        statusUpdateError: `closeTicket failed: ${errMsg}`,
+      }
     }
   }
 
-  if (agyRes.ok && agyRes.resolution !== 'blocked') {
-    const targetAssignee =
-      !evidenceGate.verified && evidenceGate.routeToHumanOwner
-        ? 'human-owner'
-        : invocation.agent_id
-    const note = !evidenceGate.verified && evidenceGate.reason
-      ? `${evidenceGate.reason}\nWorker summary: ${agyRes.summary || '(none)'}`
-      : agyRes.summary ||
-        (isResearchTicket
-          ? 'Research analysis report ready for human review.'
-          : 'CLI execution completed; ready for human review.')
+  if (evidenceCheck?.hostVerifyInfraBlocked) {
+    const infraCode = evidenceCheck.hostVerifyErrorCode || 'CLI_VERSION_BLOCKED'
+    const tail = evidenceCheck.hostVerifyOutputTail?.trim()
+    const tailSection = tail ? `\nVerification output tail:\n${tail}` : ''
+    const infraReason =
+      (!evidenceGate.verified && evidenceGate.reason) ||
+      `[Runner Infra Blocked: ${infraCode}] Host deterministic verification could not execute due to runner CLI policy (command=${evidenceCheck.hostVerifyCommand ?? 'not_executed'}, exit_code=${evidenceCheck.hostVerifyExitCode ?? 7}); this is NOT a site code defect — routing to blocked without penalizing the target repo.${tailSection}`
+    const note = `${infraReason}\nWorker summary: ${agyRes.summary || '(none)'}`
     try {
       await client.updateTicket(ticketId, {
-        status: 'in_review',
-        assignee_agent_id: targetAssignee,
+        status: 'blocked',
+        assignee_agent_id: invocation.agent_id,
         note,
         author: invocation.agent_id,
         author_role: 'agent',
         ...fencingFields,
       })
-    } catch {
-      // Non-fatal if remote mock doesn't implement PATCH /tickets/:id
+      return { ticketStatus: 'blocked', leaseReleased: false, remoteUpdateOk: true }
+    } catch (err) {
+      if (err instanceof DashboardHttpError && err.status === 404) {
+        return { ticketStatus: 'blocked', leaseReleased: false, remoteUpdateOk: true }
+      }
+      return {
+        ticketStatus: 'blocked',
+        leaseReleased: false,
+        remoteUpdateOk: false,
+        statusUpdateError: err instanceof Error ? err.message : String(err),
+      }
     }
-    return { ticketStatus: 'in_review', leaseReleased: false }
+  }
+
+  if (agyRes.ok && agyRes.resolution !== 'blocked') {
+    const handoff = resolveInReviewHumanHandoff({
+      invocation,
+      agyRes,
+      triggeredA4,
+      evidenceCheck,
+      evidenceGate,
+      remoteEvidence,
+      reconcileResult,
+      clusterCategory,
+    })
+    const targetAssignee = handoff.assigneeAgentId
+    let note: string
+    if (!evidenceGate.verified && evidenceGate.reason) {
+      note = `${evidenceGate.reason}\nWorker summary: ${agyRes.summary || '(none)'}`
+    } else if (
+      evidenceCheck &&
+      evidenceCheck.isGitRepo &&
+      evidenceCheck.hasGitAdvance &&
+      (!evidenceCheck.isMockRunner || evidenceCheck.enforceOnMock) &&
+      evidenceCheck.requiresHostDeploy &&
+      !evidenceCheck.hostDeployOk
+    ) {
+      const commitSha = evidenceCheck.headCommit ?? 'unknown'
+      const repoInfo = evidenceCheck.repoPath ?? 'unknown'
+      const projectLabel = evidenceCheck.projectId ?? 'unknown'
+      const deployDetail = evidenceCheck.hostDeployInvoked
+        ? `hostDeployRunner did not succeed (${evidenceCheck.hostDeployError ?? 'deploy_failed'})`
+        : 'hostDeployRunner is not configured on this daemon'
+      note = `[Awaiting Host Deploy] Code changes verified and merged (commit=${commitSha}, project=${projectLabel}, repo=${repoInfo}), but ${deployDetail}; routed to in_review instead of auto-closing done.\nWorker summary: ${agyRes.summary || '(none)'}`
+    } else if (
+      evidenceCheck &&
+      evidenceCheck.hostVerifyExitCode != null &&
+      evidenceCheck.hostVerifyExitCode !== 0
+    ) {
+      const tail = evidenceCheck.hostVerifyOutputTail?.trim()
+      const tailSection = tail ? `\nVerification output tail:\n${tail}` : ''
+      note = `[Independent Verifier] Host deterministic verification did not exit 0 (command=${evidenceCheck.hostVerifyCommand ?? 'not_executed'}, exit_code=${evidenceCheck.hostVerifyExitCode}); routed to in_review.${tailSection}\nWorker summary: ${agyRes.summary || '(none)'}`
+    } else if (remoteEvidence && !remoteEvidence.verified) {
+      note = `${remoteEvidence.reason}\nWorker summary: ${agyRes.summary || '(none)'}`
+    } else {
+      note =
+        agyRes.summary ||
+        (isResearchTicket
+          ? 'Research analysis report ready for human review.'
+          : 'CLI execution completed; ready for human review.')
+    }
+    const annotatedNote =
+      handoff.assigneeAgentId === 'human-owner'
+        ? `[in_review_reason=${handoff.inReviewReason}] ${note}`
+        : note
+    try {
+      await client.updateTicket(ticketId, {
+        status: 'in_review',
+        assignee_agent_id: targetAssignee,
+        in_review_reason: handoff.inReviewReason,
+        reason: handoff.inReviewReason,
+        ...(handoff.notifyFeishu ? { notify_feishu: true } : {}),
+        note: annotatedNote,
+        author: invocation.agent_id,
+        author_role: 'agent',
+        ...fencingFields,
+      })
+      return { ticketStatus: 'in_review', leaseReleased: false, remoteUpdateOk: true }
+    } catch (err) {
+      if (err instanceof DashboardHttpError && err.status === 404) {
+        return { ticketStatus: 'in_review', leaseReleased: false, remoteUpdateOk: true }
+      }
+      return {
+        ticketStatus: 'in_review',
+        leaseReleased: false,
+        remoteUpdateOk: false,
+        statusUpdateError: err instanceof Error ? err.message : String(err),
+      }
+    }
   }
 
   // Reconcile guard: if remote Worker release drifted during a failed/930s-killed run,
@@ -5871,19 +10417,41 @@ async function finalizeAgyTicketStatus(params: {
       await client.updateTicket(ticketId, {
         status: nextStatus,
         assignee_agent_id: reconcileResult.state === 'drifted' ? 'human-owner' : invocation.agent_id,
+        ...(reconcileResult.state === 'drifted'
+          ? {
+              in_review_reason: 'remote_release_drifted',
+              reason: 'remote_release_drifted',
+              notify_feishu: true,
+            }
+          : {}),
         note: `${reconcileTag}\n${agyRes.error || agyRes.summary || ''}`.trim(),
         author: invocation.agent_id,
         author_role: 'agent',
         ...fencingFields,
       })
-    } catch {
-      // Non-fatal
+      return { ticketStatus: nextStatus, leaseReleased: false, remoteUpdateOk: true }
+    } catch (err) {
+      if (err instanceof DashboardHttpError && err.status === 404) {
+        return { ticketStatus: nextStatus, leaseReleased: false, remoteUpdateOk: true }
+      }
+      return {
+        ticketStatus: nextStatus,
+        leaseReleased: false,
+        remoteUpdateOk: false,
+        statusUpdateError: err instanceof Error ? err.message : String(err),
+      }
     }
-    return { ticketStatus: nextStatus, leaseReleased: false }
   }
 
+  // Deterministic policy/guardrail blocks must NOT blind-retry with a more expensive model
+  const deterministicPolicyBlockText = `${agyRes.error ?? ''} ${agyRes.summary ?? ''}`
+  const isDeterministicPolicyBlock =
+    /POST_COMMIT_READ_ONLY_PROTECTION_ZONE_VIOLATION|READ_ONLY_PROTECTION_ZONE_VIOLATION|Observation-Window Guard|active_experiment_observation_window|observation_window_locked/i.test(
+      deterministicPolicyBlockText,
+    )
+
   // Smart single-retry model escalation on first failure (production daemon only)
-  const escalatedModel = allowAutoEscalate
+  const escalatedModel = allowAutoEscalate && !isDeterministicPolicyBlock
     ? resolveEscalatedModelProfile(invocation.model_profile_id)
     : null
   if (allowAutoEscalate && priorFailedHandoffs === 0 && escalatedModel) {
@@ -5903,10 +10471,18 @@ async function finalizeAgyTicketStatus(params: {
         author_role: 'agent',
         ...fencingFields,
       })
-    } catch {
-      // Non-fatal
+      return { ticketStatus: 'ready', leaseReleased: false, remoteUpdateOk: true }
+    } catch (err) {
+      if (err instanceof DashboardHttpError && err.status === 404) {
+        return { ticketStatus: 'ready', leaseReleased: false, remoteUpdateOk: true }
+      }
+      return {
+        ticketStatus: 'ready',
+        leaseReleased: false,
+        remoteUpdateOk: false,
+        statusUpdateError: err instanceof Error ? err.message : String(err),
+      }
     }
-    return { ticketStatus: 'ready', leaseReleased: false }
   }
 
   const blockedNote = agyRes.error || agyRes.summary || 'CLI execution failed or blocked.'
@@ -5919,10 +10495,18 @@ async function finalizeAgyTicketStatus(params: {
       author_role: 'agent',
       ...fencingFields,
     })
-  } catch {
-    // Non-fatal if remote mock doesn't implement PATCH /tickets/:id
+    return { ticketStatus: 'blocked', leaseReleased: false, remoteUpdateOk: true }
+  } catch (err) {
+    if (err instanceof DashboardHttpError && err.status === 404) {
+      return { ticketStatus: 'blocked', leaseReleased: false, remoteUpdateOk: true }
+    }
+    return {
+      ticketStatus: 'blocked',
+      leaseReleased: false,
+      remoteUpdateOk: false,
+      statusUpdateError: err instanceof Error ? err.message : String(err),
+    }
   }
-  return { ticketStatus: 'blocked', leaseReleased: false }
 }
 
 async function processActionItem(ctx: {
@@ -5949,7 +10533,14 @@ async function processActionItem(ctx: {
   agyRunner: AgyExecutorRunner
   hostVerifyRunner?: HostVerifyRunner
   hostDeployRunner?: HostDeployRunner
+  projectSummary?: ControlProjectSummary | null
+  hasActiveExperiment?: boolean
   remoteReleaseProbe?: RemoteReleaseReconcileProbe
+  syncMainRepoRunner?: (opts: {
+    mainRepoPath: string | undefined
+    projectId?: string
+    buildTimeoutMs?: number
+  }) => Promise<PostWorktreeMainRepoSyncResult>
   allowRemotePush?: boolean
   enforceEvidenceGateOnMock?: boolean
   requireModelFamilyIndependent?: boolean
@@ -5960,10 +10551,18 @@ async function processActionItem(ctx: {
   inMemoryStore?: boolean
   onAgentLeaseChange?: (agentId: string, delta: 1 | -1) => void
   runBudgetUsd: number
+  githubApiBaseUrl?: string
+  githubFetchFn?: typeof fetch
+  githubCloneUrlOverride?: string
+  shutdownSignal?: AbortSignal
+  onIncurredCost?: (costUsd: number) => void
+  onWikiRagLog?: (line: string) => void
 }): Promise<TickItemSummary> {
-  const { item, client, store, stateMachine, loopLogEmitter, runnerId, agentId, modelProfileId } = ctx
+  const { item, store, stateMachine, loopLogEmitter, runnerId, agentId, modelProfileId } = ctx
+  let wikiEvalRole = inferWikiEvalRoleFromWorkItem(item)
+  let client = withWikiEvalRoleClient(ctx.client, wikiEvalRole)
   const idempotencyKey = `claim:${item.item_id}:${runnerId}`
-  const runId = `run-${createHash('sha256').update(idempotencyKey).digest('hex').slice(0, 10)}`
+  let runId = `run-${createHash('sha256').update(idempotencyKey).digest('hex').slice(0, 10)}`
   const attemptId = `att-${randomUUID().slice(0, 8)}`
   const workflowId =
     typeof item.payload?.workflow_id === 'string' && item.payload.workflow_id.trim()
@@ -5998,6 +10597,8 @@ async function processActionItem(ctx: {
     approved_by: claimRes.item?.approved_by ?? item.approved_by ?? null,
     approved_at: claimRes.item?.approved_at ?? item.approved_at ?? null,
   }
+  wikiEvalRole = inferWikiEvalRoleFromWorkItem(effectiveItem)
+  client = withWikiEvalRoleClient(ctx.client, wikiEvalRole)
   const isHumanApproved = effectiveItem.approval_status === 'approved'
   const approvedByActor = effectiveItem.approved_by ?? (isHumanApproved ? 'dashboard_operator' : null)
   const approvalArtifactRefs: string[] = isHumanApproved
@@ -6011,10 +10612,6 @@ async function processActionItem(ctx: {
   const actionKind = extractActionKind(effectiveItem)
   const requiredRole: StandardRoleId =
     actionKind === 'sandbox_repair' ? 'repairer' : 'inspector'
-  const taskId =
-    isCodingCliExecutor(ctx.executor) || actionKind !== 'diagnose'
-      ? `task-${runId}-execute`
-      : `task-${runId}-inspect`
   const initialProjectWorkdir = resolveProjectLocalDir(effectiveItem.project_id, {
     appsConfigPath: ctx.appsConfigPath,
     reposRootDir: ctx.reposRootDir,
@@ -6030,6 +10627,9 @@ async function processActionItem(ctx: {
           : effectiveItem.kind,
       title: effectiveItem.title,
       summary: effectiveItem.summary,
+      symptoms: Array.isArray(effectiveItem.payload?.symptoms)
+        ? effectiveItem.payload.symptoms.map((s) => String(s))
+        : undefined,
     },
   })
   const initialGitMeta = await probeGitMetadata(initialProjectWorkdir)
@@ -6044,11 +10644,14 @@ async function processActionItem(ctx: {
     ...(effectiveItem.approved_at ? { approved_at: effectiveItem.approved_at } : {}),
   }
 
-  // Record local run & claim atomically
+  // Record local run & claim atomically (derive a fresh local run_id on re-claim/retry so SQLite never hits UNIQUE constraint)
   store.runInImmediateTransaction(() => {
+    if (stateMachine.getRun(runId)) {
+      runId = `${runId}-r${randomUUID().slice(0, 6)}`
+    }
     store.db
       .prepare(
-        `INSERT OR IGNORE INTO claimed_action_items (item_id, idempotency_key, run_id, ticket_id, claimed_at)
+        `INSERT OR REPLACE INTO claimed_action_items (item_id, idempotency_key, run_id, ticket_id, claimed_at)
          VALUES (?, ?, ?, ?, ?)`,
       )
       .run(effectiveItem.item_id, idempotencyKey, runId, ticketId, new Date().toISOString())
@@ -6068,6 +10671,10 @@ async function processActionItem(ctx: {
     stateMachine.transitionRun(runId, 'queued', 'action_item_claimed', actorId)
     stateMachine.transitionRun(runId, 'running', 'daemon_dispatched', actorId)
   })
+  const taskId =
+    isCodingCliExecutor(ctx.executor) || actionKind !== 'diagnose'
+      ? `task-${runId}-execute`
+      : `task-${runId}-inspect`
 
   const pushControlRunBestEffort = async (params: {
     status: 'running' | 'blocked' | 'completed' | 'failed'
@@ -6287,6 +10894,23 @@ async function processActionItem(ctx: {
     agent_id: agentId,
   })
 
+  let canaryLockReleased = false
+  const releaseCanaryLockBestEffort = async (): Promise<void> => {
+    if (!arbOutcome.canary_lock || canaryLockReleased) return
+    canaryLockReleased = true
+    try {
+      await client.releaseGlobalLock({
+        lock_key: arbOutcome.canary_lock.lock_key,
+        lease_id: arbOutcome.canary_lock.lease_id,
+        fencing_token: arbOutcome.canary_lock.fencing_token,
+        holder_runner_id: runnerId,
+      })
+    } catch {
+      // Best-effort canary mutex release
+    }
+  }
+
+  try {
   if (arbOutcome.decision === 'blocked' || arbOutcome.decision === 'defer_until_experiment_end') {
     const arbitrateLog = loopLogEmitter.emit({
       loop_id: loopId,
@@ -6395,8 +11019,11 @@ async function processActionItem(ctx: {
     })
   }
 
-  // --- Step 4.5: Consult Console Cluster Scheduler & Category->Skill Routing (graceful fallback on 404/network) ---
+  // --- Step 4.5: Consult Console Cluster Scheduler & Category->Skill Routing ---
+  // NEVER swallow HTTP 409 (repo_circuit_breaker_open) or 402/403 (quota/plan rejected);
+  // only degrade gracefully on 404/501 (older server) or explicit network unreachable (OFFLINE).
   let clusterDispatch: ClusterDispatchResult | null = null
+  let clusterDispatchBlocked: { status: number; reason: string } | null = null
   try {
     clusterDispatch = await client.dispatchClusterTicket({
       ticket_id: ticketId,
@@ -6405,17 +11032,65 @@ async function processActionItem(ctx: {
       runner_id: runnerId,
       mark_running: true,
     })
-  } catch {
-    clusterDispatch = null
+  } catch (err) {
+    if (
+      err instanceof DashboardHttpError &&
+      (err.status === 409 || err.status === 402 || err.status === 403)
+    ) {
+      clusterDispatchBlocked = {
+        status: err.status,
+        reason: err.message,
+      }
+    } else if (
+      err instanceof DashboardHttpError &&
+      (err.status === 404 || err.status === 501 || err.code === 'OFFLINE')
+    ) {
+      clusterDispatch = null
+    } else {
+      clusterDispatch = null
+    }
+  }
+
+  if (clusterDispatchBlocked) {
+    const blockReasonCode =
+      clusterDispatchBlocked.status === 409
+        ? 'cluster_dispatch_circuit_breaker_open'
+        : `cluster_dispatch_rejected_${clusterDispatchBlocked.status}`
+    stateMachine.transitionRun(runId, 'blocked', blockReasonCode, actorId)
+    await pushControlRunBestEffort({
+      status: 'blocked',
+      revision: 2,
+      verdict: 'failed',
+      taskStatus: 'blocked',
+      attemptStatus: 'canceled',
+      extraMetadata: { cluster_dispatch_blocked: clusterDispatchBlocked },
+    })
+    return {
+      item_id: item.item_id,
+      project_id: item.project_id,
+      env: effectiveItem.env,
+      ticket_id: ticketId,
+      run_id: runId,
+      status: 'blocked',
+      executed: false,
+      autonomy_decision: autonomyDecision,
+      error: clusterDispatchBlocked.reason,
+    }
   }
 
   const crossRunnerSkip = getCrossRunnerSkipReason(clusterDispatch, runnerId)
   if (crossRunnerSkip) {
-    stateMachine.transitionRun(runId, 'blocked', 'cross_runner_dispatch_skip', actorId)
+    const isBreakerOpen = crossRunnerSkip.startsWith('repo_circuit_breaker_open')
+    stateMachine.transitionRun(
+      runId,
+      'blocked',
+      isBreakerOpen ? 'repo_circuit_breaker_open' : 'cross_runner_dispatch_skip',
+      actorId,
+    )
     await pushControlRunBestEffort({
       status: 'blocked',
       revision: 2,
-      verdict: 'inconclusive',
+      verdict: isBreakerOpen ? 'failed' : 'inconclusive',
       taskStatus: 'blocked',
       attemptStatus: 'canceled',
       extraMetadata: { cross_runner_skip: crossRunnerSkip },
@@ -6426,7 +11101,7 @@ async function processActionItem(ctx: {
       env: effectiveItem.env,
       ticket_id: ticketId,
       run_id: runId,
-      status: 'skipped_lock_conflict',
+      status: isBreakerOpen ? 'blocked' : 'skipped_lock_conflict',
       executed: false,
       autonomy_decision: autonomyDecision,
       error: crossRunnerSkip,
@@ -6436,6 +11111,8 @@ async function processActionItem(ctx: {
   const clusterDispatchId = clusterDispatch?.dispatch_id?.trim() || undefined
   const clusterCategory = clusterDispatch?.category ?? null
   const clusterSelectedAgent = clusterDispatch?.selected_agent ?? null
+  wikiEvalRole = inferWikiEvalRoleFromWorkItem(effectiveItem, undefined, clusterCategory)
+  client = withWikiEvalRoleClient(ctx.client, wikiEvalRole)
   let dispatchTerminalReported = false
   let finalDispatchStatus: 'completed' | 'failed' | 'blocked' = 'failed'
   let finalDispatchNote: string | undefined
@@ -6459,11 +11136,46 @@ async function processActionItem(ctx: {
     }
   }
 
-  const effectiveExecutionMode: AgyDaemonMode | undefined = clusterCategory?.execution_mode
-    ? clusterCategory.execution_mode === 'scoped_repair' && effectivePolicyLevel === 'A1'
+  const actionItemTicketType =
+    typeof effectiveItem.payload?.ticket_type === 'string' && effectiveItem.payload.ticket_type.trim()
+      ? effectiveItem.payload.ticket_type.trim()
+      : effectiveItem.kind
+  const actionRemoteClass = classifyRemoteApiOpsWorkItem({
+    executionMode:
+      clusterCategory?.execution_mode ??
+      (typeof effectiveItem.payload?.execution_mode === 'string'
+        ? effectiveItem.payload.execution_mode
+        : undefined),
+    analysisMode:
+      typeof effectiveItem.payload?.analysis_mode === 'string'
+        ? effectiveItem.payload.analysis_mode
+        : undefined,
+    ticketType: actionItemTicketType,
+    assignedSkillId:
+      clusterCategory?.skill_id ||
+      (typeof effectiveItem.payload?.assigned_skill_id === 'string'
+        ? effectiveItem.payload.assigned_skill_id
+        : undefined),
+    title: effectiveItem.title,
+    payload: effectiveItem.payload,
+  })
+  const rawActionExecMode =
+    clusterCategory?.execution_mode ??
+    (typeof effectiveItem.payload?.execution_mode === 'string'
+      ? effectiveItem.payload.execution_mode
+      : undefined)
+  const effectiveExecutionMode: AgyDaemonMode | undefined =
+    rawActionExecMode === 'read_only_diagnose'
       ? 'read_only_diagnose'
-      : clusterCategory.execution_mode
-    : undefined
+      : actionRemoteClass.isRemoteApiOps
+        ? 'remote_api_ops'
+        : actionRemoteClass.isResearch
+          ? 'research_analysis'
+          : clusterCategory?.execution_mode
+            ? clusterCategory.execution_mode === 'scoped_repair' && effectivePolicyLevel === 'A1'
+              ? 'read_only_diagnose'
+              : clusterCategory.execution_mode
+            : undefined
   const preferredAgentId =
     clusterSelectedAgent?.agent_id?.trim() ||
     clusterCategory?.preferred_agent_id?.trim() ||
@@ -6515,6 +11227,7 @@ async function processActionItem(ctx: {
 
   const lease: GlobalLockLease = lockRes.lease
   let lockReleased = false
+  const ephemeralConfigDirs = new Set<string>()
 
   try {
     if (clusterDispatch?.status !== 'running') {
@@ -6531,7 +11244,9 @@ async function processActionItem(ctx: {
       effectiveItem.project_id === '_platform' ||
       effectiveItem.project_id === '_console' ||
       effectiveExecutionMode === 'research_analysis' ||
+      effectiveExecutionMode === 'remote_api_ops' ||
       effectiveItem.payload?.execution_mode === 'research_analysis' ||
+      effectiveItem.payload?.execution_mode === 'remote_api_ops' ||
       effectiveItem.payload?.analysis_mode === 'research_analysis' ||
       (typeof effectiveItem.payload?.ticket_type === 'string' &&
         RESEARCH_TICKET_TYPES.has(effectiveItem.payload.ticket_type.trim()))
@@ -6556,11 +11271,15 @@ async function processActionItem(ctx: {
               : effectiveItem.kind,
           title: effectiveItem.title,
           summary: effectiveItem.summary,
+          symptoms: Array.isArray(effectiveItem.payload?.symptoms)
+            ? effectiveItem.payload.symptoms.map((s) => String(s))
+            : undefined,
         },
       })
       if (
         !resolvedWorkdir &&
         (effectiveExecutionMode === 'research_analysis' ||
+          effectiveExecutionMode === 'remote_api_ops' ||
           effectiveItem.project_id === '_platform' ||
           effectiveItem.project_id === '_console')
       ) {
@@ -6572,11 +11291,14 @@ async function processActionItem(ctx: {
       } catch {
         hydratedTicketContext = null
       }
-      const wikiQuery = buildWikiQueryForWorkItem(effectiveItem.project_id, effectiveItem.title)
-      const hydratedWikiPages = await client.queryOpportunityWiki({
-        query: wikiQuery,
+      const { pages: hydratedWikiPages } = await hydrateWikiKnowledgeForWorkItem({
+        client,
+        ticketId,
+        projectId: effectiveItem.project_id,
+        title: effectiveItem.title,
         limit: 4,
         timeoutMs: DEFAULT_WIKI_QUERY_TIMEOUT_MS,
+        onLog: ctx.onWikiRagLog,
       })
 
       const initialInvocation = buildAgyDaemonInvocation({
@@ -6595,6 +11317,7 @@ async function processActionItem(ctx: {
         skillGuidance: clusterCategory?.skill_prompt || undefined,
         ticketContext: hydratedTicketContext,
         wikiPages: hydratedWikiPages,
+        wikiEvalRole,
       })
 
       if (!initialInvocation.allowed) {
@@ -6602,6 +11325,9 @@ async function processActionItem(ctx: {
         finalDispatchNote = initialInvocation.blocked_reason
         await reportClusterDispatchBestEffort('blocked', initialInvocation.blocked_reason)
         throw new Error(`AUTONOMY_GUARDRAIL_BLOCKED: ${initialInvocation.blocked_reason}`)
+      }
+      if (initialInvocation.ephemeralConfigDir) {
+        ephemeralConfigDirs.add(initialInvocation.ephemeralConfigDir)
       }
       let invocation: AgyDaemonInvocationAllowed = initialInvocation
 
@@ -6612,465 +11338,927 @@ async function processActionItem(ctx: {
       }
       let reconcileResult: RemoteReleaseReconcileResult | null = null
       let hostVerifyResult: HostVerifyResult | null = null
+      let hostDeployInvoked = false
+      let hostDeployResult: HostDeployResult | null = null
+      let remoteEvidenceResult: RemoteApiOpsVerificationResult | null = null
+      let prAutoMerged = false
       let modifiedPaths: string[] = []
+      let modifiedFiles: ModifiedFileStatusEntry[] = []
       let agyRes!: AgyExecutionResult
       let postGitMeta!: GitRepoMetadata
       let hasGitAdvance = false
       let ranOnGitRepo = false
       let executionFailedOrTimedOut = false
-      ctx.onAgentLeaseChange?.(invocation.agent_id, 1)
-      try {
-        if (invocation.mode === 'scoped_repair' && resolvedWorkdir) {
-          isolatedWorktree = await prepareIsolatedWorktree({
-            workdir: resolvedWorkdir,
-            ticketId,
-            baseDir: ctx.worktreeBaseDir,
-          })
-          if (isolatedWorktree) {
-            const wtInv = buildAgyDaemonInvocation({
-              item: effectiveItem,
-              autonomy: effectivePolicyLevel,
-              ticketId,
-              runId,
-              smokeUrl: agyTargetUrl,
-              workdir: isolatedWorktree.effectiveWorkdir,
-              isolatedWorktree,
-              agentsConfigPath: ctx.agentsConfigPath,
-              harness: activeHarness,
-              executionMode: effectiveExecutionMode,
-              agentId: preferredAgentId,
-              modelProfileId: preferredModelProfileId,
-              assignedSkillId: clusterCategory?.skill_id || undefined,
-              skillGuidance: clusterCategory?.skill_prompt || undefined,
-              ticketContext: hydratedTicketContext,
-              wikiPages: hydratedWikiPages,
-            })
-            if (wtInv.allowed) {
-              invocation = wtInv
-            }
-          }
-        }
-
-        const effectiveExecWorkdir =
-          isolatedWorktree?.effectiveWorkdir ?? invocation.cwd ?? resolvedWorkdir
-        const preGitMeta = isolatedWorktree
-          ? {
-              gitRef: `${isolatedWorktree.defaultBranch}@${isolatedWorktree.baseCommit}`,
-              baseCommit: isolatedWorktree.baseCommit,
-              headCommit: isolatedWorktree.baseCommit,
-              branch: isolatedWorktree.defaultBranch,
-              isGitRepo: true,
-            }
-          : await probeGitMetadata(effectiveExecWorkdir)
-        const preMainHead = isolatedWorktree
-          ? await probeRemoteOriginMainShort(isolatedWorktree.mainRepoPath)
-          : null
-
-        const readOnlySnapshot =
-          invocation.mode !== 'scoped_repair'
-            ? await captureReadOnlyGitSnapshot(effectiveExecWorkdir)
-            : null
-
-        try {
-          agyRes = await withLeaseRenewal(
-            client,
-            lease,
-            (signal) => ctx.agyRunner(invocation, { signal }),
-            {
-              intervalMs: ctx.leaseRenewalIntervalMs,
-              ttlSeconds: ctx.leaseTtlSeconds,
-            },
-          )
-        } catch (execErr) {
-          executionFailedOrTimedOut = true
-          throw execErr
-        }
-
-        if (readOnlySnapshot) {
-          const roCheck = await verifyAndRevertReadOnlyGitWorkspace(readOnlySnapshot)
-          if (!roCheck.clean) {
-            const tamperTag = roCheck.tamper_detected ? ' [tamper_detected=true]' : ''
-            agyRes = {
-              ...agyRes,
-              ok: false,
-              verdict: 'failed',
-              resolution: 'blocked',
-              exit_code: agyRes.exit_code === 0 ? 1 : agyRes.exit_code,
-              error: `READ_ONLY_WORKSPACE_MUTATION_VIOLATION${tamperTag}: ${invocation.mode} mutated git workspace (${roCheck.revertedFiles.slice(0, 4).join(', ')}); changes were reverted.`,
-              open_blockers: [
-                `READ_ONLY_WORKSPACE_MUTATION_VIOLATION${tamperTag}: ${invocation.mode} mutated git workspace`,
-                ...(agyRes.open_blockers ?? []),
-              ],
-            }
-          }
-        }
-
-        postGitMeta = await probeGitMetadata(effectiveExecWorkdir, {
-          baseCommitOverride: preGitMeta.baseCommit,
-          defaultBranchHint: isolatedWorktree?.defaultBranch ?? preGitMeta.branch,
+      let agentLeaseReleased = false
+      let worktreeCleanedUp = false
+      const releaseAgentLeaseOnce = () => {
+        if (agentLeaseReleased) return
+        agentLeaseReleased = true
+        ctx.onAgentLeaseChange?.(invocation.agent_id, -1)
+      }
+      const cleanupWorktreeOnce = async (failedOrTimedOut: boolean) => {
+        if (worktreeCleanedUp) return
+        worktreeCleanedUp = true
+        worktreeCleanup = await cleanupIsolatedWorktree(isolatedWorktree, {
+          ticketId,
+          baseDir: ctx.worktreeBaseDir,
+          executionFailedOrTimedOut: failedOrTimedOut,
+          archiveDir: ctx.stateDir ? join(ctx.stateDir, 'recovery') : undefined,
+          syncMainRepo: false,
+          projectId: effectiveItem.project_id,
         })
-        const postMainHead = isolatedWorktree
-          ? await probeRemoteOriginMainShort(isolatedWorktree.mainRepoPath)
-          : null
-        ranOnGitRepo = Boolean(preGitMeta.isGitRepo)
-        hasGitAdvance = Boolean(
-          (postGitMeta.headCommit && postGitMeta.headCommit !== preGitMeta.baseCommit) ||
-            (preMainHead && postMainHead && postMainHead !== preMainHead),
-        )
-        if (isolatedWorktree && !hasGitAdvance && postGitMeta.headCommit) {
-          postGitMeta = {
-            ...postGitMeta,
-            branch: isolatedWorktree.defaultBranch,
-            gitRef: `${isolatedWorktree.defaultBranch}@${postGitMeta.headCommit}`,
-          }
-        }
-        modifiedPaths = await collectModifiedPathsBetweenCommits(
-          effectiveExecWorkdir,
-          preGitMeta.baseCommit,
-        )
-
-        if (invocation.mode === 'scoped_repair') {
-          if (agyRes.ok && hasGitAdvance && effectiveExecWorkdir) {
-            hostVerifyResult = await runHostDeterministicVerification({
-              workdir: effectiveExecWorkdir,
-              mainRepoPath: isolatedWorktree?.mainRepoPath,
-              ticketId,
-              projectId: effectiveItem.project_id,
-              baseCommit: preGitMeta.baseCommit,
-              headCommit: postGitMeta.headCommit ?? preGitMeta.baseCommit,
-              customRunner: ctx.hostVerifyRunner,
-            })
-            if (hostVerifyResult.ok && isolatedWorktree) {
-              const mergeRes = await runSerializedRepoMergeQueue({
-                handle: isolatedWorktree,
-                allowRemotePush: ctx.allowRemotePush,
-                onRebasedVerify: (newHeadCommit) =>
-                  runHostDeterministicVerification({
-                    workdir: effectiveExecWorkdir,
-                    mainRepoPath: isolatedWorktree!.mainRepoPath,
-                    ticketId,
-                    projectId: effectiveItem.project_id,
-                    baseCommit: preGitMeta.baseCommit,
-                    headCommit: newHeadCommit,
-                    customRunner: ctx.hostVerifyRunner,
-                  }),
+      }
+      ctx.onAgentLeaseChange?.(invocation.agent_id, 1)
+      let leasedActionResult!: {
+        emittedLogs: LoopLogEntry[]
+        batchRes: { accepted: string[]; duplicates: string[] }
+        ticketCtx: Awaited<ReturnType<DashboardHttpClient['getTicketContext']>>
+        externalClosedStatus: 'done' | 'rejected' | null
+        gitMeta: GitRepoMetadata
+        workerVersionIds: string[]
+        handoffEvidenceRefs: string[]
+        savedHandoff: HandoffPacket
+        isolatedWorktree: IsolatedWorktreeHandle | null
+        reconcileResult: RemoteReleaseReconcileResult | null
+        hostVerifyResult: HostVerifyResult | null
+        hostDeployInvoked: boolean
+        hostDeployResult: HostDeployResult | null
+        remoteEvidenceResult: RemoteApiOpsVerificationResult | null
+        prAutoMerged: boolean
+        targetRepoPath?: string
+        agyRunReason: string
+      }
+      try {
+        leasedActionResult = await withLeaseRenewal(
+          client,
+          lease,
+          async (signal) => {
+            const assertLeaseAlive = () => {
+              if (signal.aborted) {
+                throw signal.reason instanceof Error
+                  ? signal.reason
+                  : new LeaseLostError(
+                      'LEASE_EXPIRED_TTL_GUARD',
+                      `Global lock '${lease.lock_key}' aborted before post-executor step`,
+                      lease.lock_key,
+                      lease.fencing_token,
+                    )
+              }
+            }
+            try {
+              const tenantRepoUrl = resolveTenantRepoUrl({
+                payload: effectiveItem.payload,
+                projectSummary: ctx.projectSummary,
               })
-              if (!mergeRes.ok) {
-                executionFailedOrTimedOut = true
-                hostVerifyResult = {
-                  ok: false,
-                  exit_code: 1,
-                  command: 'serialized_merge_queue',
-                  stdout: '',
-                  stderr: mergeRes.error ?? 'Merge queue failed',
-                }
-                agyRes = {
-                  ...agyRes,
-                  resolution: 'needs_review',
-                  open_blockers: [
-                    mergeRes.error ?? 'MERGE_QUEUE_FAILED',
-                    ...(agyRes.open_blockers ?? []),
-                  ],
-                }
-              } else {
-                postGitMeta = {
-                  ...postGitMeta,
-                  headCommit: mergeRes.headCommit,
-                  branch: mergeRes.pushed
-                    ? isolatedWorktree.defaultBranch
-                    : isolatedWorktree.worktreeBranch,
-                  gitRef: mergeRes.gitRef,
-                }
-                if (ctx.hostDeployRunner) {
-                  const deployRes = await ctx.hostDeployRunner({
-                    workdir: effectiveExecWorkdir,
-                    projectId: effectiveItem.project_id,
-                    env: effectiveItem.env,
+              const preferEphemeralPrClone = Boolean(
+                tenantRepoUrl &&
+                  (!resolvedWorkdir ||
+                    effectiveItem.payload?.delivery_mode === 'pull_request' ||
+                    effectiveItem.payload?.use_github_app === true),
+              )
+              if (invocation.mode === 'scoped_repair') {
+                if (preferEphemeralPrClone && tenantRepoUrl) {
+                  const cloneRes = await prepareEphemeralTenantClone({
+                    client,
+                    repoUrl: tenantRepoUrl,
                     ticketId,
-                    headCommit: mergeRes.headCommit,
+                    workspaceId: client.workspaceId,
+                    baseDir: ctx.worktreeBaseDir,
+                    cloneUrlOverride: ctx.githubCloneUrlOverride,
+                    onTrackActivePath: (p) => activeWorktreePaths.add(p),
+                    onUntrackActivePath: (p) => activeWorktreePaths.delete(p),
                   })
-                  if (!deployRes.ok) {
-                    executionFailedOrTimedOut = true
-                    hostVerifyResult = {
-                      ok: false,
-                      exit_code: 1,
-                      command: deployRes.command ?? 'host_deploy_runner',
-                      stdout: '',
-                      stderr: deployRes.error ?? 'Host deploy failed',
+                  if (!cloneRes.ok) {
+                    throw new Error(
+                      `GITHUB_APP_CLONE_FAILED (${cloneRes.errorCode}): ${redactGitHubTokens(cloneRes.error)}`,
+                    )
+                  }
+                  isolatedWorktree = cloneRes.handle
+                } else if (resolvedWorkdir) {
+                  isolatedWorktree = await prepareIsolatedWorktree({
+                    workdir: resolvedWorkdir,
+                    ticketId,
+                    baseDir: ctx.worktreeBaseDir,
+                  })
+                }
+                if (isolatedWorktree) {
+                  const wtInv = buildAgyDaemonInvocation({
+                    item: effectiveItem,
+                    autonomy: effectivePolicyLevel,
+                    ticketId,
+                    runId,
+                    smokeUrl: agyTargetUrl,
+                    workdir: isolatedWorktree.effectiveWorkdir,
+                    isolatedWorktree,
+                    agentsConfigPath: ctx.agentsConfigPath,
+                    harness: activeHarness,
+                    executionMode: effectiveExecutionMode,
+                    agentId: preferredAgentId,
+                    modelProfileId: preferredModelProfileId,
+                    assignedSkillId: clusterCategory?.skill_id || undefined,
+                    skillGuidance: clusterCategory?.skill_prompt || undefined,
+                    ticketContext: hydratedTicketContext,
+                    wikiPages: hydratedWikiPages,
+                    wikiEvalRole,
+                  })
+                  if (wtInv.allowed) {
+                    if (wtInv.ephemeralConfigDir) {
+                      ephemeralConfigDirs.add(wtInv.ephemeralConfigDir)
                     }
-                    agyRes = {
-                      ...agyRes,
-                      resolution: 'needs_review',
-                      open_blockers: [
-                        `HOST_DEPLOY_FAILED: ${deployRes.error ?? 'deploy_failed'}`,
-                        ...(agyRes.open_blockers ?? []),
-                      ],
+                    invocation = wtInv
+                  }
+                }
+              }
+
+              const effectiveExecWorkdir =
+                isolatedWorktree?.effectiveWorkdir ?? invocation.cwd ?? resolvedWorkdir
+              const isNonGitRemoteMode =
+                invocation.mode === 'remote_api_ops' || invocation.mode === 'research_analysis'
+              const preGitMeta = isNonGitRemoteMode
+                ? {
+                    gitRef: 'none',
+                    baseCommit: 'none',
+                    headCommit: undefined,
+                    branch: undefined,
+                    isGitRepo: false,
+                  }
+                : isolatedWorktree
+                  ? {
+                      gitRef: `${isolatedWorktree.defaultBranch}@${isolatedWorktree.baseCommit}`,
+                      baseCommit: isolatedWorktree.baseCommit,
+                      headCommit: isolatedWorktree.baseCommit,
+                      branch: isolatedWorktree.defaultBranch,
+                      isGitRepo: true,
                     }
-                  } else if (deployRes.worker_version_id) {
+                  : await probeGitMetadata(effectiveExecWorkdir)
+              const preMainHead = isolatedWorktree
+                ? await probeRemoteOriginMainShort(isolatedWorktree.mainRepoPath)
+                : null
+
+              const readOnlySnapshot =
+                invocation.mode === 'research_analysis' ||
+                invocation.mode === 'read_only_diagnose'
+                  ? await captureReadOnlyGitSnapshot(effectiveExecWorkdir)
+                  : null
+
+              const runStartedAtMs = Date.now()
+              try {
+                agyRes = await ctx.agyRunner(invocation, { signal })
+                if (agyRes.cost_usd > 0) {
+                  ctx.onIncurredCost?.(agyRes.cost_usd)
+                }
+              } catch (execErr) {
+                executionFailedOrTimedOut = true
+                throw execErr
+              }
+
+              if (readOnlySnapshot) {
+                const roCheck = await verifyAndRevertReadOnlyGitWorkspace(readOnlySnapshot)
+                if (!roCheck.clean) {
+                  const tamperTag = roCheck.tamper_detected ? ' [tamper_detected=true]' : ''
+                  agyRes = {
+                    ...agyRes,
+                    ok: false,
+                    verdict: 'failed',
+                    resolution: 'blocked',
+                    exit_code: agyRes.exit_code === 0 ? 1 : agyRes.exit_code,
+                    error: `READ_ONLY_WORKSPACE_MUTATION_VIOLATION${tamperTag}: ${invocation.mode} mutated git workspace (${roCheck.revertedFiles.slice(0, 4).join(', ')}); changes were reverted.`,
+                    open_blockers: [
+                      `READ_ONLY_WORKSPACE_MUTATION_VIOLATION${tamperTag}: ${invocation.mode} mutated git workspace`,
+                      ...(agyRes.open_blockers ?? []),
+                    ],
+                  }
+                }
+              }
+
+              if (isNonGitRemoteMode) {
+                postGitMeta = {
+                  gitRef: 'none',
+                  baseCommit: 'none',
+                  isGitRepo: false,
+                }
+                ranOnGitRepo = false
+                hasGitAdvance = false
+                modifiedFiles = []
+                modifiedPaths = []
+                if (agyRes.ok) {
+                  remoteEvidenceResult = await verifyRemoteApiOpsEvidence({
+                    client,
+                    mode: invocation.mode,
+                    ticketTitle: effectiveItem.title,
+                    ticketDescription: effectiveItem.summary,
+                    ticketType: actionItemTicketType,
+                    assignedSkillId:
+                      clusterCategory?.skill_id ||
+                      (typeof effectiveItem.payload?.assigned_skill_id === 'string'
+                        ? effectiveItem.payload.assigned_skill_id
+                        : undefined),
+                    payload: effectiveItem.payload,
+                    agyRes,
+                    runStartedAtMs,
+                  })
+                  if (remoteEvidenceResult.verifiedEvidenceRefs.length > 0) {
                     agyRes = {
                       ...agyRes,
                       evidence_refs: [
                         ...agyRes.evidence_refs,
-                        `worker_version:${deployRes.worker_version_id}`,
+                        ...remoteEvidenceResult.verifiedEvidenceRefs,
                       ],
                     }
                   }
                 }
+              } else {
+                postGitMeta = await probeGitMetadata(effectiveExecWorkdir, {
+                  baseCommitOverride: preGitMeta.baseCommit,
+                  defaultBranchHint: isolatedWorktree?.defaultBranch ?? preGitMeta.branch,
+                })
+                const postMainHead = isolatedWorktree
+                  ? await probeRemoteOriginMainShort(isolatedWorktree.mainRepoPath)
+                  : null
+                ranOnGitRepo = Boolean(preGitMeta.isGitRepo)
+                hasGitAdvance = Boolean(
+                  (postGitMeta.headCommit && postGitMeta.headCommit !== preGitMeta.baseCommit) ||
+                    (preMainHead && postMainHead && postMainHead !== preMainHead),
+                )
+                if (isolatedWorktree && !hasGitAdvance && postGitMeta.headCommit) {
+                  postGitMeta = {
+                    ...postGitMeta,
+                    branch: isolatedWorktree.defaultBranch,
+                    gitRef: `${isolatedWorktree.defaultBranch}@${postGitMeta.headCommit}`,
+                  }
+                }
+                modifiedFiles = await collectModifiedFilesWithStatusBetweenCommits(
+                  effectiveExecWorkdir,
+                  preGitMeta.baseCommit,
+                )
+                modifiedPaths = modifiedFiles.map((f) => f.path)
               }
-            } else if (hostVerifyResult && !hostVerifyResult.ok) {
-              executionFailedOrTimedOut = true
+
+              if (invocation.mode === 'scoped_repair') {
+                const postCommitPolicy = evaluatePostCommitScopedRepairPolicy({
+                  modifiedPaths,
+                  modifiedFiles,
+                  ticketType: actionItemTicketType,
+                  autonomyLevel: effectivePolicyLevel,
+                  actionKind,
+                  touchedSymbols,
+                  triggeredA4,
+                  payload: effectiveItem.payload,
+                  isPrDelivery: Boolean(
+                    isolatedWorktree?.deliveryMode === 'pull_request' &&
+                      isolatedWorktree?.githubRepo,
+                  ),
+                })
+
+                if (!postCommitPolicy.allowed) {
+                  executionFailedOrTimedOut = true
+                  const violationMsg =
+                    postCommitPolicy.reason ?? 'POST_COMMIT_POLICY_VIOLATION'
+                  hostVerifyResult = {
+                    ok: false,
+                    exit_code: 1,
+                    command: 'post_commit_policy_gate',
+                    stdout: '',
+                    stderr: violationMsg,
+                  }
+                  agyRes = {
+                    ...agyRes,
+                    ok: postCommitPolicy.blockedStatus === 'blocked' ? false : agyRes.ok,
+                    verdict: 'failed',
+                    resolution:
+                      postCommitPolicy.blockedStatus === 'blocked' ? 'blocked' : 'needs_review',
+                    open_blockers: [violationMsg, ...(agyRes.open_blockers ?? [])],
+                    error: violationMsg,
+                  }
+                } else if (agyRes.ok && hasGitAdvance && effectiveExecWorkdir) {
+                  assertLeaseAlive()
+                  hostVerifyResult = await runHostDeterministicVerification({
+                    workdir: effectiveExecWorkdir,
+                    mainRepoPath: isolatedWorktree?.mainRepoPath,
+                    ticketId,
+                    projectId: effectiveItem.project_id,
+                    baseCommit: preGitMeta.baseCommit,
+                    headCommit: postGitMeta.headCommit ?? preGitMeta.baseCommit,
+                    modifiedPaths,
+                    customRunner: ctx.hostVerifyRunner,
+                    signal,
+                  })
+                  if (hostVerifyResult.ok && isolatedWorktree) {
+                    assertLeaseAlive()
+                    if (
+                      isolatedWorktree.deliveryMode === 'pull_request' &&
+                      isolatedWorktree.githubRepo
+                    ) {
+                      const agyPassedFixed =
+                        agyRes.verdict === 'passed' && agyRes.resolution === 'fixed'
+                      if (ctx.hostDeployRunner && effectiveItem.env === 'sandbox' && agyPassedFixed) {
+                        assertLeaseAlive()
+                        hostDeployInvoked = true
+                        const deployRes = await ctx.hostDeployRunner({
+                          workdir: effectiveExecWorkdir,
+                          projectId: effectiveItem.project_id,
+                          env: effectiveItem.env,
+                          ticketId,
+                          headCommit: postGitMeta.headCommit ?? preGitMeta.baseCommit,
+                          projectSummary: ctx.projectSummary,
+                          hasActiveExperiment: ctx.hasActiveExperiment,
+                          signal,
+                        })
+                        hostDeployResult = deployRes
+                        if (!deployRes.ok && !deployRes.skipped) {
+                          agyRes = {
+                            ...agyRes,
+                            resolution: 'needs_review',
+                            open_blockers: [
+                              `HOST_DEPLOY_FAILED: ${deployRes.error ?? 'deploy_failed'}`,
+                              ...(agyRes.open_blockers ?? []),
+                            ],
+                          }
+                        } else if (deployRes.ok) {
+                          const deployEvidenceRefs: string[] = []
+                          if (deployRes.worker_version_id) {
+                            deployEvidenceRefs.push(`worker_version:${deployRes.worker_version_id}`)
+                          }
+                          if (deployRes.release_id) {
+                            deployEvidenceRefs.push(`release_id:${deployRes.release_id}`)
+                          }
+                          if (deployEvidenceRefs.length > 0) {
+                            agyRes = {
+                              ...agyRes,
+                              evidence_refs: [...agyRes.evidence_refs, ...deployEvidenceRefs],
+                            }
+                          }
+                        }
+                      }
+                      const allGatesGreen = Boolean(
+                        hostVerifyResult.ok &&
+                          agyRes.verdict === 'passed' &&
+                          agyRes.resolution === 'fixed' &&
+                          (!hostDeployResult || hostDeployResult.ok || hostDeployResult.skipped),
+                      )
+                      const prRes = await deliverTenantBranchAsPullRequest({
+                        handle: {
+                          worktreePath: isolatedWorktree.worktreePath,
+                          worktreeBranch: isolatedWorktree.worktreeBranch,
+                          defaultBranch: isolatedWorktree.defaultBranch,
+                          baseCommit: isolatedWorktree.baseCommit,
+                          githubRepo: isolatedWorktree.githubRepo,
+                          ephemeralRemoteUrl: isolatedWorktree.ephemeralRemoteUrl,
+                        },
+                        client,
+                        ticketId,
+                        ticketTitle: effectiveItem.title,
+                        projectId: effectiveItem.project_id,
+                        env: effectiveItem.env,
+                        autonomy: effectivePolicyLevel,
+                        verdict: agyRes.verdict,
+                        resolution: agyRes.resolution,
+                        allGatesGreen,
+                        sandboxPreviewUrl: ctx.projectSummary?.sandbox_url ?? agyTargetUrl,
+                        summary: agyRes.summary,
+                        evidenceRefs: agyRes.evidence_refs,
+                        workspaceId: client.workspaceId,
+                        githubApiBaseUrl: ctx.githubApiBaseUrl,
+                        fetchFn: ctx.githubFetchFn,
+                        modifiedPaths,
+                        autoReleaseAllowlist: postCommitPolicy.autoReleaseAllowlist,
+                        signal,
+                        onRebasedVerify: (newHeadCommit) => {
+                          assertLeaseAlive()
+                          return runHostDeterministicVerification({
+                            workdir: effectiveExecWorkdir,
+                            mainRepoPath: isolatedWorktree!.mainRepoPath,
+                            ticketId,
+                            projectId: effectiveItem.project_id,
+                            baseCommit: preGitMeta.baseCommit,
+                            headCommit: newHeadCommit,
+                            modifiedPaths,
+                            customRunner: ctx.hostVerifyRunner,
+                            signal,
+                          })
+                        },
+                      })
+                      if (!prRes.ok) {
+                        executionFailedOrTimedOut = true
+                        hostVerifyResult = {
+                          ok: false,
+                          exit_code: 1,
+                          command: 'github_pr_delivery',
+                          stdout: '',
+                          stderr: prRes.error ?? 'GitHub PR delivery failed',
+                        }
+                        agyRes = {
+                          ...agyRes,
+                          resolution: 'needs_review',
+                          open_blockers: [
+                            prRes.error ?? 'GITHUB_PR_DELIVERY_FAILED',
+                            ...(agyRes.open_blockers ?? []),
+                          ],
+                        }
+                      } else {
+                        prAutoMerged = prRes.autoMerged
+                        postGitMeta = {
+                          ...postGitMeta,
+                          headCommit: prRes.headCommit,
+                          branch: prRes.autoMerged ? isolatedWorktree.defaultBranch : prRes.branch,
+                          gitRef: prRes.gitRef,
+                        }
+                        const prEvidenceRefs: string[] = [`pr_branch:${prRes.branch}`]
+                        if (prRes.prNumber !== undefined) {
+                          prEvidenceRefs.push(`pr_number:${prRes.prNumber}`)
+                        }
+                        if (prRes.prUrl) {
+                          prEvidenceRefs.push(`pr_url:${prRes.prUrl}`)
+                        }
+                        if (prRes.autoMerged) {
+                          prEvidenceRefs.push('pr_auto_merged:true')
+                        }
+                        agyRes = {
+                          ...agyRes,
+                          resolution: prRes.autoMerged ? agyRes.resolution : 'needs_review',
+                          verified_facts: [
+                            ...agyRes.verified_facts,
+                            prRes.prUrl
+                              ? `Delivered GitHub PR #${prRes.prNumber ?? '?'} (${prRes.prUrl}) from branch ${prRes.branch}${prRes.autoMerged ? ' [auto-merged]' : ' [awaiting review]'}`
+                              : `Pushed PR branch ${prRes.branch}`,
+                          ],
+                          evidence_refs: [...agyRes.evidence_refs, ...prEvidenceRefs],
+                        }
+                        if (
+                          ctx.hostDeployRunner &&
+                          effectiveItem.env === 'production' &&
+                          prRes.autoMerged &&
+                          agyRes.verdict === 'passed' &&
+                          agyRes.resolution === 'fixed'
+                        ) {
+                          assertLeaseAlive()
+                          hostDeployInvoked = true
+                          const deployRes = await ctx.hostDeployRunner({
+                            workdir: effectiveExecWorkdir,
+                            projectId: effectiveItem.project_id,
+                            env: effectiveItem.env,
+                            ticketId,
+                            headCommit: prRes.headCommit,
+                            autonomyLevel: effectivePolicyLevel,
+                            triggeredA4,
+                            projectSummary: ctx.projectSummary,
+                            hasActiveExperiment: ctx.hasActiveExperiment,
+                            signal,
+                          })
+                          hostDeployResult = deployRes
+                          if (!deployRes.ok && !deployRes.skipped) {
+                            executionFailedOrTimedOut = true
+                            hostVerifyResult = {
+                              ok: false,
+                              exit_code: 1,
+                              command: deployRes.command ?? 'host_deploy_runner',
+                              stdout: '',
+                              stderr: deployRes.error ?? 'Host deploy failed',
+                            }
+                            agyRes = {
+                              ...agyRes,
+                              resolution: 'needs_review',
+                              open_blockers: [
+                                `HOST_DEPLOY_FAILED: ${deployRes.error ?? 'deploy_failed'}`,
+                                ...(agyRes.open_blockers ?? []),
+                              ],
+                            }
+                          } else if (deployRes.ok) {
+                            const deployEvidenceRefs: string[] = []
+                            if (deployRes.worker_version_id) {
+                              deployEvidenceRefs.push(`worker_version:${deployRes.worker_version_id}`)
+                            }
+                            if (deployRes.release_id) {
+                              deployEvidenceRefs.push(`release_id:${deployRes.release_id}`)
+                            }
+                            if (deployEvidenceRefs.length > 0) {
+                              agyRes = {
+                                ...agyRes,
+                                evidence_refs: [...agyRes.evidence_refs, ...deployEvidenceRefs],
+                              }
+                            }
+                          }
+                        }
+                      }
+                    } else {
+                    const mergeRes = await runSerializedRepoMergeQueue({
+                      handle: isolatedWorktree,
+                      allowRemotePush: ctx.allowRemotePush,
+                      signal,
+                      cloudLock: {
+                        client,
+                        projectId: effectiveItem.project_id,
+                        runnerId,
+                        agentId: invocation.agent_id,
+                        ticketId,
+                      },
+                      onRebasedVerify: (newHeadCommit) => {
+                        assertLeaseAlive()
+                        return runHostDeterministicVerification({
+                          workdir: effectiveExecWorkdir,
+                          mainRepoPath: isolatedWorktree!.mainRepoPath,
+                          ticketId,
+                          projectId: effectiveItem.project_id,
+                          baseCommit: preGitMeta.baseCommit,
+                          headCommit: newHeadCommit,
+                          modifiedPaths,
+                          customRunner: ctx.hostVerifyRunner,
+                          signal,
+                        })
+                      },
+                    })
+                    if (!mergeRes.ok) {
+                      executionFailedOrTimedOut = true
+                      hostVerifyResult = {
+                        ok: false,
+                        exit_code: 1,
+                        command: 'serialized_merge_queue',
+                        stdout: '',
+                        stderr: mergeRes.error ?? 'Merge queue failed',
+                      }
+                      agyRes = {
+                        ...agyRes,
+                        resolution: 'needs_review',
+                        open_blockers: [
+                          mergeRes.error ?? 'MERGE_QUEUE_FAILED',
+                          ...(agyRes.open_blockers ?? []),
+                        ],
+                      }
+                    } else {
+                      postGitMeta = {
+                        ...postGitMeta,
+                        headCommit: mergeRes.headCommit,
+                        branch: mergeRes.pushed
+                          ? isolatedWorktree.defaultBranch
+                          : isolatedWorktree.worktreeBranch,
+                        gitRef: mergeRes.gitRef,
+                      }
+                      if (
+                        ctx.hostDeployRunner &&
+                        agyRes.verdict === 'passed' &&
+                        agyRes.resolution === 'fixed'
+                      ) {
+                        assertLeaseAlive()
+                        hostDeployInvoked = true
+                        const deployRes = await ctx.hostDeployRunner({
+                          workdir: effectiveExecWorkdir,
+                          projectId: effectiveItem.project_id,
+                          env: effectiveItem.env,
+                          ticketId,
+                          headCommit: mergeRes.headCommit,
+                          autonomyLevel: effectivePolicyLevel,
+                          triggeredA4,
+                          projectSummary: ctx.projectSummary,
+                          hasActiveExperiment: ctx.hasActiveExperiment,
+                          signal,
+                        })
+                        hostDeployResult = deployRes
+                        if (!deployRes.ok && !deployRes.skipped) {
+                          executionFailedOrTimedOut = true
+                          hostVerifyResult = {
+                            ok: false,
+                            exit_code: 1,
+                            command: deployRes.command ?? 'host_deploy_runner',
+                            stdout: '',
+                            stderr: deployRes.error ?? 'Host deploy failed',
+                          }
+                          agyRes = {
+                            ...agyRes,
+                            resolution: 'needs_review',
+                            open_blockers: [
+                              `HOST_DEPLOY_FAILED: ${deployRes.error ?? 'deploy_failed'}`,
+                              ...(agyRes.open_blockers ?? []),
+                            ],
+                          }
+                        } else if (deployRes.ok) {
+                          const deployEvidenceRefs: string[] = []
+                          if (deployRes.worker_version_id) {
+                            deployEvidenceRefs.push(`worker_version:${deployRes.worker_version_id}`)
+                          }
+                          if (deployRes.release_id) {
+                            deployEvidenceRefs.push(`release_id:${deployRes.release_id}`)
+                          }
+                          if (deployEvidenceRefs.length > 0) {
+                            agyRes = {
+                              ...agyRes,
+                              evidence_refs: [...agyRes.evidence_refs, ...deployEvidenceRefs],
+                            }
+                          }
+                        }
+                      }
+                    }
+                    }
+                  } else if (hostVerifyResult && !hostVerifyResult.ok) {
+                    executionFailedOrTimedOut = true
+                  }
+                }
+                if (!agyRes.ok || agyRes.timed_out) {
+                  executionFailedOrTimedOut = true
+                }
+              }
+            } finally {
+              releaseAgentLeaseOnce()
+              await cleanupWorktreeOnce(executionFailedOrTimedOut)
             }
-          }
-          if (!agyRes.ok || agyRes.timed_out) {
-            executionFailedOrTimedOut = true
-          }
-        }
-      } finally {
-        ctx.onAgentLeaseChange?.(invocation.agent_id, -1)
-        worktreeCleanup = await cleanupIsolatedWorktree(isolatedWorktree, {
-          ticketId,
-          baseDir: ctx.worktreeBaseDir,
-          executionFailedOrTimedOut,
-          archiveDir: ctx.stateDir ? join(ctx.stateDir, 'recovery') : undefined,
-          syncMainRepo: Boolean(
-            isolatedWorktree && hasGitAdvance && !executionFailedOrTimedOut && !ctx.inMemoryStore,
-          ),
-          projectId: effectiveItem.project_id,
-        })
-      }
 
-      if (
-        invocation.mode === 'scoped_repair' &&
-        (!agyRes.ok || agyRes.timed_out || worktreeCleanup.preserved)
-      ) {
-        store.appendStateEvent({
-          aggregate_type: 'task',
-          aggregate_id: taskId,
-          revision: 2,
-          from_state: 'running',
-          to_state: 'reconciling',
-          fencing_token: lease.fencing_token,
-          reason_code: agyRes.timed_out ? 'timeout_930s_release_reconcile' : 'failure_release_reconcile',
-          actor_id: actorId,
-          occurred_at: new Date().toISOString(),
-        })
-        reconcileResult = await reconcileRemoteReleaseAfterFailure({
-          projectId: effectiveItem.project_id,
-          env: effectiveItem.env,
-          ticketId,
-          workdir: resolvedWorkdir,
-          timedOut: Boolean(agyRes.timed_out),
-          hasDirtyWorktree: worktreeCleanup.hasDirtyOrUnpushedState,
-          probe: ctx.remoteReleaseProbe,
-        })
-      }
+            if (
+              invocation.mode === 'scoped_repair' &&
+              (!agyRes.ok || agyRes.timed_out || worktreeCleanup.preserved)
+            ) {
+              store.appendStateEvent({
+                aggregate_type: 'task',
+                aggregate_id: taskId,
+                revision: 2,
+                from_state: 'running',
+                to_state: 'reconciling',
+                fencing_token: lease.fencing_token,
+                reason_code: agyRes.timed_out
+                  ? 'timeout_930s_release_reconcile'
+                  : 'failure_release_reconcile',
+                actor_id: actorId,
+                occurred_at: new Date().toISOString(),
+              })
+              reconcileResult = await reconcileRemoteReleaseAfterFailure({
+                projectId: effectiveItem.project_id,
+                env: effectiveItem.env,
+                ticketId,
+                workdir: resolvedWorkdir,
+                timedOut: Boolean(agyRes.timed_out),
+                hasDirtyWorktree: worktreeCleanup.hasDirtyOrUnpushedState,
+                probe: ctx.remoteReleaseProbe,
+              })
+            }
 
-      if (
-        invocation.mode === 'scoped_repair' &&
-        agyRes.ok &&
-        arbMeta.module_key &&
-        arbMeta.edit_direction
-      ) {
-        ctx.arbitrator.recordModuleEdit({
-          project_id: effectiveItem.project_id,
-          module_key: arbMeta.module_key,
-          direction: arbMeta.edit_direction,
-          loop_id: loopId,
-          ticket_id: ticketId,
-        })
-      }
+            if (
+              invocation.mode === 'scoped_repair' &&
+              agyRes.ok &&
+              arbMeta.module_key &&
+              arbMeta.edit_direction
+            ) {
+              ctx.arbitrator.recordModuleEdit({
+                project_id: effectiveItem.project_id,
+                module_key: arbMeta.module_key,
+                direction: arbMeta.edit_direction,
+                loop_id: loopId,
+                ticket_id: ticketId,
+              })
+            }
 
-      const derivedGraphNodes = deriveGraphNodeIdsFromPaths(modifiedPaths, targetUrl)
+            const derivedGraphNodes = deriveGraphNodeIdsFromPaths(modifiedPaths, targetUrl)
 
-      const detectLog = loopLogEmitter.emit({
-        loop_id: loopId,
-        workflow_id: workflowId,
-        project_id: item.project_id,
-        env: effectiveItem.env,
-        ticket_id: ticketId,
-        run_id: runId,
-        attempt_id: attemptId,
-        step_id: 'action_center_detect',
-        phase: 'detect',
-        graph_node_ids: derivedGraphNodes,
-        agent_id: invocation.agent_id,
-        model_profile_id: invocation.model_profile_id,
-        duration_ms: 1,
-        tokens_in: 0,
-        tokens_out: 0,
-        cost_usd: 0,
-        outcome: 'completed',
-        verdict: 'passed',
-        failure_category: null,
-        failure_code: null,
-        retry_of: null,
-        caused_by_log_id: preemptArbitrateLog?.log_id ?? null,
-        artifact_refs: [
-          `action_item:${effectiveItem.item_id}`,
-          `executor:${activeHarness}`,
-          `mode:${invocation.mode}`,
-          ...(invocation.cwd ? [`cwd:${invocation.cwd}`] : []),
-          ...approvalArtifactRefs,
-        ],
-      })
+            const detectLog = loopLogEmitter.emit({
+              loop_id: loopId,
+              workflow_id: workflowId,
+              project_id: item.project_id,
+              env: effectiveItem.env,
+              ticket_id: ticketId,
+              run_id: runId,
+              attempt_id: attemptId,
+              step_id: 'action_center_detect',
+              phase: 'detect',
+              graph_node_ids: derivedGraphNodes,
+              agent_id: invocation.agent_id,
+              model_profile_id: invocation.model_profile_id,
+              duration_ms: 1,
+              tokens_in: 0,
+              tokens_out: 0,
+              cost_usd: 0,
+              outcome: 'completed',
+              verdict: 'passed',
+              failure_category: null,
+              failure_code: null,
+              retry_of: null,
+              caused_by_log_id: preemptArbitrateLog?.log_id ?? null,
+              artifact_refs: [
+                `action_item:${effectiveItem.item_id}`,
+                `executor:${activeHarness}`,
+                `mode:${invocation.mode}`,
+                ...(invocation.cwd ? [`cwd:${invocation.cwd}`] : []),
+                ...approvalArtifactRefs,
+              ],
+            })
 
-      const execStepId =
-        invocation.mode === 'research_analysis'
-          ? 'agy_research_analysis'
-          : invocation.mode === 'read_only_diagnose'
-            ? 'agy_readonly_diagnose'
-            : 'agy_scoped_repair'
-      const execPhase = invocation.mode === 'scoped_repair' ? 'act' : 'diagnose'
+            const execStepId =
+              invocation.mode === 'remote_api_ops'
+                ? 'agy_remote_api_ops'
+                : invocation.mode === 'research_analysis'
+                  ? 'agy_research_analysis'
+                  : invocation.mode === 'read_only_diagnose'
+                    ? 'agy_readonly_diagnose'
+                    : 'agy_scoped_repair'
+            const execPhase =
+              invocation.mode === 'scoped_repair' || invocation.mode === 'remote_api_ops'
+                ? 'act'
+                : 'diagnose'
+            const agyOutcomeClass = classifyAgyExecutionOutcome(agyRes, activeHarness)
 
-      const execLog = loopLogEmitter.emit({
-        loop_id: loopId,
-        workflow_id: workflowId,
-        project_id: item.project_id,
-        env: effectiveItem.env,
-        ticket_id: ticketId,
-        run_id: runId,
-        attempt_id: attemptId,
-        step_id: execStepId,
-        phase: execPhase,
-        graph_node_ids: derivedGraphNodes,
-        agent_id: invocation.agent_id,
-        model_profile_id: invocation.model_profile_id,
-        ...(clusterCategory?.skill_id ? { skill_id: clusterCategory.skill_id } : {}),
-        command: agyRes.command,
-        duration_ms: agyRes.duration_ms,
-        tokens_in: agyRes.tokens_in,
-        tokens_out: agyRes.tokens_out,
-        cost_usd: agyRes.cost_usd,
-        outcome: agyRes.ok ? 'completed' : 'failed',
-        verdict: agyRes.verdict,
-        failure_category: agyRes.ok ? null : 'tool_or_cli_error',
-        failure_code: agyRes.ok ? null : `${activeHarness}_exit_${agyRes.exit_code}`,
-        retry_of: null,
-        caused_by_log_id: detectLog.log_id,
-        artifact_refs: [
-          `model:${agyRes.model}`,
-          `effort:${agyRes.effort}`,
-          `mode:${agyRes.mode}`,
-          `verdict:${agyRes.verdict}`,
-          ...(clusterDispatchId ? [`cluster_dispatch:${clusterDispatchId}`] : []),
-          ...(agyRes.resolution ? [`resolution:${agyRes.resolution}`] : []),
-          ...(worktreeCleanup.recoveryBranch ? [`recovery_branch:${worktreeCleanup.recoveryBranch}`] : []),
-          ...(worktreeCleanup.patchPath ? [`recovery_patch:${worktreeCleanup.patchPath}`] : []),
-          ...(agyRes.error ? [`error:${agyRes.error.slice(0, 240)}`] : []),
-          ...agyRes.evidence_refs.slice(0, 8),
-          ...approvalArtifactRefs,
-        ],
-      })
+            const execLog = loopLogEmitter.emit({
+              loop_id: loopId,
+              workflow_id: workflowId,
+              project_id: item.project_id,
+              env: effectiveItem.env,
+              ticket_id: ticketId,
+              run_id: runId,
+              attempt_id: attemptId,
+              step_id: execStepId,
+              phase: execPhase,
+              graph_node_ids: derivedGraphNodes,
+              agent_id: invocation.agent_id,
+              model_profile_id: invocation.model_profile_id,
+              ...(clusterCategory?.skill_id ? { skill_id: clusterCategory.skill_id } : {}),
+              command: agyRes.command,
+              duration_ms: agyRes.duration_ms,
+              tokens_in: agyRes.tokens_in,
+              tokens_out: agyRes.tokens_out,
+              cost_usd: agyRes.cost_usd,
+              outcome: agyRes.ok ? 'completed' : 'failed',
+              verdict: agyRes.verdict,
+              failure_category: agyOutcomeClass.failureCategory,
+              failure_code: agyOutcomeClass.failureCode,
+              retry_of: null,
+              caused_by_log_id: detectLog.log_id,
+              artifact_refs: [
+                `model:${agyRes.model}`,
+                `effort:${agyRes.effort}`,
+                `mode:${agyRes.mode}`,
+                `verdict:${agyRes.verdict}`,
+                ...(clusterDispatchId ? [`cluster_dispatch:${clusterDispatchId}`] : []),
+                ...(agyRes.resolution ? [`resolution:${agyRes.resolution}`] : []),
+                ...(worktreeCleanup.recoveryBranch
+                  ? [`recovery_branch:${worktreeCleanup.recoveryBranch}`]
+                  : []),
+                ...(worktreeCleanup.patchPath
+                  ? [`recovery_patch:${worktreeCleanup.patchPath}`]
+                  : []),
+                ...(agyRes.error ? [`error:${agyRes.error.slice(0, 240)}`] : []),
+                ...agyRes.evidence_refs.slice(0, 8),
+                ...approvalArtifactRefs,
+              ],
+            })
 
-      const learnLog = loopLogEmitter.emit({
-        loop_id: loopId,
-        workflow_id: workflowId,
-        project_id: item.project_id,
-        env: effectiveItem.env,
-        ticket_id: ticketId,
-        run_id: runId,
-        attempt_id: attemptId,
-        step_id: 'patrol_learn_summary',
-        phase: 'learn',
-        graph_node_ids: derivedGraphNodes,
-        agent_id: invocation.agent_id,
-        model_profile_id: invocation.model_profile_id,
-        duration_ms: 1,
-        tokens_in: 0,
-        tokens_out: 0,
-        cost_usd: 0,
-        outcome: 'completed',
-        verdict: agyRes.verdict,
-        failure_category: null,
-        failure_code: null,
-        retry_of: null,
-        caused_by_log_id: execLog.log_id,
-        artifact_refs: [
-          `ticket:${ticketId}`,
-          `lock_token:${lease.fencing_token}`,
-          ...approvalArtifactRefs,
-        ],
-      })
+            const learnLog = loopLogEmitter.emit({
+              loop_id: loopId,
+              workflow_id: workflowId,
+              project_id: item.project_id,
+              env: effectiveItem.env,
+              ticket_id: ticketId,
+              run_id: runId,
+              attempt_id: attemptId,
+              step_id: 'patrol_learn_summary',
+              phase: 'learn',
+              graph_node_ids: derivedGraphNodes,
+              agent_id: invocation.agent_id,
+              model_profile_id: invocation.model_profile_id,
+              duration_ms: 1,
+              tokens_in: 0,
+              tokens_out: 0,
+              cost_usd: 0,
+              outcome: 'completed',
+              verdict: agyRes.verdict,
+              failure_category: null,
+              failure_code: null,
+              retry_of: null,
+              caused_by_log_id: execLog.log_id,
+              artifact_refs: [
+                `ticket:${ticketId}`,
+                `lock_token:${lease.fencing_token}`,
+                ...approvalArtifactRefs,
+              ],
+            })
 
-      const emittedLogs: LoopLogEntry[] = [
-        ...(preemptArbitrateLog ? [preemptArbitrateLog] : []),
-        detectLog,
-        execLog,
-        learnLog,
-      ]
-      const batchRes = await client.pushLoopLogsBatch(emittedLogs)
-      markLoopLogsSynced(
-        store,
-        emittedLogs.map((l) => l.log_id),
-      )
+            const emittedLogs: LoopLogEntry[] = [
+              ...(preemptArbitrateLog ? [preemptArbitrateLog] : []),
+              detectLog,
+              execLog,
+              learnLog,
+            ]
+            const batchRes = await client.pushLoopLogsBatch(emittedLogs)
+            markLoopLogsSynced(
+              store,
+              emittedLogs.map((l) => l.log_id),
+            )
 
-      const ticketCtx = await client.getTicketContext(ticketId)
-      const externalClosedStatus =
-        ticketCtx.ticket.status === 'done' || ticketCtx.ticket.status === 'rejected'
-          ? ticketCtx.ticket.status
-          : null
-      const nextThreadSeq = ticketCtx.ticket.thread_seq + 1
-      const gitMeta = postGitMeta
-      const {
-        verifiedFacts: handoffVerifiedFacts,
-        evidenceRefs: handoffEvidenceRefs,
-        workerVersionIds,
-      } = enrichHandoffFactsAndRefs({
-        agyRes,
-        gitMeta,
-        baseEvidenceRefs: [
-          ...emittedLogs.map((l) => l.log_id),
-          ...(worktreeCleanup.recoveryBranch ? [`recovery_branch:${worktreeCleanup.recoveryBranch}`] : []),
-        ],
-      })
+            assertLeaseAlive()
+            const ticketCtx = await client.getTicketContext(ticketId)
+            const externalClosedStatus =
+              ticketCtx.ticket.status === 'done' || ticketCtx.ticket.status === 'rejected'
+                ? ticketCtx.ticket.status
+                : null
+            const nextThreadSeq = ticketCtx.ticket.thread_seq + 1
+            const gitMeta = postGitMeta
+            const {
+              verifiedFacts: handoffVerifiedFacts,
+              evidenceRefs: handoffEvidenceRefs,
+              workerVersionIds,
+            } = enrichHandoffFactsAndRefs({
+              agyRes,
+              gitMeta,
+              baseEvidenceRefs: [
+                ...emittedLogs.map((l) => l.log_id),
+                ...(worktreeCleanup.recoveryBranch
+                  ? [`recovery_branch:${worktreeCleanup.recoveryBranch}`]
+                  : []),
+              ],
+            })
 
-      const handoffOpenBlockers = agyRes.ok
-        ? (agyRes.open_blockers ?? agyRes.dead_ends)
-        : [agyRes.error ?? 'agy_execution_failed', ...(agyRes.open_blockers ?? agyRes.dead_ends)]
+            const handoffOpenBlockers = agyOutcomeClass.handoffOpenBlockers
 
-      const handoffRes = await client.submitHandoff(ticketId, {
-        thread_seq: nextThreadSeq,
-        fencing_token: lease.fencing_token,
-        lease_id: lease.lease_id,
-        from_agent: {
-          runner_id: runnerId,
-          agent_id: invocation.agent_id,
-          model_profile_id: invocation.model_profile_id,
-        },
-        git_ref: gitMeta.gitRef,
-        base_commit: gitMeta.baseCommit,
-        verified_facts: handoffVerifiedFacts,
-        completed_steps: [
-          'probe_and_sync_agents',
-          'claim_action_item',
-          'acquire_global_lock',
-          execStepId,
-          ...agyRes.completed_steps,
-          'emit_loop_logs_batch',
-        ],
-        dead_ends: agyRes.dead_ends,
-        next_actions:
-          agyRes.next_actions.length > 0
-            ? agyRes.next_actions
-            : agyRes.ok
-              ? ['Review execution handoff and verify next gate']
-              : ['Inspect execution failure and retry with diagnostics'],
-        open_blockers: handoffOpenBlockers,
-        evidence_refs: handoffEvidenceRefs,
-      })
+            assertLeaseAlive()
+            const handoffRes = await client.submitHandoff(ticketId, {
+              thread_seq: nextThreadSeq,
+              fencing_token: lease.fencing_token,
+              lease_id: lease.lease_id,
+              from_agent: {
+                runner_id: runnerId,
+                agent_id: invocation.agent_id,
+                model_profile_id: invocation.model_profile_id,
+              },
+              git_ref: gitMeta.gitRef,
+              base_commit: gitMeta.baseCommit,
+              verified_facts: handoffVerifiedFacts,
+              completed_steps: [
+                'probe_and_sync_agents',
+                'claim_action_item',
+                'acquire_global_lock',
+                execStepId,
+                ...agyRes.completed_steps,
+                'emit_loop_logs_batch',
+              ],
+              dead_ends: agyRes.dead_ends,
+              next_actions:
+                agyRes.next_actions.length > 0
+                  ? agyRes.next_actions
+                  : agyRes.ok
+                    ? ['Review execution handoff and verify next gate']
+                    : ['Inspect execution failure and retry with diagnostics'],
+              open_blockers: handoffOpenBlockers,
+              evidence_refs: handoffEvidenceRefs,
+            })
 
-      if (!handoffRes.ok) {
-        throw new Error(
-          `Handoff submission conflict (${handoffRes.code}): ${handoffRes.error}`,
+            if (!handoffRes.ok) {
+              throw new Error(
+                `Handoff submission conflict (${handoffRes.code}): ${handoffRes.error}`,
+              )
+            }
+
+            return {
+              emittedLogs,
+              batchRes,
+              ticketCtx,
+              externalClosedStatus,
+              gitMeta,
+              workerVersionIds,
+              handoffEvidenceRefs,
+              savedHandoff: handoffRes.handoff,
+              isolatedWorktree,
+              reconcileResult,
+              hostVerifyResult,
+              hostDeployInvoked,
+              hostDeployResult,
+              remoteEvidenceResult,
+              prAutoMerged,
+              targetRepoPath: isolatedWorktree?.mainRepoPath ?? resolvedWorkdir,
+              agyRunReason: agyOutcomeClass.runReason,
+            }
+          },
+          {
+            intervalMs: ctx.leaseRenewalIntervalMs,
+            ttlSeconds: ctx.leaseTtlSeconds,
+            parentSignal: ctx.shutdownSignal,
+          },
         )
+      } catch (err) {
+        executionFailedOrTimedOut = true
+        throw err
+      } finally {
+        releaseAgentLeaseOnce()
+        await cleanupWorktreeOnce(executionFailedOrTimedOut)
       }
 
-      const savedHandoff: HandoffPacket = handoffRes.handoff
+      const {
+        emittedLogs,
+        batchRes,
+        ticketCtx,
+        externalClosedStatus,
+        gitMeta,
+        workerVersionIds,
+        handoffEvidenceRefs,
+        savedHandoff,
+        isolatedWorktree: finalIsolatedWorktree,
+        reconcileResult: finalReconcileResult,
+        hostVerifyResult: finalHostVerifyResult,
+        hostDeployInvoked: finalHostDeployInvoked,
+        hostDeployResult: finalHostDeployResult,
+        remoteEvidenceResult: finalRemoteEvidenceResult,
+        prAutoMerged: finalPrAutoMerged,
+        targetRepoPath: finalTargetRepoPath,
+        agyRunReason,
+      } = leasedActionResult
 
       stateMachine.transitionRun(
         runId,
         agyRes.ok ? 'completed' : 'failed',
-        agyRes.ok ? 'agy_execution_passed' : 'agy_execution_failed',
+        agyRunReason,
         actorId,
       )
 
@@ -7094,7 +12282,7 @@ async function processActionItem(ctx: {
           ...(gitMeta.headCommit ? { head_commit: gitMeta.headCommit } : {}),
           ...(workerVersionIds.length > 0 ? { worker_version_ids: workerVersionIds } : {}),
           ...(worktreeCleanup.recoveryBranch ? { recovery_branch: worktreeCleanup.recoveryBranch } : {}),
-          ...(reconcileResult ? { reconcile_state: reconcileResult.state } : {}),
+          ...(finalReconcileResult ? { reconcile_state: finalReconcileResult.state } : {}),
         },
       })
 
@@ -7113,6 +12301,7 @@ async function processActionItem(ctx: {
       // Early-close race protection: if ticket was already closed externally during run,
       // never overwrite its closed status back to in_review/blocked/done.
       let finalTicketStatus: string
+      let statusUpdateError: string | undefined
       if (externalClosedStatus) {
         finalTicketStatus = externalClosedStatus
       } else {
@@ -7138,24 +12327,111 @@ async function processActionItem(ctx: {
             enforceOnMock: Boolean(ctx.enforceEvidenceGateOnMock),
             headCommit: gitMeta.headCommit,
             workerVersionIds,
-            hostVerifyExitCode: hostVerifyResult ? hostVerifyResult.exit_code : null,
-            hostVerifyCommand: hostVerifyResult?.command,
+            hostVerifyExitCode: finalHostVerifyResult ? finalHostVerifyResult.exit_code : null,
+            hostVerifyCommand: finalHostVerifyResult?.command,
+            hostVerifyInfraBlocked: Boolean(
+              finalHostVerifyResult?.infra_blocked ||
+                finalHostVerifyResult?.error_code === 'CLI_VERSION_BLOCKED',
+            ),
+            hostVerifyErrorCode: finalHostVerifyResult?.error_code,
+            hostVerifyOutputTail:
+              finalHostVerifyResult && finalHostVerifyResult.exit_code !== 0
+                ? formatHostVerifyFailureTail(
+                    finalHostVerifyResult.stdout,
+                    finalHostVerifyResult.stderr,
+                  )
+                : undefined,
+            projectId: effectiveItem.project_id,
+            repoPath: finalTargetRepoPath,
+            requiresHostDeploy: Boolean(
+              invocation.mode === 'scoped_repair' &&
+                effectiveItem.project_id &&
+                effectiveItem.project_id !== '_platform' &&
+                !(finalIsolatedWorktree?.deliveryMode === 'pull_request' && !finalPrAutoMerged),
+            ),
+            hostDeployInvoked: finalHostDeployInvoked,
+            hostDeployOk: Boolean(finalHostDeployResult?.ok),
+            hostDeployError:
+              finalHostDeployResult && !finalHostDeployResult.ok
+                ? (finalHostDeployResult.error ?? finalHostDeployResult.reason)
+                : undefined,
+            hostDeployWalkthroughAttempted: Boolean(
+              finalHostDeployResult?.post_deploy_walkthrough?.attempted,
+            ),
+            hostDeployWalkthroughPassed: Boolean(
+              finalHostDeployResult?.post_deploy_walkthrough?.passed,
+            ),
+            hostDeployWalkthroughVerificationStatus:
+              finalHostDeployResult?.walkthrough_verification_status ??
+              finalHostDeployResult?.post_deploy_walkthrough?.verification_status,
+            hostDeployWalkthroughVerdict:
+              finalHostDeployResult?.walkthrough_verdict ??
+              finalHostDeployResult?.post_deploy_walkthrough?.verdict ??
+              null,
+            hostDeployWalkthroughWarning:
+              finalHostDeployResult?.post_deploy_walkthrough?.warning,
+            requiresWalkthroughProof: Boolean(
+              finalHostDeployResult?.post_deploy_walkthrough?.attempted ||
+                ticketRequiresWalkthroughProof(effectiveItem.payload, clusterCategory),
+            ),
             requireModelFamilyIndependent: requireCrossFamily,
             hasDistinctOnlineVerifierFamily: hasDistinctVerifier,
             producerVendorFamily: invocation.vendor_family,
           },
+          remoteEvidence: finalRemoteEvidenceResult,
           allowAutoEscalate:
             !ctx.isMockAgyRunner &&
             !ctx.inMemoryStore &&
-            (!reconcileResult || reconcileResult.state === 'clean'),
+            (!finalReconcileResult || finalReconcileResult.state === 'clean'),
           priorFailedHandoffs,
           fencingToken: lease.fencing_token,
           leaseId: lease.lease_id,
-          reconcileResult,
+          reconcileResult: finalReconcileResult,
         })
         finalTicketStatus = transition.ticketStatus
+        if (!transition.remoteUpdateOk && transition.statusUpdateError) {
+          statusUpdateError = transition.statusUpdateError
+        }
         if (transition.leaseReleased) {
           lockReleased = true
+        }
+
+        const isHostDeployFailure = Boolean(
+          finalHostDeployInvoked &&
+            finalHostDeployResult &&
+            !finalHostDeployResult.ok &&
+            !finalHostDeployResult.skipped,
+        )
+        const isHostVerifyInfraBlocked = Boolean(
+          finalHostVerifyResult?.infra_blocked ||
+            finalHostVerifyResult?.error_code === 'CLI_VERSION_BLOCKED',
+        )
+        const isHostVerifyFailure = Boolean(
+          finalHostVerifyResult &&
+            finalHostVerifyResult.exit_code !== 0 &&
+            !isHostVerifyInfraBlocked,
+        )
+        if (finalTicketStatus === 'in_review' && (isHostDeployFailure || isHostVerifyFailure)) {
+          const failureTail = isHostDeployFailure
+            ? formatHostVerifyFailureTail(
+                '',
+                finalHostDeployResult?.error ?? finalHostDeployResult?.reason ?? 'host_deploy_failed',
+                { maxLines: 10, maxChars: 500 },
+              )
+            : formatHostVerifyFailureTail(
+                finalHostVerifyResult?.stdout ?? '',
+                finalHostVerifyResult?.stderr ?? '',
+                { maxLines: 10, maxChars: 500 },
+              )
+          const breakerReason = isHostDeployFailure
+            ? `host_deploy_failed: ${failureTail || 'deploy_failed'}`
+            : `host_verify_failed (${finalHostVerifyResult?.command ?? 'verifier'} exit=${finalHostVerifyResult?.exit_code ?? 1}): ${failureTail || 'verification_failed'}`
+          await client
+            .reportRepoBreakerFailure(effectiveItem.project_id, {
+              ticket_id: ticketId,
+              reason: breakerReason,
+            })
+            .catch(() => {})
         }
       }
 
@@ -7171,15 +12447,36 @@ async function processActionItem(ctx: {
 
       finalDispatchStatus = externalClosedStatus
         ? 'completed'
-        : finalTicketStatus === 'blocked'
-          ? 'blocked'
-          : agyRes.ok
-            ? 'completed'
-            : 'failed'
+        : statusUpdateError
+          ? 'failed'
+          : finalTicketStatus === 'blocked'
+            ? 'blocked'
+            : agyRes.ok
+              ? 'completed'
+              : 'failed'
       finalDispatchNote = externalClosedStatus
         ? 'Ticket already closed externally during run'
-        : agyRes.summary || agyRes.error
+        : statusUpdateError || agyRes.summary || agyRes.error
       await reportClusterDispatchBestEffort(finalDispatchStatus, finalDispatchNote)
+
+      const shouldSyncMainRepo = Boolean(
+        finalIsolatedWorktree &&
+          !finalIsolatedWorktree.ephemeralClone &&
+          hasGitAdvance &&
+          !executionFailedOrTimedOut &&
+          (!ctx.inMemoryStore || Boolean(ctx.syncMainRepoRunner)),
+      )
+      if (shouldSyncMainRepo && finalIsolatedWorktree) {
+        try {
+          const syncRunner = ctx.syncMainRepoRunner ?? syncMainRepoAfterWorktreePush
+          await syncRunner({
+            mainRepoPath: finalIsolatedWorktree.mainRepoPath,
+            projectId: effectiveItem.project_id,
+          })
+        } catch {
+          // Non-fatal: ticket handoff, status transition, and lock release already succeeded
+        }
+      }
 
       return {
         item_id: item.item_id,
@@ -7187,10 +12484,11 @@ async function processActionItem(ctx: {
         env: effectiveItem.env,
         ticket_id: ticketId,
         run_id: runId,
-        status: agyRes.ok ? 'completed' : 'failed',
+        status: statusUpdateError ? 'error' : agyRes.ok ? 'completed' : 'failed',
         executed: true,
         autonomy_decision: autonomyDecision,
         arbitration_decision: arbOutcome,
+        ...(statusUpdateError ? { error: statusUpdateError } : {}),
         ...(worktreeCleanup.recoveryBranch ? { recovery_ref: worktreeCleanup.recoveryBranch } : {}),
         ...(worktreeCleanup.patchPath ? { recovery_patch_path: worktreeCleanup.patchPath } : {}),
         ticket_status: finalTicketStatus,
@@ -7241,7 +12539,19 @@ async function processActionItem(ctx: {
       }
     }
 
-    const smoke = await ctx.qaRunner(targetUrl)
+    const smoke = await withLeaseRenewal(
+      client,
+      lease,
+      async (leaseSignal) => {
+        throwIfLeaseSignalAborted(leaseSignal, lease.lock_key, lease.fencing_token)
+        return await ctx.qaRunner(targetUrl)
+      },
+      {
+        intervalMs: ctx.leaseRenewalIntervalMs,
+        ttlSeconds: ctx.leaseTtlSeconds,
+        parentSignal: ctx.shutdownSignal,
+      },
+    )
 
     const smokeGraphNodes = deriveGraphNodeIdsFromPaths([], targetUrl)
 
@@ -7289,7 +12599,7 @@ async function processActionItem(ctx: {
       graph_node_ids: smokeGraphNodes,
       agent_id: effectiveAgentId,
       model_profile_id: effectiveProfileId,
-      skill_id: clusterCategory?.skill_id || 'aisaaskit-app-walkthrough',
+      skill_id: clusterCategory?.skill_id || 'aisaaskit-project-walkthrough',
       skill_version: '0.1.0',
       command: smoke.command,
       duration_ms: smoke.duration_ms,
@@ -7363,7 +12673,7 @@ async function processActionItem(ctx: {
     const passedChecks = smoke.data.checks.filter((c) => c.passed)
     const failedChecks = smoke.data.checks.filter((c) => !c.passed)
     const verifiedFacts = [
-      `qa.smoke verdict=${smoke.verdict} http_status=${smoke.data.status_code} (${passedChecks.length}/${smoke.data.checks.length} checks passed)`,
+      `project.qa.smoke verdict=${smoke.verdict} http_status=${smoke.data.status_code} (${passedChecks.length}/${smoke.data.checks.length} checks passed)`,
       ...passedChecks.slice(0, 4).map((c) => `${c.id}: ${c.message}`),
     ]
     const deadEnds = failedChecks.map((c) => `${c.id}: ${c.message}`)
@@ -7390,7 +12700,7 @@ async function processActionItem(ctx: {
       dead_ends: deadEnds,
       next_actions: smoke.data.passed
         ? ['Continue scheduled sandbox patrol monitoring']
-        : ['Inspect failed qa.smoke checks and open sandbox repair ticket'],
+        : ['Inspect failed project.qa.smoke checks and open sandbox repair ticket'],
       open_blockers: deadEnds,
       evidence_refs: [
         detectLog.log_id,
@@ -7445,7 +12755,7 @@ async function processActionItem(ctx: {
     lockReleased = rel.ok
 
     finalDispatchStatus = smoke.data.passed ? 'completed' : 'failed'
-    finalDispatchNote = `qa.smoke ${smoke.verdict} (${passedChecks.length}/${smoke.data.checks.length} checks passed)`
+    finalDispatchNote = `project.qa.smoke ${smoke.verdict} (${passedChecks.length}/${smoke.data.checks.length} checks passed)`
     await reportClusterDispatchBestEffort(finalDispatchStatus, finalDispatchNote)
 
     return {
@@ -7546,6 +12856,9 @@ async function processActionItem(ctx: {
       error: err instanceof Error ? err.message : String(err),
     }
   } finally {
+    for (const dir of ephemeralConfigDirs) {
+      cleanupEphemeralReadOnlyConfigDir(dir)
+    }
     if (!lockReleased) {
       const rel = await client.releaseGlobalLock({
         lock_key: lease.lock_key,
@@ -7558,6 +12871,9 @@ async function processActionItem(ctx: {
     if (clusterDispatchId && !dispatchTerminalReported) {
       await reportClusterDispatchBestEffort(finalDispatchStatus, finalDispatchNote)
     }
+  }
+  } finally {
+    await releaseCanaryLockBestEffort()
   }
 }
 
@@ -7606,7 +12922,14 @@ async function processStandaloneTicket(ctx: {
   agyRunner: AgyExecutorRunner
   hostVerifyRunner?: HostVerifyRunner
   hostDeployRunner?: HostDeployRunner
+  projectSummary?: ControlProjectSummary | null
+  hasActiveExperiment?: boolean
   remoteReleaseProbe?: RemoteReleaseReconcileProbe
+  syncMainRepoRunner?: (opts: {
+    mainRepoPath: string | undefined
+    projectId?: string
+    buildTimeoutMs?: number
+  }) => Promise<PostWorktreeMainRepoSyncResult>
   allowRemotePush?: boolean
   enforceEvidenceGateOnMock?: boolean
   requireModelFamilyIndependent?: boolean
@@ -7617,8 +12940,16 @@ async function processStandaloneTicket(ctx: {
   inMemoryStore?: boolean
   onAgentLeaseChange?: (agentId: string, delta: 1 | -1) => void
   runBudgetUsd: number
+  githubApiBaseUrl?: string
+  githubFetchFn?: typeof fetch
+  githubCloneUrlOverride?: string
+  shutdownSignal?: AbortSignal
+  onIncurredCost?: (costUsd: number) => void
+  onWikiRagLog?: (line: string) => void
 }): Promise<TickItemSummary> {
-  const { ticket, client, store, stateMachine, loopLogEmitter, runnerId, agentId, modelProfileId } = ctx
+  const { ticket, store, stateMachine, loopLogEmitter, runnerId, agentId, modelProfileId } = ctx
+  let wikiEvalRole = inferWikiEvalRoleFromControlTicket(ticket)
+  let client = withWikiEvalRoleClient(ctx.client, wikiEvalRole)
   const ticketId = ticket.ticket_id
   const syntheticItemId = `ticket:${ticketId}`
   const isResearchTicket = RESEARCH_TICKET_TYPES.has(ticket.type)
@@ -7629,7 +12960,7 @@ async function processStandaloneTicket(ctx: {
       : isResearchTicket
         ? 'wf-research-analysis'
         : 'wf-ticket-repair'
-  const runId = `run-${createHash('sha256')
+  let runId = `run-${createHash('sha256')
     .update(`ticket:${ticketId}:${runnerId}:${ticket.thread_seq}:${ticket.updated_at}`)
     .digest('hex')
     .slice(0, 10)}`
@@ -7770,6 +13101,23 @@ async function processStandaloneTicket(ctx: {
     agent_id: agentId,
   })
 
+  let canaryLockReleased = false
+  const releaseCanaryLockBestEffort = async (): Promise<void> => {
+    if (!arbOutcome.canary_lock || canaryLockReleased) return
+    canaryLockReleased = true
+    try {
+      await client.releaseGlobalLock({
+        lock_key: arbOutcome.canary_lock.lock_key,
+        lease_id: arbOutcome.canary_lock.lease_id,
+        fencing_token: arbOutcome.canary_lock.fencing_token,
+        holder_runner_id: runnerId,
+      })
+    } catch {
+      // Best-effort canary mutex release
+    }
+  }
+
+  try {
   if (arbOutcome.decision === 'blocked' || arbOutcome.decision === 'defer_until_experiment_end') {
     const arbitrateLog = loopLogEmitter.emit({
       loop_id: loopId,
@@ -7868,8 +13216,11 @@ async function processStandaloneTicket(ctx: {
     })
   }
 
-  // --- Step 2: Consult Console Cluster Scheduler & Category->Skill Routing (graceful fallback on 404/network) ---
+  // --- Step 2: Consult Console Cluster Scheduler & Category->Skill Routing ---
+  // NEVER swallow HTTP 409 (repo_circuit_breaker_open) or 402/403 (quota/plan rejected);
+  // only degrade gracefully on 404/501 (older server) or explicit network unreachable (OFFLINE).
   let clusterDispatch: ClusterDispatchResult | null = null
+  let clusterDispatchBlocked: { status: number; reason: string } | null = null
   try {
     clusterDispatch = await client.dispatchClusterTicket({
       ticket_id: ticketId,
@@ -7878,19 +13229,49 @@ async function processStandaloneTicket(ctx: {
       runner_id: runnerId,
       mark_running: true,
     })
-  } catch {
-    clusterDispatch = null
+  } catch (err) {
+    if (
+      err instanceof DashboardHttpError &&
+      (err.status === 409 || err.status === 402 || err.status === 403)
+    ) {
+      clusterDispatchBlocked = {
+        status: err.status,
+        reason: err.message,
+      }
+    } else if (
+      err instanceof DashboardHttpError &&
+      (err.status === 404 || err.status === 501 || err.code === 'OFFLINE')
+    ) {
+      clusterDispatch = null
+    } else {
+      clusterDispatch = null
+    }
   }
 
-  const crossRunnerSkip = getCrossRunnerSkipReason(clusterDispatch, runnerId)
-  if (crossRunnerSkip) {
+  if (clusterDispatchBlocked) {
     return {
       item_id: syntheticItemId,
       project_id: ticket.project_id,
       env: ticket.env,
       ticket_id: ticketId,
       run_id: runId,
-      status: 'skipped_lock_conflict',
+      status: 'blocked',
+      executed: false,
+      autonomy_decision: autonomyDecision,
+      error: clusterDispatchBlocked.reason,
+    }
+  }
+
+  const crossRunnerSkip = getCrossRunnerSkipReason(clusterDispatch, runnerId)
+  if (crossRunnerSkip) {
+    const isBreakerOpen = crossRunnerSkip.startsWith('repo_circuit_breaker_open')
+    return {
+      item_id: syntheticItemId,
+      project_id: ticket.project_id,
+      env: ticket.env,
+      ticket_id: ticketId,
+      run_id: runId,
+      status: isBreakerOpen ? 'blocked' : 'skipped_lock_conflict',
       executed: false,
       autonomy_decision: autonomyDecision,
       error: crossRunnerSkip,
@@ -7900,6 +13281,8 @@ async function processStandaloneTicket(ctx: {
   const clusterDispatchId = clusterDispatch?.dispatch_id?.trim() || undefined
   const clusterCategory = clusterDispatch?.category ?? null
   const clusterSelectedAgent = clusterDispatch?.selected_agent ?? null
+  wikiEvalRole = inferWikiEvalRoleFromControlTicket(ticket, clusterCategory)
+  client = withWikiEvalRoleClient(ctx.client, wikiEvalRole)
   let dispatchTerminalReported = false
   let finalDispatchStatus: 'completed' | 'failed' | 'blocked' = 'failed'
   let finalDispatchNote: string | undefined
@@ -7923,16 +13306,48 @@ async function processStandaloneTicket(ctx: {
     }
   }
 
-  const effectiveExecutionMode: AgyDaemonMode = clusterCategory?.execution_mode
-    ? clusterCategory.execution_mode === 'scoped_repair' && effectivePolicyLevel === 'A1'
+  const ticketRemoteClass = classifyRemoteApiOpsWorkItem({
+    executionMode:
+      clusterCategory?.execution_mode ??
+      (typeof ticket.payload?.execution_mode === 'string'
+        ? ticket.payload.execution_mode
+        : undefined),
+    analysisMode:
+      typeof ticket.payload?.analysis_mode === 'string'
+        ? ticket.payload.analysis_mode
+        : undefined,
+    ticketType: ticket.type,
+    assignedSkillId:
+      clusterCategory?.skill_id ||
+      (typeof ticket.payload?.assigned_skill_id === 'string'
+        ? ticket.payload.assigned_skill_id
+        : undefined),
+    title: ticket.title,
+    payload: ticket.payload,
+  })
+  const rawTicketExecMode =
+    clusterCategory?.execution_mode ??
+    (typeof ticket.payload?.execution_mode === 'string'
+      ? ticket.payload.execution_mode
+      : undefined)
+  const effectiveExecutionMode: AgyDaemonMode =
+    rawTicketExecMode === 'read_only_diagnose'
       ? 'read_only_diagnose'
-      : clusterCategory.execution_mode
-    : isResearchTicket
-      ? 'research_analysis'
-      : effectivePolicyLevel === 'A1'
-        ? 'read_only_diagnose'
-        : 'scoped_repair'
+      : ticketRemoteClass.isRemoteApiOps
+        ? 'remote_api_ops'
+        : ticketRemoteClass.isResearch
+          ? 'research_analysis'
+          : clusterCategory?.execution_mode
+            ? clusterCategory.execution_mode === 'scoped_repair' && effectivePolicyLevel === 'A1'
+              ? 'read_only_diagnose'
+              : clusterCategory.execution_mode
+            : isResearchTicket
+              ? 'research_analysis'
+              : effectivePolicyLevel === 'A1'
+                ? 'read_only_diagnose'
+                : 'scoped_repair'
   const effectiveIsResearch = effectiveExecutionMode === 'research_analysis'
+  const effectiveIsRemoteApiOps = effectiveExecutionMode === 'remote_api_ops'
   const effectiveActionKind: 'diagnose' | 'sandbox_repair' | 'production_release' =
     effectiveExecutionMode === 'scoped_repair' ? 'sandbox_repair' : 'diagnose'
 
@@ -7950,11 +13365,13 @@ async function processStandaloneTicket(ctx: {
       type: ticket.type,
       title: ticket.title,
       description: ticket.description,
+      symptoms: ticket.symptoms,
     },
   })
   if (
     !resolvedWorkdir &&
     (effectiveIsResearch ||
+      effectiveIsRemoteApiOps ||
       isResearchTicket ||
       ticket.project_id === '_platform' ||
       ticket.project_id === '_console')
@@ -8019,134 +13436,120 @@ async function processStandaloneTicket(ctx: {
   const shouldFallbackSmokeUrl =
     ticket.project_id !== '_platform' &&
     ticket.project_id !== '_console' &&
-    effectiveExecutionMode !== 'research_analysis'
+    effectiveExecutionMode !== 'research_analysis' &&
+    effectiveExecutionMode !== 'remote_api_ops'
   const agyTargetUrl =
     explicitTicketUrl || (shouldFallbackSmokeUrl ? ctx.defaultSmokeUrl : '')
   const targetUrl = explicitTicketUrl || ctx.defaultSmokeUrl
 
-  let prebuiltInvocation: AgyDaemonInvocationAllowed | null = null
-  if (isCodingCliExecutor(ctx.executor)) {
-    const inv = buildAgyDaemonInvocation({
-      item: syntheticItem,
-      autonomy: effectivePolicyLevel,
-      ticketId,
-      runId,
-      smokeUrl: agyTargetUrl,
-      workdir: resolvedWorkdir,
-      agentsConfigPath: ctx.agentsConfigPath,
-      harness: ctx.executor,
-      executionMode: effectiveExecutionMode,
-      agentId: preferredAgentId,
-      modelProfileId: preferredModelProfileId,
-      assignedSkillId: clusterCategory?.skill_id || undefined,
-      skillGuidance: clusterCategory?.skill_prompt || undefined,
-    })
-    if (!inv.allowed) {
-      await reportClusterDispatchBestEffort('blocked', inv.blocked_reason)
-      try {
-        await client.updateTicket(ticketId, {
-          status: 'blocked',
-          note: `Autonomy guardrail blocked execution: ${inv.blocked_reason}`,
-          author: agentId,
-          author_role: 'agent',
-        })
-      } catch {
-        // Non-fatal
-      }
-      return {
-        item_id: syntheticItemId,
-        project_id: ticket.project_id,
-        env: ticket.env,
-        ticket_id: ticketId,
-        run_id: runId,
-        status: 'blocked',
-        executed: false,
-        ticket_status: 'blocked',
-        autonomy_decision: inv.autonomy_decision,
-        ...(clusterDispatchId
-          ? {
-              cluster_dispatch: {
-                dispatch_id: clusterDispatchId,
-                ...(clusterCategory?.category_id ? { category_id: clusterCategory.category_id } : {}),
-                ...(clusterCategory?.skill_id ? { skill_id: clusterCategory.skill_id } : {}),
-                execution_mode: effectiveExecutionMode,
-                ...(preferredAgentId ? { selected_agent_id: preferredAgentId } : {}),
-                status: 'blocked' as const,
-              },
-            }
-          : {}),
-      }
+  const ephemeralConfigDirs = new Set<string>()
+  const cleanupEphemeralConfigDirs = () => {
+    for (const dir of ephemeralConfigDirs) {
+      cleanupEphemeralReadOnlyConfigDir(dir)
     }
-    prebuiltInvocation = inv
+    ephemeralConfigDirs.clear()
   }
 
-  const effectiveAgentId = prebuiltInvocation?.agent_id ?? preferredAgentId ?? agentId
-  const effectiveProfileId =
-    prebuiltInvocation?.model_profile_id ?? preferredModelProfileId ?? modelProfileId
-
-  // --- Step 3: Acquire global lease lock `ticket:<ticketId>` + claim ticket (`in_progress`) ---
-  const lockKey = `ticket:${ticketId}`
+  let prebuiltInvocation: AgyDaemonInvocationAllowed | null = null
   let lease: GlobalLockLease | null = null
   let claimedTicketStatus: string | undefined
+  let claimRes!: Awaited<ReturnType<DashboardHttpClient['claimTicket']>>
+  let effectiveAgentId = preferredAgentId ?? agentId
+  let effectiveProfileId = preferredModelProfileId ?? modelProfileId
+  const lockKey = `ticket:${ticketId}`
 
-  const claimRes = await client.claimTicket(ticketId, {
-    runner_id: runnerId,
-    holder_runner_id: runnerId,
-    agent_id: effectiveAgentId,
-    holder_agent_id: effectiveAgentId,
-    ttl_seconds: 300,
-    env: ticket.env,
-  })
-
-  if (!claimRes.ok) {
-    if (claimRes.status === 409) {
-      await reportClusterDispatchBestEffort('blocked', claimRes.error)
-      return {
-        item_id: syntheticItemId,
-        project_id: ticket.project_id,
-        env: ticket.env,
-        ticket_id: ticketId,
-        run_id: runId,
-        status: 'skipped_lock_conflict',
-        executed: false,
-        autonomy_decision: autonomyDecision,
-        error: claimRes.error,
+  try {
+    if (isCodingCliExecutor(ctx.executor)) {
+      const inv = buildAgyDaemonInvocation({
+        item: syntheticItem,
+        autonomy: effectivePolicyLevel,
+        ticketId,
+        runId,
+        smokeUrl: agyTargetUrl,
+        workdir: resolvedWorkdir,
+        agentsConfigPath: ctx.agentsConfigPath,
+        harness: ctx.executor,
+        executionMode: effectiveExecutionMode,
+        agentId: preferredAgentId,
+        modelProfileId: preferredModelProfileId,
+        assignedSkillId: clusterCategory?.skill_id || undefined,
+        skillGuidance: clusterCategory?.skill_prompt || undefined,
+        wikiEvalRole,
+      })
+      if (!inv.allowed) {
+        await reportClusterDispatchBestEffort('blocked', inv.blocked_reason)
+        try {
+          await client.updateTicket(ticketId, {
+            status: 'blocked',
+            note: `Autonomy guardrail blocked execution: ${inv.blocked_reason}`,
+            author: agentId,
+            author_role: 'agent',
+          })
+        } catch {
+          // Non-fatal
+        }
+        return {
+          item_id: syntheticItemId,
+          project_id: ticket.project_id,
+          env: ticket.env,
+          ticket_id: ticketId,
+          run_id: runId,
+          status: 'blocked',
+          executed: false,
+          ticket_status: 'blocked',
+          autonomy_decision: inv.autonomy_decision,
+          ...(clusterDispatchId
+            ? {
+                cluster_dispatch: {
+                  dispatch_id: clusterDispatchId,
+                  ...(clusterCategory?.category_id ? { category_id: clusterCategory.category_id } : {}),
+                  ...(clusterCategory?.skill_id ? { skill_id: clusterCategory.skill_id } : {}),
+                  execution_mode: effectiveExecutionMode,
+                  ...(preferredAgentId ? { selected_agent_id: preferredAgentId } : {}),
+                  status: 'blocked' as const,
+                },
+              }
+            : {}),
+        }
       }
+      if (inv.ephemeralConfigDir) {
+        ephemeralConfigDirs.add(inv.ephemeralConfigDir)
+      }
+      prebuiltInvocation = inv
     }
-    // 404 fallback: older mock server without POST /tickets/:id/claim -> acquireGlobalLock + PATCH
-    const fallbackLock = await client.acquireGlobalLock({
-      lock_key: lockKey,
-      kind: 'ticket_lease',
-      project_id: ticket.project_id,
-      env: ticket.env,
+
+    effectiveAgentId = prebuiltInvocation?.agent_id ?? preferredAgentId ?? agentId
+    effectiveProfileId =
+      prebuiltInvocation?.model_profile_id ?? preferredModelProfileId ?? modelProfileId
+
+    // --- Step 3: Acquire global lease lock `ticket:<ticketId>` + claim ticket (`in_progress`) ---
+    claimRes = await client.claimTicket(ticketId, {
+      runner_id: runnerId,
       holder_runner_id: runnerId,
+      agent_id: effectiveAgentId,
       holder_agent_id: effectiveAgentId,
-      ticket_id: ticketId,
       ttl_seconds: 300,
-      force_takeover: false,
+      env: ticket.env,
     })
-    if (!fallbackLock.ok) {
-      await reportClusterDispatchBestEffort('blocked', fallbackLock.reason)
-      return {
-        item_id: syntheticItemId,
-        project_id: ticket.project_id,
-        env: ticket.env,
-        ticket_id: ticketId,
-        run_id: runId,
-        status: fallbackLock.code === 'LOCK_CONFLICT' ? 'skipped_lock_conflict' : 'error',
-        executed: false,
-        autonomy_decision: autonomyDecision,
-        error: fallbackLock.reason,
+
+    if (!claimRes.ok) {
+      if (claimRes.status === 409) {
+        cleanupEphemeralConfigDirs()
+        await reportClusterDispatchBestEffort('blocked', claimRes.error)
+        return {
+          item_id: syntheticItemId,
+          project_id: ticket.project_id,
+          env: ticket.env,
+          ticket_id: ticketId,
+          run_id: runId,
+          status: 'skipped_lock_conflict',
+          executed: false,
+          autonomy_decision: autonomyDecision,
+          error: claimRes.error,
+        }
       }
-    }
-    lease = fallbackLock.lease
-  } else {
-    claimedTicketStatus = claimRes.ticket?.status
-    if (claimRes.lease) {
-      lease = claimRes.lease
-    } else {
-      // Custom server returned 200 on /claim without a lease -> acquire global lock explicitly
-      const explicitLock = await client.acquireGlobalLock({
+      // 404 fallback: older mock server without POST /tickets/:id/claim -> acquireGlobalLock + PATCH
+      const fallbackLock = await client.acquireGlobalLock({
         lock_key: lockKey,
         kind: 'ticket_lease',
         project_id: ticket.project_id,
@@ -8157,27 +13560,64 @@ async function processStandaloneTicket(ctx: {
         ttl_seconds: 300,
         force_takeover: false,
       })
-      if (!explicitLock.ok) {
-        await reportClusterDispatchBestEffort('blocked', explicitLock.reason)
+      if (!fallbackLock.ok) {
+        cleanupEphemeralConfigDirs()
+        await reportClusterDispatchBestEffort('blocked', fallbackLock.reason)
         return {
           item_id: syntheticItemId,
           project_id: ticket.project_id,
           env: ticket.env,
           ticket_id: ticketId,
           run_id: runId,
-          status: explicitLock.code === 'LOCK_CONFLICT' ? 'skipped_lock_conflict' : 'error',
+          status: fallbackLock.code === 'LOCK_CONFLICT' ? 'skipped_lock_conflict' : 'error',
           executed: false,
           autonomy_decision: autonomyDecision,
-          error: explicitLock.reason,
+          error: fallbackLock.reason,
         }
       }
-      lease = explicitLock.lease
+      lease = fallbackLock.lease
+    } else {
+      claimedTicketStatus = claimRes.ticket?.status
+      if (claimRes.lease) {
+        lease = claimRes.lease
+      } else {
+        // Custom server returned 200 on /claim without a lease -> acquire global lock explicitly
+        const explicitLock = await client.acquireGlobalLock({
+          lock_key: lockKey,
+          kind: 'ticket_lease',
+          project_id: ticket.project_id,
+          env: ticket.env,
+          holder_runner_id: runnerId,
+          holder_agent_id: effectiveAgentId,
+          ticket_id: ticketId,
+          ttl_seconds: 300,
+          force_takeover: false,
+        })
+        if (!explicitLock.ok) {
+          cleanupEphemeralConfigDirs()
+          await reportClusterDispatchBestEffort('blocked', explicitLock.reason)
+          return {
+            item_id: syntheticItemId,
+            project_id: ticket.project_id,
+            env: ticket.env,
+            ticket_id: ticketId,
+            run_id: runId,
+            status: explicitLock.code === 'LOCK_CONFLICT' ? 'skipped_lock_conflict' : 'error',
+            executed: false,
+            autonomy_decision: autonomyDecision,
+            error: explicitLock.reason,
+          }
+        }
+        lease = explicitLock.lease
+      }
     }
+  } catch (preClaimErr) {
+    cleanupEphemeralConfigDirs()
+    throw preClaimErr
   }
 
   let lockReleased = false
   const initialGitMeta = await probeGitMetadata(resolvedWorkdir)
-  const taskId = `task-${runId}-ticket`
   const runMetadata: Record<string, unknown> = {
     ticket_id: ticketId,
     ticket_type: ticket.type,
@@ -8189,6 +13629,9 @@ async function processStandaloneTicket(ctx: {
   }
 
   store.runInImmediateTransaction(() => {
+    if (stateMachine.getRun(runId)) {
+      runId = `${runId}-r${randomUUID().slice(0, 6)}`
+    }
     stateMachine.createRun({
       run_id: runId,
       workflow_id: workflowId,
@@ -8204,6 +13647,7 @@ async function processStandaloneTicket(ctx: {
     stateMachine.transitionRun(runId, 'queued', 'standalone_ticket_claimed', actorId)
     stateMachine.transitionRun(runId, 'running', 'daemon_dispatched', actorId)
   })
+  const taskId = `task-${runId}-ticket`
 
   const pushControlRunBestEffort = async (params: {
     status: 'running' | 'blocked' | 'completed' | 'failed'
@@ -8313,11 +13757,14 @@ async function processStandaloneTicket(ctx: {
           hydratedTicketContext = null
         }
       }
-      const wikiQuery = buildWikiQueryForWorkItem(ticket.project_id, ticket.title)
-      const hydratedWikiPages = await client.queryOpportunityWiki({
-        query: wikiQuery,
+      const { pages: hydratedWikiPages } = await hydrateWikiKnowledgeForWorkItem({
+        client,
+        ticketId,
+        projectId: ticket.project_id,
+        title: ticket.title,
         limit: 4,
         timeoutMs: DEFAULT_WIKI_QUERY_TIMEOUT_MS,
+        onLog: ctx.onWikiRagLog,
       })
       let invocation = prebuiltInvocation
       const hasPriorMemory = Boolean(
@@ -8331,458 +13778,922 @@ async function processStandaloneTicket(ctx: {
       }
       let reconcileResult: RemoteReleaseReconcileResult | null = null
       let hostVerifyResult: HostVerifyResult | null = null
+      let hostDeployInvoked = false
+      let hostDeployResult: HostDeployResult | null = null
+      let remoteEvidenceResult: RemoteApiOpsVerificationResult | null = null
+      let prAutoMerged = false
       let modifiedPaths: string[] = []
+      let modifiedFiles: ModifiedFileStatusEntry[] = []
       let agyRes!: AgyExecutionResult
       let postGitMeta!: GitRepoMetadata
       let hasGitAdvance = false
       let ranOnGitRepo = false
       let executionFailedOrTimedOut = false
-      ctx.onAgentLeaseChange?.(invocation.agent_id, 1)
-      try {
-        if (invocation.mode === 'scoped_repair' && resolvedWorkdir) {
-          isolatedWorktree = await prepareIsolatedWorktree({
-            workdir: resolvedWorkdir,
-            ticketId,
-            baseDir: ctx.worktreeBaseDir,
-          })
-        }
-        if (isolatedWorktree || hasPriorMemory || hasWikiKnowledge) {
-          const rebuiltInv = buildAgyDaemonInvocation({
-            item: syntheticItem,
-            autonomy: effectivePolicyLevel,
-            ticketId,
-            runId,
-            smokeUrl: agyTargetUrl,
-            workdir: isolatedWorktree?.effectiveWorkdir ?? resolvedWorkdir,
-            ...(isolatedWorktree ? { isolatedWorktree } : {}),
-            agentsConfigPath: ctx.agentsConfigPath,
-            harness: activeHarness,
-            executionMode: effectiveExecutionMode,
-            agentId: preferredAgentId,
-            modelProfileId: preferredModelProfileId,
-            assignedSkillId: clusterCategory?.skill_id || undefined,
-            skillGuidance: clusterCategory?.skill_prompt || undefined,
-            ticketContext: hydratedTicketContext,
-            wikiPages: hydratedWikiPages,
-          })
-          if (rebuiltInv.allowed) {
-            invocation = rebuiltInv
-          }
-        }
-
-        const effectiveExecWorkdir =
-          isolatedWorktree?.effectiveWorkdir ?? invocation.cwd ?? resolvedWorkdir
-        const preGitMeta = isolatedWorktree
-          ? {
-              gitRef: `${isolatedWorktree.defaultBranch}@${isolatedWorktree.baseCommit}`,
-              baseCommit: isolatedWorktree.baseCommit,
-              headCommit: isolatedWorktree.baseCommit,
-              branch: isolatedWorktree.defaultBranch,
-              isGitRepo: true,
-            }
-          : await probeGitMetadata(effectiveExecWorkdir)
-        const preMainHead = isolatedWorktree
-          ? await probeRemoteOriginMainShort(isolatedWorktree.mainRepoPath)
-          : null
-
-        const readOnlySnapshot =
-          invocation.mode !== 'scoped_repair'
-            ? await captureReadOnlyGitSnapshot(effectiveExecWorkdir)
-            : null
-
-        try {
-          agyRes = await withLeaseRenewal(
-            client,
-            lease,
-            (signal) => ctx.agyRunner(invocation, { signal }),
-            {
-              intervalMs: ctx.leaseRenewalIntervalMs,
-              ttlSeconds: ctx.leaseTtlSeconds,
-            },
-          )
-        } catch (execErr) {
-          executionFailedOrTimedOut = true
-          throw execErr
-        }
-
-        if (readOnlySnapshot) {
-          const roCheck = await verifyAndRevertReadOnlyGitWorkspace(readOnlySnapshot)
-          if (!roCheck.clean) {
-            const tamperTag = roCheck.tamper_detected ? ' [tamper_detected=true]' : ''
-            agyRes = {
-              ...agyRes,
-              ok: false,
-              verdict: 'failed',
-              resolution: 'blocked',
-              exit_code: agyRes.exit_code === 0 ? 1 : agyRes.exit_code,
-              error: `READ_ONLY_WORKSPACE_MUTATION_VIOLATION${tamperTag}: ${invocation.mode} mutated git workspace (${roCheck.revertedFiles.slice(0, 4).join(', ')}); changes were reverted.`,
-              open_blockers: [
-                `READ_ONLY_WORKSPACE_MUTATION_VIOLATION${tamperTag}: ${invocation.mode} mutated git workspace`,
-                ...(agyRes.open_blockers ?? []),
-              ],
-            }
-          }
-        }
-
-        postGitMeta = await probeGitMetadata(effectiveExecWorkdir, {
-          baseCommitOverride: preGitMeta.baseCommit,
-          defaultBranchHint: isolatedWorktree?.defaultBranch ?? preGitMeta.branch,
+      let agentLeaseReleased = false
+      let worktreeCleanedUp = false
+      const releaseAgentLeaseOnce = () => {
+        if (agentLeaseReleased) return
+        agentLeaseReleased = true
+        ctx.onAgentLeaseChange?.(invocation.agent_id, -1)
+      }
+      const cleanupWorktreeOnce = async (failedOrTimedOut: boolean) => {
+        if (worktreeCleanedUp) return
+        worktreeCleanedUp = true
+        worktreeCleanup = await cleanupIsolatedWorktree(isolatedWorktree, {
+          ticketId,
+          baseDir: ctx.worktreeBaseDir,
+          executionFailedOrTimedOut: failedOrTimedOut,
+          archiveDir: ctx.stateDir ? join(ctx.stateDir, 'recovery') : undefined,
+          syncMainRepo: false,
+          projectId: ticket.project_id,
         })
-        const postMainHead = isolatedWorktree
-          ? await probeRemoteOriginMainShort(isolatedWorktree.mainRepoPath)
-          : null
-        ranOnGitRepo = Boolean(preGitMeta.isGitRepo)
-        hasGitAdvance = Boolean(
-          (postGitMeta.headCommit && postGitMeta.headCommit !== preGitMeta.baseCommit) ||
-            (preMainHead && postMainHead && postMainHead !== preMainHead),
-        )
-        if (isolatedWorktree && !hasGitAdvance && postGitMeta.headCommit) {
-          postGitMeta = {
-            ...postGitMeta,
-            branch: isolatedWorktree.defaultBranch,
-            gitRef: `${isolatedWorktree.defaultBranch}@${postGitMeta.headCommit}`,
-          }
-        }
-        modifiedPaths = await collectModifiedPathsBetweenCommits(
-          effectiveExecWorkdir,
-          preGitMeta.baseCommit,
-        )
-
-        if (invocation.mode === 'scoped_repair') {
-          if (agyRes.ok && hasGitAdvance && effectiveExecWorkdir) {
-            hostVerifyResult = await runHostDeterministicVerification({
-              workdir: effectiveExecWorkdir,
-              mainRepoPath: isolatedWorktree?.mainRepoPath,
-              ticketId,
-              projectId: ticket.project_id,
-              baseCommit: preGitMeta.baseCommit,
-              headCommit: postGitMeta.headCommit ?? preGitMeta.baseCommit,
-              customRunner: ctx.hostVerifyRunner,
-            })
-            if (hostVerifyResult.ok && isolatedWorktree) {
-              const mergeRes = await runSerializedRepoMergeQueue({
-                handle: isolatedWorktree,
-                allowRemotePush: ctx.allowRemotePush,
-                onRebasedVerify: (newHeadCommit) =>
-                  runHostDeterministicVerification({
-                    workdir: effectiveExecWorkdir,
-                    mainRepoPath: isolatedWorktree!.mainRepoPath,
-                    ticketId,
-                    projectId: ticket.project_id,
-                    baseCommit: preGitMeta.baseCommit,
-                    headCommit: newHeadCommit,
-                    customRunner: ctx.hostVerifyRunner,
-                  }),
+      }
+      ctx.onAgentLeaseChange?.(invocation.agent_id, 1)
+      let leasedTicketResult!: {
+        emittedLogs: LoopLogEntry[]
+        batchRes: { accepted: string[]; duplicates: string[] }
+        ticketCtx: Awaited<ReturnType<DashboardHttpClient['getTicketContext']>>
+        externalClosedStatus: 'done' | 'rejected' | null
+        gitMeta: GitRepoMetadata
+        workerVersionIds: string[]
+        handoffEvidenceRefs: string[]
+        savedHandoff: HandoffPacket
+        isolatedWorktree: IsolatedWorktreeHandle | null
+        reconcileResult: RemoteReleaseReconcileResult | null
+        hostVerifyResult: HostVerifyResult | null
+        hostDeployInvoked: boolean
+        hostDeployResult: HostDeployResult | null
+        remoteEvidenceResult: RemoteApiOpsVerificationResult | null
+        prAutoMerged: boolean
+        targetRepoPath?: string
+        agyRunReason: string
+      }
+      try {
+        leasedTicketResult = await withLeaseRenewal(
+          client,
+          lease,
+          async (signal) => {
+            const assertLeaseAlive = () => {
+              if (signal.aborted) {
+                throw signal.reason instanceof Error
+                  ? signal.reason
+                  : new LeaseLostError(
+                      'LEASE_EXPIRED_TTL_GUARD',
+                      `Global lock '${lease.lock_key}' aborted before post-executor step`,
+                      lease.lock_key,
+                      lease.fencing_token,
+                    )
+              }
+            }
+            try {
+              const tenantRepoUrl = resolveTenantRepoUrl({
+                payload: ticket.payload,
+                projectSummary: ctx.projectSummary,
               })
-              if (!mergeRes.ok) {
-                executionFailedOrTimedOut = true
-                hostVerifyResult = {
-                  ok: false,
-                  exit_code: 1,
-                  command: 'serialized_merge_queue',
-                  stdout: '',
-                  stderr: mergeRes.error ?? 'Merge queue failed',
-                }
-                agyRes = {
-                  ...agyRes,
-                  resolution: 'needs_review',
-                  open_blockers: [
-                    mergeRes.error ?? 'MERGE_QUEUE_FAILED',
-                    ...(agyRes.open_blockers ?? []),
-                  ],
-                }
-              } else {
-                postGitMeta = {
-                  ...postGitMeta,
-                  headCommit: mergeRes.headCommit,
-                  branch: mergeRes.pushed
-                    ? isolatedWorktree.defaultBranch
-                    : isolatedWorktree.worktreeBranch,
-                  gitRef: mergeRes.gitRef,
-                }
-                if (ctx.hostDeployRunner) {
-                  const deployRes = await ctx.hostDeployRunner({
-                    workdir: effectiveExecWorkdir,
-                    projectId: ticket.project_id,
-                    env: ticket.env,
+              const preferEphemeralPrClone = Boolean(
+                tenantRepoUrl &&
+                  (!resolvedWorkdir ||
+                    ticket.payload?.delivery_mode === 'pull_request' ||
+                    ticket.payload?.use_github_app === true),
+              )
+              if (invocation.mode === 'scoped_repair') {
+                if (preferEphemeralPrClone && tenantRepoUrl) {
+                  const cloneRes = await prepareEphemeralTenantClone({
+                    client,
+                    repoUrl: tenantRepoUrl,
                     ticketId,
-                    headCommit: mergeRes.headCommit,
+                    workspaceId: client.workspaceId,
+                    baseDir: ctx.worktreeBaseDir,
+                    cloneUrlOverride: ctx.githubCloneUrlOverride,
+                    onTrackActivePath: (p) => activeWorktreePaths.add(p),
+                    onUntrackActivePath: (p) => activeWorktreePaths.delete(p),
                   })
-                  if (!deployRes.ok) {
-                    executionFailedOrTimedOut = true
-                    hostVerifyResult = {
-                      ok: false,
-                      exit_code: 1,
-                      command: deployRes.command ?? 'host_deploy_runner',
-                      stdout: '',
-                      stderr: deployRes.error ?? 'Host deploy failed',
+                  if (!cloneRes.ok) {
+                    throw new Error(
+                      `GITHUB_APP_CLONE_FAILED (${cloneRes.errorCode}): ${redactGitHubTokens(cloneRes.error)}`,
+                    )
+                  }
+                  isolatedWorktree = cloneRes.handle
+                } else if (resolvedWorkdir) {
+                  isolatedWorktree = await prepareIsolatedWorktree({
+                    workdir: resolvedWorkdir,
+                    ticketId,
+                    baseDir: ctx.worktreeBaseDir,
+                  })
+                }
+              }
+              if (isolatedWorktree || hasPriorMemory || hasWikiKnowledge) {
+                const rebuiltInv = buildAgyDaemonInvocation({
+                  item: syntheticItem,
+                  autonomy: effectivePolicyLevel,
+                  ticketId,
+                  runId,
+                  smokeUrl: agyTargetUrl,
+                  workdir: isolatedWorktree?.effectiveWorkdir ?? resolvedWorkdir,
+                  ...(isolatedWorktree ? { isolatedWorktree } : {}),
+                  agentsConfigPath: ctx.agentsConfigPath,
+                  harness: activeHarness,
+                  executionMode: effectiveExecutionMode,
+                  agentId: preferredAgentId,
+                  modelProfileId: preferredModelProfileId,
+                  assignedSkillId: clusterCategory?.skill_id || undefined,
+                  skillGuidance: clusterCategory?.skill_prompt || undefined,
+                  ticketContext: hydratedTicketContext,
+                  wikiPages: hydratedWikiPages,
+                  wikiEvalRole,
+                })
+                if (rebuiltInv.allowed) {
+                  if (rebuiltInv.ephemeralConfigDir) {
+                    ephemeralConfigDirs.add(rebuiltInv.ephemeralConfigDir)
+                  }
+                  invocation = rebuiltInv
+                }
+              }
+
+              const effectiveExecWorkdir =
+                isolatedWorktree?.effectiveWorkdir ?? invocation.cwd ?? resolvedWorkdir
+              const isNonGitRemoteMode =
+                invocation.mode === 'remote_api_ops' || invocation.mode === 'research_analysis'
+              const preGitMeta = isNonGitRemoteMode
+                ? {
+                    gitRef: 'none',
+                    baseCommit: 'none',
+                    headCommit: undefined,
+                    branch: undefined,
+                    isGitRepo: false,
+                  }
+                : isolatedWorktree
+                  ? {
+                      gitRef: `${isolatedWorktree.defaultBranch}@${isolatedWorktree.baseCommit}`,
+                      baseCommit: isolatedWorktree.baseCommit,
+                      headCommit: isolatedWorktree.baseCommit,
+                      branch: isolatedWorktree.defaultBranch,
+                      isGitRepo: true,
                     }
-                    agyRes = {
-                      ...agyRes,
-                      resolution: 'needs_review',
-                      open_blockers: [
-                        `HOST_DEPLOY_FAILED: ${deployRes.error ?? 'deploy_failed'}`,
-                        ...(agyRes.open_blockers ?? []),
-                      ],
-                    }
-                  } else if (deployRes.worker_version_id) {
+                  : await probeGitMetadata(effectiveExecWorkdir)
+              const preMainHead = isolatedWorktree
+                ? await probeRemoteOriginMainShort(isolatedWorktree.mainRepoPath)
+                : null
+
+              const readOnlySnapshot =
+                invocation.mode === 'research_analysis' ||
+                invocation.mode === 'read_only_diagnose'
+                  ? await captureReadOnlyGitSnapshot(effectiveExecWorkdir)
+                  : null
+
+              const runStartedAtMs = Date.now()
+              try {
+                agyRes = await ctx.agyRunner(invocation, { signal })
+                if (agyRes.cost_usd > 0) {
+                  ctx.onIncurredCost?.(agyRes.cost_usd)
+                }
+              } catch (execErr) {
+                executionFailedOrTimedOut = true
+                throw execErr
+              }
+
+              if (readOnlySnapshot) {
+                const roCheck = await verifyAndRevertReadOnlyGitWorkspace(readOnlySnapshot)
+                if (!roCheck.clean) {
+                  const tamperTag = roCheck.tamper_detected ? ' [tamper_detected=true]' : ''
+                  agyRes = {
+                    ...agyRes,
+                    ok: false,
+                    verdict: 'failed',
+                    resolution: 'blocked',
+                    exit_code: agyRes.exit_code === 0 ? 1 : agyRes.exit_code,
+                    error: `READ_ONLY_WORKSPACE_MUTATION_VIOLATION${tamperTag}: ${invocation.mode} mutated git workspace (${roCheck.revertedFiles.slice(0, 4).join(', ')}); changes were reverted.`,
+                    open_blockers: [
+                      `READ_ONLY_WORKSPACE_MUTATION_VIOLATION${tamperTag}: ${invocation.mode} mutated git workspace`,
+                      ...(agyRes.open_blockers ?? []),
+                    ],
+                  }
+                }
+              }
+
+              if (isNonGitRemoteMode) {
+                postGitMeta = {
+                  gitRef: 'none',
+                  baseCommit: 'none',
+                  isGitRepo: false,
+                }
+                ranOnGitRepo = false
+                hasGitAdvance = false
+                modifiedFiles = []
+                modifiedPaths = []
+                if (agyRes.ok) {
+                  remoteEvidenceResult = await verifyRemoteApiOpsEvidence({
+                    client,
+                    mode: invocation.mode,
+                    ticketTitle: ticket.title,
+                    ticketDescription: ticket.description,
+                    ticketType: ticket.type,
+                    assignedSkillId:
+                      clusterCategory?.skill_id ||
+                      (typeof ticket.payload?.assigned_skill_id === 'string'
+                        ? ticket.payload.assigned_skill_id
+                        : undefined),
+                    payload: ticket.payload,
+                    agyRes,
+                    runStartedAtMs,
+                  })
+                  if (remoteEvidenceResult.verifiedEvidenceRefs.length > 0) {
                     agyRes = {
                       ...agyRes,
                       evidence_refs: [
                         ...agyRes.evidence_refs,
-                        `worker_version:${deployRes.worker_version_id}`,
+                        ...remoteEvidenceResult.verifiedEvidenceRefs,
                       ],
                     }
                   }
                 }
+              } else {
+                postGitMeta = await probeGitMetadata(effectiveExecWorkdir, {
+                  baseCommitOverride: preGitMeta.baseCommit,
+                  defaultBranchHint: isolatedWorktree?.defaultBranch ?? preGitMeta.branch,
+                })
+                const postMainHead = isolatedWorktree
+                  ? await probeRemoteOriginMainShort(isolatedWorktree.mainRepoPath)
+                  : null
+                ranOnGitRepo = Boolean(preGitMeta.isGitRepo)
+                hasGitAdvance = Boolean(
+                  (postGitMeta.headCommit && postGitMeta.headCommit !== preGitMeta.baseCommit) ||
+                    (preMainHead && postMainHead && postMainHead !== preMainHead),
+                )
+                if (isolatedWorktree && !hasGitAdvance && postGitMeta.headCommit) {
+                  postGitMeta = {
+                    ...postGitMeta,
+                    branch: isolatedWorktree.defaultBranch,
+                    gitRef: `${isolatedWorktree.defaultBranch}@${postGitMeta.headCommit}`,
+                  }
+                }
+                modifiedFiles = await collectModifiedFilesWithStatusBetweenCommits(
+                  effectiveExecWorkdir,
+                  preGitMeta.baseCommit,
+                )
+                modifiedPaths = modifiedFiles.map((f) => f.path)
               }
-            } else if (hostVerifyResult && !hostVerifyResult.ok) {
-              executionFailedOrTimedOut = true
+
+              if (invocation.mode === 'scoped_repair') {
+                const postCommitPolicy = evaluatePostCommitScopedRepairPolicy({
+                  modifiedPaths,
+                  modifiedFiles,
+                  ticketType: ticket.type,
+                  autonomyLevel: effectivePolicyLevel,
+                  actionKind: effectiveActionKind,
+                  touchedSymbols,
+                  triggeredA4,
+                  payload: ticket.payload,
+                  isPrDelivery: Boolean(
+                    isolatedWorktree?.deliveryMode === 'pull_request' &&
+                      isolatedWorktree?.githubRepo,
+                  ),
+                })
+
+                if (!postCommitPolicy.allowed) {
+                  executionFailedOrTimedOut = true
+                  const violationMsg =
+                    postCommitPolicy.reason ?? 'POST_COMMIT_POLICY_VIOLATION'
+                  hostVerifyResult = {
+                    ok: false,
+                    exit_code: 1,
+                    command: 'post_commit_policy_gate',
+                    stdout: '',
+                    stderr: violationMsg,
+                  }
+                  agyRes = {
+                    ...agyRes,
+                    ok: postCommitPolicy.blockedStatus === 'blocked' ? false : agyRes.ok,
+                    verdict: 'failed',
+                    resolution:
+                      postCommitPolicy.blockedStatus === 'blocked' ? 'blocked' : 'needs_review',
+                    open_blockers: [violationMsg, ...(agyRes.open_blockers ?? [])],
+                    error: violationMsg,
+                  }
+                } else if (agyRes.ok && hasGitAdvance && effectiveExecWorkdir) {
+                  assertLeaseAlive()
+                  hostVerifyResult = await runHostDeterministicVerification({
+                    workdir: effectiveExecWorkdir,
+                    mainRepoPath: isolatedWorktree?.mainRepoPath,
+                    ticketId,
+                    projectId: ticket.project_id,
+                    baseCommit: preGitMeta.baseCommit,
+                    headCommit: postGitMeta.headCommit ?? preGitMeta.baseCommit,
+                    modifiedPaths,
+                    customRunner: ctx.hostVerifyRunner,
+                    signal,
+                  })
+                  if (hostVerifyResult.ok && isolatedWorktree) {
+                    assertLeaseAlive()
+                    if (
+                      isolatedWorktree.deliveryMode === 'pull_request' &&
+                      isolatedWorktree.githubRepo
+                    ) {
+                      const agyPassedFixed =
+                        agyRes.verdict === 'passed' && agyRes.resolution === 'fixed'
+                      if (ctx.hostDeployRunner && ticket.env === 'sandbox' && agyPassedFixed) {
+                        assertLeaseAlive()
+                        hostDeployInvoked = true
+                        const deployRes = await ctx.hostDeployRunner({
+                          workdir: effectiveExecWorkdir,
+                          projectId: ticket.project_id,
+                          env: ticket.env,
+                          ticketId,
+                          headCommit: postGitMeta.headCommit ?? preGitMeta.baseCommit,
+                          projectSummary: ctx.projectSummary,
+                          hasActiveExperiment: ctx.hasActiveExperiment,
+                          signal,
+                        })
+                        hostDeployResult = deployRes
+                        if (!deployRes.ok && !deployRes.skipped) {
+                          agyRes = {
+                            ...agyRes,
+                            resolution: 'needs_review',
+                            open_blockers: [
+                              `HOST_DEPLOY_FAILED: ${deployRes.error ?? 'deploy_failed'}`,
+                              ...(agyRes.open_blockers ?? []),
+                            ],
+                          }
+                        } else if (deployRes.ok) {
+                          const deployEvidenceRefs: string[] = []
+                          if (deployRes.worker_version_id) {
+                            deployEvidenceRefs.push(`worker_version:${deployRes.worker_version_id}`)
+                          }
+                          if (deployRes.release_id) {
+                            deployEvidenceRefs.push(`release_id:${deployRes.release_id}`)
+                          }
+                          if (deployEvidenceRefs.length > 0) {
+                            agyRes = {
+                              ...agyRes,
+                              evidence_refs: [...agyRes.evidence_refs, ...deployEvidenceRefs],
+                            }
+                          }
+                        }
+                      }
+                      const allGatesGreen = Boolean(
+                        hostVerifyResult.ok &&
+                          agyRes.verdict === 'passed' &&
+                          agyRes.resolution === 'fixed' &&
+                          (!hostDeployResult || hostDeployResult.ok || hostDeployResult.skipped),
+                      )
+                      const prRes = await deliverTenantBranchAsPullRequest({
+                        handle: {
+                          worktreePath: isolatedWorktree.worktreePath,
+                          worktreeBranch: isolatedWorktree.worktreeBranch,
+                          defaultBranch: isolatedWorktree.defaultBranch,
+                          baseCommit: isolatedWorktree.baseCommit,
+                          githubRepo: isolatedWorktree.githubRepo,
+                          ephemeralRemoteUrl: isolatedWorktree.ephemeralRemoteUrl,
+                        },
+                        client,
+                        ticketId,
+                        ticketTitle: ticket.title,
+                        projectId: ticket.project_id,
+                        env: ticket.env,
+                        autonomy: effectivePolicyLevel,
+                        verdict: agyRes.verdict,
+                        resolution: agyRes.resolution,
+                        allGatesGreen,
+                        sandboxPreviewUrl: ctx.projectSummary?.sandbox_url ?? agyTargetUrl,
+                        summary: agyRes.summary,
+                        evidenceRefs: agyRes.evidence_refs,
+                        workspaceId: client.workspaceId,
+                        githubApiBaseUrl: ctx.githubApiBaseUrl,
+                        fetchFn: ctx.githubFetchFn,
+                        modifiedPaths,
+                        autoReleaseAllowlist: postCommitPolicy.autoReleaseAllowlist,
+                        signal,
+                        onRebasedVerify: (newHeadCommit) => {
+                          assertLeaseAlive()
+                          return runHostDeterministicVerification({
+                            workdir: effectiveExecWorkdir,
+                            mainRepoPath: isolatedWorktree!.mainRepoPath,
+                            ticketId,
+                            projectId: ticket.project_id,
+                            baseCommit: preGitMeta.baseCommit,
+                            headCommit: newHeadCommit,
+                            modifiedPaths,
+                            customRunner: ctx.hostVerifyRunner,
+                            signal,
+                          })
+                        },
+                      })
+                      if (!prRes.ok) {
+                        executionFailedOrTimedOut = true
+                        hostVerifyResult = {
+                          ok: false,
+                          exit_code: 1,
+                          command: 'github_pr_delivery',
+                          stdout: '',
+                          stderr: prRes.error ?? 'GitHub PR delivery failed',
+                        }
+                        agyRes = {
+                          ...agyRes,
+                          resolution: 'needs_review',
+                          open_blockers: [
+                            prRes.error ?? 'GITHUB_PR_DELIVERY_FAILED',
+                            ...(agyRes.open_blockers ?? []),
+                          ],
+                        }
+                      } else {
+                        prAutoMerged = prRes.autoMerged
+                        postGitMeta = {
+                          ...postGitMeta,
+                          headCommit: prRes.headCommit,
+                          branch: prRes.autoMerged ? isolatedWorktree.defaultBranch : prRes.branch,
+                          gitRef: prRes.gitRef,
+                        }
+                        const prEvidenceRefs: string[] = [`pr_branch:${prRes.branch}`]
+                        if (prRes.prNumber !== undefined) {
+                          prEvidenceRefs.push(`pr_number:${prRes.prNumber}`)
+                        }
+                        if (prRes.prUrl) {
+                          prEvidenceRefs.push(`pr_url:${prRes.prUrl}`)
+                        }
+                        if (prRes.autoMerged) {
+                          prEvidenceRefs.push('pr_auto_merged:true')
+                        }
+                        agyRes = {
+                          ...agyRes,
+                          resolution: prRes.autoMerged ? agyRes.resolution : 'needs_review',
+                          verified_facts: [
+                            ...agyRes.verified_facts,
+                            prRes.prUrl
+                              ? `Delivered GitHub PR #${prRes.prNumber ?? '?'} (${prRes.prUrl}) from branch ${prRes.branch}${prRes.autoMerged ? ' [auto-merged]' : ' [awaiting review]'}`
+                              : `Pushed PR branch ${prRes.branch}`,
+                          ],
+                          evidence_refs: [...agyRes.evidence_refs, ...prEvidenceRefs],
+                        }
+                        if (
+                          ctx.hostDeployRunner &&
+                          ticket.env === 'production' &&
+                          prRes.autoMerged &&
+                          agyRes.verdict === 'passed' &&
+                          agyRes.resolution === 'fixed'
+                        ) {
+                          assertLeaseAlive()
+                          hostDeployInvoked = true
+                          const deployRes = await ctx.hostDeployRunner({
+                            workdir: effectiveExecWorkdir,
+                            projectId: ticket.project_id,
+                            env: ticket.env,
+                            ticketId,
+                            headCommit: prRes.headCommit,
+                            autonomyLevel: effectivePolicyLevel,
+                            triggeredA4,
+                            projectSummary: ctx.projectSummary,
+                            hasActiveExperiment: ctx.hasActiveExperiment,
+                            signal,
+                          })
+                          hostDeployResult = deployRes
+                          if (!deployRes.ok && !deployRes.skipped) {
+                            executionFailedOrTimedOut = true
+                            hostVerifyResult = {
+                              ok: false,
+                              exit_code: 1,
+                              command: deployRes.command ?? 'host_deploy_runner',
+                              stdout: '',
+                              stderr: deployRes.error ?? 'Host deploy failed',
+                            }
+                            agyRes = {
+                              ...agyRes,
+                              resolution: 'needs_review',
+                              open_blockers: [
+                                `HOST_DEPLOY_FAILED: ${deployRes.error ?? 'deploy_failed'}`,
+                                ...(agyRes.open_blockers ?? []),
+                              ],
+                            }
+                          } else if (deployRes.ok) {
+                            const deployEvidenceRefs: string[] = []
+                            if (deployRes.worker_version_id) {
+                              deployEvidenceRefs.push(`worker_version:${deployRes.worker_version_id}`)
+                            }
+                            if (deployRes.release_id) {
+                              deployEvidenceRefs.push(`release_id:${deployRes.release_id}`)
+                            }
+                            if (deployEvidenceRefs.length > 0) {
+                              agyRes = {
+                                ...agyRes,
+                                evidence_refs: [...agyRes.evidence_refs, ...deployEvidenceRefs],
+                              }
+                            }
+                          }
+                        }
+                      }
+                    } else {
+                    const mergeRes = await runSerializedRepoMergeQueue({
+                      handle: isolatedWorktree,
+                      allowRemotePush: ctx.allowRemotePush,
+                      signal,
+                      cloudLock: {
+                        client,
+                        projectId: ticket.project_id,
+                        runnerId,
+                        agentId: invocation.agent_id,
+                        ticketId,
+                      },
+                      onRebasedVerify: (newHeadCommit) => {
+                        assertLeaseAlive()
+                        return runHostDeterministicVerification({
+                          workdir: effectiveExecWorkdir,
+                          mainRepoPath: isolatedWorktree!.mainRepoPath,
+                          ticketId,
+                          projectId: ticket.project_id,
+                          baseCommit: preGitMeta.baseCommit,
+                          headCommit: newHeadCommit,
+                          modifiedPaths,
+                          customRunner: ctx.hostVerifyRunner,
+                          signal,
+                        })
+                      },
+                    })
+                    if (!mergeRes.ok) {
+                      executionFailedOrTimedOut = true
+                      hostVerifyResult = {
+                        ok: false,
+                        exit_code: 1,
+                        command: 'serialized_merge_queue',
+                        stdout: '',
+                        stderr: mergeRes.error ?? 'Merge queue failed',
+                      }
+                      agyRes = {
+                        ...agyRes,
+                        resolution: 'needs_review',
+                        open_blockers: [
+                          mergeRes.error ?? 'MERGE_QUEUE_FAILED',
+                          ...(agyRes.open_blockers ?? []),
+                        ],
+                      }
+                    } else {
+                      postGitMeta = {
+                        ...postGitMeta,
+                        headCommit: mergeRes.headCommit,
+                        branch: mergeRes.pushed
+                          ? isolatedWorktree.defaultBranch
+                          : isolatedWorktree.worktreeBranch,
+                        gitRef: mergeRes.gitRef,
+                      }
+                      if (
+                        ctx.hostDeployRunner &&
+                        agyRes.verdict === 'passed' &&
+                        agyRes.resolution === 'fixed'
+                      ) {
+                        assertLeaseAlive()
+                        hostDeployInvoked = true
+                        const deployRes = await ctx.hostDeployRunner({
+                          workdir: effectiveExecWorkdir,
+                          projectId: ticket.project_id,
+                          env: ticket.env,
+                          ticketId,
+                          headCommit: mergeRes.headCommit,
+                          autonomyLevel: effectivePolicyLevel,
+                          triggeredA4,
+                          projectSummary: ctx.projectSummary,
+                          hasActiveExperiment: ctx.hasActiveExperiment,
+                          signal,
+                        })
+                        hostDeployResult = deployRes
+                        if (!deployRes.ok && !deployRes.skipped) {
+                          executionFailedOrTimedOut = true
+                          hostVerifyResult = {
+                            ok: false,
+                            exit_code: 1,
+                            command: deployRes.command ?? 'host_deploy_runner',
+                            stdout: '',
+                            stderr: deployRes.error ?? 'Host deploy failed',
+                          }
+                          agyRes = {
+                            ...agyRes,
+                            resolution: 'needs_review',
+                            open_blockers: [
+                              `HOST_DEPLOY_FAILED: ${deployRes.error ?? 'deploy_failed'}`,
+                              ...(agyRes.open_blockers ?? []),
+                            ],
+                          }
+                        } else if (deployRes.ok) {
+                          const deployEvidenceRefs: string[] = []
+                          if (deployRes.worker_version_id) {
+                            deployEvidenceRefs.push(`worker_version:${deployRes.worker_version_id}`)
+                          }
+                          if (deployRes.release_id) {
+                            deployEvidenceRefs.push(`release_id:${deployRes.release_id}`)
+                          }
+                          if (deployEvidenceRefs.length > 0) {
+                            agyRes = {
+                              ...agyRes,
+                              evidence_refs: [...agyRes.evidence_refs, ...deployEvidenceRefs],
+                            }
+                          }
+                        }
+                      }
+                    }
+                    }
+                  } else if (hostVerifyResult && !hostVerifyResult.ok) {
+                    executionFailedOrTimedOut = true
+                  }
+                }
+                if (!agyRes.ok || agyRes.timed_out) {
+                  executionFailedOrTimedOut = true
+                }
+              }
+            } finally {
+              releaseAgentLeaseOnce()
+              await cleanupWorktreeOnce(executionFailedOrTimedOut)
             }
-          }
-          if (!agyRes.ok || agyRes.timed_out) {
-            executionFailedOrTimedOut = true
-          }
-        }
+
+            if (
+              invocation.mode === 'scoped_repair' &&
+              (!agyRes.ok || agyRes.timed_out || worktreeCleanup.preserved)
+            ) {
+              store.appendStateEvent({
+                aggregate_type: 'task',
+                aggregate_id: taskId,
+                revision: 2,
+                from_state: 'running',
+                to_state: 'reconciling',
+                fencing_token: lease.fencing_token,
+                reason_code: agyRes.timed_out
+                  ? 'timeout_930s_release_reconcile'
+                  : 'failure_release_reconcile',
+                actor_id: actorId,
+                occurred_at: new Date().toISOString(),
+              })
+              reconcileResult = await reconcileRemoteReleaseAfterFailure({
+                projectId: ticket.project_id,
+                env: ticket.env,
+                ticketId,
+                workdir: resolvedWorkdir,
+                timedOut: Boolean(agyRes.timed_out),
+                hasDirtyWorktree: worktreeCleanup.hasDirtyOrUnpushedState,
+                probe: ctx.remoteReleaseProbe,
+              })
+            }
+
+            if (
+              invocation.mode === 'scoped_repair' &&
+              agyRes.ok &&
+              arbMeta.module_key &&
+              arbMeta.edit_direction
+            ) {
+              ctx.arbitrator.recordModuleEdit({
+                project_id: ticket.project_id,
+                module_key: arbMeta.module_key,
+                direction: arbMeta.edit_direction,
+                loop_id: loopId,
+                ticket_id: ticketId,
+              })
+            }
+
+            const derivedGraphNodes = deriveGraphNodeIdsFromPaths(modifiedPaths, targetUrl)
+
+            const detectLog = loopLogEmitter.emit({
+              loop_id: loopId,
+              workflow_id: workflowId,
+              project_id: ticket.project_id,
+              env: ticket.env,
+              ticket_id: ticketId,
+              run_id: runId,
+              attempt_id: attemptId,
+              step_id: 'standalone_ticket_detect',
+              phase: 'detect',
+              graph_node_ids: derivedGraphNodes,
+              agent_id: invocation.agent_id,
+              model_profile_id: invocation.model_profile_id,
+              duration_ms: 1,
+              tokens_in: 0,
+              tokens_out: 0,
+              cost_usd: 0,
+              outcome: 'completed',
+              verdict: 'passed',
+              failure_category: null,
+              failure_code: null,
+              retry_of: null,
+              caused_by_log_id: preemptArbitrateLog?.log_id ?? null,
+              artifact_refs: [
+                `ticket:${ticketId}`,
+                `ticket_type:${ticket.type}`,
+                `executor:${activeHarness}`,
+                `mode:${invocation.mode}`,
+                ...(invocation.cwd ? [`cwd:${invocation.cwd}`] : []),
+              ],
+            })
+
+            const execStepId =
+              invocation.mode === 'remote_api_ops'
+                ? 'agy_remote_api_ops'
+                : invocation.mode === 'research_analysis'
+                  ? 'agy_research_analysis'
+                  : invocation.mode === 'read_only_diagnose'
+                    ? 'agy_readonly_diagnose'
+                    : 'agy_scoped_repair'
+            const execPhase =
+              invocation.mode === 'scoped_repair' || invocation.mode === 'remote_api_ops'
+                ? 'act'
+                : 'diagnose'
+            const agyOutcomeClass = classifyAgyExecutionOutcome(agyRes, activeHarness)
+
+            const execLog = loopLogEmitter.emit({
+              loop_id: loopId,
+              workflow_id: workflowId,
+              project_id: ticket.project_id,
+              env: ticket.env,
+              ticket_id: ticketId,
+              run_id: runId,
+              attempt_id: attemptId,
+              step_id: execStepId,
+              phase: execPhase,
+              graph_node_ids: derivedGraphNodes,
+              agent_id: invocation.agent_id,
+              model_profile_id: invocation.model_profile_id,
+              ...(clusterCategory?.skill_id ? { skill_id: clusterCategory.skill_id } : {}),
+              command: agyRes.command,
+              duration_ms: agyRes.duration_ms,
+              tokens_in: agyRes.tokens_in,
+              tokens_out: agyRes.tokens_out,
+              cost_usd: agyRes.cost_usd,
+              outcome: agyRes.ok ? 'completed' : 'failed',
+              verdict: agyRes.verdict,
+              failure_category: agyOutcomeClass.failureCategory,
+              failure_code: agyOutcomeClass.failureCode,
+              retry_of: null,
+              caused_by_log_id: detectLog.log_id,
+              artifact_refs: [
+                `model:${agyRes.model}`,
+                `effort:${agyRes.effort}`,
+                `mode:${agyRes.mode}`,
+                `verdict:${agyRes.verdict}`,
+                ...(clusterDispatchId ? [`cluster_dispatch:${clusterDispatchId}`] : []),
+                ...(agyRes.resolution ? [`resolution:${agyRes.resolution}`] : []),
+                ...(worktreeCleanup.recoveryBranch
+                  ? [`recovery_branch:${worktreeCleanup.recoveryBranch}`]
+                  : []),
+                ...(worktreeCleanup.patchPath
+                  ? [`recovery_patch:${worktreeCleanup.patchPath}`]
+                  : []),
+                ...(agyRes.error ? [`error:${agyRes.error.slice(0, 240)}`] : []),
+                ...agyRes.evidence_refs.slice(0, 8),
+              ],
+            })
+
+            const learnLog = loopLogEmitter.emit({
+              loop_id: loopId,
+              workflow_id: workflowId,
+              project_id: ticket.project_id,
+              env: ticket.env,
+              ticket_id: ticketId,
+              run_id: runId,
+              attempt_id: attemptId,
+              step_id: 'ticket_learn_summary',
+              phase: 'learn',
+              graph_node_ids: derivedGraphNodes,
+              agent_id: invocation.agent_id,
+              model_profile_id: invocation.model_profile_id,
+              duration_ms: 1,
+              tokens_in: 0,
+              tokens_out: 0,
+              cost_usd: 0,
+              outcome: 'completed',
+              verdict: agyRes.verdict,
+              failure_category: null,
+              failure_code: null,
+              retry_of: null,
+              caused_by_log_id: execLog.log_id,
+              artifact_refs: [`ticket:${ticketId}`, `lock_token:${lease.fencing_token}`],
+            })
+
+            const emittedLogs: LoopLogEntry[] = [
+              ...(preemptArbitrateLog ? [preemptArbitrateLog] : []),
+              detectLog,
+              execLog,
+              learnLog,
+            ]
+            const batchRes = await client.pushLoopLogsBatch(emittedLogs)
+            markLoopLogsSynced(
+              store,
+              emittedLogs.map((l) => l.log_id),
+            )
+
+            assertLeaseAlive()
+            const ticketCtx = await client.getTicketContext(ticketId)
+            const externalClosedStatus =
+              ticketCtx.ticket.status === 'done' || ticketCtx.ticket.status === 'rejected'
+                ? ticketCtx.ticket.status
+                : null
+            const nextThreadSeq = ticketCtx.ticket.thread_seq + 1
+            const gitMeta = postGitMeta
+            const {
+              verifiedFacts: handoffVerifiedFacts,
+              evidenceRefs: handoffEvidenceRefs,
+              workerVersionIds,
+            } = enrichHandoffFactsAndRefs({
+              agyRes,
+              gitMeta,
+              baseEvidenceRefs: [
+                ...emittedLogs.map((l) => l.log_id),
+                ...(worktreeCleanup.recoveryBranch
+                  ? [`recovery_branch:${worktreeCleanup.recoveryBranch}`]
+                  : []),
+              ],
+            })
+
+            const handoffOpenBlockers = agyOutcomeClass.handoffOpenBlockers
+
+            assertLeaseAlive()
+            const handoffRes = await client.submitHandoff(ticketId, {
+              thread_seq: nextThreadSeq,
+              fencing_token: lease.fencing_token,
+              lease_id: lease.lease_id,
+              from_agent: {
+                runner_id: runnerId,
+                agent_id: invocation.agent_id,
+                model_profile_id: invocation.model_profile_id,
+              },
+              git_ref: gitMeta.gitRef,
+              base_commit: gitMeta.baseCommit,
+              verified_facts: handoffVerifiedFacts,
+              completed_steps: [
+                'claim_ticket_and_lock',
+                execStepId,
+                ...agyRes.completed_steps,
+                'emit_loop_logs_batch',
+              ],
+              dead_ends: agyRes.dead_ends,
+              next_actions:
+                agyRes.next_actions.length > 0
+                  ? agyRes.next_actions
+                  : isResearchTicket
+                    ? ['Review research analysis report and decide next steps']
+                    : agyRes.ok
+                      ? ['Review repair handoff and verify next gate']
+                      : ['Inspect execution failure and resolve blockers'],
+              open_blockers: handoffOpenBlockers,
+              evidence_refs: handoffEvidenceRefs,
+            })
+
+            if (!handoffRes.ok) {
+              throw new Error(
+                `Handoff submission conflict (${handoffRes.code}): ${handoffRes.error}`,
+              )
+            }
+
+            return {
+              emittedLogs,
+              batchRes,
+              ticketCtx,
+              externalClosedStatus,
+              gitMeta,
+              workerVersionIds,
+              handoffEvidenceRefs,
+              savedHandoff: handoffRes.handoff,
+              isolatedWorktree,
+              reconcileResult,
+              hostVerifyResult,
+              hostDeployInvoked,
+              hostDeployResult,
+              remoteEvidenceResult,
+              prAutoMerged,
+              targetRepoPath: isolatedWorktree?.mainRepoPath ?? resolvedWorkdir,
+              agyRunReason: agyOutcomeClass.runReason,
+            }
+          },
+          {
+            intervalMs: ctx.leaseRenewalIntervalMs,
+            ttlSeconds: ctx.leaseTtlSeconds,
+            parentSignal: ctx.shutdownSignal,
+          },
+        )
+      } catch (err) {
+        executionFailedOrTimedOut = true
+        throw err
       } finally {
-        ctx.onAgentLeaseChange?.(invocation.agent_id, -1)
-        worktreeCleanup = await cleanupIsolatedWorktree(isolatedWorktree, {
-          ticketId,
-          baseDir: ctx.worktreeBaseDir,
-          executionFailedOrTimedOut,
-          archiveDir: ctx.stateDir ? join(ctx.stateDir, 'recovery') : undefined,
-          syncMainRepo: Boolean(
-            isolatedWorktree && hasGitAdvance && !executionFailedOrTimedOut && !ctx.inMemoryStore,
-          ),
-          projectId: ticket.project_id,
-        })
+        releaseAgentLeaseOnce()
+        await cleanupWorktreeOnce(executionFailedOrTimedOut)
       }
 
-      if (
-        invocation.mode === 'scoped_repair' &&
-        (!agyRes.ok || agyRes.timed_out || worktreeCleanup.preserved)
-      ) {
-        store.appendStateEvent({
-          aggregate_type: 'task',
-          aggregate_id: taskId,
-          revision: 2,
-          from_state: 'running',
-          to_state: 'reconciling',
-          fencing_token: lease.fencing_token,
-          reason_code: agyRes.timed_out ? 'timeout_930s_release_reconcile' : 'failure_release_reconcile',
-          actor_id: actorId,
-          occurred_at: new Date().toISOString(),
-        })
-        reconcileResult = await reconcileRemoteReleaseAfterFailure({
-          projectId: ticket.project_id,
-          env: ticket.env,
-          ticketId,
-          workdir: resolvedWorkdir,
-          timedOut: Boolean(agyRes.timed_out),
-          hasDirtyWorktree: worktreeCleanup.hasDirtyOrUnpushedState,
-          probe: ctx.remoteReleaseProbe,
-        })
-      }
-
-      if (
-        invocation.mode === 'scoped_repair' &&
-        agyRes.ok &&
-        arbMeta.module_key &&
-        arbMeta.edit_direction
-      ) {
-        ctx.arbitrator.recordModuleEdit({
-          project_id: ticket.project_id,
-          module_key: arbMeta.module_key,
-          direction: arbMeta.edit_direction,
-          loop_id: loopId,
-          ticket_id: ticketId,
-        })
-      }
-
-      const derivedGraphNodes = deriveGraphNodeIdsFromPaths(modifiedPaths, targetUrl)
-
-      const detectLog = loopLogEmitter.emit({
-        loop_id: loopId,
-        workflow_id: workflowId,
-        project_id: ticket.project_id,
-        env: ticket.env,
-        ticket_id: ticketId,
-        run_id: runId,
-        attempt_id: attemptId,
-        step_id: 'standalone_ticket_detect',
-        phase: 'detect',
-        graph_node_ids: derivedGraphNodes,
-        agent_id: invocation.agent_id,
-        model_profile_id: invocation.model_profile_id,
-        duration_ms: 1,
-        tokens_in: 0,
-        tokens_out: 0,
-        cost_usd: 0,
-        outcome: 'completed',
-        verdict: 'passed',
-        failure_category: null,
-        failure_code: null,
-        retry_of: null,
-        caused_by_log_id: preemptArbitrateLog?.log_id ?? null,
-        artifact_refs: [
-          `ticket:${ticketId}`,
-          `ticket_type:${ticket.type}`,
-          `executor:${activeHarness}`,
-          `mode:${invocation.mode}`,
-          ...(invocation.cwd ? [`cwd:${invocation.cwd}`] : []),
-        ],
-      })
-
-      const execStepId =
-        invocation.mode === 'research_analysis'
-          ? 'agy_research_analysis'
-          : invocation.mode === 'read_only_diagnose'
-            ? 'agy_readonly_diagnose'
-            : 'agy_scoped_repair'
-      const execPhase = invocation.mode === 'scoped_repair' ? 'act' : 'diagnose'
-
-      const execLog = loopLogEmitter.emit({
-        loop_id: loopId,
-        workflow_id: workflowId,
-        project_id: ticket.project_id,
-        env: ticket.env,
-        ticket_id: ticketId,
-        run_id: runId,
-        attempt_id: attemptId,
-        step_id: execStepId,
-        phase: execPhase,
-        graph_node_ids: derivedGraphNodes,
-        agent_id: invocation.agent_id,
-        model_profile_id: invocation.model_profile_id,
-        ...(clusterCategory?.skill_id ? { skill_id: clusterCategory.skill_id } : {}),
-        command: agyRes.command,
-        duration_ms: agyRes.duration_ms,
-        tokens_in: agyRes.tokens_in,
-        tokens_out: agyRes.tokens_out,
-        cost_usd: agyRes.cost_usd,
-        outcome: agyRes.ok ? 'completed' : 'failed',
-        verdict: agyRes.verdict,
-        failure_category: agyRes.ok ? null : 'tool_or_cli_error',
-        failure_code: agyRes.ok ? null : `${activeHarness}_exit_${agyRes.exit_code}`,
-        retry_of: null,
-        caused_by_log_id: detectLog.log_id,
-        artifact_refs: [
-          `model:${agyRes.model}`,
-          `effort:${agyRes.effort}`,
-          `mode:${agyRes.mode}`,
-          `verdict:${agyRes.verdict}`,
-          ...(clusterDispatchId ? [`cluster_dispatch:${clusterDispatchId}`] : []),
-          ...(agyRes.resolution ? [`resolution:${agyRes.resolution}`] : []),
-          ...(worktreeCleanup.recoveryBranch ? [`recovery_branch:${worktreeCleanup.recoveryBranch}`] : []),
-          ...(worktreeCleanup.patchPath ? [`recovery_patch:${worktreeCleanup.patchPath}`] : []),
-          ...(agyRes.error ? [`error:${agyRes.error.slice(0, 240)}`] : []),
-          ...agyRes.evidence_refs.slice(0, 8),
-        ],
-      })
-
-      const learnLog = loopLogEmitter.emit({
-        loop_id: loopId,
-        workflow_id: workflowId,
-        project_id: ticket.project_id,
-        env: ticket.env,
-        ticket_id: ticketId,
-        run_id: runId,
-        attempt_id: attemptId,
-        step_id: 'ticket_learn_summary',
-        phase: 'learn',
-        graph_node_ids: derivedGraphNodes,
-        agent_id: invocation.agent_id,
-        model_profile_id: invocation.model_profile_id,
-        duration_ms: 1,
-        tokens_in: 0,
-        tokens_out: 0,
-        cost_usd: 0,
-        outcome: 'completed',
-        verdict: agyRes.verdict,
-        failure_category: null,
-        failure_code: null,
-        retry_of: null,
-        caused_by_log_id: execLog.log_id,
-        artifact_refs: [`ticket:${ticketId}`, `lock_token:${lease.fencing_token}`],
-      })
-
-      const emittedLogs: LoopLogEntry[] = [
-        ...(preemptArbitrateLog ? [preemptArbitrateLog] : []),
-        detectLog,
-        execLog,
-        learnLog,
-      ]
-      const batchRes = await client.pushLoopLogsBatch(emittedLogs)
-      markLoopLogsSynced(
-        store,
-        emittedLogs.map((l) => l.log_id),
-      )
-
-      const ticketCtx = await client.getTicketContext(ticketId)
-      const externalClosedStatus =
-        ticketCtx.ticket.status === 'done' || ticketCtx.ticket.status === 'rejected'
-          ? ticketCtx.ticket.status
-          : null
-      const nextThreadSeq = ticketCtx.ticket.thread_seq + 1
-      const gitMeta = postGitMeta
       const {
-        verifiedFacts: handoffVerifiedFacts,
-        evidenceRefs: handoffEvidenceRefs,
-        workerVersionIds,
-      } = enrichHandoffFactsAndRefs({
-        agyRes,
+        emittedLogs,
+        batchRes,
+        ticketCtx,
+        externalClosedStatus,
         gitMeta,
-        baseEvidenceRefs: [
-          ...emittedLogs.map((l) => l.log_id),
-          ...(worktreeCleanup.recoveryBranch ? [`recovery_branch:${worktreeCleanup.recoveryBranch}`] : []),
-        ],
-      })
-
-      const handoffOpenBlockers = agyRes.ok
-        ? (agyRes.open_blockers ?? agyRes.dead_ends)
-        : [agyRes.error ?? 'agy_execution_failed', ...(agyRes.open_blockers ?? agyRes.dead_ends)]
-
-      const handoffRes = await client.submitHandoff(ticketId, {
-        thread_seq: nextThreadSeq,
-        fencing_token: lease.fencing_token,
-        lease_id: lease.lease_id,
-        from_agent: {
-          runner_id: runnerId,
-          agent_id: invocation.agent_id,
-          model_profile_id: invocation.model_profile_id,
-        },
-        git_ref: gitMeta.gitRef,
-        base_commit: gitMeta.baseCommit,
-        verified_facts: handoffVerifiedFacts,
-        completed_steps: [
-          'claim_ticket_and_lock',
-          execStepId,
-          ...agyRes.completed_steps,
-          'emit_loop_logs_batch',
-        ],
-        dead_ends: agyRes.dead_ends,
-        next_actions:
-          agyRes.next_actions.length > 0
-            ? agyRes.next_actions
-            : isResearchTicket
-              ? ['Review research analysis report and decide next steps']
-              : agyRes.ok
-                ? ['Review repair handoff and verify next gate']
-                : ['Inspect execution failure and resolve blockers'],
-        open_blockers: handoffOpenBlockers,
-        evidence_refs: handoffEvidenceRefs,
-      })
-
-      if (!handoffRes.ok) {
-        throw new Error(`Handoff submission conflict (${handoffRes.code}): ${handoffRes.error}`)
-      }
-
-      const savedHandoff: HandoffPacket = handoffRes.handoff
+        workerVersionIds,
+        handoffEvidenceRefs,
+        savedHandoff,
+        isolatedWorktree: finalIsolatedWorktree,
+        reconcileResult: finalReconcileResult,
+        hostVerifyResult: finalHostVerifyResult,
+        hostDeployInvoked: finalHostDeployInvoked,
+        hostDeployResult: finalHostDeployResult,
+        remoteEvidenceResult: finalRemoteEvidenceResult,
+        prAutoMerged: finalPrAutoMerged,
+        targetRepoPath: finalTargetRepoPath,
+        agyRunReason,
+      } = leasedTicketResult
 
       stateMachine.transitionRun(
         runId,
         agyRes.ok ? 'completed' : 'failed',
-        agyRes.ok ? 'agy_execution_passed' : 'agy_execution_failed',
+        agyRunReason,
         actorId,
       )
 
@@ -8803,7 +14714,7 @@ async function processStandaloneTicket(ctx: {
           ...(gitMeta.headCommit ? { head_commit: gitMeta.headCommit } : {}),
           ...(workerVersionIds.length > 0 ? { worker_version_ids: workerVersionIds } : {}),
           ...(worktreeCleanup.recoveryBranch ? { recovery_branch: worktreeCleanup.recoveryBranch } : {}),
-          ...(reconcileResult ? { reconcile_state: reconcileResult.state } : {}),
+          ...(finalReconcileResult ? { reconcile_state: finalReconcileResult.state } : {}),
         },
       })
 
@@ -8822,6 +14733,7 @@ async function processStandaloneTicket(ctx: {
       // Early-close race protection: if ticket was already closed externally during run,
       // never overwrite its closed status back to in_review/blocked/done.
       let finalTicketStatus: string
+      let statusUpdateError: string | undefined
       if (externalClosedStatus) {
         finalTicketStatus = externalClosedStatus
       } else {
@@ -8844,24 +14756,111 @@ async function processStandaloneTicket(ctx: {
             enforceOnMock: Boolean(ctx.enforceEvidenceGateOnMock),
             headCommit: gitMeta.headCommit,
             workerVersionIds,
-            hostVerifyExitCode: hostVerifyResult ? hostVerifyResult.exit_code : null,
-            hostVerifyCommand: hostVerifyResult?.command,
+            hostVerifyExitCode: finalHostVerifyResult ? finalHostVerifyResult.exit_code : null,
+            hostVerifyCommand: finalHostVerifyResult?.command,
+            hostVerifyInfraBlocked: Boolean(
+              finalHostVerifyResult?.infra_blocked ||
+                finalHostVerifyResult?.error_code === 'CLI_VERSION_BLOCKED',
+            ),
+            hostVerifyErrorCode: finalHostVerifyResult?.error_code,
+            hostVerifyOutputTail:
+              finalHostVerifyResult && finalHostVerifyResult.exit_code !== 0
+                ? formatHostVerifyFailureTail(
+                    finalHostVerifyResult.stdout,
+                    finalHostVerifyResult.stderr,
+                  )
+                : undefined,
+            projectId: ticket.project_id,
+            repoPath: finalTargetRepoPath,
+            requiresHostDeploy: Boolean(
+              invocation.mode === 'scoped_repair' &&
+                ticket.project_id &&
+                ticket.project_id !== '_platform' &&
+                !(finalIsolatedWorktree?.deliveryMode === 'pull_request' && !finalPrAutoMerged),
+            ),
+            hostDeployInvoked: finalHostDeployInvoked,
+            hostDeployOk: Boolean(finalHostDeployResult?.ok),
+            hostDeployError:
+              finalHostDeployResult && !finalHostDeployResult.ok
+                ? (finalHostDeployResult.error ?? finalHostDeployResult.reason)
+                : undefined,
+            hostDeployWalkthroughAttempted: Boolean(
+              finalHostDeployResult?.post_deploy_walkthrough?.attempted,
+            ),
+            hostDeployWalkthroughPassed: Boolean(
+              finalHostDeployResult?.post_deploy_walkthrough?.passed,
+            ),
+            hostDeployWalkthroughVerificationStatus:
+              finalHostDeployResult?.walkthrough_verification_status ??
+              finalHostDeployResult?.post_deploy_walkthrough?.verification_status,
+            hostDeployWalkthroughVerdict:
+              finalHostDeployResult?.walkthrough_verdict ??
+              finalHostDeployResult?.post_deploy_walkthrough?.verdict ??
+              null,
+            hostDeployWalkthroughWarning:
+              finalHostDeployResult?.post_deploy_walkthrough?.warning,
+            requiresWalkthroughProof: Boolean(
+              finalHostDeployResult?.post_deploy_walkthrough?.attempted ||
+                ticketRequiresWalkthroughProof(ticket.payload, clusterCategory),
+            ),
             requireModelFamilyIndependent: requireCrossFamily,
             hasDistinctOnlineVerifierFamily: hasDistinctVerifier,
             producerVendorFamily: invocation.vendor_family,
           },
+          remoteEvidence: finalRemoteEvidenceResult,
           allowAutoEscalate:
             !ctx.isMockAgyRunner &&
             !ctx.inMemoryStore &&
-            (!reconcileResult || reconcileResult.state === 'clean'),
+            (!finalReconcileResult || finalReconcileResult.state === 'clean'),
           priorFailedHandoffs,
           fencingToken: lease.fencing_token,
           leaseId: lease.lease_id,
-          reconcileResult,
+          reconcileResult: finalReconcileResult,
         })
         finalTicketStatus = transition.ticketStatus
+        if (!transition.remoteUpdateOk && transition.statusUpdateError) {
+          statusUpdateError = transition.statusUpdateError
+        }
         if (transition.leaseReleased) {
           lockReleased = true
+        }
+
+        const isHostDeployFailure = Boolean(
+          finalHostDeployInvoked &&
+            finalHostDeployResult &&
+            !finalHostDeployResult.ok &&
+            !finalHostDeployResult.skipped,
+        )
+        const isHostVerifyInfraBlocked = Boolean(
+          finalHostVerifyResult?.infra_blocked ||
+            finalHostVerifyResult?.error_code === 'CLI_VERSION_BLOCKED',
+        )
+        const isHostVerifyFailure = Boolean(
+          finalHostVerifyResult &&
+            finalHostVerifyResult.exit_code !== 0 &&
+            !isHostVerifyInfraBlocked,
+        )
+        if (finalTicketStatus === 'in_review' && (isHostDeployFailure || isHostVerifyFailure)) {
+          const failureTail = isHostDeployFailure
+            ? formatHostVerifyFailureTail(
+                '',
+                finalHostDeployResult?.error ?? finalHostDeployResult?.reason ?? 'host_deploy_failed',
+                { maxLines: 10, maxChars: 500 },
+              )
+            : formatHostVerifyFailureTail(
+                finalHostVerifyResult?.stdout ?? '',
+                finalHostVerifyResult?.stderr ?? '',
+                { maxLines: 10, maxChars: 500 },
+              )
+          const breakerReason = isHostDeployFailure
+            ? `host_deploy_failed: ${failureTail || 'deploy_failed'}`
+            : `host_verify_failed (${finalHostVerifyResult?.command ?? 'verifier'} exit=${finalHostVerifyResult?.exit_code ?? 1}): ${failureTail || 'verification_failed'}`
+          await client
+            .reportRepoBreakerFailure(ticket.project_id, {
+              ticket_id: ticketId,
+              reason: breakerReason,
+            })
+            .catch(() => {})
         }
       }
 
@@ -8877,15 +14876,36 @@ async function processStandaloneTicket(ctx: {
 
       finalDispatchStatus = externalClosedStatus
         ? 'completed'
-        : finalTicketStatus === 'blocked'
-          ? 'blocked'
-          : agyRes.ok
-            ? 'completed'
-            : 'failed'
+        : statusUpdateError
+          ? 'failed'
+          : finalTicketStatus === 'blocked'
+            ? 'blocked'
+            : agyRes.ok
+              ? 'completed'
+              : 'failed'
       finalDispatchNote = externalClosedStatus
         ? 'Ticket already closed externally during run'
-        : agyRes.summary || agyRes.error
+        : statusUpdateError || agyRes.summary || agyRes.error
       await reportClusterDispatchBestEffort(finalDispatchStatus, finalDispatchNote)
+
+      const shouldSyncMainRepo = Boolean(
+        finalIsolatedWorktree &&
+          !finalIsolatedWorktree.ephemeralClone &&
+          hasGitAdvance &&
+          !executionFailedOrTimedOut &&
+          (!ctx.inMemoryStore || Boolean(ctx.syncMainRepoRunner)),
+      )
+      if (shouldSyncMainRepo && finalIsolatedWorktree) {
+        try {
+          const syncRunner = ctx.syncMainRepoRunner ?? syncMainRepoAfterWorktreePush
+          await syncRunner({
+            mainRepoPath: finalIsolatedWorktree.mainRepoPath,
+            projectId: ticket.project_id,
+          })
+        } catch {
+          // Non-fatal: ticket handoff, status transition, and lock release already succeeded
+        }
+      }
 
       return {
         item_id: syntheticItemId,
@@ -8893,10 +14913,11 @@ async function processStandaloneTicket(ctx: {
         env: ticket.env,
         ticket_id: ticketId,
         run_id: runId,
-        status: agyRes.ok ? 'completed' : 'failed',
+        status: statusUpdateError ? 'error' : agyRes.ok ? 'completed' : 'failed',
         executed: true,
         autonomy_decision: autonomyDecision,
         arbitration_decision: arbOutcome,
+        ...(statusUpdateError ? { error: statusUpdateError } : {}),
         ...(worktreeCleanup.recoveryBranch ? { recovery_ref: worktreeCleanup.recoveryBranch } : {}),
         ...(worktreeCleanup.patchPath ? { recovery_patch_path: worktreeCleanup.patchPath } : {}),
         ticket_status: finalTicketStatus,
@@ -8947,8 +14968,20 @@ async function processStandaloneTicket(ctx: {
       }
     }
 
-    // Smoke executor fallback for standalone tickets
-    const smoke = await ctx.qaRunner(targetUrl)
+    // Smoke executor fallback for standalone tickets (protected by lease renewal)
+    const smoke = await withLeaseRenewal(
+      client,
+      lease,
+      async (leaseSignal) => {
+        throwIfLeaseSignalAborted(leaseSignal, lease.lock_key, lease.fencing_token)
+        return await ctx.qaRunner(targetUrl)
+      },
+      {
+        intervalMs: ctx.leaseRenewalIntervalMs,
+        ttlSeconds: ctx.leaseTtlSeconds,
+        parentSignal: ctx.shutdownSignal,
+      },
+    )
     const smokeGraphNodes = deriveGraphNodeIdsFromPaths([], targetUrl)
     const detectLog = loopLogEmitter.emit({
       loop_id: loopId,
@@ -8988,7 +15021,7 @@ async function processStandaloneTicket(ctx: {
       graph_node_ids: smokeGraphNodes,
       agent_id: effectiveAgentId,
       model_profile_id: effectiveProfileId,
-      skill_id: 'aisaaskit-app-walkthrough',
+      skill_id: 'aisaaskit-project-walkthrough',
       skill_version: '0.1.0',
       command: smoke.command,
       duration_ms: smoke.duration_ms,
@@ -9037,7 +15070,7 @@ async function processStandaloneTicket(ctx: {
       git_ref: gitMeta.gitRef,
       base_commit: gitMeta.baseCommit,
       verified_facts: [
-        `qa.smoke verdict=${smoke.verdict} http_status=${smoke.data.status_code} (${passedChecks.length}/${smoke.data.checks.length} checks passed)`,
+        `project.qa.smoke verdict=${smoke.verdict} http_status=${smoke.data.status_code} (${passedChecks.length}/${smoke.data.checks.length} checks passed)`,
       ],
       completed_steps: ['claim_ticket_and_lock', 'qa_smoke_walkthrough', 'emit_loop_logs_batch'],
       dead_ends: failedChecks.map((c) => `${c.id}: ${c.message}`),
@@ -9065,7 +15098,7 @@ async function processStandaloneTicket(ctx: {
         await client.updateTicket(ticketId, {
           status: nextStatus,
           assignee_agent_id: effectiveAgentId,
-          note: `qa.smoke ${smoke.verdict} (${passedChecks.length}/${smoke.data.checks.length} checks passed)`,
+          note: `project.qa.smoke ${smoke.verdict} (${passedChecks.length}/${smoke.data.checks.length} checks passed)`,
           author: effectiveAgentId,
           author_role: 'agent',
           fencing_token: lease.fencing_token,
@@ -9091,7 +15124,7 @@ async function processStandaloneTicket(ctx: {
         : 'failed'
     finalDispatchNote = externalClosedStatus
       ? 'Ticket already closed externally during run'
-      : `qa.smoke ${smoke.verdict} (${passedChecks.length}/${smoke.data.checks.length} checks passed)`
+      : `project.qa.smoke ${smoke.verdict} (${passedChecks.length}/${smoke.data.checks.length} checks passed)`
     await reportClusterDispatchBestEffort(finalDispatchStatus, finalDispatchNote)
 
     return {
@@ -9189,6 +15222,7 @@ async function processStandaloneTicket(ctx: {
       error: err instanceof Error ? err.message : String(err),
     }
   } finally {
+    cleanupEphemeralConfigDirs()
     if (!lockReleased && lease) {
       const rel = await client.releaseGlobalLock({
         lock_key: lease.lock_key,
@@ -9201,6 +15235,9 @@ async function processStandaloneTicket(ctx: {
     if (clusterDispatchId && !dispatchTerminalReported) {
       await reportClusterDispatchBestEffort(finalDispatchStatus, finalDispatchNote)
     }
+  }
+  } finally {
+    await releaseCanaryLockBestEffort()
   }
 }
 
@@ -9219,13 +15256,15 @@ export function parseDaemonCliArgs(
 ): DaemonCliOptions {
   let mode: 'once' | 'interval' = 'once'
   let intervalSeconds = 30
-  let smokeUrl = DEFAULT_SMOKE_URL
+  let smokeUrl = envVars.AISAAS_SMOKE_URL?.trim() || DEFAULT_SMOKE_URL
   let autonomy: 'A1' | 'A2' | 'A3' = 'A2'
   const envExecutor = envVars.AISAAS_DAEMON_EXECUTOR?.trim().toLowerCase()
   let executor: DaemonExecutor =
-    envExecutor === 'agy' || envExecutor === 'claude' || envExecutor === 'codex'
-      ? envExecutor
-      : 'smoke'
+    envExecutor === 'auto'
+      ? resolveEffectiveDaemonExecutor({ requestedExecutor: 'auto', envVars }).executor
+      : envExecutor === 'agy' || envExecutor === 'claude' || envExecutor === 'codex'
+        ? envExecutor
+        : 'smoke'
   let agentsConfigPath = envVars.AISAAS_AGENTS_CONFIG?.trim() || DEFAULT_AGENTS_CONFIG_PATH
   let seedDemoItem = false
   let json = false
@@ -9244,6 +15283,7 @@ export function parseDaemonCliArgs(
     Number.isFinite(envMaxConcurrentRaw) && envMaxConcurrentRaw > 0
       ? envMaxConcurrentRaw
       : DEFAULT_MAX_CONCURRENT
+  let hostDeploy = !isHostDeployDisabledByEnv(envVars)
   let help = false
 
   const nextValue = (i: number, flag: string): string => {
@@ -9280,10 +15320,21 @@ export function parseDaemonCliArgs(
       i++
     } else if (arg === '--executor') {
       const val = nextValue(i, arg).toLowerCase()
-      if (val !== 'smoke' && val !== 'agy' && val !== 'claude' && val !== 'codex') {
-        throw new Error(`Invalid --executor value '${val}'; expected smoke, agy, claude, or codex`)
+      if (
+        val !== 'smoke' &&
+        val !== 'auto' &&
+        val !== 'agy' &&
+        val !== 'claude' &&
+        val !== 'codex'
+      ) {
+        throw new Error(
+          `Invalid --executor value '${val}'; expected smoke, auto, agy, claude, or codex`,
+        )
       }
-      executor = val
+      executor =
+        val === 'auto'
+          ? resolveEffectiveDaemonExecutor({ requestedExecutor: 'auto', envVars }).executor
+          : val
       i++
     } else if (arg === '--agents-config') {
       agentsConfigPath = nextValue(i, arg)
@@ -9330,6 +15381,10 @@ export function parseDaemonCliArgs(
       }
       maxConcurrent = raw
       i++
+    } else if (arg === '--no-host-deploy') {
+      hostDeploy = false
+    } else if (arg === '--host-deploy') {
+      hostDeploy = true
     } else {
       throw new Error(`Unknown argument: ${arg}`)
     }
@@ -9358,6 +15413,7 @@ export function parseDaemonCliArgs(
     envFilePath,
     maxItems,
     maxConcurrent,
+    hostDeploy,
     help,
   }
 }
@@ -9400,6 +15456,7 @@ export function printHelp(): void {
       '  --env-file <path>      Override sandbox.env config file path',
       '  --max-items <n>        Max action items to process per tick (default: --max-concurrent)',
       `  --max-concurrent <n>   Max concurrent cross-project tasks per tick (default: ${DEFAULT_MAX_CONCURRENT}; 1 = serial)`,
+      '  --no-host-deploy       Disable controlled hostDeployRunner auto-deployment (env: AISAAS_PATROL_HOST_DEPLOY=0)',
       '  --json                 Emit structured JSON summary',
       '  -h, --help             Show this help message',
       '',
@@ -9407,11 +15464,43 @@ export function printHelp(): void {
   )
 }
 
+export const HOST_CLI_BLOCKED_BACKOFF_SCHEDULE_MS = [
+  30_000,
+  120_000,
+  300_000,
+  900_000,
+] as const
+
+export function computeHostCliBlockedBackoffMs(
+  consecutiveBlockedTicks: number,
+  baseIntervalMs = 30_000,
+): number {
+  const safeCount = Math.max(1, Math.floor(consecutiveBlockedTicks))
+  const idx = Math.min(safeCount - 1, HOST_CLI_BLOCKED_BACKOFF_SCHEDULE_MS.length - 1)
+  return Math.max(baseIntervalMs, HOST_CLI_BLOCKED_BACKOFF_SCHEDULE_MS[idx]!)
+}
+
+export interface HostCliBlockedAlertEvent {
+  reason: string
+  cliVersion: string
+  minRequired?: string
+  backoffMs: number
+  dedupKey: string
+}
+
 export interface RunDaemonCliCaptureOptions {
   quietStdout?: boolean
   onSummary?: (summary: DaemonTickSummary) => void
   /** Override background heartbeat interval in ms for continuous daemon mode (default: 120_000). */
   heartbeatIntervalMs?: number
+  /** Optional hook notified once per distinct HOST_CLI_VERSION_BLOCKED state transition (deduplicated). */
+  onHostCliBlockedAlert?: (event: HostCliBlockedAlertEvent) => void
+  /** Optional injectable sleep function for testing continuous backoff timing. */
+  sleepFn?: (ms: number, signal: AbortSignal) => Promise<void>
+  /** Optional injectable tick runner for testing continuous daemon backoff loop. */
+  runTickFn?: typeof runDaemonTick
+  /** Optional max ticks for bounded continuous loop testing. */
+  maxTicks?: number
 }
 
 export async function runCli(
@@ -9441,43 +15530,23 @@ export async function runCli(
     }
   }
 
-  if (opts.mode === 'once') {
-    const summary = await runDaemonTick({
-      client,
-      runnerId: opts.runnerId,
-      smokeUrl: opts.smokeUrl,
-      autonomy: opts.autonomy,
-      executor: opts.executor,
-      agentsConfigPath: opts.agentsConfigPath,
-      env: opts.env,
-      projectId: opts.projectId,
-      appFilter: opts.appFilter,
-      seedDemoItem: opts.seedDemoItem,
-      maxItems: opts.maxItems,
-      maxConcurrent: opts.maxConcurrent,
-      stateDir: opts.stateDir,
-    })
-    emitSummary(summary)
-    return summary.ok ? 0 : 1
-  }
+  const controlledHostDeployRunner = opts.hostDeploy
+    ? createControlledHostDeployRunner({
+        client,
+        runnerId: opts.runnerId,
+      })
+    : undefined
 
-  // Continuous daemon mode with graceful SIGINT/SIGTERM drain
+  const shutdownController = new AbortController()
   let stopping = false
   let sleepTimer: ReturnType<typeof setTimeout> | null = null
   let resolveSleep: (() => void) | null = null
-  let latestSnapshotPayload: AgentsSnapshotPayload | null = null
-
-  const backgroundHeartbeat = startBackgroundHeartbeatLoop({
-    client,
-    runnerId: opts.runnerId,
-    env: opts.env,
-    intervalMs: captureOpts?.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS,
-    getSnapshotPayload: () => latestSnapshotPayload,
-  })
 
   const onSignal = () => {
     stopping = true
-    backgroundHeartbeat.stop()
+    if (!shutdownController.signal.aborted) {
+      shutdownController.abort(new Error('Patrol daemon received shutdown signal'))
+    }
     if (sleepTimer) {
       clearTimeout(sleepTimer)
       sleepTimer = null
@@ -9491,11 +15560,73 @@ export async function runCli(
   process.on('SIGINT', onSignal)
   process.on('SIGTERM', onSignal)
 
+  if (opts.mode === 'once') {
+    try {
+      const summary = await runDaemonTick({
+        client,
+        runnerId: opts.runnerId,
+        smokeUrl: opts.smokeUrl,
+        autonomy: opts.autonomy,
+        executor: opts.executor,
+        agentsConfigPath: opts.agentsConfigPath,
+        env: opts.env,
+        projectId: opts.projectId,
+        appFilter: opts.appFilter,
+        seedDemoItem: opts.seedDemoItem,
+        maxItems: opts.maxItems,
+        maxConcurrent: opts.maxConcurrent,
+        stateDir: opts.stateDir,
+        hostDeployRunner: controlledHostDeployRunner,
+        shutdownSignal: shutdownController.signal,
+      })
+      emitSummary(summary)
+      return summary.ok ? 0 : 1
+    } finally {
+      process.off('SIGINT', onSignal)
+      process.off('SIGTERM', onSignal)
+    }
+  }
+
+  // Continuous daemon mode with graceful SIGINT/SIGTERM drain:
+  // abort in-flight work, wait for tick unwind & cloud lock release, THEN stop backgroundHeartbeat.
+  let latestSnapshotPayload: AgentsSnapshotPayload | null = null
+
+  const backgroundHeartbeat = startBackgroundHeartbeatLoop({
+    client,
+    runnerId: opts.runnerId,
+    env: opts.env,
+    intervalMs: captureOpts?.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS,
+    getSnapshotPayload: () => latestSnapshotPayload,
+  })
+
   try {
     await maybeSweepOrphanWorktrees({ force: true })
+    if (!process.env.VITEST) {
+      const monorepoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..')
+      const startupSkillRes = await runGlobalSkillSyncFromRepo(
+        monorepoRoot,
+        DEFAULT_SKILL_SYNC_TIMEOUT_MS,
+      )
+      if (!startupSkillRes.skipped) {
+        if (startupSkillRes.ok) {
+          process.stderr.write(
+            `[patrol-daemon] startup global skills sync succeeded for ${monorepoRoot}${summarizeSkillSyncStdout(startupSkillRes.stdout)}\n`,
+          )
+        } else {
+          process.stderr.write(
+            `[patrol-daemon] startup global skills sync warning for ${monorepoRoot}: ${summarizeSkillSyncFailure(startupSkillRes.stderr, startupSkillRes.stdout)}\n`,
+          )
+        }
+      }
+    }
+    const tickRunner = captureOpts?.runTickFn ?? runDaemonTick
     let firstTick = true
+    let ticksRun = 0
+    let consecutiveHostCliBlocked = 0
+    let lastHostCliBlockedAlertKey: string | null = null
     while (!stopping) {
-      const summary = await runDaemonTick({
+      const suppressDupBlockLog = consecutiveHostCliBlocked > 0
+      const summary = await tickRunner({
         client,
         runnerId: opts.runnerId,
         smokeUrl: opts.smokeUrl,
@@ -9509,23 +15640,73 @@ export async function runCli(
         maxItems: opts.maxItems,
         maxConcurrent: opts.maxConcurrent,
         stateDir: opts.stateDir,
+        hostDeployRunner: controlledHostDeployRunner,
         heartbeatIntervalMs: 0,
+        suppressHostCliBlockLog: suppressDupBlockLog,
+        shutdownSignal: shutdownController.signal,
         onSnapshotReady: (snap) => {
           latestSnapshotPayload = snap
         },
       })
       firstTick = false
-      emitSummary(summary)
+      ticksRun++
 
-      if (stopping) break
-      await new Promise<void>((res) => {
-        resolveSleep = res
-        sleepTimer = setTimeout(() => {
-          sleepTimer = null
-          resolveSleep = null
-          res()
-        }, opts.intervalSeconds * 1000)
-      })
+      let nextSleepMs = opts.intervalSeconds * 1000
+      if (summary.host_cli_blocked) {
+        consecutiveHostCliBlocked++
+        nextSleepMs = computeHostCliBlockedBackoffMs(
+          consecutiveHostCliBlocked,
+          opts.intervalSeconds * 1000,
+        )
+        const alertKey = `${summary.host_cli_version ?? 'unknown'}->${summary.host_cli_min_required ?? 'unknown'}`
+        if (lastHostCliBlockedAlertKey !== alertKey) {
+          lastHostCliBlockedAlertKey = alertKey
+          const reason =
+            summary.error ??
+            `HOST_CLI_VERSION_BLOCKED: host=${summary.host_cli_version ?? 'unknown'} < min_required=${summary.host_cli_min_required ?? 'unknown'}`
+          process.stderr.write(
+            `[patrol-daemon] [ALERT][dedup=first] ${reason} — entering exponential backoff (next retry in ${Math.round(nextSleepMs / 1000)}s, schedule 30s->2m->5m->15m)\n`,
+          )
+          captureOpts?.onHostCliBlockedAlert?.({
+            reason,
+            cliVersion: summary.host_cli_version ?? 'unknown',
+            ...(summary.host_cli_min_required
+              ? { minRequired: summary.host_cli_min_required }
+              : {}),
+            backoffMs: nextSleepMs,
+            dedupKey: alertKey,
+          })
+          emitSummary(summary)
+        } else {
+          // Deduplicated: still notify capture callback for programmatic consumers without spamming stdout/stderr
+          captureOpts?.onSummary?.(summary)
+        }
+      } else {
+        if (consecutiveHostCliBlocked > 0) {
+          process.stderr.write(
+            `[patrol-daemon] HOST_CLI_VERSION_BLOCKED cleared after ${consecutiveHostCliBlocked} backed-off tick(s); resuming ${opts.intervalSeconds}s polling.\n`,
+          )
+          consecutiveHostCliBlocked = 0
+          lastHostCliBlockedAlertKey = null
+        }
+        emitSummary(summary)
+      }
+
+      if (stopping || (captureOpts?.maxTicks !== undefined && ticksRun >= captureOpts.maxTicks)) {
+        break
+      }
+      if (captureOpts?.sleepFn) {
+        await captureOpts.sleepFn(nextSleepMs, shutdownController.signal)
+      } else {
+        await new Promise<void>((res) => {
+          resolveSleep = res
+          sleepTimer = setTimeout(() => {
+            sleepTimer = null
+            resolveSleep = null
+            res()
+          }, nextSleepMs)
+        })
+      }
     }
     return 0
   } finally {

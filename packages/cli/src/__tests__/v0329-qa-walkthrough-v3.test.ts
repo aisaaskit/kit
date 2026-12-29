@@ -14,7 +14,7 @@ import {
   runPlaywrightWalkthrough,
   type VisualLayoutDomSnapshot,
   type ZeroJsDomSnapshot,
-} from '../services/qa.js'
+} from '../services/project/qa/index.js'
 
 const tempDirs: string[] = []
 
@@ -92,7 +92,7 @@ describe('QA Walkthrough Engine v3 (TK-61e06d5cf343)', () => {
       expect(contrastCheck).toBeDefined()
       expect(contrastCheck?.passed).toBe(false)
       expect(contrastCheck?.selector).toBe('span#nav-pro-badge.badge')
-      expect(contrastCheck?.message).toContain('1:1')
+      expect(contrastCheck?.message).toContain('1.00:1')
       expect(contrastCheck?.details?.violation_count).toBe(2)
     })
 
@@ -266,11 +266,11 @@ describe('QA Walkthrough Engine v3 (TK-61e06d5cf343)', () => {
     it('parseAuthCookieHeader parses single and multi-cookie headers cleanly', () => {
       const cookies = parseAuthCookieHeader(
         'aisaas_session=tok_12345; theme=dark',
-        'https://rankcraft-sandbox.example-org.workers.dev/account',
+        'https://listvaro-sandbox.convee-cn.workers.dev/account',
       )
       expect(cookies).toEqual([
-        { name: 'aisaas_session', value: 'tok_12345', url: 'https://rankcraft-sandbox.example-org.workers.dev' },
-        { name: 'theme', value: 'dark', url: 'https://rankcraft-sandbox.example-org.workers.dev' },
+        { name: 'aisaas_session', value: 'tok_12345', url: 'https://listvaro-sandbox.convee-cn.workers.dev' },
+        { name: 'theme', value: 'dark', url: 'https://listvaro-sandbox.convee-cn.workers.dev' },
       ])
     })
 
@@ -345,7 +345,7 @@ describe('QA Walkthrough Engine v3 (TK-61e06d5cf343)', () => {
       expect(parsed.flags['skip-zero-js']).toBe(true)
       expect(parsed.flags['skip-mcp-probe']).toBe(true)
 
-      const schemaRes = await runCli(['schema', 'qa walkthrough', '--json'])
+      const schemaRes = await runCli(['schema', 'project qa walkthrough', '--json'])
       const props = JSON.parse(schemaRes.stdout).data.command.inputSchema.properties
       expect(props).toHaveProperty('auth-cookie')
       expect(props).toHaveProperty('auth-session')
@@ -477,7 +477,7 @@ describe('QA Walkthrough Engine v3 (TK-61e06d5cf343)', () => {
         const baseUrl = `http://127.0.0.1:${addr.port}`
 
         // 1. Auto-runs MCP probe when mcp-server capability is declared
-        const autoRes = await runCli(['qa', 'walkthrough', '--dir', dir, '--url', baseUrl, '--json'])
+        const autoRes = await runCli(['project', 'qa', 'walkthrough', '--dir', dir, '--url', baseUrl, '--json'])
         const autoJson = JSON.parse(autoRes.stdout)
         expect(mcpHitCount).toBeGreaterThan(0)
         expect(autoJson.data.mcp_probe).toBeDefined()
@@ -489,7 +489,7 @@ describe('QA Walkthrough Engine v3 (TK-61e06d5cf343)', () => {
         // 2. Respects --skip-mcp-probe opt-out
         const hitsBeforeSkip = mcpHitCount
         const skipRes = await runCli([
-          'qa',
+          'project', 'qa',
           'walkthrough',
           '--dir',
           dir,

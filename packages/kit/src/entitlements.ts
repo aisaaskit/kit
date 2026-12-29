@@ -1055,9 +1055,16 @@ export class EntitlementEngine {
     }
 
     const bucketMode = input.bucket ?? 'delivery'
+    const isUnverifiedAnon =
+      input.actor.kind === 'anonymous' && input.actor.cookieVerified === false
+    const quotaActorKey = isUnverifiedAnon
+      ? `anon:ip:${input.actor.ipPrefix}`
+      : input.actor.key
     const rateKey =
       input.actor.kind === 'anonymous'
-        ? `${input.actor.key}:${input.actor.ipPrefix}`
+        ? isUnverifiedAnon
+          ? `anon:ip:${input.actor.ipPrefix}`
+          : `${input.actor.key}:${input.actor.ipPrefix}`
         : input.actor.key
 
     if (this.rateLimiter && bucketMode === 'attempt_and_delivery') {
@@ -1079,13 +1086,13 @@ export class EntitlementEngine {
     const reserveAmount = input.reserve ?? 0
     let reservation: QuotaReservation | null = null
     if (reserveAmount > 0) {
-      const existingBalance = await this.ledger.getBalance(input.actor.key, input.feature)
+      const existingBalance = await this.ledger.getBalance(quotaActorKey, input.feature)
       if (policy.quota !== undefined && (!existingBalance || existingBalance.limit !== policy.quota)) {
-        await this.ledger.setLimit(input.actor.key, input.feature, policy.quota)
+        await this.ledger.setLimit(quotaActorKey, input.feature, policy.quota)
       }
       reservation = await this.ledger.reserve({
         operationId: input.operationId,
-        actorKey: input.actor.key,
+        actorKey: quotaActorKey,
         feature: input.feature,
         amount: reserveAmount,
       })

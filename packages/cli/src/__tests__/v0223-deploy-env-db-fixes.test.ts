@@ -11,15 +11,15 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { runCli } from '../index.js'
-import { isTransientWranglerDeployError } from '../services/deploy.js'
-import { parseWranglerJsonc } from '../services/env.js'
+import { isTransientWranglerDeployError } from '../services/project/deploy/index.js'
+import { parseWranglerJsonc } from '../services/project/env/index.js'
 import {
   executeRemoteD1QueryWithRetry,
   formatWranglerD1Error,
   isTransientRemoteD1QueryError,
-} from '../services/db.js'
+} from '../services/project/db.js'
 
 const tempDirs: string[] = []
 function makeTempDir(prefix: string): string {
@@ -107,12 +107,12 @@ describe('v0.2.23 P0 fixes: deploy.ts, env.ts, and db.ts', () => {
       )
       writeFileSync(join(appDir, 'dirty.txt'), 'uncommitted change\n', 'utf8')
 
-      const planRes = await runCli(['deploy', 'plan', '--env', 'sandbox', '--dir', appDir, '--json'])
+      const planRes = await runCli(['project', 'deploy', 'plan', '--env', 'sandbox', '--dir', appDir, '--json'])
       expect(planRes.exitCode).toBe(EXIT_CODES.OK)
       const planId = (JSON.parse(planRes.stdout).data as { plan_id: string }).plan_id
 
       const pushRes = await runCli([
-        'deploy',
+        'project', 'deploy',
         'push',
         '--env',
         'sandbox',
@@ -164,12 +164,12 @@ describe('v0.2.23 P0 fixes: deploy.ts, env.ts, and db.ts', () => {
       const prevBin = process.env.AISAAS_WRANGLER_BIN
       try {
         process.env.AISAAS_WRANGLER_BIN = mockWranglerBin
-        const planRes = await runCli(['deploy', 'plan', '--env', 'local', '--dir', appDir, '--json'])
+        const planRes = await runCli(['project', 'deploy', 'plan', '--env', 'local', '--dir', appDir, '--json'])
         expect(planRes.exitCode).toBe(EXIT_CODES.OK)
         const planId = (JSON.parse(planRes.stdout).data as { plan_id: string }).plan_id
 
         const pushRes = await runCli([
-          'deploy',
+          'project', 'deploy',
           'push',
           '--env',
           'local',
@@ -230,7 +230,7 @@ describe('v0.2.23 P0 fixes: deploy.ts, env.ts, and db.ts', () => {
         process.env.AISAAS_WRANGLER_BIN = mockWranglerBin
         process.env.AISAAS_DEPLOY_FORCE_EXEC = '1'
 
-        const planRes = await runCli(['deploy', 'plan', '--env', 'sandbox', '--dir', appDir, '--json'])
+        const planRes = await runCli(['project', 'deploy', 'plan', '--env', 'sandbox', '--dir', appDir, '--json'])
         expect(planRes.exitCode).toBe(EXIT_CODES.OK)
         const planId = (JSON.parse(planRes.stdout).data as { plan_id: string }).plan_id
 
@@ -265,7 +265,7 @@ exit 0
         process.env.AISAAS_WRANGLER_BIN = flakyWrangler
 
         const flakyPush = await runCli([
-          'deploy',
+          'project', 'deploy',
           'push',
           '--env',
           'sandbox',
@@ -308,7 +308,7 @@ exit 1
         process.env.AISAAS_WRANGLER_BIN = nonTransientWrangler
 
         const nonTransientPush = await runCli([
-          'deploy',
+          'project', 'deploy',
           'push',
           '--env',
           'sandbox',
@@ -339,7 +339,7 @@ if [ "$2" = "--dry-run" ]; then
   cp server/index.ts "$4/index.js"
   exit 0
 fi
-sleep 5
+sleep 15
 exit 0
 `,
           'utf8',
@@ -350,7 +350,7 @@ exit 0
 
         const start = Date.now()
         const timeoutPush = await runCli([
-          'deploy',
+          'project', 'deploy',
           'push',
           '--env',
           'sandbox',
@@ -362,7 +362,7 @@ exit 0
         ])
         const elapsedMs = Date.now() - start
         expect(timeoutPush.exitCode).toBe(EXIT_CODES.EXECUTION_FAILED)
-        expect(elapsedMs).toBeLessThan(4_500)
+        expect(elapsedMs).toBeLessThan(10_000)
         const timeoutEnv = JSON.parse(timeoutPush.stdout) as {
           error: { code: string; reason: string }
           data: { timed_out: boolean; timeout_ms: number }
@@ -414,9 +414,9 @@ exit 0
     it('env.diff parses a realistic wrangler.jsonc with comments, URLs, and trailing commas without crashing', async () => {
       const appDir = makeTempDir('aisaas-v0223-env-diff-jsonc-')
       const realisticWranglerJsonc = `\uFEFF{
-  // Cloudflare Worker config for AdPulse-style app
+  // Cloudflare Worker config for AngleCue-style app
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "adpulse-app",
+  "name": "anglecue-app",
   "compatibility_date": "2026-01-15",
   /* Local development defaults
      note: URLs contain // and must survive comment stripping */
@@ -428,37 +428,37 @@ exit 0
   "d1_databases": [
     {
       "binding": "DB",
-      "database_name": "adpulse-local-db",
-      "database_id": "local-adpulse-d1", // placeholder for local
+      "database_name": "anglecue-local-db",
+      "database_id": "local-anglecue-d1", // placeholder for local
     },
   ],
   "env": {
     "sandbox": {
-      "name": "adpulse-sandbox",
+      "name": "anglecue-sandbox",
       /* Sandbox vars */
       "vars": {
         "ENVIRONMENT": "sandbox",
-        "APP_URL": "https://adpulse-sandbox.workers.dev", // https URL with trailing comma
+        "APP_URL": "https://anglecue-sandbox.workers.dev", // https URL with trailing comma
         "ROBOTS_NOINDEX": "true",
       },
       "d1_databases": [
         {
           "binding": "DB",
-          "database_name": "adpulse-sandbox-db",
+          "database_name": "anglecue-sandbox-db",
           "database_id": "11111111-2222-4333-8444-555555555555",
         },
       ],
     },
     "production": {
-      "name": "adpulse-prod",
+      "name": "anglecue-prod",
       "vars": {
         "ENVIRONMENT": "production",
-        "APP_URL": "https://adpulse.com",
+        "APP_URL": "https://anglecue.com",
       },
       "d1_databases": [
         {
           "binding": "DB",
-          "database_name": "adpulse-prod-db",
+          "database_name": "anglecue-prod-db",
           "database_id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
         },
       ],
@@ -473,7 +473,7 @@ exit 0
         'utf8',
       )
 
-      const res = await runCli(['env', 'diff', '--env', 'sandbox', '--dir', appDir, '--json'])
+      const res = await runCli(['project', 'env', 'diff', '--env', 'sandbox', '--dir', appDir, '--json'])
       expect(res.exitCode).toBe(EXIT_CODES.OK)
       const envelope = JSON.parse(res.stdout) as {
         ok: boolean
@@ -505,7 +505,7 @@ exit 0
       expect(envelope.data.environments_diff.d1_bindings_by_env.sandbox).toEqual([
         {
           binding: 'DB',
-          database_name: 'adpulse-sandbox-db',
+          database_name: 'anglecue-sandbox-db',
           database_id: '11111111-2222-4333-8444-555555555555',
         },
       ])
@@ -644,14 +644,14 @@ exit 0
       writeFileSync(
         join(appDir, 'wrangler.jsonc'),
         JSON.stringify({
-          name: 'adpulse',
+          name: 'anglecue',
           env: {
             sandbox: {
-              name: 'adpulse-sandbox',
+              name: 'anglecue-sandbox',
               d1_databases: [
                 {
                   binding: 'DB',
-                  database_name: 'adpulse-sandbox-db',
+                  database_name: 'anglecue-sandbox-db',
                   database_id: '11111111-2222-4333-8444-555555555555',
                 },
               ],
@@ -681,7 +681,7 @@ if [ "$COUNT" -le 2 ]; then
   echo '{"error":{"text":"A request to the Cloudflare API (/accounts/acc/d1/database/db/query) failed.","notes":[{"text":"503 Service Temporarily Unavailable"}]}}' >&2
   exit 1
 fi
-echo '[{"results":[{"id":1,"slug":"adpulse"}],"success":true,"meta":{"rows_read":1}}]'
+echo '[{"results":[{"id":1,"slug":"anglecue"}],"success":true,"meta":{"rows_read":1}}]'
 exit 0
 `,
           'utf8',
@@ -689,9 +689,7 @@ exit 0
         chmodSync(flakyD1, 0o755)
         process.env.AISAAS_WRANGLER_BIN = flakyD1
 
-        const okRes = await runCli([
-          'db',
-          'query',
+        const okRes = await runCli(['project', 'db', 'query',
           '--env',
           'sandbox',
           '--remote',
@@ -707,7 +705,7 @@ exit 0
           notices: string[]
           data: { rows: Array<{ id: number; slug: string }> }
         }
-        expect(okJson.data.rows).toEqual([{ id: 1, slug: 'adpulse' }])
+        expect(okJson.data.rows).toEqual([{ id: 1, slug: 'anglecue' }])
         expect(okJson.notices.some((n) => n.includes('attempt 3'))).toBe(true)
 
         // 2. Non-transient SQLite error -> NO retry (count = 1) + cleaned error output
@@ -731,9 +729,7 @@ exit 1
         chmodSync(syntaxD1, 0o755)
         process.env.AISAAS_WRANGLER_BIN = syntaxD1
 
-        const syntaxRes = await runCli([
-          'db',
-          'query',
+        const syntaxRes = await runCli(['project', 'db', 'query',
           '--env',
           'sandbox',
           '--remote',

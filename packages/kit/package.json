@@ -1,6 +1,7 @@
 {
   "name": "@aisaaskit/kit",
-  "version": "0.3.33",
+  "version": "0.7.9",
+  "description": "Edge-first full-stack runtime SDK for Cloudflare Workers AI SaaS apps — auth, billing (Paddle/Stripe/Polar/Creem), credits ledger, D1/R2 adapters, AI routing, SSRF guards, and SEO/GEO helpers",
   "type": "module",
   "sideEffects": false,
   "exports": {
@@ -31,18 +32,6 @@
     "./ai": {
       "types": "./dist/ai.d.ts",
       "default": "./dist/ai.js"
-    },
-    "./agent": {
-      "types": "./dist/agent.d.ts",
-      "default": "./dist/agent.js"
-    },
-    "./agent-eval": {
-      "types": "./dist/agent-eval.d.ts",
-      "default": "./dist/agent-eval.js"
-    },
-    "./agent-skills": {
-      "types": "./dist/agent-skills.d.ts",
-      "default": "./dist/agent-skills.js"
     },
     "./analytics": {
       "types": "./dist/analytics.d.ts",
@@ -100,21 +89,9 @@
       "types": "./dist/commerce.d.ts",
       "default": "./dist/commerce.js"
     },
-    "./workspace-fs": {
-      "types": "./dist/workspace-fs.d.ts",
-      "default": "./dist/workspace-fs.js"
-    },
-    "./mcp-client": {
-      "types": "./dist/mcp-client.d.ts",
-      "default": "./dist/mcp-client.js"
-    },
-    "./mcp-server": {
-      "types": "./dist/mcp-server.d.ts",
-      "default": "./dist/mcp-server.js"
-    },
-    "./sandbox": {
-      "types": "./dist/sandbox.d.ts",
-      "default": "./dist/sandbox.js"
+    "./ssrf": {
+      "types": "./dist/ssrf.d.ts",
+      "default": "./dist/ssrf.js"
     },
     "./email": {
       "types": "./dist/email.d.ts",
@@ -123,28 +100,65 @@
     "./credits": {
       "types": "./dist/credits.d.ts",
       "default": "./dist/credits.js"
+    },
+    "./telemetry-lite": {
+      "types": "./dist/telemetry-lite.d.ts",
+      "default": "./dist/telemetry-lite.js"
+    },
+    "./web-bot-auth": {
+      "types": "./dist/web-bot-auth.d.ts",
+      "default": "./dist/web-bot-auth.js"
+    },
+    "./embed": {
+      "types": "./dist/embed.d.ts",
+      "default": "./dist/embed.js"
+    },
+    "./share-artifact": {
+      "types": "./dist/share-artifact.d.ts",
+      "default": "./dist/share-artifact.js"
+    },
+    "./export-guard": {
+      "types": "./dist/export-guard.d.ts",
+      "default": "./dist/export-guard.js"
+    },
+    "./oauth-intent": {
+      "types": "./dist/oauth-intent.d.ts",
+      "default": "./dist/oauth-intent.js"
+    },
+    "./workflow-handoff": {
+      "types": "./dist/workflow-handoff.d.ts",
+      "default": "./dist/workflow-handoff.js"
+    },
+    "./weekly-patrol": {
+      "types": "./dist/weekly-patrol.d.ts",
+      "default": "./dist/weekly-patrol.js"
     }
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "prepublishOnly": "pnpm run build && node ../../scripts/assert-clean-publish.mjs"
   },
   "dependencies": {
     "@aisaaskit/core": "workspace:*",
     "zod": "^3.24.2"
   },
   "files": [
-    "dist"
+    "dist",
+    "!dist/**/*.map"
   ],
   "license": "MIT",
   "publishConfig": {
     "access": "public"
   },
-  "homepage": "https://github.com/aisaaskit/kit",
+  "homepage": "https://aisaaskit.app",
   "repository": {
     "type": "git",
-    "url": "https://github.com/aisaaskit/kit.git",
+    "url": "git+https://github.com/aisaaskit/kit.git",
     "directory": "packages/kit"
+  },
+  "bugs": {
+    "url": "https://github.com/aisaaskit/kit/issues"
   }
 }

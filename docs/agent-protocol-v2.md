@@ -38,6 +38,24 @@ Every event JSON gains `runId: string`, `seq: number` (monotonic from 1 per run)
 ## 5. Sessions API
 - `GET <basePath>/sessions` → `{ ok: true, sessions: [{ sessionId, title, updatedAt, messageCount }] }` (actor-scoped via store.listByActor; title = first user message truncated to 60 chars).
 
+## 5b. Run cancellation API
+`POST <basePath>/runs/:runId/cancel` with body `{ "sessionId": "..." }` (recommended).
+- Runs are tracked per handler set, keyed by actor + run ID. Servers MUST create the handler set once per isolate/process and pass request-bound state (router credentials, tools, actor, workspace, session store) as per-request runtime overrides — never store a request's credentials or actor on the shared handler set. Otherwise a cancel sent as a separate request cannot reach the live run.
+- Another actor gets 403 `RUN_FORBIDDEN` with no run status or session data; a `sessionId` that does not match the tracked run gets 404 and the run is untouched.
+- The server aborts the run and waits (bounded, `cancelWaitMs`, default 5000 ms) for the loop to stop before answering:
+
+| HTTP | `status` | `cancelled` | `confirmed` | Meaning |
+|---|---|---|---|---|
+| 200 | `cancelled` | true | true | Run stopped because of this (or an earlier) cancel; repeat calls return the same body. |
+| 202 | `cancelling` | false | false | Abort sent but the run had not stopped within the wait; poll again. |
+| 202 | `cancel_requested` | false | false | Run is not tracked by this instance; the cancel flag was stored in the session store for the owning instance (`crossIsolate: true`). Not confirmed. |
+| 200 | `already_finished` | false | — | Run ended on its own (including when it finished before the cancel took effect). |
+| 200 | `disconnected` | false | — | The client stream dropped without a cancel request and the run was interrupted. |
+| 200 | `failed` / `unknown` | false | — | Run ended with an error / end state could not be determined. |
+| 404 | — | — | — | Run not found for this actor (and no session record). |
+
+- Clients MUST send the cancel before closing their own stream and MUST derive the stop label from this response; only `cancelled` may be shown as "Stopped". Network errors and 404 mean the run status is unknown.
+
 ## 6. Sandbox adapter (kit) + sandbox-runner
 - `SandboxAdapter.execStream?(command, { cwd?, env?, timeoutMs?, stdin?, signal?, onStdout?(chunk), onStderr?(chunk) }): Promise<SandboxExecResult>`.
 - HTTP adapter: `POST <base>/sandboxes/:id/exec/stream` (and root-mode `POST /exec/stream` with `x-sandbox-id`) returning `text/event-stream` frames:

@@ -2,14 +2,14 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { resolveConsoleConnection } from '../core/console-client.js'
 import { runCli } from '../index.js'
-import { auditTemplateMigrationDrift } from '../services/app.js'
-import { capabilityReport } from '../services/capabilities.js'
-import { resolveControlPlaneCredentials } from '../services/discover.js'
-import { runEnvCheck } from '../services/env.js'
-import { inferSmokeTargetEnvFromUrl } from '../services/qa.js'
+import { auditTemplateMigrationDrift } from '../services/project/index.js'
+import { capabilityReport } from '../services/project/capabilities/index.js'
+import { resolveControlPlaneCredentials } from '../services/discover/index.js'
+import { runEnvCheck } from '../services/project/env/index.js'
+import { inferSmokeTargetEnvFromUrl } from '../services/project/qa/index.js'
 
 const tempDirs: string[] = []
 

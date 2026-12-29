@@ -42,7 +42,7 @@ export function SegmentedTabs<T extends string>({
             aria-selected={active}
             onClick={() => onChange(opt.value)}
             className={cn(
-              'inline-flex items-center gap-1.5 whitespace-nowrap rounded-md font-medium transition-all cursor-pointer select-none',
+              'inline-flex min-h-[36px] min-w-[36px] items-center justify-center gap-1.5 whitespace-nowrap rounded-md font-medium transition-all cursor-pointer select-none sm:min-h-0 sm:min-w-0',
               size === 'sm' ? 'px-2.5 py-1 text-xs' : 'px-3 py-1.5 text-sm',
               active
                 ? 'bg-white text-zinc-950 shadow-2xs'

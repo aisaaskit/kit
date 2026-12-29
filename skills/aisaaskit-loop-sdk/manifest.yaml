@@ -1,0 +1,47 @@
+id: aisaaskit-loop-sdk
+version: 3.0.1
+layer: L1
+role_group: platform_ops
+stage: Ops (Loop 2)
+kind: workflow
+loop_id: L2_sdk_cli_qa_repair
+work_order_type: sdk_bug
+default_autonomy: A2
+summary: Closed-Loop 2 (L2_sdk_cli_qa_repair) orchestrator for the 4-tier architecture (@aisaaskit/{core,contracts,kit,agent,game-sdk,extractors}, services/sandbox-runner, CLI, templates, pure CLI plugins), dual-line version governance, package_architecture_boundaries, and canary rollout
+triggers:
+  categories: [sdk_bug, cli, contract, sdk, plugin, audit, skills]
+  symptoms: [tool_or_cli_error, contract_drift, plugin_isolation_failure, multi_site_defect, sdk_version_drift, skill_drift]
+requires:
+  skills:
+    - aisaaskit-dev
+    - aisaaskit-intake-triage
+    - aisaaskit-platform-evolve
+  commands:
+    - base.whoami
+    - base.login
+    - base.doctor
+    - base.update
+    - schema.query
+    - ops.meta.gate
+    - console.policy.show
+    - console.policy.set
+    - console.policy.sync
+    - console.cred.exec
+    - project.init
+    - project.adopt
+    - project.list
+    - project.upgrade
+    - project.verify
+    - project.qa.seo
+    - plugin.list
+    - skill.list
+    - skill.install
+    - discover.wiki.query
+  permissions: [workspace.write, sdk.audit, dashboard.read]
+  optional: [base.login]
+  permission_map:
+    workspace.read: workspace.write
+  step_permissions:
+    console.policy.set: [dashboard.write]
+    console.policy.sync: [dashboard.write]
+    discover.wiki.query: [dashboard.write]

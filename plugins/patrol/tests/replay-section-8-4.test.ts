@@ -17,7 +17,7 @@ describe('Section 8.4 Replay Cases (All 6 Mandatory Acceptance Cases)', () => {
 
     const run = sm.createRun({
       run_id: 'run-case1',
-      workflow_id: 'wf-saas-qa-repair',
+      workflow_id: 'aisaaskit-loop-qa',
       loop_id: 'L1_saas_qa_repair',
       project_id: 'example-audit',
       env: 'sandbox',
@@ -88,7 +88,7 @@ describe('Section 8.4 Replay Cases (All 6 Mandatory Acceptance Cases)', () => {
 
     const run = sm.createRun({
       run_id: 'run-case2',
-      workflow_id: 'wf-saas-qa-repair',
+      workflow_id: 'aisaaskit-loop-qa',
       loop_id: 'L1_saas_qa_repair',
       project_id: 'example-audit',
       env: 'sandbox',
@@ -123,7 +123,7 @@ describe('Section 8.4 Replay Cases (All 6 Mandatory Acceptance Cases)', () => {
 
     const run = sm.createRun({
       run_id: 'run-case3',
-      workflow_id: 'wf-saas-qa-repair',
+      workflow_id: 'aisaaskit-loop-qa',
       loop_id: 'L1_saas_qa_repair',
       project_id: 'example-audit',
       env: 'production',
@@ -240,7 +240,7 @@ describe('Section 8.4 Replay Cases (All 6 Mandatory Acceptance Cases)', () => {
 
     const run = sm.createRun({
       run_id: 'run-case5',
-      workflow_id: 'wf-saas-qa-repair',
+      workflow_id: 'aisaaskit-loop-qa',
       loop_id: 'L1_saas_qa_repair',
       project_id: 'example-audit',
       env: 'sandbox',

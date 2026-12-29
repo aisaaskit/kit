@@ -1,12 +1,16 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
-import { CliEnvelopeSchema, EXIT_CODES } from '@aisaaskit/core/contracts'
+import { CliEnvelopeSchema, EXIT_CODES } from '@aisaaskit/contracts'
 import { CLI_VERSION } from '../core/constants.js'
 import { runCli } from '../index.js'
+import {
+  computePkceS256Challenge,
+  generatePkceChallenge,
+} from '../services/essentials/base/auth-helpers.js'
 
 const VALID_TOKEN = 'tok_live_secret_9f8e7d6c5b4a3210'
 const FORBIDDEN_TOKEN = 'tok_forbidden_0000'
@@ -137,7 +141,7 @@ describe('CLI auth: login, logout & enhanced whoami', () => {
     expect(res.exitCode).toBe(EXIT_CODES.OK)
     expect(res.stdout).not.toContain(VALID_TOKEN)
     expect(res.stderr).not.toContain(VALID_TOKEN)
-    expect(lastProjectsUserAgent).toBe(`aisaas-cli/${CLI_VERSION}`)
+    expect(lastProjectsUserAgent).toBe(`aisaaskit-cli/${CLI_VERSION}`)
 
     const envelope = CliEnvelopeSchema.parse(JSON.parse(res.stdout))
     expect(envelope.ok).toBe(true)
@@ -227,8 +231,23 @@ describe('CLI auth: login, logout & enhanced whoami', () => {
     expect(existsSync(join(fakeHome, '.config', 'aisaas', 'prod.env'))).toBe(false)
   })
 
-  it('completes interactive browser OAuth flow via local callback server and cli-exchange', async () => {
+  it('generates RFC 7636 S256 PKCE verifier (32-byte base64url) and matches RFC 7636 Appendix B test vector', () => {
+    // RFC 7636 Appendix B canonical test vector
+    expect(
+      computePkceS256Challenge('dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk'),
+    ).toBe('E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM')
+
+    const pkce = generatePkceChallenge()
+    expect(pkce.codeChallengeMethod).toBe('S256')
+    expect(pkce.codeVerifier).toMatch(/^[A-Za-z0-9_-]{43}$/)
+    expect(pkce.codeChallenge).toMatch(/^[A-Za-z0-9_-]{43}$/)
+    expect(computePkceS256Challenge(pkce.codeVerifier)).toBe(pkce.codeChallenge)
+  })
+
+  it('completes interactive browser OAuth flow via local callback server and cli-exchange with RFC 7636 S256 PKCE', async () => {
     let callbackStatus = 0
+    let observedCodeChallenge = ''
+    let observedCodeChallengeMethod = ''
     const loginPromise = runCli(
       ['login', '--url', mockUrl, '--no-browser', '--timeout', '15', '--json'],
       {
@@ -239,8 +258,12 @@ describe('CLI auth: login, logout & enhanced whoami', () => {
           expect(authUrl.pathname).toBe('/cli/authorize')
           const redirectUri = authUrl.searchParams.get('redirect_uri')!
           const state = authUrl.searchParams.get('state')!
+          observedCodeChallenge = authUrl.searchParams.get('code_challenge') ?? ''
+          observedCodeChallengeMethod = authUrl.searchParams.get('code_challenge_method') ?? ''
           expect(redirectUri).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/callback$/)
           expect(state.length).toBeGreaterThanOrEqual(32)
+          expect(observedCodeChallenge).toMatch(/^[A-Za-z0-9_-]{43}$/)
+          expect(observedCodeChallengeMethod).toBe('S256')
 
           void fetch(
             `${redirectUri}?code=${encodeURIComponent(EXCHANGE_CODE)}&state=${encodeURIComponent(state)}`,
@@ -257,7 +280,13 @@ describe('CLI auth: login, logout & enhanced whoami', () => {
     expect(res.stdout).not.toContain(VALID_TOKEN)
     expect(res.stderr).not.toContain(VALID_TOKEN)
     expect(res.stderr).toContain('/cli/authorize?redirect_uri=')
+    expect(res.stderr).toContain('code_challenge_method=S256')
     expect(lastExchangeBody?.code).toBe(EXCHANGE_CODE)
+    const sentVerifier = String(lastExchangeBody?.code_verifier ?? '')
+    expect(sentVerifier).toMatch(/^[A-Za-z0-9_-]{43}$/)
+    expect(computePkceS256Challenge(sentVerifier)).toBe(observedCodeChallenge)
+    expect(res.stdout).not.toContain(sentVerifier)
+    expect(res.stderr).not.toContain(sentVerifier)
 
     const data = JSON.parse(res.stdout).data as {
       authenticated: boolean
@@ -398,5 +427,161 @@ describe('CLI auth: login, logout & enhanced whoami', () => {
     expect(groups.map((g) => g.group)).toEqual(
       expect.arrayContaining(['login', 'logout', 'whoami', 'doctor', 'version']),
     )
+  })
+
+  it('distinguishes credentials_present from session_verified locally and detects expired/forbidden/missing sandbox tokens with --remote', async () => {
+    const expiredToken = 'tok_expired_sandbox_secret_9999'
+    const cfgDir = join(fakeHome, '.config', 'aisaas')
+    mkdirSync(cfgDir, { recursive: true })
+
+    // 1. Write an expired token to sandbox.env (no prod.env yet)
+    writeFileSync(
+      join(cfgDir, 'sandbox.env'),
+      `AISAAS_CONSOLE_URL=${mockUrl}\nAISAAS_CONSOLE_TOKEN=${expiredToken}\n`,
+      { mode: 0o600 },
+    )
+
+    // 2. Local whoami (no --remote) explicitly reports credentials_present: true, session_verified: false
+    const localWho = await runCli(['whoami', '--env', 'sandbox', '--json'])
+    expect(localWho.exitCode).toBe(EXIT_CODES.OK)
+    expect(localWho.stdout).not.toContain(expiredToken)
+    const localEnv = JSON.parse(localWho.stdout) as {
+      ok: boolean
+      notices: string[]
+      data: {
+        authenticated: boolean
+        credentials_present: boolean
+        session_verified: boolean
+        session_status: string
+        verification_mode: string
+        session_error: unknown
+      }
+    }
+    expect(localEnv.ok).toBe(true)
+    expect(localEnv.data.authenticated).toBe(true)
+    expect(localEnv.data.credentials_present).toBe(true)
+    expect(localEnv.data.session_verified).toBe(false)
+    expect(localEnv.data.session_status).toBe('unverified')
+    expect(localEnv.data.verification_mode).toBe('local')
+    expect(localEnv.data.session_error).toBeNull()
+    expect(localEnv.notices.some((n) => n.includes('--remote'))).toBe(true)
+
+    // 3. Remote whoami catches HTTP 401 expired sandbox token
+    const expiredRemote = await runCli(['whoami', '--env', 'sandbox', '--remote', '--json'])
+    expect(expiredRemote.exitCode).toBe(EXIT_CODES.OK)
+    expect(expiredRemote.stdout).not.toContain(expiredToken)
+    const expiredEnv = JSON.parse(expiredRemote.stdout) as {
+      ok: boolean
+      verdict: string
+      notices: string[]
+      data: {
+        authenticated: boolean
+        credentials_present: boolean
+        session_verified: boolean
+        session_status: string
+        verification_mode: string
+        reauth_command: string | null
+        session_error: { code: string; http_status: number | null; message: string; hint: string } | null
+      }
+    }
+    expect(expiredEnv.ok).toBe(true)
+    expect(expiredEnv.verdict).toBe('failed')
+    expect(expiredEnv.data.authenticated).toBe(false)
+    expect(expiredEnv.data.credentials_present).toBe(true)
+    expect(expiredEnv.data.session_verified).toBe(false)
+    expect(expiredEnv.data.session_status).toBe('expired')
+    expect(expiredEnv.data.verification_mode).toBe('remote')
+    expect(expiredEnv.data.session_error?.code).toBe('AUTH_TOKEN_EXPIRED')
+    expect(expiredEnv.data.session_error?.http_status).toBe(401)
+    expect(expiredEnv.data.reauth_command).toBe('aisaaskit login --env sandbox')
+    expect(expiredEnv.notices.some((n) => n.includes('401'))).toBe(true)
+
+    // Human-readable output surfaces expired status clearly
+    const expiredHuman = await runCli(['whoami', '--env', 'sandbox', '--remote'])
+    expect(expiredHuman.exitCode).toBe(EXIT_CODES.OK)
+    expect(expiredHuman.stdout).toContain('expired')
+    expect(expiredHuman.stdout).not.toContain(expiredToken)
+
+    // 4. Remote whoami with 403 forbidden token
+    writeFileSync(
+      join(cfgDir, 'sandbox.env'),
+      `AISAAS_CONSOLE_URL=${mockUrl}\nAISAAS_CONSOLE_TOKEN=${FORBIDDEN_TOKEN}\n`,
+      { mode: 0o600 },
+    )
+    const forbiddenRemote = await runCli(['whoami', '--env', 'sandbox', '--remote', '--json'])
+    const forbiddenEnv = JSON.parse(forbiddenRemote.stdout) as {
+      verdict: string
+      data: {
+        authenticated: boolean
+        credentials_present: boolean
+        session_verified: boolean
+        session_status: string
+        session_error: { code: string; http_status: number | null } | null
+      }
+    }
+    expect(forbiddenEnv.verdict).toBe('failed')
+    expect(forbiddenEnv.data.authenticated).toBe(false)
+    expect(forbiddenEnv.data.credentials_present).toBe(true)
+    expect(forbiddenEnv.data.session_verified).toBe(false)
+    expect(forbiddenEnv.data.session_status).toBe('forbidden')
+    expect(forbiddenEnv.data.session_error?.code).toBe('FORBIDDEN')
+    expect(forbiddenEnv.data.session_error?.http_status).toBe(403)
+
+    // 5. Remote whoami with valid sandbox token -> verified & passed
+    writeFileSync(
+      join(cfgDir, 'sandbox.env'),
+      `AISAAS_CONSOLE_URL=${mockUrl}\nAISAAS_CONSOLE_TOKEN=${VALID_TOKEN}\n`,
+      { mode: 0o600 },
+    )
+    const validRemote = await runCli(['whoami', '--env', 'sandbox', '--remote', '--json'])
+    const validEnv = JSON.parse(validRemote.stdout) as {
+      ok: boolean
+      verdict: string
+      data: {
+        authenticated: boolean
+        credentials_present: boolean
+        session_verified: boolean
+        session_status: string
+        verification_mode: string
+        session_error: unknown
+        reauth_command: string | null
+      }
+    }
+    expect(validEnv.ok).toBe(true)
+    expect(validEnv.verdict).toBe('passed')
+    expect(validEnv.data.authenticated).toBe(true)
+    expect(validEnv.data.credentials_present).toBe(true)
+    expect(validEnv.data.session_verified).toBe(true)
+    expect(validEnv.data.session_status).toBe('verified')
+    expect(validEnv.data.verification_mode).toBe('remote')
+    expect(validEnv.data.session_error).toBeNull()
+    expect(validEnv.data.reauth_command).toBeNull()
+
+    // 6. Missing sandbox.env even when prod.env exists -> --env sandbox --remote reports unauthenticated
+    rmSync(join(cfgDir, 'sandbox.env'), { force: true })
+    writeFileSync(
+      join(cfgDir, 'prod.env'),
+      `AISAAS_CONSOLE_URL=${mockUrl}\nAISAAS_CONSOLE_TOKEN=${VALID_TOKEN}\n`,
+      { mode: 0o600 },
+    )
+    const missingSandboxRemote = await runCli(['whoami', '--env', 'sandbox', '--remote', '--json'])
+    const missingEnv = JSON.parse(missingSandboxRemote.stdout) as {
+      verdict: string
+      data: {
+        authenticated: boolean
+        credentials_present: boolean
+        session_verified: boolean
+        session_status: string
+        reauth_command: string | null
+        session_error: { code: string } | null
+      }
+    }
+    expect(missingEnv.verdict).toBe('failed')
+    expect(missingEnv.data.authenticated).toBe(false)
+    expect(missingEnv.data.credentials_present).toBe(false)
+    expect(missingEnv.data.session_verified).toBe(false)
+    expect(missingEnv.data.session_status).toBe('unauthenticated')
+    expect(missingEnv.data.session_error?.code).toBe('AUTH_REQUIRED')
+    expect(missingEnv.data.reauth_command).toBe('aisaaskit login --env sandbox')
   })
 })

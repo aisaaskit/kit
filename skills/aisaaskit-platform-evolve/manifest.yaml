@@ -1,0 +1,87 @@
+id: aisaaskit-platform-evolve
+version: 3.0.1
+layer: L0
+role_group: entry
+stage: M0-M4
+kind: entry
+loop_id: L4_meta_evolve
+work_order_type: evolution
+default_autonomy: A4
+summary: Platform self-evolution entry & Loop 4 (L4_meta_evolve) meta-optimizer covering M0-M4 friction collection, attribution routing, fleet wiki_curate governance, single-variable blind replay, A4 promotion, and skill rollback
+triggers:
+  categories: [meta, platform, evolution, sdk_bug, cli, skills, breaker, routing, evaluation, wiki_curate, knowledge_curation]
+  symptoms: [multi_site_defect, repo_circuit_breaker_open, cron_stale, skill_drift, ghost_delivery, version_drift, skill_gap, model_limitation, high_rework, loop_regression, replay_regression, skill_promotion_requested, wiki_curate, wiki_lint, knowledge_curation]
+requires:
+  skills:
+    - aisaaskit-dev
+  commands:
+    - base.whoami
+    - base.next
+    - base.doctor
+    - ops.meta.next
+    - ops.meta.gate
+    - ops.loops
+    - ops.cluster.status
+    - ops.cluster.breaker.list
+    - ops.cluster.breaker.reset
+    - ops.cluster.category.list
+    - ops.cluster.pause
+    - ops.cluster.resume
+    - ops.cron.list
+    - ops.ticket.list
+    - ops.lock.list
+    - ops.memory.search
+    - console.ai.eval.run
+    - console.ai.eval.compare
+    - console.ai.eval.harvest
+    - console.ai.routing.show
+    - console.ai.routing.set
+    - console.policy.sync
+    - console.cred.exec
+    - skill.list
+    - skill.history
+    - skill.publish
+    - skill.rollback
+    - skill.knowhow.add
+    - skill.sync
+    - skill.install
+    - project.verify
+    - project.logs
+    - growth.breakdown
+    - growth.economics
+    - discover.spy
+    - discover.wiki.index
+    - discover.wiki.read
+    - discover.wiki.write
+    - discover.wiki.query
+    - discover.wiki.compile
+    - discover.wiki.lint
+    - discover.wiki.graduate
+    - discover.wiki.sync
+    - discover.wiki.source.list
+    - discover.wiki.source.add
+    - discover.wiki.export
+    - discover.wiki.topic.list
+    - discover.wiki.topic.promote
+  permissions: [dashboard.read, workspace.write, sdk.audit, patrol.eval, evolution.propose, agent.eval.read, agent.routing.read, logs.read, usage.read, network.read]
+  permission_map:
+    workspace.read: workspace.write
+  step_permissions:
+    ops.cluster.breaker.reset: [dashboard.write]
+    ops.cluster.pause: [dashboard.write]
+    ops.cluster.resume: [dashboard.write]
+    console.ai.eval.run: [agent.eval.run]
+    console.ai.eval.harvest: [agent.eval.harvest]
+    console.ai.routing.set: [agent.routing.write]
+    console.policy.sync: [dashboard.write]
+    skill.publish: [dashboard.write]
+    skill.rollback: [dashboard.write]
+    skill.knowhow.add: [dashboard.write]
+    discover.wiki.write: [dashboard.write]
+    discover.wiki.query: [dashboard.write]
+    discover.wiki.compile: [dashboard.write]
+    discover.wiki.lint: [dashboard.write]
+    discover.wiki.graduate: [dashboard.write]
+    discover.wiki.sync: [dashboard.write]
+    discover.wiki.source.add: [dashboard.write]
+    discover.wiki.topic.promote: [dashboard.write]

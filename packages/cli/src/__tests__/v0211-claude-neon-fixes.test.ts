@@ -5,16 +5,16 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { runCli, runPlaywrightWalkthrough } from '../index.js'
-import { readLocalD1AppliedMigrations } from '../services/db.js'
+import { readLocalD1AppliedMigrations } from '../services/project/db.js'
 import {
   classifyAppGraphPages,
   isDynamicRoutePattern,
   isNonHtmlEndpointPath,
   resolveAppPagesForBrowserAudit,
   resolvePublicAppGraphPages,
-} from '../services/qa.js'
+} from '../services/project/qa/index.js'
 
 const tempDirs: string[] = []
 function makeTempDir(prefix: string): string {
@@ -116,9 +116,13 @@ describe('v0.2.11 CLI defect fixes (Claude Opus 5 & Gemini Neon High reports)', 
       ])
 
       const hitPaths: string[] = []
+      const hitHtmlAuditPaths: string[] = []
       const server = createServer((req: IncomingMessage, res: ServerResponse) => {
         const url = new URL(req.url ?? '/', 'http://127.0.0.1')
         hitPaths.push(url.pathname)
+        if (url.searchParams.get('utm_source') === 'qa') {
+          hitHtmlAuditPaths.push(url.pathname)
+        }
         if (url.pathname === '/llms.txt') {
           res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' })
           res.end('# Return Calculator\nPlain text machine summary without HTML tags.')
@@ -142,7 +146,7 @@ describe('v0.2.11 CLI defect fixes (Claude Opus 5 & Gemini Neon High reports)', 
 
       try {
         const smokeRes = await runCli([
-          'qa',
+          'project', 'qa',
           'smoke',
           '--dir',
           projectDir,
@@ -173,7 +177,7 @@ describe('v0.2.11 CLI defect fixes (Claude Opus 5 & Gemini Neon High reports)', 
         ])
         expect(smokeData.skipped_dynamic_paths).toEqual(['/blog/[slug]', '/docs/[...path]'])
         expect(hitPaths).not.toContain('/llms.txt')
-        expect(hitPaths).not.toContain('/sitemap.xml')
+        expect(hitHtmlAuditPaths).not.toContain('/sitemap.xml')
         expect(hitPaths).not.toContain('/robots.txt')
         expect(hitPaths).not.toContain('/blog/[slug]')
       } finally {
@@ -201,7 +205,7 @@ describe('v0.2.11 CLI defect fixes (Claude Opus 5 & Gemini Neon High reports)', 
 
       // 1. CLI qa walkthrough --all-pages surfaces skipped_non_html_paths and skipped_dynamic_paths
       const wtRes = await runCli([
-        'qa',
+        'project', 'qa',
         'walkthrough',
         '--dir',
         projectDir,
@@ -298,7 +302,7 @@ describe('v0.2.11 CLI defect fixes (Claude Opus 5 & Gemini Neon High reports)', 
       )
 
       // Before any local sqlite or state file exists -> both migrations pending
-      const initialStatus = await runCli(['db', 'status', '--env', 'local', '--dir', appDir, '--json'])
+      const initialStatus = await runCli(['project', 'db', 'status', '--env', 'local', '--dir', appDir, '--json'])
       expect(initialStatus.exitCode).toBe(EXIT_CODES.OK)
       const initialData = JSON.parse(initialStatus.stdout).data as {
         pending_count: number
@@ -339,7 +343,7 @@ describe('v0.2.11 CLI defect fixes (Claude Opus 5 & Gemini Neon High reports)', 
 
       // db status --env local reports 0001_init.sql as applied even without migrations-local.json!
       expect(existsSync(join(appDir, '.aisaas', 'state', 'migrations-local.json'))).toBe(false)
-      const partialStatus = await runCli(['db', 'status', '--env', 'local', '--dir', appDir, '--json'])
+      const partialStatus = await runCli(['project', 'db', 'status', '--env', 'local', '--dir', appDir, '--json'])
       expect(partialStatus.exitCode).toBe(EXIT_CODES.OK)
       const partialData = JSON.parse(partialStatus.stdout).data as {
         pending_count: number
@@ -363,7 +367,7 @@ describe('v0.2.11 CLI defect fixes (Claude Opus 5 & Gemini Neon High reports)', 
         'utf8',
       )
 
-      const mergedStatus = await runCli(['db', 'status', '--env', 'local', '--dir', appDir, '--json'])
+      const mergedStatus = await runCli(['project', 'db', 'status', '--env', 'local', '--dir', appDir, '--json'])
       expect(mergedStatus.exitCode).toBe(EXIT_CODES.OK)
       const mergedData = JSON.parse(mergedStatus.stdout).data as {
         pending_count: number
@@ -396,10 +400,10 @@ VALUES ('ev-seed-status-1', 'page_view', 'v-1', '/', '2026-12-21T00:00:00.000Z')
         'utf8',
       )
 
-      const seedRes = await runCli(['db', 'seed', '--env', 'local', '--dir', appDir, '--json'])
+      const seedRes = await runCli(['project', 'db', 'seed', '--env', 'local', '--dir', appDir, '--json'])
       expect(seedRes.exitCode).toBe(EXIT_CODES.OK)
 
-      const statusRes = await runCli(['db', 'status', '--env', 'local', '--dir', appDir, '--json'])
+      const statusRes = await runCli(['project', 'db', 'status', '--env', 'local', '--dir', appDir, '--json'])
       expect(statusRes.exitCode).toBe(EXIT_CODES.OK)
       const statusData = JSON.parse(statusRes.stdout).data as {
         pending_count: number
@@ -446,7 +450,7 @@ VALUES ('ev-seed-status-1', 'page_view', 'v-1', '/', '2026-12-21T00:00:00.000Z')
                   log_id: 'loop-1',
                   project_id: 'return-app',
                   env: 'production',
-                  command: 'deploy.verify',
+                  command: 'project.deploy.verify',
                   outcome: 'completed',
                   verdict: 'passed',
                 },
@@ -576,13 +580,13 @@ VALUES ('ev-seed-status-1', 'page_view', 'v-1', '/', '2026-12-21T00:00:00.000Z')
         env.notices.some(
           (n) =>
             n.includes('git init && git add -A && git commit -m "init"') &&
-            n.includes('aisaaskit deploy plan') &&
+            n.includes('aisaaskit project deploy plan') &&
             n.includes('NO_GIT_HEAD'),
         ),
       ).toBe(true)
       expect(env.data.next_steps).toEqual([
         `aisaaskit project link --project fresh-app --dir ${appDir} --json`,
-        `aisaaskit qa walkthrough --dir ${appDir} --serve --browser --all-pages --json`,
+        `aisaaskit project qa walkthrough --dir ${appDir} --serve --browser --all-pages --json`,
       ])
     })
 

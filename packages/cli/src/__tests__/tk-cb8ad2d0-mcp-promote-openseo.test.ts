@@ -1,13 +1,13 @@
 import { describe, expect, it } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { runCli } from '../index.js'
 import {
   analyzePromotionGap,
   CURATED_PROMOTE_DIRECTORY,
   type PromoteAppContext,
-} from '../services/promote.js'
-import { runMcpComplianceProbe } from '../services/qa.js'
-import { executeOpenSeoRun } from '../services/openseo-run.js'
+} from '../services/growth/promote.js'
+import { runMcpComplianceProbe } from '../services/project/qa/index.js'
+import { executeOpenSeoRun } from '../services/growth/openseo-run.js'
 
 describe('TK-cb8ad2d0ad40: qa mcp registry slug, promote gap free-tier, and growth openseo run', () => {
   describe('1. qa mcp canonical Registry slug alignment & Glama schema check', () => {
@@ -37,7 +37,7 @@ describe('TK-cb8ad2d0ad40: qa mcp registry slug, promote gap free-tier, and grow
             result: {
               protocolVersion: '2025-03-26',
               capabilities: { tools: {} },
-              serverInfo: { name: opts.serverInfoName ?? 'com.rankcraft/rankcraft-mcp', version: '1.0.0' },
+              serverInfo: { name: opts.serverInfoName ?? 'com.listvaro/listvaro-mcp', version: '1.0.0' },
             },
           })
         }
@@ -65,24 +65,24 @@ describe('TK-cb8ad2d0ad40: qa mcp registry slug, promote gap free-tier, and grow
     }
 
     it('passes when canonical reverse-DNS slug & Glama claim schema align with host', async () => {
-      const report = await runMcpComplianceProbe('https://rankcraft.com/api/mcp', {
-        registrySlug: 'com.rankcraft/rankcraft-mcp',
+      const report = await runMcpComplianceProbe('https://listvaro.com/api/mcp', {
+        registrySlug: 'com.listvaro/listvaro-mcp',
         fetchImpl: makeMockMcpFetch({
-          serverCard: { name: 'com.rankcraft/rankcraft-mcp', version: '1.0.0' },
+          serverCard: { name: 'com.listvaro/listvaro-mcp', version: '1.0.0' },
           glama: { claim: 'claim_tok_123', $schema: 'https://glama.ai/mcp/schemas/connector.json' },
         }),
       })
       expect(report.passed).toBe(true)
-      expect(report.registry_slug).toBe('com.rankcraft/rankcraft-mcp')
+      expect(report.registry_slug).toBe('com.listvaro/listvaro-mcp')
       expect(report.checks.find((c) => c.id === 'mcp.registry_slug_alignment')?.passed).toBe(true)
       expect(report.checks.find((c) => c.id === 'mcp.glama_claim_schema')?.passed).toBe(true)
     })
 
     it('fails when observed or expected Registry slug mismatches host domain', async () => {
-      const report = await runMcpComplianceProbe('https://rankcraft.com/api/mcp', {
+      const report = await runMcpComplianceProbe('https://listvaro.com/api/mcp', {
         fetchImpl: makeMockMcpFetch({
-          serverCard: { name: 'com.wrongdomain/rankcraft-mcp', version: '1.0.0' },
-          serverInfoName: 'com.wrongdomain/rankcraft-mcp',
+          serverCard: { name: 'com.wrongdomain/listvaro-mcp', version: '1.0.0' },
+          serverInfoName: 'com.wrongdomain/listvaro-mcp',
           glama: { maintainers: ['legacy'], $schema: 'https://glama.ai/mcp/schemas/connector.json' },
         }),
       })
@@ -109,16 +109,16 @@ describe('TK-cb8ad2d0ad40: qa mcp registry slug, promote gap free-tier, and grow
 
     it('filters out paid-only and unreliable free-tier targets when freeOnly=true', async () => {
       const app: PromoteAppContext = {
-        app_id: 'rankcraft',
-        name: 'RankCraft',
-        domain: 'rankcraft.com',
-        base_url: 'https://rankcraft.com',
+        app_id: 'listvaro',
+        name: 'Listvaro',
+        domain: 'listvaro.com',
+        base_url: 'https://listvaro.com',
         site_type: 'tool',
         tagline: 'Privacy-first B2B list studio',
         summary: 'Clean and verify CSV lead lists',
         key_routes: ['/'],
         og_image_url: null,
-        pricing_url: 'https://rankcraft.com/pricing',
+        pricing_url: 'https://listvaro.com/pricing',
         has_free_tier: true,
         has_mcp: true,
         has_extension: true,
@@ -157,7 +157,7 @@ describe('TK-cb8ad2d0ad40: qa mcp registry slug, promote gap free-tier, and grow
             id: 1,
             result: {
               structuredContent: {
-                projects: [{ id: '47ebe087-0000-4000-8000-000000000001', domain: 'rankcraft.com' }],
+                projects: [{ id: '47ebe087-0000-4000-8000-000000000001', domain: 'listvaro.com' }],
               },
             },
           })
@@ -213,8 +213,8 @@ describe('TK-cb8ad2d0ad40: qa mcp registry slug, promote gap free-tier, and grow
       const calls: Array<{ tool: string; args: Record<string, unknown> }> = []
       const res = await executeOpenSeoRun(
         {
-          projectId: 'rankcraft',
-          domain: 'rankcraft.com',
+          projectId: 'listvaro',
+          domain: 'listvaro.com',
           env: 'production',
           dryRun: true,
         },
@@ -250,8 +250,8 @@ describe('TK-cb8ad2d0ad40: qa mcp registry slug, promote gap free-tier, and grow
       const calls: Array<{ tool: string; args: Record<string, unknown> }> = []
       const res = await executeOpenSeoRun(
         {
-          projectId: 'rankcraft',
-          domain: 'rankcraft.com',
+          projectId: 'listvaro',
+          domain: 'listvaro.com',
           env: 'production',
           maxCostUsd: 0.1,
           dryRun: false,
@@ -293,8 +293,8 @@ describe('TK-cb8ad2d0ad40: qa mcp registry slug, promote gap free-tier, and grow
       await expect(
         executeOpenSeoRun(
           {
-            projectId: 'rankcraft',
-            domain: 'rankcraft.com',
+            projectId: 'listvaro',
+            domain: 'listvaro.com',
             env: 'production',
             maxCostUsd: 0.01,
             dryRun: false,

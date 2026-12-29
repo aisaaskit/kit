@@ -4,10 +4,10 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { runCli } from '../index.js'
-import { extractExpectedLocalHashedAssets, extractSameOriginStaticAssets } from '../services/deploy.js'
-import { formatSmokeNetworkCause } from '../services/qa.js'
+import { extractExpectedLocalHashedAssets, extractSameOriginStaticAssets } from '../services/project/deploy/index.js'
+import { formatSmokeNetworkCause } from '../services/project/qa/index.js'
 
 const tempDirs: string[] = []
 function makeTempDir(prefix: string): string {
@@ -142,7 +142,7 @@ describe('v0.2.10 P1 fixes: TK-e7154cb1a8b0 & TK-e9c7f6a91303', () => {
       try {
         process.env.AISAAS_VERIFY_MAX_ATTEMPTS = '3'
         const verifyRes = await runCli([
-          'deploy',
+          'project', 'deploy',
           'verify',
           '--env',
           'sandbox',
@@ -265,7 +265,7 @@ describe('v0.2.10 P1 fixes: TK-e7154cb1a8b0 & TK-e9c7f6a91303', () => {
       try {
         process.env.AISAAS_VERIFY_MAX_ATTEMPTS = '2'
         const verifyRes = await runCli([
-          'deploy',
+          'project', 'deploy',
           'verify',
           '--env',
           'sandbox',
@@ -423,7 +423,7 @@ describe('v0.2.10 P1 fixes: TK-e7154cb1a8b0 & TK-e9c7f6a91303', () => {
       try {
         process.env.AISAAS_VERIFY_MAX_ATTEMPTS = '3'
         const verifyRes = await runCli([
-          'deploy',
+          'project', 'deploy',
           'verify',
           '--env',
           'sandbox',
@@ -529,7 +529,7 @@ describe('v0.2.10 P1 fixes: TK-e7154cb1a8b0 & TK-e9c7f6a91303', () => {
       try {
         process.env.AISAAS_VERIFY_MAX_ATTEMPTS = '2'
         const verifyRes = await runCli([
-          'deploy',
+          'project', 'deploy',
           'verify',
           '--env',
           'sandbox',
@@ -609,7 +609,7 @@ describe('v0.2.10 P1 fixes: TK-e7154cb1a8b0 & TK-e9c7f6a91303', () => {
 
       try {
         const smokeRes = await runCli([
-          'qa',
+          'project', 'qa',
           'smoke',
           '--dir',
           projectDir,
@@ -700,7 +700,7 @@ describe('v0.2.10 P1 fixes: TK-e7154cb1a8b0 & TK-e9c7f6a91303', () => {
 
       vi.spyOn(globalThis, 'fetch').mockRejectedValueOnce(fetchFailedErr)
 
-      const singleRes = await runCli(['qa', 'smoke', '--url', 'https://down.example.test', '--json'])
+      const singleRes = await runCli(['project', 'qa', 'smoke', '--url', 'https://down.example.test', '--json'])
       expect(singleRes.exitCode).toBe(EXIT_CODES.EXECUTION_FAILED)
       const singleEnv = JSON.parse(singleRes.stdout) as {
         ok: boolean
@@ -765,7 +765,7 @@ describe('v0.2.10 P1 fixes: TK-e7154cb1a8b0 & TK-e9c7f6a91303', () => {
         )
       })
 
-      const favRes = await runCli(['qa', 'smoke', '--url', 'https://favnet.example.test', '--json'])
+      const favRes = await runCli(['project', 'qa', 'smoke', '--url', 'https://favnet.example.test', '--json'])
       expect(favRes.exitCode).toBe(EXIT_CODES.EXECUTION_FAILED)
       const favEnv = JSON.parse(favRes.stdout) as {
         error: { code: string; retryable: boolean }
@@ -794,7 +794,7 @@ describe('v0.2.10 P1 fixes: TK-e7154cb1a8b0 & TK-e9c7f6a91303', () => {
           headers: { 'content-type': 'text/html' },
         })
       })
-      const httpFailRes = await runCli(['qa', 'smoke', '--url', 'https://missing.example.test', '--json'])
+      const httpFailRes = await runCli(['project', 'qa', 'smoke', '--url', 'https://missing.example.test', '--json'])
       expect(httpFailRes.exitCode).toBe(EXIT_CODES.GATE_FAILED)
       const httpFailEnv = JSON.parse(httpFailRes.stdout) as {
         error: { code: string; retryable: boolean }

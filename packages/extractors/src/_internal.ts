@@ -194,40 +194,151 @@ export async function readBoundedBytes(
   return { bytes: out, truncated: false }
 }
 
+export async function readTruncatedText(
+  response: Response,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<string> {
+  if (signal?.aborted) {
+    await cancelResponseQuietly(response)
+    throw signal.reason ?? new DOMException('Aborted', 'AbortError')
+  }
+
+  if (maxBytes <= 0) {
+    await cancelResponseQuietly(response)
+    return ''
+  }
+
+  if (!response.body) {
+    const contentLengthHeader = response.headers.get('content-length')
+    if (contentLengthHeader) {
+      const declared = Number(contentLengthHeader)
+      if (Number.isFinite(declared) && declared > maxBytes) {
+        await cancelResponseQuietly(response)
+        throw new Error(`Response body exceeds maxBytes limit (${declared} > ${maxBytes})`)
+      }
+    }
+
+    let onAbort: (() => void) | null = null
+    const abortPromise = signal
+      ? new Promise<never>((_, reject) => {
+          onAbort = () => {
+            reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+          }
+          if (signal.aborted) {
+            onAbort()
+          } else {
+            signal.addEventListener('abort', onAbort, { once: true })
+          }
+        })
+      : null
+    abortPromise?.catch(() => {})
+    try {
+      const buf = abortPromise
+        ? await Promise.race([response.arrayBuffer(), abortPromise])
+        : await response.arrayBuffer()
+      if (signal?.aborted) {
+        throw signal.reason ?? new DOMException('Aborted', 'AbortError')
+      }
+      const sliced = buf.byteLength > maxBytes ? buf.slice(0, maxBytes) : buf
+      return new TextDecoder('utf-8', { fatal: false }).decode(sliced)
+    } finally {
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort)
+    }
+  }
+
+  const reader = response.body.getReader()
+  let onAbort: (() => void) | null = null
+  const abortPromise = signal
+    ? new Promise<never>((_, reject) => {
+        onAbort = () => {
+          reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+          void reader.cancel().catch(() => {})
+        }
+        if (signal.aborted) {
+          onAbort()
+        } else {
+          signal.addEventListener('abort', onAbort, { once: true })
+        }
+      })
+    : null
+  abortPromise?.catch(() => {})
+
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    while (true) {
+      if (signal?.aborted) {
+        await reader.cancel().catch(() => {})
+        throw signal.reason ?? new DOMException('Aborted', 'AbortError')
+      }
+      const readPromise = reader.read()
+      const { done, value } = abortPromise
+        ? await Promise.race([readPromise, abortPromise])
+        : await readPromise
+      if (signal?.aborted) {
+        await reader.cancel().catch(() => {})
+        throw signal.reason ?? new DOMException('Aborted', 'AbortError')
+      }
+      if (done) break
+      if (!value) continue
+      const remaining = maxBytes - total
+      if (remaining <= 0) {
+        await reader.cancel().catch(() => {})
+        break
+      }
+      if (value.byteLength > remaining) {
+        chunks.push(value.subarray(0, remaining))
+        total += remaining
+        await reader.cancel().catch(() => {})
+        break
+      }
+      chunks.push(value)
+      total += value.byteLength
+    }
+  } finally {
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort)
+    try {
+      reader.releaseLock()
+    } catch {
+      // Ignore release errors after cancellation.
+    }
+  }
+
+  const out = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    out.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return new TextDecoder('utf-8', { fatal: false }).decode(out)
+}
+
+export const DEFAULT_MAX_JSON_BYTES = 4 * 1024 * 1024
+
 export async function readJsonWithAbort<T = unknown>(
   response: Response,
   signal?: AbortSignal,
+  maxBytes = DEFAULT_MAX_JSON_BYTES,
 ): Promise<T | null> {
   if (signal?.aborted) {
     await cancelResponseQuietly(response)
     throw signal.reason ?? new DOMException('Aborted', 'AbortError')
   }
-  if (!signal) {
+  if (
+    !response.body &&
+    typeof response.arrayBuffer !== 'function' &&
+    typeof response.json === 'function'
+  ) {
     return (await response.json().catch(() => null)) as T | null
   }
-  let onAbort: (() => void) | null = null
-  const abortPromise = new Promise<never>((_, reject) => {
-    onAbort = () => {
-      reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
-      void cancelResponseQuietly(response)
-    }
-    signal.addEventListener('abort', onAbort, { once: true })
-  })
-  abortPromise.catch(() => {})
+  const { bytes } = await readBoundedBytes(response, maxBytes, signal)
+  const rawText = new TextDecoder('utf-8', { fatal: false }).decode(bytes).replace(/^\uFEFF/, '')
+  if (!rawText.trim()) return null
   try {
-    const parsed = await Promise.race([
-      response.json().catch((err) => {
-        if (signal.aborted) throw signal.reason ?? err
-        return null
-      }),
-      abortPromise,
-    ])
-    if (signal.aborted) {
-      throw signal.reason ?? new DOMException('Aborted', 'AbortError')
-    }
-    return parsed as T | null
-  } finally {
-    if (onAbort) signal.removeEventListener('abort', onAbort)
+    return JSON.parse(rawText) as T
+  } catch {
+    return null
   }
 }
 

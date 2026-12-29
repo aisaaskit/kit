@@ -6,23 +6,10 @@ import { buttonClasses } from '../components/ui/button'
 import { Card, CardContent, CardFooter, CardHeader, CardTitle } from '../components/ui/card'
 import { PRICING_FAQ_ITEMS } from '../data/landing'
 import { useAuth, type PlanInfo } from '../lib/auth'
+import { isIncludedInActivePlan, isPlanActive, isRepeatablePlan } from '../lib/billing-plan-state'
 import { cn } from '../lib/cn'
 import { Link } from '../lib/router'
-
-const FALLBACK_PLANS: Record<string, { label: string; price: string; suffix: string }> = {
-  pro_monthly: { label: 'Pro Monthly', price: '$19', suffix: '/ month' },
-  lifetime: { label: 'Lifetime Pass', price: '$49', suffix: 'one-time' },
-}
-
-function formatPlanPrice(plan: PlanInfo | undefined, planId: string): { price: string; suffix: string } {
-  const fb = FALLBACK_PLANS[planId] ?? { price: '$19', suffix: '/ month' }
-  if (typeof plan?.amount_cents === 'number' && plan.amount_cents > 0) {
-    const dollars = Math.round(plan.amount_cents / 100)
-    const suffix = plan.interval === 'month' ? '/ month' : 'one-time'
-    return { price: `$${dollars}`, suffix }
-  }
-  return { price: fb.price, suffix: fb.suffix }
-}
+import { formatPlanPrice, PRICING_PLANS } from '../../../shared/pricing'
 
 export function PricingPage() {
   const { authenticated, availablePlans, activePlan, pro } = useAuth()
@@ -45,6 +32,7 @@ export function PricingPage() {
   }, [availablePlans.length])
 
   const plans = availablePlans.length > 0 ? availablePlans : fallbackPlans
+  const extraPlans = plans.filter((p) => p.id !== 'pro_monthly' && p.id !== 'lifetime')
   const findPlan = (id: string) => plans.find((p) => p.id === id)
 
   const monthlyPlan = findPlan('pro_monthly')
@@ -58,6 +46,14 @@ export function PricingPage() {
   const lifetimeConfigured = isPlanConfigured(lifetimePlan)
   const monthlyPrice = formatPlanPrice(monthlyPlan, 'pro_monthly')
   const lifetimePrice = formatPlanPrice(lifetimePlan, 'lifetime')
+  const monthlyActive = isPlanActive(pro, activePlan, 'pro_monthly')
+  const lifetimeActive = isPlanActive(pro, activePlan, 'lifetime')
+  const monthlyIncludedInActive = isIncludedInActivePlan(
+    pro,
+    activePlan,
+    'pro_monthly',
+    monthlyPlan,
+  )
 
   return (
     <article>
@@ -80,7 +76,7 @@ export function PricingPage() {
         <Card className="flex flex-col justify-between">
           <div>
             <CardHeader>
-              <div className="mb-2 min-h-6" />
+              <div className="mb-2 flex min-h-7 flex-wrap items-center gap-2" />
               <CardTitle>Free</CardTitle>
               <p className="mt-2 mb-1">
                 <strong className="text-3xl font-bold tracking-tight text-zinc-950 tabular-nums">$0</strong>{' '}
@@ -124,18 +120,18 @@ export function PricingPage() {
         >
           <div>
             <CardHeader>
-              <div className="mb-2 flex min-h-6 flex-wrap items-center gap-2">
-                <Badge variant="default">Recommended</Badge>
+              <div className="mb-2 flex min-h-7 flex-wrap items-center gap-2">
+                <Badge variant="solid">Recommended</Badge>
                 {!monthlyConfigured && (
                   <Badge variant="outline" data-plan-badge="pro_monthly">
                     Coming Soon
                   </Badge>
                 )}
-                {pro && activePlan === 'pro_monthly' && (
+                {monthlyActive && (
                   <Badge variant="success">Current Plan</Badge>
                 )}
               </div>
-              <CardTitle>{monthlyPlan?.label || 'Pro Monthly'}</CardTitle>
+              <CardTitle>{monthlyPlan?.label || PRICING_PLANS.pro_monthly.label}</CardTitle>
               <p className="mt-2 mb-1">
                 <strong className="text-3xl font-bold tracking-tight text-zinc-950 tabular-nums">
                   {monthlyPrice.price}
@@ -169,13 +165,27 @@ export function PricingPage() {
           </div>
           <CardFooter>
             {monthlyConfigured ? (
-              <Link
-                to="/billing?plan=pro_monthly"
-                data-pricing-cta="pro_monthly"
-                className={buttonClasses('default', 'md', 'w-full')}
-              >
-                {pro && activePlan === 'pro_monthly' ? 'Manage Plan' : 'Choose Pro Monthly'}
-              </Link>
+              monthlyActive ? (
+                <Link
+                  to="/account"
+                  data-pricing-cta="pro_monthly"
+                  className={buttonClasses('outline', 'md', 'w-full')}
+                >
+                  Manage Plan
+                </Link>
+              ) : (
+                <Link
+                  to={monthlyIncludedInActive ? '/account' : '/billing?plan=pro_monthly'}
+                  data-pricing-cta="pro_monthly"
+                  className={buttonClasses(
+                    monthlyIncludedInActive ? 'outline' : 'default',
+                    'md',
+                    'w-full',
+                  )}
+                >
+                  {monthlyIncludedInActive ? 'Included in Lifetime' : 'Choose Pro Monthly'}
+                </Link>
+              )
             ) : (
               <span
                 aria-disabled="true"
@@ -198,17 +208,17 @@ export function PricingPage() {
         >
           <div>
             <CardHeader>
-              <div className="mb-2 flex min-h-6 flex-wrap items-center gap-2">
+              <div className="mb-2 flex min-h-7 flex-wrap items-center gap-2">
                 {!lifetimeConfigured && (
                   <Badge variant="outline" data-plan-badge="lifetime">
                     Coming Soon
                   </Badge>
                 )}
-                {pro && activePlan === 'lifetime' && (
+                {lifetimeActive && (
                   <Badge variant="success">Current Plan</Badge>
                 )}
               </div>
-              <CardTitle>{lifetimePlan?.label || 'Lifetime Pass'}</CardTitle>
+              <CardTitle>{lifetimePlan?.label || PRICING_PLANS.lifetime.label}</CardTitle>
               <p className="mt-2 mb-1">
                 <strong className="text-3xl font-bold tracking-tight text-zinc-950 tabular-nums">
                   {lifetimePrice.price}
@@ -239,11 +249,11 @@ export function PricingPage() {
           <CardFooter>
             {lifetimeConfigured ? (
               <Link
-                to="/billing?plan=lifetime"
+                to={lifetimeActive ? '/account' : '/billing?plan=lifetime'}
                 data-pricing-cta="lifetime"
                 className={buttonClasses('outline', 'md', 'w-full')}
               >
-                {pro && activePlan === 'lifetime' ? 'Manage Plan' : 'Buy Lifetime Pass'}
+                {lifetimeActive ? 'Manage Plan' : 'Buy Lifetime Pass'}
               </Link>
             ) : (
               <span
@@ -257,6 +267,114 @@ export function PricingPage() {
           </CardFooter>
         </Card>
       </section>
+
+      {extraPlans.length > 0 && (
+        <section className="mt-10" aria-label="Credit packs and add-ons" data-addon-plans-section>
+          <div className="mb-4 max-w-2xl">
+            <h2 className="m-0 text-xl font-semibold tracking-tight text-zinc-950">
+              Credit Packs &amp; Add-ons
+            </h2>
+            <p className="m-0 mt-1 text-sm text-zinc-600">
+              Need extra usage without changing your plan? Top up with repeatable one-time credit packs.
+            </p>
+          </div>
+          <div className="grid grid-cols-1 gap-5 md:grid-cols-2 lg:grid-cols-3">
+            {extraPlans.map((plan) => {
+              const configured = isPlanConfigured(plan)
+              const repeatable = isRepeatablePlan(plan)
+              const isActive = !repeatable && isPlanActive(pro, activePlan, plan.id)
+              const includedInActive = isIncludedInActivePlan(pro, activePlan, plan.id, plan)
+              const price = formatPlanPrice(plan, plan.id)
+              return (
+                <Card
+                  key={plan.id}
+                  data-plan-card={plan.id}
+                  data-plan-state={configured ? 'configured' : 'unconfigured'}
+                  className={cn(
+                    'flex flex-col justify-between',
+                    !configured && 'opacity-75',
+                  )}
+                >
+                  <div>
+                    <CardHeader>
+                      <div className="mb-2 flex min-h-7 flex-wrap items-center gap-2">
+                        <Badge variant="outline">
+                          {repeatable ? 'Top-up Pack' : 'Add-on'}
+                        </Badge>
+                        {isActive && (
+                          <Badge variant="success">Current Plan</Badge>
+                        )}
+                        {!configured && (
+                          <Badge variant="outline" data-plan-badge={plan.id}>
+                            Coming Soon
+                          </Badge>
+                        )}
+                      </div>
+                      <CardTitle>{plan.label || plan.id}</CardTitle>
+                      <p className="mt-2 mb-1">
+                        <strong className="text-3xl font-bold tracking-tight text-zinc-950 tabular-nums">
+                          {price.price}
+                        </strong>{' '}
+                        <span className="text-sm text-zinc-500">{price.suffix}</span>
+                      </p>
+                      <p className="m-0 text-sm text-zinc-600">
+                        {typeof plan.credits === 'number' && plan.credits > 0
+                          ? `One-time pack of ${plan.credits.toLocaleString()} credits that stacks with your account.`
+                          : 'One-time workspace add-on pack.'}
+                      </p>
+                    </CardHeader>
+                    <CardContent>
+                      <ul className="m-0 list-none space-y-2 p-0 text-sm text-zinc-700">
+                        {typeof plan.credits === 'number' && plan.credits > 0 && (
+                          <li className="flex items-start gap-2">
+                            <Check className="mt-0.5 h-4 w-4 shrink-0 text-zinc-900" aria-hidden="true" />
+                            <span>{plan.credits.toLocaleString()} credits added immediately</span>
+                          </li>
+                        )}
+                        {repeatable && (
+                          <li className="flex items-start gap-2">
+                            <Check className="mt-0.5 h-4 w-4 shrink-0 text-zinc-900" aria-hidden="true" />
+                            <span>Repeatable top-up — buy again anytime</span>
+                          </li>
+                        )}
+                      </ul>
+                    </CardContent>
+                  </div>
+                  <CardFooter>
+                    {configured ? (
+                      <Link
+                        to={
+                          isActive || includedInActive
+                            ? '/account'
+                            : `/billing?plan=${encodeURIComponent(plan.id)}`
+                        }
+                        data-pricing-cta={plan.id}
+                        className={buttonClasses('outline', 'md', 'w-full')}
+                      >
+                        {isActive
+                          ? 'Manage Plan'
+                          : includedInActive
+                            ? 'Included in Lifetime'
+                            : repeatable
+                              ? `Buy ${plan.label || plan.id}`
+                              : `Choose ${plan.label || plan.id}`}
+                      </Link>
+                    ) : (
+                      <span
+                        aria-disabled="true"
+                        data-pricing-cta={plan.id}
+                        className={buttonClasses('outline', 'md', 'w-full opacity-55 pointer-events-none')}
+                      >
+                        Coming Soon
+                      </span>
+                    )}
+                  </CardFooter>
+                </Card>
+              )
+            })}
+          </div>
+        </section>
+      )}
 
       <div className="mt-14">
         <FaqAccordion

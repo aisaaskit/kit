@@ -6,7 +6,10 @@ import {
   defineAction,
   defineConfig,
   defineTracking,
+  executeActionWithParsedInput,
+  FirstPartyEventSchema,
   sha256Hex,
+  UsageCostRecordSchema,
 } from '../index.js'
 
 describe('@aisaaskit/core: sha256Hex', () => {
@@ -25,8 +28,8 @@ describe('@aisaaskit/core: defineConfig', () => {
       layout: 'tool-first',
       envs: {
         local: { domain: 'localhost:4321', robotsNoIndex: true },
-        sandbox: { domain: 'sandbox.shopguard.com', d1DatabaseId: 'd1-sb', r2Bucket: 'r2-sb' },
-        production: { domain: 'shopguard.com', d1DatabaseId: 'd1-prod', r2Bucket: 'r2-prod' },
+        sandbox: { domain: 'sandbox.dtcshield.com', d1DatabaseId: 'd1-sb', r2Bucket: 'r2-sb' },
+        production: { domain: 'dtcshield.com', d1DatabaseId: 'd1-prod', r2Bucket: 'r2-prod' },
       },
       plugins: ['@aisaaskit/plugin-ml'],
       billing: {
@@ -87,6 +90,140 @@ describe('@aisaaskit/core: defineConfig', () => {
         },
       }),
     ).toThrow(/same D1 database ID/)
+  })
+
+  it('normalizes both classic and modern template config shapes while preserving dual fields and enforcing secret/validation guards', async () => {
+    // 1. Modern template format -> exposes both modern and canonical fields
+    const modern = defineConfig({
+      projectId: 'my-modern-app',
+      name: 'My Modern App',
+      template: 'tool-first',
+      domains: {
+        local: 'http://localhost:4321',
+        sandbox: 'https://sandbox.mymodernapp.com',
+        production: 'https://mymodernapp.com',
+      },
+      channels: ['web', 'mcp'],
+      capabilities: ['analytics', 'seo', 'auth', 'billing'],
+      plugins: [],
+    })
+    expect(modern.projectId).toBe('my-modern-app')
+    expect(modern.project_id).toBe('my-modern-app')
+    expect(modern.template).toBe('tool-first')
+    expect(modern.layout).toBe('tool-first')
+    expect(modern.domains).toEqual({
+      local: 'http://localhost:4321',
+      sandbox: 'https://sandbox.mymodernapp.com',
+      production: 'https://mymodernapp.com',
+    })
+    expect(modern.envs).toEqual({
+      local: { domain: 'http://localhost:4321' },
+      sandbox: { domain: 'https://sandbox.mymodernapp.com' },
+      production: { domain: 'https://mymodernapp.com' },
+    })
+    expect(modern.channels).toEqual(['web', 'mcp'])
+    expect(modern.capabilities).toEqual(['analytics', 'seo', 'auth', 'billing'])
+    expect(Object.isFrozen(modern)).toBe(true)
+
+    // 2. Classic format -> also exposes modern mirror fields (projectId, template, domains, channels, capabilities)
+    const classic = defineConfig({
+      project_id: 'classic-portal',
+      layout: 'game-portal',
+      envs: {
+        local: { domain: 'localhost:4321', robotsNoIndex: true },
+        production: { domain: 'games.example.com', r2Bucket: 'games-prod' },
+      },
+    })
+    expect(classic.project_id).toBe('classic-portal')
+    expect(classic.projectId).toBe('classic-portal')
+    expect(classic.layout).toBe('game-portal')
+    expect(classic.template).toBe('game-portal')
+    expect(classic.domains).toEqual({
+      local: 'localhost:4321',
+      production: 'games.example.com',
+    })
+    expect(classic.channels).toEqual([])
+    expect(classic.capabilities).toEqual([])
+
+    // 3. Direct import of both upgraded starter templates (with literal '{{APP_SLUG}}') succeeds
+    const toolFirstTemplateCfg = (await import('../../../../templates/tool-first/aisaas.config.js'))
+      .default
+    expect(toolFirstTemplateCfg.projectId).toBe('{{APP_SLUG}}')
+    expect(toolFirstTemplateCfg.project_id).toBe('{{APP_SLUG}}')
+    expect(toolFirstTemplateCfg.template).toBe('tool-first')
+    expect(toolFirstTemplateCfg.layout).toBe('tool-first')
+    expect(toolFirstTemplateCfg.capabilities).toEqual(['analytics', 'seo', 'auth', 'billing'])
+
+    const gamePortalTemplateCfg = (
+      await import('../../../../templates/game-portal/aisaas.config.js')
+    ).default
+    expect(gamePortalTemplateCfg.projectId).toBe('{{APP_SLUG}}')
+    expect(gamePortalTemplateCfg.template).toBe('game-portal')
+    expect(gamePortalTemplateCfg.layout).toBe('game-portal')
+    expect(gamePortalTemplateCfg.capabilities).toEqual(['analytics', 'seo'])
+
+    // 4. Negative tests: plaintext secrets in modern config, conflicting dual fields, shared modern domains, missing envs/domains, invalid slug
+    expect(() =>
+      defineConfig({
+        projectId: 'secret-leak-modern',
+        template: 'tool-first',
+        domains: { local: 'http://localhost:4321' },
+        meta: { stripeKey: 'sk_live_1234567890abcdef1234' },
+      }),
+    ).toThrow(/SECRET_IN_CONFIG|Plaintext secret|secret reference/i)
+
+    expect(() =>
+      defineConfig({
+        project_id: 'slug-a',
+        projectId: 'slug-b',
+        template: 'tool-first',
+        domains: { local: 'http://localhost:4321' },
+      }),
+    ).toThrow(/project_id.*projectId.*must match/i)
+
+    expect(() =>
+      defineConfig({
+        projectId: 'layout-conflict',
+        layout: 'tool-first',
+        template: 'game-portal',
+        domains: { local: 'http://localhost:4321' },
+      }),
+    ).toThrow(/layout.*template.*must match/i)
+
+    expect(() =>
+      defineConfig({
+        projectId: 'domain-conflict',
+        template: 'tool-first',
+        envs: { production: { domain: 'alpha.example.com' } },
+        domains: { production: 'https://beta.example.com' },
+      }),
+    ).toThrow(/envs\.production\.domain.*domains\.production.*must match/i)
+
+    expect(() =>
+      defineConfig({
+        projectId: 'shared-modern-domains',
+        template: 'tool-first',
+        domains: {
+          sandbox: 'https://app.example.com/',
+          production: 'http://APP.EXAMPLE.COM',
+        },
+      }),
+    ).toThrow(/same domain/i)
+
+    expect(() =>
+      defineConfig({
+        projectId: 'Invalid_Uppercase_Slug!',
+        template: 'tool-first',
+        domains: { local: 'http://localhost:4321' },
+      }),
+    ).toThrow(/lowercase alphanumeric with hyphens/)
+
+    expect(() =>
+      defineConfig({
+        projectId: 'no-envs-at-all',
+        template: 'tool-first',
+      }),
+    ).toThrow(/At least one environment must be configured/)
   })
 })
 
@@ -324,5 +461,141 @@ describe('@aisaaskit/core: defineTracking & compileTrackingArtifacts', () => {
       device_class: 'phone',
       session_id: 'sess-999',
     })
+  })
+})
+
+describe('@aisaaskit/core: A06 action input transforms run exactly once', () => {
+  const cases = [
+    { label: 'identity', fn: (x: string): string | number => x, expected: '42' },
+    { label: 'number', fn: (x: string): string | number => Number(x), expected: 42 },
+    { label: 'append', fn: (x: string): string | number => `${x}!`, expected: '42!' },
+  ] as const
+
+  function makeProbe(fn: (x: string) => string | number, auth: 'public' | 'required' = 'public') {
+    const counts = { transform: 0, handler: 0 }
+    const action = defineAction({
+      name: 'probe',
+      summary: 'Transform probe',
+      input: z.object({
+        x: z.string().transform((x) => {
+          counts.transform++
+          return fn(x)
+        }),
+      }),
+      output: z.union([z.string(), z.number()]),
+      effect: 'read',
+      auth,
+      expose: { http: 'POST /probe' },
+      handler: (ctx, { x }) => {
+        counts.handler++
+        return ctx.done(x)
+      },
+    })
+    return { action, counts }
+  }
+
+  for (const c of cases) {
+    it(`execute(raw) and executeActionWithParsedInput(parsed) both transform once (${c.label})`, async () => {
+      const direct = makeProbe(c.fn)
+      const res = await direct.action.execute({ requestId: 'r', operationId: 'o' }, { x: '42' })
+      expect(res.data).toStrictEqual(c.expected)
+      expect(direct.counts).toEqual({ transform: 1, handler: 1 })
+
+      const server = makeProbe(c.fn)
+      const parsed = server.action.parseInput({ x: '42' })
+      const res2 = await executeActionWithParsedInput(server.action, { requestId: 'r', operationId: 'o' }, parsed)
+      expect(res2.data).toStrictEqual(c.expected)
+      expect(server.counts).toEqual({ transform: 1, handler: 1 })
+    })
+  }
+
+  it('parsed-input path still enforces auth and output validation, and rejects non-defineAction objects', async () => {
+    const guarded = makeProbe((x) => x, 'required')
+    await expect(
+      executeActionWithParsedInput(guarded.action, { requestId: 'r', operationId: 'o' }, { x: '42' }),
+    ).rejects.toMatchObject({ code: 'UNAUTHORIZED' })
+    expect(guarded.counts.handler).toBe(0)
+
+    const badOut = defineAction({
+      name: 'badOut',
+      summary: 'Returns invalid output',
+      input: z.object({ x: z.string() }),
+      output: z.number(),
+      effect: 'read',
+      auth: 'public',
+      handler: (ctx) => ctx.done('nope' as unknown as number),
+    })
+    await expect(
+      executeActionWithParsedInput(badOut, { requestId: 'r', operationId: 'o' }, { x: '1' }),
+    ).rejects.toMatchObject({ code: 'INTERNAL_ERROR' })
+
+    const forged = { ...badOut } as typeof badOut
+    await expect(
+      executeActionWithParsedInput(forged, { requestId: 'r', operationId: 'o' }, { x: '1' }),
+    ).rejects.toMatchObject({ code: 'INTERNAL_ERROR' })
+
+    // Public execute still validates raw input
+    const p = makeProbe((x) => x)
+    await expect(p.action.execute({ requestId: 'r', operationId: 'o' }, { x: 42 })).rejects.toMatchObject({
+      code: 'VALIDATION_ERROR',
+    })
+    expect(p.counts.handler).toBe(0)
+  })
+})
+
+describe('@aisaaskit/core: P0-07 tracking schemas operation_id / attempt_id consistency', () => {
+  it('supports optional attempt_id on FirstPartyEventSchema and enforces non-blank operation_id/attempt_id on cost records', () => {
+    const baseEvent = {
+      event_id: 'ev-1',
+      project_id: 'demo',
+      env: 'sandbox' as const,
+      event_name: 'extractor_succeeded',
+      occurred_at: '2026-12-27T08:00:00.000Z',
+      actor_key: 'u:1',
+      visitor_id: 'v:1',
+      operation_id: 'ext_op_001',
+      path: '/api/extract/analyze',
+    }
+    expect(FirstPartyEventSchema.parse(baseEvent).attempt_id).toBeUndefined()
+    expect(
+      FirstPartyEventSchema.parse({ ...baseEvent, attempt_id: 'att_001' }),
+    ).toMatchObject({
+      operation_id: 'ext_op_001',
+      attempt_id: 'att_001',
+    })
+    expect(FirstPartyEventSchema.safeParse({ ...baseEvent, attempt_id: '   ' }).success).toBe(false)
+    expect(FirstPartyEventSchema.safeParse({ ...baseEvent, operation_id: '   ' }).success).toBe(
+      false,
+    )
+
+    const validCost = UsageCostRecordSchema.parse({
+      project_id: 'demo',
+      env: 'sandbox',
+      operation_id: 'ext_op_001',
+      attempt_id: 'att_001',
+      actor_key: 'u:1',
+      feature: 'extract.analyze',
+      provider: 'openrouter',
+      model: 'openai/gpt-4o-mini',
+      tokens_in: 50,
+      tokens_out: 20,
+      cost_usd: 0.0001,
+      latency_ms: 85,
+      ok: true,
+      error_code: null,
+      schema_ok: true,
+      guardrail_passed: true,
+      occurred_at: '2026-12-27T08:00:00.000Z',
+    })
+    expect(validCost.operation_id).toBe('ext_op_001')
+    expect(validCost.attempt_id).toBe('att_001')
+    expect(validCost.ok).toBe(true)
+
+    expect(
+      UsageCostRecordSchema.safeParse({ ...validCost, operation_id: '   ' }).success,
+    ).toBe(false)
+    expect(
+      UsageCostRecordSchema.safeParse({ ...validCost, attempt_id: '   ' }).success,
+    ).toBe(false)
   })
 })

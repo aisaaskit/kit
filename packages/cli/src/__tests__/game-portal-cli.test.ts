@@ -4,10 +4,10 @@ import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import ts from 'typescript'
 import { afterEach, describe, expect, it } from 'vitest'
-import { compareSemver, EXIT_CODES } from '@aisaaskit/core/contracts'
+import { compareSemver, EXIT_CODES } from '@aisaaskit/contracts'
 import { resolveTemplatesDir } from '../core/constants.js'
 import { runCli } from '../index.js'
-import { auditProjectSeoGeo } from '../services/seo-audit.js'
+import { auditProjectSeoGeo } from '../services/project/seo-audit.js'
 
 function loadTranspiledCjsModule(
   filePath: string,
@@ -59,16 +59,17 @@ describe('game-portal template, seo-audit root entry, and plugin gate data prese
     expect(initEnv.ok).toBe(true)
     expect(initEnv.data.template).toBe('game-portal')
 
-    const seoRes = await runCli(['qa', 'seo', '--dir', appDir, '--json'], { cwd: root })
+    const seoRes = await runCli(['project', 'qa', 'seo', '--dir', appDir, '--json'], { cwd: root })
     expect(seoRes.exitCode).toBe(EXIT_CODES.OK)
     const seoEnv = JSON.parse(seoRes.stdout)
     expect(seoEnv.data.passed).toBe(true)
-    expect(seoEnv.data.passed_count).toBe(23)
+    expect(seoEnv.data.passed_count).toBe(24)
     expect(seoEnv.data.failed_count).toBe(0)
     const checkIds = (seoEnv.data.checks as Array<{ id: string }>).map((c) => c.id)
     expect(checkIds).toEqual(
       expect.arrayContaining([
         'seo.no_placeholder_og',
+        'geo.faq_details_semantic_alignment',
         'seo.max_image_preview_large',
         'seo.serp_thumbnail_ready',
         'geo.ai_crawler_policy',
@@ -319,5 +320,115 @@ const faqJsonLd = { '@type': 'FAQPage', mainEntity: items.map((item) => ({ name:
     expect(env.ok).toBe(false)
     expect(env.verdict).toBe('failed')
     expect(env.data).toEqual({ failedAssertions: ['ASYNC_CLS_ZERO'], asyncClsScore: 0.012 })
+  })
+
+  it('game-portal template uses DOM h1Text assertion (rejects wrong title), ships interactive play pages and >= 60-word instructions (B10)', () => {
+    const templateDir = resolve(resolveTemplatesDir(), 'game-portal')
+    const portalTestSrc = readFileSync(join(templateDir, 'tests', 'portal.test.ts'), 'utf8')
+    expect(portalTestSrc).toContain('function h1Text(')
+    expect(portalTestSrc).toContain("expect(h1Text(html)).toBe('Play Water Sort Alchemy')")
+
+    // Verify h1Text strips React SSR comment boundaries while rejecting wrong headings
+    const extractH1 = (html: string) => {
+      const m = /<h1\b[^>]*>([\s\S]*?)<\/h1>/i.exec(html)
+      if (!m) return null
+      return m[1]!.replace(/<!--[\s\S]*?-->/g, '').replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim()
+    }
+    const reactSsrHtml = '<h1 class="text-2xl">Play <!-- -->Water Sort Alchemy</h1>'
+    expect(extractH1(reactSsrHtml)).toBe('Play Water Sort Alchemy')
+    expect(extractH1(reactSsrHtml)).not.toBe('Play Wrong Game')
+
+    const playPageSrc = readFileSync(
+      join(templateDir, 'web', 'src', 'pages', 'GamePlayPage.tsx'),
+      'utf8',
+    )
+    expect(playPageSrc).toContain('How to play {game.title}')
+    expect(playPageSrc).toContain('drawPlayableCanvas')
+    expect(playPageSrc).toContain('data-game-moves')
+    expect(playPageSrc).toContain('data-game-score')
+    expect(playPageSrc).toContain('applyInput(')
+
+    // B10 R2: portal.test.ts h1Text must decode common HTML entities (&amp;, &#x27;, &quot;, &lt;, &gt;)
+    expect(portalTestSrc).toMatch(/&amp;/)
+    expect(portalTestSrc).toMatch(/&#x27;/)
+    expect(portalTestSrc).toMatch(/&quot;/)
+    expect(portalTestSrc).toMatch(/&lt;/)
+    expect(portalTestSrc).toMatch(/&gt;/)
+
+    // Execute h1Text extracted from portal.test.ts directly on entity-encoded React SSR markup
+    const h1Match = /function h1Text\(html: string\): string \| null \{[\s\S]*?\n\}/.exec(portalTestSrc)
+    expect(h1Match).not.toBeNull()
+    const entityMapMatch = /const HTML_ENTITIES[\s\S]*?\n\}/.exec(portalTestSrc)
+    const h1Js = ts.transpileModule(
+      `${entityMapMatch?.[0] ?? ''}\n${h1Match![0]}\nmodule.exports = { h1Text }`,
+      { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } },
+    ).outputText
+    const h1Mod = { exports: {} as { h1Text?: (html: string) => string | null } }
+    new Function('module', 'exports', h1Js)(h1Mod, h1Mod.exports)
+    expect(
+      h1Mod.exports.h1Text!(
+        '<h1>About <!-- -->Tom &amp; Jerry&#x27;s &quot;Arcade&quot; &lt;1&gt;</h1>',
+      ),
+    ).toBe('About Tom & Jerry\'s "Arcade" <1>')
+
+    // B10 R2: GamePlayPage keydown must not hijack Space/Enter on interactive controls (button/a/input/textarea/select)
+    expect(playPageSrc).toMatch(/button|closest\s*\(/)
+    for (const tag of ['button', 'a', 'input', 'textarea', 'select']) {
+      expect(playPageSrc, `GamePlayPage keydown guard must handle <${tag}>`).toMatch(
+        new RegExp(`['",\\s]${tag}['",\\s]`),
+      )
+    }
+    const keyGuardMatch = /const isInteractiveElement = [\s\S]*?const onKeyDown = \(e: KeyboardEvent\) => \{[\s\S]*?\n    \}/.exec(
+      playPageSrc,
+    )
+    expect(keyGuardMatch).not.toBeNull()
+    const keyGuardJs = ts.transpileModule(
+      `const actions: string[] = []
+function applyInput(code: string) { actions.push(code) }
+${keyGuardMatch![0]}
+module.exports = { onKeyDown, actions }`,
+      { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } },
+    ).outputText
+    const keyMod = {
+      exports: {} as {
+        onKeyDown?: (e: { code: string; target: unknown; preventDefault: () => void }) => void
+        actions?: string[]
+      },
+    }
+    new Function('module', 'exports', keyGuardJs)(keyMod, keyMod.exports)
+    for (const tag of ['BUTTON', 'A', 'INPUT', 'TEXTAREA', 'SELECT']) {
+      for (const code of ['Space', 'Enter']) {
+        let prevented = false
+        keyMod.exports.onKeyDown!({
+          code,
+          target: { tagName: tag, closest: () => null },
+          preventDefault: () => {
+            prevented = true
+          },
+        })
+        expect(prevented, `${code} on <${tag}> must not call preventDefault`).toBe(false)
+      }
+    }
+    expect(keyMod.exports.actions).toEqual([])
+    let canvasPrevented = false
+    keyMod.exports.onKeyDown!({
+      code: 'Space',
+      target: { tagName: 'CANVAS', closest: () => null },
+      preventDefault: () => {
+        canvasPrevented = true
+      },
+    })
+    expect(canvasPrevented).toBe(true)
+    expect(keyMod.exports.actions).toEqual(['Space'])
+
+    const catalog = JSON.parse(readFileSync(join(templateDir, 'content', 'games.json'), 'utf8')) as {
+      games: Array<{ slug: string; title: string; summary: string; tldr: string; metrics: { controls: string; difficulty: string } }>
+    }
+    expect(catalog.games).toHaveLength(3)
+    for (const game of catalog.games) {
+      // Base page text + How to play section must comfortably exceed 60 SSR visible words
+      const playCopy = `Play ${game.title} Moves 0 Score 0 Reset How to play ${game.title} ${game.summary} Strategy ${game.tldr} Controls ${game.metrics.controls} Difficulty ${game.metrics.difficulty} The game pauses automatically when you switch tabs or leave the window press Resume Game to continue where you left off Strategy Guide Next Game`
+      expect(playCopy.split(/\s+/).filter(Boolean).length, game.slug).toBeGreaterThanOrEqual(60)
+    }
   })
 })

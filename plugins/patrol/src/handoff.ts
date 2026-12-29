@@ -10,7 +10,7 @@ import {
   HandoffPacketSchema,
   TargetEnvSchema,
   WorkOrderStatusSchema,
-} from '@aisaaskit/core'
+} from '@aisaaskit/contracts'
 import { CloudLockClient, InMemoryCloudLockBackend } from './locks.js'
 import { CrossLoopArbitrator } from './arbitration.js'
 import { CONTROL_TICKET_TYPES, ControlTicketTypeSchema } from './dashboard-http-client.js'
@@ -206,7 +206,9 @@ export class HandoffClient {
     if (res.status === 409) {
       const errBody = (await res.json().catch(() => ({}))) as { code?: string; error?: string }
       const code =
-        errBody.code === 'STALE_FENCING_TOKEN' ? 'STALE_FENCING_TOKEN' : 'THREAD_SEQ_CONFLICT'
+        errBody.error === 'stale_fencing_token' || errBody.code === 'STALE_FENCING_TOKEN'
+          ? 'STALE_FENCING_TOKEN'
+          : 'THREAD_SEQ_CONFLICT'
       return { ok: false, code, reason: errBody.error ?? 'Optimistic lock conflict' }
     }
     if (!res.ok) {

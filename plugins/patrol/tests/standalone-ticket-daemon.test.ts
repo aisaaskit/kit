@@ -386,7 +386,7 @@ async function startTicketMockServer(opts: {
 describe('Resident standalone ticket-repair daemon', () => {
   it('picks up ready standalone ticket, resolves local repo cwd from apps.json, runs scoped_repair, and auto-closes (done/fixed)', async () => {
     const tmpRoot = makeTempDir()
-    const repoDir = join(tmpRoot, 'shopguard-repo')
+    const repoDir = join(tmpRoot, 'dtcshield-repo')
     const stateDir = join(tmpRoot, 'state')
     mkdirSync(repoDir, { recursive: true })
 
@@ -396,7 +396,7 @@ describe('Resident standalone ticket-repair daemon', () => {
       JSON.stringify({
         schema_version: 1,
         apps: {
-          shopguard: { app_id: 'shopguard', local_dir: repoDir, domain: 'shopguard.com' },
+          dtcshield: { app_id: 'dtcshield', local_dir: repoDir, domain: 'dtcshield.com' },
         },
       }),
       'utf8',
@@ -405,14 +405,14 @@ describe('Resident standalone ticket-repair daemon', () => {
     const futureFreeze = new Date(Date.now() + 86_400_000).toISOString()
     const mock = await startTicketMockServer({
       projects: [
-        { project_id: 'shopguard', freeze_until: null, is_frozen: false },
+        { project_id: 'dtcshield', freeze_until: null, is_frozen: false },
         { project_id: 'frozen-site', freeze_until: futureFreeze, is_frozen: true },
       ],
       tickets: [
         {
           ticket_id: 'TK-ready-fix',
           type: 'bug',
-          project_id: 'shopguard',
+          project_id: 'dtcshield',
           env: 'sandbox',
           title: 'Fix broken canonical tag on /pricing',
           description: 'Canonical URL points to staging domain on /pricing page.',
@@ -422,7 +422,7 @@ describe('Resident standalone ticket-repair daemon', () => {
         {
           ticket_id: 'TK-backlog-skip',
           type: 'bug',
-          project_id: 'shopguard',
+          project_id: 'dtcshield',
           env: 'sandbox',
           title: 'Backlog item should be skipped',
           status: 'backlog',
@@ -454,7 +454,7 @@ describe('Resident standalone ticket-repair daemon', () => {
       tokens_out: 310,
       cost_usd: 0.009,
       summary: 'Updated canonical URL helper to use production origin and verified tests pass.',
-      verified_facts: ['Canonical tag on /pricing now renders https://shopguard.com/pricing'],
+      verified_facts: ['Canonical tag on /pricing now renders https://dtcshield.com/pricing'],
       completed_steps: ['edit_canonical_helper', 'run_unit_tests'],
       dead_ends: [],
       next_actions: [],
@@ -467,11 +467,11 @@ describe('Resident standalone ticket-repair daemon', () => {
       const summary = await runDaemonTick({
         client,
         runnerId: 'runner-ticket-test',
-        smokeUrl: 'https://shopguard.com',
+        smokeUrl: 'https://dtcshield.com',
         autonomy: 'A2',
         executor: 'agy',
         env: 'sandbox',
-        projectId: 'shopguard',
+        projectId: 'dtcshield',
         maxItems: 5,
         stateDir,
         appsConfigPath: appsJsonPath,
@@ -522,7 +522,7 @@ describe('Resident standalone ticket-repair daemon', () => {
   it('transitions standalone ticket with resolution=needs_review to in_review without auto-closing', async () => {
     const tmpRoot = makeTempDir()
     const reposRoot = join(tmpRoot, 'repos')
-    const repoDir = join(reposRoot, 'rankcraft')
+    const repoDir = join(reposRoot, 'listvaro')
     mkdirSync(repoDir, { recursive: true })
 
     const mock = await startTicketMockServer({
@@ -530,7 +530,7 @@ describe('Resident standalone ticket-repair daemon', () => {
         {
           ticket_id: 'TK-needs-review',
           type: 'feedback',
-          project_id: 'rankcraft',
+          project_id: 'listvaro',
           env: 'sandbox',
           title: 'Redesign CSV export dialog copy',
           description: 'Users asked for clearer column headers on export.',
@@ -567,11 +567,11 @@ describe('Resident standalone ticket-repair daemon', () => {
       const summary = await runDaemonTick({
         client,
         runnerId: 'runner-review-test',
-        smokeUrl: 'https://rankcraft.com',
+        smokeUrl: 'https://listvaro.com',
         autonomy: 'A2',
         executor: 'agy',
         env: 'sandbox',
-        projectId: 'rankcraft',
+        projectId: 'listvaro',
         maxItems: 2,
         inMemoryStore: true,
         appsConfigPath: join(tmpRoot, 'missing-apps.json'),
@@ -603,7 +603,7 @@ describe('Resident standalone ticket-repair daemon', () => {
         {
           ticket_id: 'TK-a4-refund',
           type: 'ops',
-          project_id: 'shopguard',
+          project_id: 'dtcshield',
           env: 'sandbox',
           title: 'Issue Paddle refund for customer order #8821',
           description: 'Customer requested production billing refund.',
@@ -613,7 +613,7 @@ describe('Resident standalone ticket-repair daemon', () => {
         {
           ticket_id: 'TK-a4-migration',
           type: 'bug',
-          project_id: 'shopguard',
+          project_id: 'dtcshield',
           env: 'sandbox',
           title: 'Run destructive_migration to DROP TABLE legacy_sessions',
           status: 'reopened',
@@ -629,11 +629,11 @@ describe('Resident standalone ticket-repair daemon', () => {
       const summary = await runDaemonTick({
         client,
         runnerId: 'runner-a4-test',
-        smokeUrl: 'https://shopguard.com',
+        smokeUrl: 'https://dtcshield.com',
         autonomy: 'A3',
         executor: 'agy',
         env: 'sandbox',
-        projectId: 'shopguard',
+        projectId: 'dtcshield',
         maxItems: 5,
         inMemoryStore: true,
         agyRunner,
@@ -709,7 +709,7 @@ describe('Resident standalone ticket-repair daemon', () => {
       const summary = await runDaemonTick({
         client,
         runnerId: 'runner-research-test',
-        smokeUrl: 'https://aisaas-demo-sandbox.example-org.workers.dev',
+        smokeUrl: 'https://aisaas-demo-sandbox.convee-cn.workers.dev',
         autonomy: 'A3',
         executor: 'agy',
         env: 'sandbox',
@@ -758,7 +758,7 @@ describe('Resident standalone ticket-repair daemon', () => {
       const summary = await runDaemonTick({
         client,
         runnerId: 'runner-404-test',
-        smokeUrl: 'https://aisaas-demo-sandbox.example-org.workers.dev',
+        smokeUrl: 'https://aisaas-demo-sandbox.convee-cn.workers.dev',
         autonomy: 'A2',
         executor: 'agy',
         env: 'sandbox',
@@ -845,7 +845,7 @@ describe('Resident standalone ticket-repair daemon', () => {
       const summary = await runDaemonTick({
         client,
         runnerId: 'runner-ac-autoclose',
-        smokeUrl: 'https://habitpledge.com',
+        smokeUrl: 'https://winterarccontract.com',
         autonomy: 'A2',
         executor: 'agy',
         env: 'sandbox',
@@ -920,7 +920,7 @@ describe('Resident standalone ticket-repair daemon', () => {
 
   it('routes standalone ticket via /v1/control/cluster/dispatch, injects category skill_id & skill_prompt, selects matching agents.yaml instance, respects auto_close_on_pass=false -> in_review, and marks dispatch running -> completed', async () => {
     const tmpRoot = makeTempDir()
-    const repoDir = join(tmpRoot, 'shopguard-repo')
+    const repoDir = join(tmpRoot, 'dtcshield-repo')
     mkdirSync(repoDir, { recursive: true })
 
     const appsJsonPath = join(tmpRoot, 'apps.json')
@@ -929,7 +929,7 @@ describe('Resident standalone ticket-repair daemon', () => {
       JSON.stringify({
         schema_version: 1,
         apps: {
-          shopguard: { app_id: 'shopguard', local_dir: repoDir, domain: 'shopguard.com' },
+          dtcshield: { app_id: 'dtcshield', local_dir: repoDir, domain: 'dtcshield.com' },
         },
       }),
       'utf8',
@@ -993,7 +993,7 @@ describe('Resident standalone ticket-repair daemon', () => {
         {
           ticket_id: 'TK-cluster-seo',
           type: 'seo',
-          project_id: 'shopguard',
+          project_id: 'dtcshield',
           env: 'sandbox',
           title: 'Improve structured data coverage on /scanner',
           description: 'Add SoftwareApplication JSON-LD and verify canonical tags.',
@@ -1035,11 +1035,11 @@ describe('Resident standalone ticket-repair daemon', () => {
       const summary = await runDaemonTick({
         client,
         runnerId: 'runner-cluster-test',
-        smokeUrl: 'https://shopguard.com',
+        smokeUrl: 'https://dtcshield.com',
         autonomy: 'A2',
         executor: 'agy',
         env: 'sandbox',
-        projectId: 'shopguard',
+        projectId: 'dtcshield',
         maxItems: 5,
         inMemoryStore: true,
         agentsConfigPath: agentsYamlPath,
@@ -1109,12 +1109,12 @@ describe('Resident standalone ticket-repair daemon', () => {
 
   it('cluster client methods fall back gracefully on 404 and match local agents.yaml by model_profile_id + honor execution_mode override', async () => {
     const tmpRoot = makeTempDir()
-    const repoDir = join(tmpRoot, 'rankcraft-repo')
+    const repoDir = join(tmpRoot, 'listvaro-repo')
     mkdirSync(repoDir, { recursive: true })
     const appsJsonPath = join(tmpRoot, 'apps.json')
     writeFileSync(
       appsJsonPath,
-      JSON.stringify({ apps: { rankcraft: { app_id: 'rankcraft', local_dir: repoDir } } }),
+      JSON.stringify({ apps: { listvaro: { app_id: 'listvaro', local_dir: repoDir } } }),
       'utf8',
     )
     const agentsYamlPath = join(tmpRoot, 'agents.yaml')
@@ -1170,7 +1170,7 @@ describe('Resident standalone ticket-repair daemon', () => {
           dispatch: {
             dispatch_id: 'disp-diag-002',
             ticket_id: 'TK-diag-override',
-            project_id: 'rankcraft',
+            project_id: 'listvaro',
             env: 'sandbox',
             category_key: 'incident_triage',
             skill_id: 'site-funnel-forensics',
@@ -1198,7 +1198,7 @@ describe('Resident standalone ticket-repair daemon', () => {
         {
           ticket_id: 'TK-diag-override',
           type: 'bug',
-          project_id: 'rankcraft',
+          project_id: 'listvaro',
           env: 'sandbox',
           title: 'Investigate sudden funnel drop on /compare',
           status: 'ready',
@@ -1234,11 +1234,11 @@ describe('Resident standalone ticket-repair daemon', () => {
       const summary = await runDaemonTick({
         client,
         runnerId: 'runner-profile-test',
-        smokeUrl: 'https://rankcraft.com',
+        smokeUrl: 'https://listvaro.com',
         autonomy: 'A2',
         executor: 'agy',
         env: 'sandbox',
-        projectId: 'rankcraft',
+        projectId: 'listvaro',
         maxItems: 2,
         inMemoryStore: true,
         agentsConfigPath: agentsYamlPath,

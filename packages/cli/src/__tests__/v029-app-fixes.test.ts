@@ -2,10 +2,10 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { EXIT_CODES, GraphDiffSchema } from '@aisaaskit/core/contracts'
+import { EXIT_CODES, GraphDiffSchema } from '@aisaaskit/contracts'
 import { runCli } from '../index.js'
-import { capabilityReport } from '../services/capabilities.js'
-import { compileAppGraph, parseAppGraphJson } from '../services/graph.js'
+import { capabilityReport } from '../services/project/capabilities/index.js'
+import { compileAppGraph, parseAppGraphJson } from '../services/project/graph.js'
 
 const tempDirs: string[] = []
 function makeTempDir(prefix: string): string {

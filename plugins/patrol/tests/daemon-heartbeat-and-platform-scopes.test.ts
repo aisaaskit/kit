@@ -275,17 +275,17 @@ describe('P0-1: Independent background heartbeat loop', () => {
     const errors: unknown[] = []
     const beats: Array<{ ok: boolean; skipped?: boolean }> = []
     const sampleSnapshot: AgentsSnapshotPayload = {
-      runner_id: 'runner-01',
-      quota_groups: [{ quota_group_id: 'qg-cloud-runner', max_parallel: 3, active_count: 0 }],
+      runner_id: 'netcup-01',
+      quota_groups: [{ quota_group_id: 'qg-netcup', max_parallel: 3, active_count: 0 }],
       instances: [
         {
-          agent_id: 'cloud-runner-neon-high',
-          runner_id: 'runner-01',
+          agent_id: 'netcup-neon-high',
+          runner_id: 'netcup-01',
           runtime: 'workspace-cli',
           model_profile_id: 'gemini-4-neon-high',
           model_family: 'gemini',
           roles: ['coder'],
-          quota_group_id: 'qg-cloud-runner',
+          quota_group_id: 'qg-netcup',
           slots: 1,
           active_leases: 0,
           status: 'online',
@@ -300,7 +300,7 @@ describe('P0-1: Independent background heartbeat loop', () => {
       const client = new DashboardHttpClient({ baseUrl: mock.baseUrl, token: 'tok', retryDelaysMs: [] })
       const hb = startBackgroundHeartbeatLoop({
         client,
-        runnerId: 'runner-01',
+        runnerId: 'netcup-01',
         env: 'all',
         intervalMs: 25,
         getSnapshotPayload: () => sampleSnapshot,
@@ -386,8 +386,8 @@ describe('P0-1: Independent background heartbeat loop', () => {
       const client = new DashboardHttpClient({ baseUrl: mock.baseUrl, token: 'tok' })
       const summary = await runDaemonTick({
         client,
-        runnerId: 'runner-01',
-        smokeUrl: 'https://shopguard.com',
+        runnerId: 'netcup-01',
+        smokeUrl: 'https://dtcshield.com',
         autonomy: 'A2',
         executor: 'agy',
         env: 'production',
@@ -422,26 +422,26 @@ describe('P1-3: Fine-grained _platform sub-module concurrency scope resolution',
   it('keeps strict per-site mutex for non-_platform projects', () => {
     expect(
       resolveConcurrencyScopeKey({
-        project_id: 'shopguard',
+        project_id: 'dtcshield',
         title: 'CLI: fix console plugin-game dashboard',
       }),
-    ).toBe('shopguard')
+    ).toBe('dtcshield')
     expect(
       resolveConcurrencyScopeKey({
-        project_id: 'rankcraft',
+        project_id: 'listvaro',
         title: 'Fix credits checkout',
       }),
-    ).toBe('rankcraft')
+    ).toBe('listvaro')
     expect(
       resolveConcurrencyScopeKey({
-        project_id: 'alchemix',
+        project_id: 'chaoschemy',
         title: 'Update game pack assets',
       }),
-    ).toBe('alchemix')
+    ).toBe('chaoschemy')
   })
 
   it('maps every _platform sub-module deterministically and falls back to _platform:general', () => {
-    // plugin-game
+    // plugin-game (including built-in packages/cli/src/services/game)
     expect(
       resolveConcurrencyScopeKey({
         project_id: '_platform',
@@ -460,8 +460,14 @@ describe('P1-3: Fine-grained _platform sub-module concurrency scope resolution',
         summary: 'Ship new game-portal template and game pack checker',
       }),
     ).toBe('_platform:plugin-game')
+    expect(
+      resolveConcurrencyScopeKey({
+        project_id: '_platform',
+        summary: 'Fix packages/cli/src/services/game/pack.ts budget enforcement',
+      }),
+    ).toBe('_platform:plugin-game')
 
-    // plugin-ml
+    // plugin-ml (including built-in packages/cli/src/services/ml)
     expect(
       resolveConcurrencyScopeKey({
         project_id: '_platform',
@@ -472,6 +478,12 @@ describe('P1-3: Fine-grained _platform sub-module concurrency scope resolution',
       resolveConcurrencyScopeKey({
         project_id: '_platform',
         summary: 'Fix aisaas-plugin-ml canary routing',
+      }),
+    ).toBe('_platform:plugin-ml')
+    expect(
+      resolveConcurrencyScopeKey({
+        project_id: '_platform',
+        summary: 'Refactor packages/cli/src/services/ml/eval.ts golden scorer',
       }),
     ).toBe('_platform:plugin-ml')
 
@@ -574,6 +586,74 @@ describe('P1-3: Fine-grained _platform sub-module concurrency scope resolution',
       }),
     ).toBe('_platform:cli')
 
+    // v0.4.0+ foundation, plugin & service packages (contracts, agent, game-sdk, sandbox-runner, core, plugin-patrol, extractors, cli wrappers)
+    expect(
+      resolveConcurrencyScopeKey({
+        project_id: '_platform',
+        title: 'Add schema field in @aisaaskit/contracts',
+      }),
+    ).toBe('_platform:contracts')
+    expect(
+      resolveConcurrencyScopeKey({
+        project_id: '_platform',
+        summary: 'Refactor packages/agent tool streaming loop',
+      }),
+    ).toBe('_platform:agent')
+    expect(
+      resolveConcurrencyScopeKey({
+        project_id: '_platform',
+        title: 'Update @aisaaskit/game-sdk channel schema',
+      }),
+    ).toBe('_platform:game-sdk')
+    expect(
+      resolveConcurrencyScopeKey({
+        project_id: '_platform',
+        summary: 'Fix services/sandbox-runner container cleanup',
+      }),
+    ).toBe('_platform:sandbox-runner')
+    expect(
+      resolveConcurrencyScopeKey({
+        project_id: '_platform',
+        title: 'Fix packages/core error serialization',
+      }),
+    ).toBe('_platform:core')
+    expect(
+      resolveConcurrencyScopeKey({
+        project_id: '_platform',
+        title: 'Fix @aisaaskit/plugin-patrol dashboard lock renewal',
+      }),
+    ).toBe('_platform:plugin-patrol')
+    expect(
+      resolveConcurrencyScopeKey({
+        project_id: '_platform',
+        summary: 'Harden plugins/patrol protection zone rules',
+      }),
+    ).toBe('_platform:plugin-patrol')
+    expect(
+      resolveConcurrencyScopeKey({
+        project_id: '_platform',
+        title: 'Add DNS helper in @aisaaskit/extractors',
+      }),
+    ).toBe('_platform:extractors')
+    expect(
+      resolveConcurrencyScopeKey({
+        project_id: '_platform',
+        summary: 'Fix packages/extractors PDF text fallback',
+      }),
+    ).toBe('_platform:extractors')
+    expect(
+      resolveConcurrencyScopeKey({
+        project_id: '_platform',
+        summary: 'Update packages/aisaaskit wrapper bin shim',
+      }),
+    ).toBe('_platform:cli')
+    expect(
+      resolveConcurrencyScopeKey({
+        project_id: '_platform',
+        title: 'Fix packages/create-aisaaskit interactive prompt',
+      }),
+    ).toBe('_platform:cli')
+
     // fallback
     expect(
       resolveConcurrencyScopeKey({
@@ -673,8 +753,8 @@ describe('P1-3: Fine-grained _platform sub-module concurrency scope resolution',
       const client = new DashboardHttpClient({ baseUrl: mock.baseUrl, token: 'tok' })
       const summary = await runDaemonTick({
         client,
-        runnerId: 'runner-01',
-        smokeUrl: 'https://shopguard.com',
+        runnerId: 'netcup-01',
+        smokeUrl: 'https://dtcshield.com',
         autonomy: 'A2',
         executor: 'agy',
         env: 'production',
@@ -755,16 +835,16 @@ describe('Wiki Read-Before-Act auto-injection', () => {
       tickets: [
         {
           ticket_id: 'TK-wiki-inject-1',
-          project_id: 'shopguard',
+          project_id: 'dtcshield',
           title: 'Fix D1 migration drift in credits worker',
           priority: 'P1',
         },
       ],
       wikiPages: [
         {
-          slug: 'playbook/shopguard-deploy',
+          slug: 'playbook/dtcshield-deploy',
           page_type: 'playbook',
-          title: 'ShopGuard Deploy',
+          title: 'DTCShield Deploy',
           summary: 'Deploy worker/ with --config wrangler.jsonc.',
         },
         {
@@ -806,12 +886,12 @@ describe('Wiki Read-Before-Act auto-injection', () => {
       const client = new DashboardHttpClient({ baseUrl: mock.baseUrl, token: 'tok' })
       const summary = await runDaemonTick({
         client,
-        runnerId: 'runner-01',
-        smokeUrl: 'https://shopguard.com',
+        runnerId: 'netcup-01',
+        smokeUrl: 'https://dtcshield.com',
         autonomy: 'A2',
         executor: 'agy',
         env: 'production',
-        projectId: 'shopguard',
+        projectId: 'dtcshield',
         maxItems: 1,
         maxConcurrent: 1,
         heartbeatIntervalMs: 0,
@@ -824,7 +904,7 @@ describe('Wiki Read-Before-Act auto-injection', () => {
 
       expect(summary.ok).toBe(true)
       expect(mock.state.wikiQueryCalls.length).toBe(1)
-      expect(String(mock.state.wikiQueryCalls[0]!.body.query)).toContain('shopguard')
+      expect(String(mock.state.wikiQueryCalls[0]!.body.query)).toContain('dtcshield')
       expect(capturedPrompt).toContain('RELEVANT OPPORTUNITY WIKI KNOWLEDGE (Read Before Acting):')
       expect(capturedPrompt.indexOf('[pitfall]')).toBeLessThan(capturedPrompt.indexOf('[playbook]'))
     } finally {

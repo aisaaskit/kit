@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { CliEnvelopeSchema, EXIT_CODES } from '@aisaaskit/core/contracts'
+import { CliEnvelopeSchema, EXIT_CODES } from '@aisaaskit/contracts'
 import {
   analyzePromotionGap,
   buildTrackedUrl,
@@ -14,7 +14,7 @@ import {
   runCli,
   runPromoteRadar,
 } from '../index.js'
-import { normalizeDistributionChannel } from '../services/growth.js'
+import { normalizeDistributionChannel } from '../services/growth/index.js'
 
 const tempDirs: string[] = []
 function makeTempApp(meta: Record<string, unknown>): string {
@@ -33,9 +33,9 @@ afterEach(() => {
 describe('aisaas growth promote (kit, radar, gap, roi) & MCP exposure', () => {
   it('generates multi-channel launch kit with standardized UTM links and 280-char safe X thread', async () => {
     const dir = makeTempApp({
-      project_id: 'shopguard',
-      name: 'ShopGuard',
-      domain: 'shopguard.com',
+      project_id: 'dtcshield',
+      name: 'DTCShield',
+      domain: 'dtcshield.com',
       site_type: 'ai_tool',
       description: 'FDA & Meta Health compliance checker for Shopify supplement brands.',
     })
@@ -55,7 +55,7 @@ describe('aisaas growth promote (kit, radar, gap, roi) & MCP exposure', () => {
     expect(res.exitCode).toBe(EXIT_CODES.OK)
     const parsed = CliEnvelopeSchema.parse(JSON.parse(res.stdout))
     const data = parsed.data as ReturnType<typeof generatePromotionKit>
-    expect(data.app_id).toBe('shopguard')
+    expect(data.app_id).toBe('dtcshield')
     expect(data.campaign).toBe('q1-launch')
     expect(data.utm_links.x).toContain('utm_source=x')
     expect(data.utm_links.x).toContain('utm_campaign=q1-launch')
@@ -76,8 +76,8 @@ describe('aisaas growth promote (kit, radar, gap, roi) & MCP exposure', () => {
 
   it('scores high-intent fresh help threads above generic noise and enforces A4 reply drafts', async () => {
     const app = resolvePromoteAppContext({
-      appId: 'shopguard',
-      explicitUrl: 'https://shopguard.com',
+      appId: 'dtcshield',
+      explicitUrl: 'https://dtcshield.com',
       explicitSiteType: 'ai_tool',
     })
     const nowMs = Date.parse('2026-12-22T00:00:00.000Z')
@@ -137,8 +137,8 @@ describe('aisaas growth promote (kit, radar, gap, roi) & MCP exposure', () => {
 
   it('diffs directory gaps by site type and detects dead backlinks when --verify is enabled', async () => {
     const app = resolvePromoteAppContext({
-      appId: 'shopguard',
-      explicitUrl: 'https://shopguard.com',
+      appId: 'dtcshield',
+      explicitUrl: 'https://dtcshield.com',
       explicitSiteType: 'ai_tool',
     })
 
@@ -154,20 +154,20 @@ describe('aisaas growth promote (kit, radar, gap, roi) & MCP exposure', () => {
         {
           channel: 'directory',
           target_name: 'SaaSHub',
-          listing_url: 'https://www.saashub.com/shopguard',
+          listing_url: 'https://www.saashub.com/dtcshield',
           status: 'live',
         },
         {
           kind: 'outreach',
           channel: 'gmail',
           title: 'Cold Outreach Batch 3',
-          url: 'https://shopguard.com/r',
+          url: 'https://dtcshield.com/r',
           status: 'submitted',
         },
         {
           channel: 'directory',
           target_name: 'Old Dead Dir',
-          listing_url: 'https://dead-dir.example.com/shopguard',
+          listing_url: 'https://dead-dir.example.com/dtcshield',
           status: 'submitted',
         },
       ],
@@ -188,23 +188,23 @@ describe('aisaas growth promote (kit, radar, gap, roi) & MCP exposure', () => {
     writeFileSync(
       join(dir, 'aisaas.config.ts'),
       `export const aisaasConfig = {
-  projectId: 'shopguard',
-  name: 'ShopGuard',
-  domains: { production: 'https://shopguard.com' },
+  projectId: 'dtcshield',
+  name: 'DTCShield',
+  domains: { production: 'https://dtcshield.com' },
   ai: { provider: 'openrouter' },
   billing: { provider: 'paddle' },
 } as const`,
       'utf8',
     )
-    const app = resolvePromoteAppContext({ projectDir: dir, appId: 'shopguard' })
-    expect(app.base_url).toBe('https://shopguard.com')
+    const app = resolvePromoteAppContext({ projectDir: dir, appId: 'dtcshield' })
+    expect(app.base_url).toBe('https://dtcshield.com')
     expect(app.site_type).toBe('ai_tool')
-    expect(app.pricing_url).toBe('https://shopguard.com/pricing')
+    expect(app.pricing_url).toBe('https://dtcshield.com/pricing')
   })
 
   it('computes channel ROI/RPV recommendations and surfaces UTM blind spots via mock Dashboard', async () => {
     const roi = computePromotionRoi({
-      appId: 'shopguard',
+      appId: 'dtcshield',
       windowDays: 14,
       channels: [
         { channel: 'direct', visitors: 200, conversions: 10 },
@@ -246,7 +246,7 @@ describe('aisaas growth promote (kit, radar, gap, roi) & MCP exposure', () => {
         'promote',
         'roi',
         '--project',
-        'shopguard',
+        'dtcshield',
         '--env',
         'production',
         '--days',
@@ -276,6 +276,7 @@ describe('aisaas growth promote (kit, radar, gap, roi) & MCP exposure', () => {
     expect(schemaData.commands.map((c) => c.id).sort()).toEqual([
       'growth.promote.gap',
       'growth.promote.kit',
+      'growth.promote.mcp-registry',
       'growth.promote.radar',
       'growth.promote.roi',
     ])

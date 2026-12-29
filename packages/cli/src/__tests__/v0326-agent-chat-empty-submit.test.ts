@@ -2,9 +2,9 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { runCli } from '../index.js'
-import { renderAgentChatTsxSource } from '../services/agent-chat-react.js'
+import { renderAgentChatTsxSource } from '../services/project/agent-chat-react.js'
 
 describe('AgentChat.tsx empty-submit validation contract (TK-1cd424c95c28)', () => {
   it('does not disable the Send submit button on empty input and renders inline role="alert" validation feedback', () => {

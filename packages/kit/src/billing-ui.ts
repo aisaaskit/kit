@@ -118,8 +118,12 @@ export interface AuthStatus {
   authenticated?: boolean
   environment?: string
   google_oauth_configured?: boolean
+  provider?: string
   paddle?: boolean
   paddle_env?: string
+  stripe?: boolean
+  polar?: boolean
+  creem?: boolean
   pro?: boolean
   active_plan?: string | null
   account?: {
@@ -236,12 +240,16 @@ export function sanitizeErrorMessage(raw: unknown, fallback: string): string {
   return cleaned.length > 200 ? cleaned.slice(0, 197) + '…' : cleaned
 }
 
-function isTrustedCheckoutHost(hostname: string): boolean {
+export function isTrustedCheckoutHost(hostname: string): boolean {
   const host = hostname.toLowerCase()
   return (
     host === 'paddle.com' ||
     host.endsWith('.paddle.com') ||
-    host === 'checkout.stripe.com'
+    host === 'checkout.stripe.com' ||
+    host === 'polar.sh' ||
+    host.endsWith('.polar.sh') ||
+    host === 'creem.io' ||
+    host.endsWith('.creem.io')
   )
 }
 
@@ -295,14 +303,30 @@ function sanitizeImageUrl(raw: unknown): string {
 
 /** Same-origin relative path only; anything else falls back to `/account`. */
 export function sanitizeNextPath(raw: unknown, fallback = '/account'): string {
-  if (!raw || typeof raw !== 'string') return fallback
+  if (!raw || typeof raw !== 'string' || /[\u0000-\u001f\u007f]/.test(raw)) return fallback
   const trimmed = raw.trim()
   if (
     !trimmed.startsWith('/') ||
     trimmed.startsWith('//') ||
-    trimmed.includes('\\') ||
-    /[\r\n]/.test(trimmed)
+    trimmed.includes('\\')
   ) {
+    return fallback
+  }
+  const lower = trimmed.toLowerCase()
+  if (
+    lower === '/login' ||
+    lower.startsWith('/login?') ||
+    lower.startsWith('/login/') ||
+    lower.startsWith('/login#')
+  ) {
+    return fallback
+  }
+  try {
+    const parsed = new URL(trimmed, 'https://a.invalid')
+    if (parsed.origin !== 'https://a.invalid') return fallback
+    const parsedPath = parsed.pathname.toLowerCase()
+    if (parsedPath === '/login' || parsedPath.startsWith('/login/')) return fallback
+  } catch {
     return fallback
   }
   return trimmed
@@ -390,6 +414,10 @@ export function loadAuthStatus(opts: BillingUiEnv & { fresh?: boolean } = {}): P
           if (cfg.ok && Array.isArray(cfg.data.available_plans)) {
             state.available_plans = cfg.data.available_plans as PlanInfo[]
             if (state.paddle === undefined && typeof cfg.data.paddle === 'boolean') state.paddle = cfg.data.paddle
+            if (state.stripe === undefined && typeof cfg.data.stripe === 'boolean') state.stripe = cfg.data.stripe
+            if (state.polar === undefined && typeof cfg.data.polar === 'boolean') state.polar = cfg.data.polar
+            if (state.creem === undefined && typeof cfg.data.creem === 'boolean') state.creem = cfg.data.creem
+            if (!state.provider && typeof cfg.data.provider === 'string') state.provider = cfg.data.provider
             if (!state.paddle_env && typeof cfg.data.paddle_env === 'string') state.paddle_env = cfg.data.paddle_env
           }
         } catch {
@@ -510,6 +538,39 @@ function formatPlanPrefix(rawPrefix?: string): string {
   if (rawPrefix === undefined) return 'Current plan: '
   if (rawPrefix === '') return ''
   return rawPrefix.endsWith(' ') ? rawPrefix : `${rawPrefix} `
+}
+
+type UiBillingProvider = 'paddle' | 'stripe' | 'polar' | 'creem'
+
+const UI_PROVIDER_LABELS: Record<UiBillingProvider, string> = {
+  paddle: 'Paddle',
+  stripe: 'Stripe',
+  polar: 'Polar',
+  creem: 'Creem',
+}
+
+function resolveConfiguredCheckoutProvider(
+  state: AuthStatus | null,
+  info?: PlanInfo,
+): UiBillingProvider | null {
+  if (!state) return null
+  if (state.paddle) return 'paddle'
+  if (state.stripe) return 'stripe'
+  if (state.polar) return 'polar'
+  if (state.creem) return 'creem'
+  const rawProvider = typeof state.provider === 'string' ? state.provider.trim().toLowerCase() : ''
+  if (
+    (rawProvider === 'paddle' ||
+      rawProvider === 'stripe' ||
+      rawProvider === 'polar' ||
+      rawProvider === 'creem') &&
+    state[rawProvider] !== false &&
+    info?.configured &&
+    (info.mode === 'live' || info.mode === 'sandbox')
+  ) {
+    return rawProvider
+  }
+  return null
 }
 
 function isRepeatablePlan(info: PlanInfo | undefined, btn?: UiElement): boolean {
@@ -676,17 +737,25 @@ export function mountBillingPage(opts: BillingPageOptions = {}): BillingPageCont
           setMessage('Your account already has active Pro access.', 'info')
           return
         }
+        const activeProvider = resolveConfiguredCheckoutProvider(authState, info)
+        const providerLabel = activeProvider ? UI_PROVIDER_LABELS[activeProvider] : 'Paddle'
         if (authState?.authenticated && info && !info.configured) {
-          setMessage('This plan is not configured for Paddle checkout yet.', 'error')
+          setMessage(`This plan is not configured for ${providerLabel} checkout yet.`, 'error')
           return
         }
-        if (authState?.paddle) {
-          setMessage('Opening Paddle checkout…', 'info')
+        if (activeProvider) {
+          setMessage(`Opening ${providerLabel} checkout…`, 'info')
           const { ok, payload } = await postJson(env, '/api/billing/checkout', { plan })
-          const url = sanitizeCheckoutUrl(payload.url, env.window.location.origin)
+          const rawCheckoutUrl = payload.url ?? payload.checkout_url ?? payload.checkoutUrl
+          const url = sanitizeCheckoutUrl(rawCheckoutUrl, env.window.location.origin)
           if (!ok || !url) {
-            const code = sanitizePaddleErrorCode(payload.paddle_error_code)
-            const base = sanitizeErrorMessage(payload.error, 'Could not start Paddle checkout.')
+            const code = sanitizePaddleErrorCode(
+              payload.paddle_error_code ?? payload.error_code ?? payload.code,
+            )
+            const base = sanitizeErrorMessage(
+              payload.error,
+              `Could not start ${providerLabel} checkout.`,
+            )
             throw new Error(code && !base.includes(code) ? `${base} (${code})` : base)
           }
           env.window.location.assign(url)
@@ -697,7 +766,7 @@ export function mountBillingPage(opts: BillingPageOptions = {}): BillingPageCont
           return
         }
         setMessage(
-          'Live checkout is not configured yet. Configure Paddle credentials in Worker secrets.',
+          'Live checkout is not configured yet. Configure payment credentials in Worker secrets.',
           'error',
         )
       })
@@ -874,13 +943,40 @@ export async function mountNavAuth(opts: BillingUiEnv = {}): Promise<AuthStatus 
 
 /* ----------------------------------------------------------------- account */
 
-function formatAmount(cents: unknown, currency: unknown): string {
+const UI_ZERO_DECIMAL_CURRENCIES = new Set([
+  'BIF',
+  'CLP',
+  'DJF',
+  'GNF',
+  'JPY',
+  'KMF',
+  'KRW',
+  'MGA',
+  'PYG',
+  'RWF',
+  'UGX',
+  'VND',
+  'VUV',
+  'XAF',
+  'XOF',
+  'XPF',
+])
+
+export function formatAmount(cents: unknown, currency: unknown): string {
   const num = Number(cents) || 0
-  const code = (typeof currency === 'string' && currency ? currency : 'USD').toUpperCase()
+  const code = (typeof currency === 'string' && currency.trim() ? currency.trim() : 'USD').toUpperCase()
+  const isZeroDecimal = UI_ZERO_DECIMAL_CURRENCIES.has(code)
+  const major = isZeroDecimal ? Math.round(num) : num / 100
+  const digits = isZeroDecimal ? 0 : 2
   try {
-    return new Intl.NumberFormat('en-US', { style: 'currency', currency: code }).format(num / 100)
+    return new Intl.NumberFormat('en-US', {
+      style: 'currency',
+      currency: code,
+      minimumFractionDigits: digits,
+      maximumFractionDigits: digits,
+    }).format(major)
   } catch {
-    return `${(num / 100).toFixed(2)} ${code}`
+    return `${major.toFixed(digits)} ${code}`
   }
 }
 

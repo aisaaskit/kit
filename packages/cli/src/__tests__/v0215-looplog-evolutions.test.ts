@@ -4,10 +4,10 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { DEFAULT_SDK_VERSION_POLICY, EXIT_CODES } from '@aisaaskit/core/contracts'
+import { DEFAULT_SDK_VERSION_POLICY, EXIT_CODES } from '@aisaaskit/contracts'
 import { CLI_VERSION } from '../core/constants.js'
 import { runCli } from '../index.js'
-import { syncBuiltinPolicyWithCliVersion } from '../services/version-policy.js'
+import { syncBuiltinPolicyWithCliVersion } from '../services/project/version-policy.js'
 
 const tempDirs: string[] = []
 function makeTempDir(prefix: string): string {
@@ -152,9 +152,7 @@ console.log(JSON.stringify([{
     process.env.CLOUDFLARE_API_TOKEN = 'stale-token-to-force-oauth-fallback'
 
     // 1. Write SQL is rejected BEFORE calling wrangler
-    const writeBlocked = await runCli([
-      'db',
-      'query',
+    const writeBlocked = await runCli(['project', 'db', 'query',
       '--dir',
       repoDir,
       '--remote',
@@ -166,9 +164,7 @@ console.log(JSON.stringify([{
     expect(JSON.parse(writeBlocked.stdout).error.code).toBe('SQL_WRITE_FORBIDDEN')
 
     // 2. --env local --remote is rejected
-    const badCombo = await runCli([
-      'db',
-      'query',
+    const badCombo = await runCli(['project', 'db', 'query',
       '--dir',
       repoDir,
       '--env',
@@ -182,9 +178,7 @@ console.log(JSON.stringify([{
     expect(JSON.parse(badCombo.stdout).error.code).toBe('INVALID_FLAG_VALUE')
 
     // 3. Remote query executes, auto-discovers worker/wrangler.jsonc, strips stale CLOUDFLARE_API_TOKEN, honors --database & --limit
-    const res = await runCli([
-      'db',
-      'query',
+    const res = await runCli(['project', 'db', 'query',
       '--dir',
       repoDir,
       '--remote',
@@ -239,9 +233,7 @@ console.log(JSON.stringify([{
     expect(recordedCalls[1]!.args).toContain('demo-seo-db')
 
     // 4. Without --remote, still returns remote_plan with accurate config & database_name
-    const planRes = await runCli([
-      'db',
-      'query',
+    const planRes = await runCli(['project', 'db', 'query',
       '--dir',
       repoDir,
       '--env',
@@ -266,13 +258,13 @@ console.log(JSON.stringify([{
   })
 
   it('rejects retired v1 commands with actionable v2 hints, stops silent positional misbinding, and aliases --project to --project', async () => {
-    // 1. Retired `growth seo performance --project shopguard` MUST fail loudly (never silently query project_id="performance")
+    // 1. Retired `growth seo performance --project dtcshield` MUST fail loudly (never silently query project_id="performance")
     const seoPerf = await runCli([
       'growth',
       'seo',
       'performance',
       '--project',
-      'shopguard',
+      'dtcshield',
       '--env',
       'production',
       '--json',
@@ -284,9 +276,9 @@ console.log(JSON.stringify([{
 
     // 2. Other retired v1 commands return exact v2 migration hints
     const retiredCases: Array<[string[], string]> = [
-      [['growth', 'overview', '--project', 'shopguard', '--json'], 'growth diagnose'],
-      [['growth', 'revenue', '--project', 'shopguard', '--json'], 'growth economics'],
-      [['growth', 'mcp', '--project', 'shopguard', '--json'], 'growth breakdown --project <id> --by mcp'],
+      [['growth', 'overview', '--project', 'dtcshield', '--json'], 'growth diagnose'],
+      [['growth', 'revenue', '--project', 'dtcshield', '--json'], 'growth economics'],
+      [['growth', 'mcp', '--project', 'dtcshield', '--json'], 'growth breakdown --project <id> --by mcp'],
       [['obs', 'loops', '--json'], 'patrol loops --summary'],
     ]
     for (const [argv, expectedHint] of retiredCases) {
@@ -303,7 +295,7 @@ console.log(JSON.stringify([{
       'seo',
       'unexpected_token',
       '--project',
-      'shopguard',
+      'dtcshield',
       '--env',
       'production',
       '--url',
@@ -320,7 +312,7 @@ console.log(JSON.stringify([{
     const server: Server = createServer((req, res) => {
       requestedPath = req.url ?? ''
       res.writeHead(200, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ project_id: 'shopguard', steps: [] }))
+      res.end(JSON.stringify({ project_id: 'dtcshield', steps: [] }))
     })
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
     const port = (server.address() as AddressInfo).port
@@ -329,7 +321,7 @@ console.log(JSON.stringify([{
         'growth',
         'funnel',
         '--project',
-        'shopguard',
+        'dtcshield',
         '--env',
         'production',
         '--url',
@@ -339,7 +331,7 @@ console.log(JSON.stringify([{
         '--json',
       ])
       expect(funnelRes.exitCode).toBe(EXIT_CODES.OK)
-      expect(requestedPath).toContain('/v1/projects/shopguard/environments/production/funnel')
+      expect(requestedPath).toContain('/v1/projects/dtcshield/environments/production/funnel')
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()))
     }

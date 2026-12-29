@@ -3,10 +3,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { runCli } from '../index.js'
-import { inspectWranglerD1Target, resolveProjectMigrationsDir, scanMigrations } from '../services/db.js'
-import { autoDetectBillingConfig } from '../services/qa-billing.js'
-import { parseSinceDurationMs } from '../services/ops-logs.js'
-import { capabilityReport } from '../services/capabilities.js'
+import { inspectWranglerD1Target, resolveProjectMigrationsDir, scanMigrations } from '../services/project/db.js'
+import { autoDetectBillingConfig } from '../services/project/qa-billing.js'
+import { parseSinceDurationMs } from '../services/project/runtime.js'
+import { capabilityReport } from '../services/project/capabilities/index.js'
 
 const tempDirs: string[] = []
 
@@ -30,13 +30,13 @@ describe('v0.3.25 dev-feedback CLI reverse-optimizations', () => {
     writeFileSync(
       join(dir, 'wrangler.toml'),
       [
-        'name = "adpulse-api"',
+        'name = "anglecue-api"',
         'main = "worker/index.js"',
         '',
         '[[d1_databases]]',
         'binding = "DB"',
-        'database_name = "adpulse-web-events"',
-        'database_id = "00000000-0000-4000-8000-000000000002"',
+        'database_name = "launch-lens-events"',
+        'database_id = "413622b0-1022-46ae-8261-61ab24ff82a6"',
         'migrations_dir = "worker/migrations"',
         '',
         '[[ratelimits]]',
@@ -53,8 +53,8 @@ describe('v0.3.25 dev-feedback CLI reverse-optimizations', () => {
     const target = inspectWranglerD1Target(dir, 'production')
     expect(target.hasD1Binding).toBe(true)
     expect(target.binding).toBe('DB')
-    expect(target.databaseName).toBe('adpulse-web-events')
-    expect(target.databaseId).toBe('00000000-0000-4000-8000-000000000002')
+    expect(target.databaseName).toBe('launch-lens-events')
+    expect(target.databaseId).toBe('413622b0-1022-46ae-8261-61ab24ff82a6')
     expect(target.migrationsDir).toBe('worker/migrations')
 
     const migDir = resolveProjectMigrationsDir(dir, 'local')
@@ -66,16 +66,16 @@ describe('v0.3.25 dev-feedback CLI reverse-optimizations', () => {
 
   it('P0-2: deploy status accepts --env prod alias, falls back to top-level worker_name, and discovers secondary workers', async () => {
     const dir = makeTempDir('aisaas-multi-worker-')
-    writeFileSync(join(dir, 'wrangler.toml'), 'name = "adpulse-api"\nmain = "worker/index.js"\n', 'utf8')
-    writeFileSync(join(dir, 'wrangler.web.toml'), 'name = "adpulse-web"\nmain = "web/index.js"\n', 'utf8')
+    writeFileSync(join(dir, 'wrangler.toml'), 'name = "anglecue-api"\nmain = "worker/index.js"\n', 'utf8')
+    writeFileSync(join(dir, 'wrangler.web.toml'), 'name = "anglecue-web"\nmain = "web/index.js"\n', 'utf8')
 
-    const res = await runCli(['deploy', 'status', '--dir', dir, '--env', 'prod', '--json'])
+    const res = await runCli(['project', 'deploy', 'status', '--dir', dir, '--env', 'prod', '--json'])
     const parsed = JSON.parse(res.stdout)
     expect(parsed.ok).toBe(true)
     expect(parsed.data.env).toBe('production')
-    expect(parsed.data.worker_name).toBe('adpulse-api')
+    expect(parsed.data.worker_name).toBe('anglecue-api')
     expect(parsed.data.secondary_workers).toEqual([
-      { wrangler_config: 'wrangler.web.toml', worker_name: 'adpulse-web' },
+      { wrangler_config: 'wrangler.web.toml', worker_name: 'anglecue-web' },
     ])
   })
 
@@ -90,7 +90,7 @@ describe('v0.3.25 dev-feedback CLI reverse-optimizations', () => {
     writeFileSync(join(dir, 'wrangler.web.toml'), 'name = "demo-web"\n', 'utf8')
     writeFileSync(
       join(dir, 'worker', 'index.js'),
-      `const SESSION_COOKIE_NAME = 'demo_session';\n// routes: /api/credits /api/pro/credits-checkout /api/paddle/pro-webhook`,
+      `const SESSION_COOKIE_NAME = 'demo_session';\nconst routes = ['/api/credits', '/api/pro/credits-checkout', '/api/paddle/pro-webhook'];\n`,
       'utf8',
     )
 
@@ -100,24 +100,24 @@ describe('v0.3.25 dev-feedback CLI reverse-optimizations', () => {
     expect(detected.webhook_path).toBe('/api/paddle/pro-webhook')
     expect(detected.secondary_web_config).toBe('wrangler.web.toml')
 
-    const res = await runCli(['qa', 'billing', '--dir', dir, '--dry-run', '--json'])
+    const res = await runCli(['project', 'qa', 'billing', '--dir', dir, '--dry-run', '--json'])
     const parsed = JSON.parse(res.stdout)
     expect(parsed.ok).toBe(true)
     expect(parsed.data.planned_steps).toContain('negative_signed_partial_refund_clawback')
   })
 
-  it('P1-4: ops logs --dry-run accepts --env prod and parses since durations', async () => {
+  it('P1-4: project runtime --dry-run accepts --env prod and parses since durations', async () => {
     expect(parseSinceDurationMs('30m')).toBe(30 * 60 * 1000)
     expect(parseSinceDurationMs('12h')).toBe(12 * 3600 * 1000)
     expect(parseSinceDurationMs('2d')).toBe(2 * 86400 * 1000)
 
-    const dir = makeTempDir('aisaas-ops-logs-')
+    const dir = makeTempDir('aisaas-project-runtime-')
     writeFileSync(
       join(dir, 'wrangler.toml'),
       'name = "demo-api"\n[[d1_databases]]\nbinding = "DB"\ndatabase_name = "demo-db"\n',
       'utf8',
     )
-    const res = await runCli(['ops', 'logs', '--dir', dir, '--env', 'prod', '--since', '24h', '--dry-run', '--json'])
+    const res = await runCli(['project', 'runtime', '--dir', dir, '--env', 'prod', '--since', '24h', '--dry-run', '--json'])
     const parsed = JSON.parse(res.stdout)
     expect(parsed.ok).toBe(true)
     expect(parsed.data.env).toBe('production')

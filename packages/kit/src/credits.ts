@@ -854,6 +854,36 @@ export class SqlCreditsLedgerStore implements CreditsLedgerStore {
     this.ledgerTable = `${this.prefix}credit_ledger`
   }
 
+  private conditionalInsertReservationSql(extraGrantCount: number): string {
+    const columns =
+      'operation_id, account_id, feature, amount, settled_amount, status, allocations_json, reason, created_at_ms, expires_at_ms, updated_at_ms'
+    const head =
+      this.dialect === 'postgres'
+        ? `INSERT INTO ${this.reservationsTable} (${columns})`
+        : this.dialect === 'mysql'
+          ? `INSERT IGNORE INTO ${this.reservationsTable} (${columns})`
+          : `INSERT OR IGNORE INTO ${this.reservationsTable} (${columns})`
+    const extraClauses = Array.from(
+      { length: extraGrantCount },
+      () => `AND EXISTS (
+          SELECT 1 FROM ${this.grantsTable}
+          WHERE grant_id = ?
+            AND revoked_at_ms IS NULL
+            AND (expires_at_ms IS NULL OR expires_at_ms > ?)
+            AND (remaining_amount - reserved_amount) >= ?
+        )`,
+    ).join('\n        ')
+    const tail = this.dialect === 'postgres' ? '\n      ON CONFLICT (operation_id) DO NOTHING' : ''
+    return `${head}
+      SELECT ?, ?, ?, ?, NULL, 'reserved', ?, ?, ?, ?, ?
+      FROM ${this.grantsTable}
+      WHERE grant_id = ?
+        AND revoked_at_ms IS NULL
+        AND (expires_at_ms IS NULL OR expires_at_ms > ?)
+        AND (remaining_amount - reserved_amount) >= ?
+        ${extraClauses}${tail}`
+  }
+
   private insertIgnoreSql(table: string, columns: string): string {
     const placeholders = columns
       .split(',')
@@ -1085,7 +1115,46 @@ export class SqlCreditsLedgerStore implements CreditsLedgerStore {
       }
 
       if (typeof this.db.batch === 'function') {
+        const claimToken = `__claim:${crypto.randomUUID()}`
+        const needsRowLock = this.dialect === 'postgres' || this.dialect === 'mysql'
+        const sortedGrantIds = needsRowLock
+          ? [...new Set(planned.map((p) => p.grantId))].sort()
+          : []
+        const firstAlloc = planned[0]!
+        const extraAllocs = planned.slice(1)
+        const insertConditionParams: unknown[] = [
+          firstAlloc.grantId,
+          nowMs,
+          firstAlloc.amount,
+        ]
+        for (const extra of extraAllocs) {
+          insertConditionParams.push(extra.grantId, nowMs, extra.amount)
+        }
+
         const batchStmts: SqlBatchStatement[] = [
+          ...(needsRowLock
+            ? [
+                {
+                  sql: `SELECT grant_id FROM ${this.grantsTable} WHERE grant_id IN (${sortedGrantIds.map(() => '?').join(', ')}) ORDER BY grant_id ASC FOR UPDATE`,
+                  params: sortedGrantIds,
+                },
+              ]
+            : []),
+          {
+            sql: this.conditionalInsertReservationSql(extraAllocs.length),
+            params: [
+              input.operationId,
+              input.accountId,
+              input.feature,
+              input.amount,
+              JSON.stringify(planned),
+              claimToken,
+              nowMs,
+              expiresAtMs,
+              nowMs,
+              ...insertConditionParams,
+            ],
+          },
           ...planned.map((alloc) => ({
             sql: `UPDATE ${this.grantsTable}
                   SET reserved_amount = reserved_amount + ?
@@ -1093,50 +1162,43 @@ export class SqlCreditsLedgerStore implements CreditsLedgerStore {
                     AND revoked_at_ms IS NULL
                     AND (expires_at_ms IS NULL OR expires_at_ms > ?)
                     AND (remaining_amount - reserved_amount) >= ?
-                    AND NOT EXISTS (SELECT 1 FROM ${this.reservationsTable} WHERE operation_id = ?)`,
-            params: [alloc.amount, alloc.grantId, nowMs, alloc.amount, input.operationId],
+                    AND EXISTS (
+                      SELECT 1 FROM ${this.reservationsTable}
+                      WHERE operation_id = ? AND reason = ?
+                    )`,
+            params: [
+              alloc.amount,
+              alloc.grantId,
+              nowMs,
+              alloc.amount,
+              input.operationId,
+              claimToken,
+            ],
           })),
           {
-            sql: this.insertIgnoreSql(
-              this.reservationsTable,
-              'operation_id, account_id, feature, amount, settled_amount, status, allocations_json, reason, created_at_ms, expires_at_ms, updated_at_ms',
-            ),
-            params: [
-              input.operationId,
-              input.accountId,
-              input.feature,
-              input.amount,
-              null,
-              'reserved',
-              JSON.stringify(planned),
-              null,
-              nowMs,
-              expiresAtMs,
-              nowMs,
-            ],
+            sql: `UPDATE ${this.reservationsTable}
+                  SET reason = NULL
+                  WHERE operation_id = ? AND reason = ?`,
+            params: [input.operationId, claimToken],
           },
         ]
 
         const results = await this.db.batch(batchStmts)
-        const grantResults = results.slice(0, planned.length)
-        const insertRes = results[planned.length]
+        const offset = needsRowLock ? 1 : 0
+        const insertRes = results[offset]
+        const grantResults = results.slice(offset + 1, offset + 1 + planned.length)
         const acquiredInBatch = planned.filter((_, idx) => (grantResults[idx]?.changes ?? 0) > 0)
 
-        if (acquiredInBatch.length < planned.length) {
+        if (!insertRes || insertRes.changes === 0 || acquiredInBatch.length < planned.length) {
           if (insertRes && insertRes.changes > 0) {
             await this.db.run(
               `DELETE FROM ${this.reservationsTable} WHERE operation_id = ? AND status = 'reserved'`,
               [input.operationId],
             )
           }
-          await this.rollbackAllocations(acquiredInBatch)
-          const raced = await this.getReservation(input.operationId)
-          if (raced) return assertMatchingExistingReservation(raced, input)
-          continue
-        }
-
-        if (!insertRes || insertRes.changes === 0) {
-          await this.rollbackAllocations(acquiredInBatch)
+          if (acquiredInBatch.length > 0) {
+            await this.rollbackAllocations(acquiredInBatch)
+          }
           const raced = await this.getReservation(input.operationId)
           if (raced) return assertMatchingExistingReservation(raced, input)
           continue
@@ -3348,6 +3410,11 @@ export interface PlanARouteInput {
   ledger: CreditsLedger
   operationId?: string
   ttlMs?: number
+  /**
+   * Optional flag indicating the non-subscribed user's free daily quota is already exhausted.
+   * When true and available credits are also insufficient, returns HTTP 402 `insufficient_credits`.
+   */
+  freeDailyQuotaExhausted?: boolean
 }
 
 export type PlanARouteDecision =
@@ -3377,12 +3444,16 @@ export type PlanARouteDecision =
  * Plan A (Single-Pool Credits-First) router:
  * - Signed-in paid users spend directly from their Credits Ledger (FIFO: expiring subscription
  *   pool first, then permanent top-up packs) and receive HTTP 402 `insufficient_credits` when depleted.
- * - Free / anonymous users bypass the credits pool and fall through to the app's free daily quota.
+ * - Signed-in non-subscribed users who hold spendable credits (e.g. `welcomeCredits` or one-time
+ *   top-up packs) spend from their Credits Ledger first, falling back to `free_daily_quota` when
+ *   their credit balance cannot cover `cost` (or returning HTTP 402 if `freeDailyQuotaExhausted` is true).
+ * - Anonymous guests (`accountId: null`) fall through to the app's free daily quota.
  */
 export async function resolvePlanAQuotaOrCredits(
   input: PlanARouteInput,
 ): Promise<PlanARouteDecision> {
-  if (!input.accountId || !input.isPaidPlan) {
+  const accountId = input.accountId?.trim() || null
+  if (!accountId) {
     return { mode: 'free_daily_quota', allowed: true }
   }
   const cost = Math.max(1, Math.floor(input.cost))
@@ -3392,12 +3463,12 @@ export async function resolvePlanAQuotaOrCredits(
   try {
     const reservation = await input.ledger.reserve({
       operationId,
-      accountId: input.accountId,
+      accountId,
       feature: input.action,
       amount: cost,
       ...(input.ttlMs !== undefined ? { ttlMs: input.ttlMs } : {}),
     })
-    const snapshot = await input.ledger.getBalance(input.accountId)
+    const snapshot = await input.ledger.getBalance(accountId)
     return {
       mode: 'credits',
       allowed: true,
@@ -3420,7 +3491,10 @@ export async function resolvePlanAQuotaOrCredits(
       code === 'INSUFFICIENT_CREDITS' ||
       code === 'insufficient_credits'
     ) {
-      const snapshot = await input.ledger.getBalance(input.accountId)
+      if (!input.isPaidPlan && !input.freeDailyQuotaExhausted) {
+        return { mode: 'free_daily_quota', allowed: true }
+      }
+      const snapshot = await input.ledger.getBalance(accountId)
       return {
         mode: 'credits',
         allowed: false,
@@ -3432,4 +3506,144 @@ export async function resolvePlanAQuotaOrCredits(
     }
     throw err
   }
+}
+
+export interface WithCreditReservationInput<T> extends ReserveCreditsInput {
+  /**
+   * Optional callback computing actual credits to settle from the handler result.
+   * When lower than the reserved `amount`, `ledger.commit` atomically refunds the delta.
+   */
+  resolveActualAmount?: (result: T) => number | undefined
+  /** Optional metadata recorded on the settlement ledger entry. */
+  commitMetadata?: Record<string, unknown>
+  /** Reason recorded if `fn` throws and the reservation is released (default: 'execution_failed'). */
+  releaseReason?: string
+}
+
+export interface WithCreditReservationResult<T> {
+  result: T
+  reservation: CreditReservation
+  commit: CommitCreditsResult
+}
+
+/**
+ * Atomic reserve -> execute -> settle/refund helper for `CreditsLedger`.
+ * Guarantees `ledger.release(operationId)` is invoked on any handler error without
+ * masking the original exception, and settles actual usage (with automatic unused-delta
+ * refund when `resolveActualAmount` returns a lower cost) on success.
+ */
+export async function withCreditReservation<T>(
+  ledger: CreditsLedger,
+  input: WithCreditReservationInput<T>,
+  fn: (reservation: CreditReservation) => Promise<T>,
+): Promise<WithCreditReservationResult<T>> {
+  const reservation = await ledger.reserve({
+    operationId: input.operationId,
+    accountId: input.accountId,
+    feature: input.feature,
+    amount: input.amount,
+    ...(input.ttlMs !== undefined ? { ttlMs: input.ttlMs } : {}),
+    ...(input.nowMs !== undefined ? { nowMs: input.nowMs } : {}),
+  })
+
+  let result: T
+  let actualAmount: number | undefined
+  try {
+    result = await fn(reservation)
+    if (input.resolveActualAmount) {
+      actualAmount = input.resolveActualAmount(result)
+    }
+  } catch (err) {
+    try {
+      await ledger.release(reservation.operationId, input.releaseReason ?? 'execution_failed')
+    } catch {
+      // preserve original handler error
+    }
+    throw err
+  }
+
+  const commit = await ledger.commit(reservation.operationId, {
+    ...(actualAmount !== undefined ? { actualAmount } : {}),
+    ...(input.commitMetadata ? { metadata: input.commitMetadata } : {}),
+  })
+  return { result, reservation, commit }
+}
+
+const FREE_PLAN_SLUGS = new Set(['', 'free', 'anon', 'anonymous', 'guest', 'none'])
+const INACTIVE_SUBSCRIPTION_STATUSES = new Set([
+  'canceled',
+  'cancelled',
+  'expired',
+  'revoked',
+  'unpaid',
+  'past_due',
+  'paused',
+  'incomplete',
+  'incomplete_expired',
+])
+
+export interface PaidQuotaBypassInput {
+  /** Paid/Pro flag from account record (boolean or SQLite 0/1 integer). */
+  pro?: boolean | number | null
+  /** Explicit paid plan flag alias. */
+  isPaid?: boolean | null
+  /** Current plan slug (e.g. `'free'`, `'pro_monthly'`, `'lifetime'`). */
+  plan?: string | null
+  /** Optional subscription status (e.g. `'active'`, `'trialing'`, `'canceled'`). */
+  subscriptionStatus?: string | null
+  /** Active time-boxed one-time pass (e.g. 24h / lifetime pass). */
+  hasActivePass?: boolean | null
+  /** Available spendable credits balance (subscription pool + permanent top-up packs). */
+  availableCredits?: number | null
+  /** Minimum credits required to bypass free quota (default: `1`). */
+  minCreditsRequired?: number
+}
+
+/**
+ * Immediate post-upgrade / paid-entitlement quota bypass predicate (`mem-5b5d67d074a1`).
+ * Ensures upgraded subscribers, active pass holders, and users with spendable credit packs
+ * immediately bypass free daily/anonymous caps while preventing canceled/expired subscriptions
+ * from retaining stale bypasses.
+ */
+export function hasPaidQuotaBypass(input: PaidQuotaBypassInput | null | undefined): boolean {
+  if (!input) return false
+
+  if (input.hasActivePass === true) return true
+
+  const minCredits =
+    typeof input.minCreditsRequired === 'number' &&
+    Number.isFinite(input.minCreditsRequired) &&
+    input.minCreditsRequired > 0
+      ? Math.floor(input.minCreditsRequired)
+      : 1
+  if (
+    typeof input.availableCredits === 'number' &&
+    Number.isFinite(input.availableCredits) &&
+    input.availableCredits >= minCredits
+  ) {
+    return true
+  }
+
+  const status =
+    typeof input.subscriptionStatus === 'string'
+      ? input.subscriptionStatus.trim().toLowerCase()
+      : ''
+  if (status && INACTIVE_SUBSCRIPTION_STATUSES.has(status)) {
+    return false
+  }
+
+  const normalizedPlan = typeof input.plan === 'string' ? input.plan.trim().toLowerCase() : ''
+  if (status === 'active' || status === 'trialing') {
+    return normalizedPlan ? !FREE_PLAN_SLUGS.has(normalizedPlan) : true
+  }
+
+  if (input.pro === true || input.pro === 1 || input.isPaid === true) {
+    return true
+  }
+
+  if (normalizedPlan && !FREE_PLAN_SLUGS.has(normalizedPlan)) {
+    return true
+  }
+
+  return false
 }

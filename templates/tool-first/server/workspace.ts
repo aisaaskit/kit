@@ -1,9 +1,10 @@
 import type { Context, Hono } from 'hono'
-import { getCookie, setCookie } from 'hono/cookie'
+import { setCookie } from 'hono/cookie'
 import { z } from 'zod'
 import type { FirstPartyEvent } from '@aisaaskit/core'
 import { createDashboardEventForwarder } from '@aisaaskit/kit/analytics'
 import type { EnvBindings } from './index'
+import { getSession } from './commerce.js'
 import { resolveTargetEnv } from './kit.js'
 import { tracking, type TrackingEventName } from '../shared/tracking'
 import { classifyTraffic } from '@aisaaskit/kit/tracking'
@@ -13,8 +14,9 @@ import { runAnalysis } from './services/analyzer'
 
 type Bindings = { Bindings: EnvBindings }
 type RequestContext = Context<Bindings>
-export const enabled = (name: string) =>
-  (config.capabilities as readonly string[]).includes(name)
+export function enabled(name: string) {
+  return (config.capabilities as readonly string[]).includes(name)
+}
 const uuid = z.string().uuid()
 const visitorIdSchema = z.union([
   uuid,
@@ -30,7 +32,7 @@ const digest = async (value: string) =>
 function local(c: RequestContext) {
   return (
     c.env.ENVIRONMENT === 'local' &&
-    ['localhost', '127.0.0.1'].includes(new URL(c.req.url).hostname)
+    ['localhost', '127.0.0.1', '[::1]', '::1'].includes(new URL(c.req.url).hostname)
   )
 }
 
@@ -115,13 +117,9 @@ export function event(
 }
 
 async function current(c: RequestContext) {
-  const token = getCookie(c, 'mp')
-  if (!token) return null
-  return c.env.DB.prepare(
-    'SELECT a.id,a.pro FROM accounts a JOIN sessions s ON a.id=s.account WHERE s.id=? AND s.expires>?',
-  )
-    .bind(await digest(token), Date.now())
-    .first<{ id: string; pro: number }>()
+  const session = await getSession(c)
+  if (!session) return null
+  return { id: session.account, pro: session.pro ? 1 : 0 }
 }
 
 async function access(c: RequestContext, register: boolean) {
@@ -183,7 +181,8 @@ export function registerWorkspace(app: Hono<Bindings>) {
     if (
       path.startsWith('/api/auth/') ||
       path.startsWith('/api/billing/') ||
-      path.startsWith('/api/account/')
+      path.startsWith('/api/account/') ||
+      path.startsWith('/api/credits')
     ) {
       c.header('Cache-Control', 'no-store')
       if (

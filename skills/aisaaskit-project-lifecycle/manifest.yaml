@@ -1,0 +1,49 @@
+id: aisaaskit-project-lifecycle
+version: 3.0.1
+layer: L0
+role_group: entry
+stage: S0-S5
+kind: entry
+summary: Primary single-project lifecycle entry skill (S0 Discovery through S5 Growth Loop) in Solo Local or Console Connected mode
+triggers:
+  categories: [lifecycle, onboarding, guide, project]
+  symptoms: [where_to_start, next_step, new_project, sandbox_to_production, cold_start_growth]
+requires:
+  skills: []
+  commands:
+    - base.next
+    - base.doctor
+    - base.login
+    - ops.meta.next
+    - skill.list
+    - project.guide
+    - project.list
+    - discover.brief
+    - project.init
+    - project.adopt
+    - project.verify
+    - project.qa.seo
+    - project.qa.walkthrough
+    - project.qa.billing
+    - project.qa.mcp
+    - project.deploy.plan
+    - project.deploy.push
+    - project.deploy.verify
+    - growth.indexnow
+    - growth.promote.gap
+    - growth.promote.kit
+    - growth.promote.radar
+    - growth.outreach.targets
+    - growth.diagnose
+    - growth.experiment.create
+    - growth.economics
+    - growth.keyword.expand
+    - growth.email.campaign
+  permissions: [workspace.read, workspace.write, qa.run, deploy.plan, network.read, deploy.read, dashboard.read, usage.read]
+  optional: [base.login]
+  step_permissions:
+    project.deploy.push: [deploy.push]
+    growth.indexnow: [network.write]
+    growth.experiment.create: [dashboard.write]
+    growth.keyword.expand: [dashboard.write, network.write]
+    growth.email.campaign: [mail.send, dashboard.write]

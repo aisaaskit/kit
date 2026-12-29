@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { EXIT_CODES, type CommandSpec } from '@aisaaskit/core/contracts'
+import { EXIT_CODES, type CommandSpec } from '@aisaaskit/contracts'
 import {
   AUTH_TOKEN_EXPIRED_CODE,
   FORBIDDEN_CODE,
@@ -144,6 +144,7 @@ describe('v0.3.2 Centralized Auth Gate, Zero Cross-Env Bleed, Clean Logout & dws
           PATH: process.env.PATH,
           HOME: process.env.HOME,
           AISAAS_DISABLE_GLOBAL_LOGS: '1',
+          AISAAS_NO_UPDATE_CHECK: '1',
         }
 
         // 1. Logout production only -> removes prod.env, keeps sandbox.env
@@ -155,7 +156,7 @@ describe('v0.3.2 Centralized Auth Gate, Zero Cross-Env Bleed, Clean Logout & dws
         hitPaths.length = 0
 
         // 2. Running default (no --env) command must NOT load sandbox.env or hit the network!
-        const defaultWs = await runBinAsync(['workspace', 'list', '--json'], baseEnv)
+        const defaultWs = await runBinAsync(['console', 'workspace', 'list', '--json'], baseEnv)
         expect(defaultWs.status).toBe(EXIT_CODES.AWAITING_AUTH)
         const parsed = JSON.parse(defaultWs.stdout) as {
           ok: boolean
@@ -170,7 +171,7 @@ describe('v0.3.2 Centralized Auth Gate, Zero Cross-Env Bleed, Clean Logout & dws
         expect(hitPaths).toEqual([])
 
         // 3. Explicit --env sandbox still uses sandbox.env cleanly
-        const sbxWs = await runBinAsync(['workspace', 'list', '--env', 'sandbox', '--json'], baseEnv)
+        const sbxWs = await runBinAsync(['console', 'workspace', 'list', '--env', 'sandbox', '--json'], baseEnv)
         expect(sbxWs.status).toBe(EXIT_CODES.OK)
         expect(hitPaths).toHaveLength(1)
         expect(hitPaths[0]).toContain('tok_sandbox_should_never_bleed')
@@ -181,7 +182,9 @@ describe('v0.3.2 Centralized Auth Gate, Zero Cross-Env Bleed, Clean Logout & dws
           baseEnv,
         )
         expect(badCtx.status).toBe(EXIT_CODES.INVALID_ARGS)
-        expect(JSON.parse(badCtx.stdout).error.hint).toContain('aisaaskit console profile list --json')
+        expect(JSON.parse(badCtx.stdout).error.hint).toContain(
+          'aisaaskit console profile list --json',
+        )
       } finally {
         await new Promise<void>((r) => server.close(() => r()))
       }
@@ -405,7 +408,7 @@ describe('v0.3.2 Centralized Auth Gate, Zero Cross-Env Bleed, Clean Logout & dws
       vi.stubGlobal('fetch', fetchMock)
 
       // workspace.list (auth: 'required') -> blocked at pre-dispatch gate
-      const wsRes = await runCli(['workspace', 'list', '--json'])
+      const wsRes = await runCli(['console', 'workspace', 'list', '--json'])
       expect(wsRes.exitCode).toBe(EXIT_CODES.AWAITING_AUTH)
       const wsJson = JSON.parse(wsRes.stdout)
       expect(wsJson.ok).toBe(false)
@@ -429,7 +432,7 @@ describe('v0.3.2 Centralized Auth Gate, Zero Cross-Env Bleed, Clean Logout & dws
     })
 
     it('exposes auth mode in schema discovery for owned commands', async () => {
-      const wsSchema = await runCli(['schema', 'workspace list', '--compact', '--json'])
+      const wsSchema = await runCli(['schema', 'console workspace list', '--compact', '--json'])
       expect(wsSchema.exitCode).toBe(EXIT_CODES.OK)
       expect(JSON.parse(wsSchema.stdout).data.command.auth).toBe('required')
 
@@ -493,7 +496,7 @@ describe('v0.3.2 Centralized Auth Gate, Zero Cross-Env Bleed, Clean Logout & dws
         ),
       )
       const cli401 = await runCli([
-        'workspace',
+        'console', 'workspace',
         'list',
         '--url',
         'https://console.example.test',
@@ -557,7 +560,7 @@ describe('v0.3.2 Centralized Auth Gate, Zero Cross-Env Bleed, Clean Logout & dws
   })
 
   describe('5. Bare console init guard & cached CLI update notifier (v0.3.3)', () => {
-    it('rejects bare `console init` with MISSING_CONSOLE_TARGET (exit 2) instead of cloning into cwd', async () => {
+    it('rejects bare `console init` with MISSING_CONSOLE_TARGET and target-only `console init <dir>` without --source with SELF_HOST_SOURCE_REQUIRED', async () => {
       const workDir = makeTempDir('aisaas-console-init-bare-')
       const res = await runCli(['console', 'init', '--json'], { cwd: workDir })
       expect(res.exitCode).toBe(EXIT_CODES.INVALID_ARGS)
@@ -566,6 +569,20 @@ describe('v0.3.2 Centralized Auth Gate, Zero Cross-Env Bleed, Clean Logout & dws
       expect(json.error.code).toBe('MISSING_CONSOLE_TARGET')
       expect(json.error.hint).toContain('aisaaskit console init')
       expect(existsSync(join(workDir, 'aisaas-dashboard'))).toBe(false)
+
+      // Target provided without --source -> structured SELF_HOST_SOURCE_REQUIRED (never clones 404 github.com/aisaaskit/console.git)
+      const noSrcRes = await runCli(
+        ['console', 'init', './my-console', '--name', 'acme-console', '--json'],
+        { cwd: workDir },
+      )
+      expect(noSrcRes.exitCode).toBe(EXIT_CODES.INVALID_ARGS)
+      const noSrcJson = JSON.parse(noSrcRes.stdout)
+      expect(noSrcJson.ok).toBe(false)
+      expect(noSrcJson.error.code).toBe('SELF_HOST_SOURCE_REQUIRED')
+      expect(noSrcJson.error.reason).toContain('aisaaskit login')
+      expect(noSrcJson.error.reason).toContain('https://console.aisaaskit.app')
+      expect(noSrcJson.error.hint).toContain('--source')
+      expect(existsSync(join(workDir, 'my-console'))).toBe(false)
     })
 
     it('caches newer CLI version and renders concise upgrade banner when outdated', async () => {
@@ -607,7 +624,7 @@ describe('v0.3.2 Centralized Auth Gate, Zero Cross-Env Bleed, Clean Logout & dws
       expect(json.data.update_available).toBe(true)
       expect(json.data.plan).toEqual([
         'npm i -g aisaaskit@9.9.9 --prefer-online',
-        'aisaaskit skill install --global --agent all --force',
+        'aisaaskit skill install --global --agent all --skip-conflicting',
       ])
       expect(json.notices.some((n: string) => n.includes('→ 9.9.9'))).toBe(true)
     })
@@ -643,20 +660,52 @@ describe('v0.3.2 Centralized Auth Gate, Zero Cross-Env Bleed, Clean Logout & dws
       expect(blockedEval.banner).toContain('CLI_VERSION_BLOCKED')
 
       process.env.AISAAS_ENFORCE_CLI_POLICY = '1'
+      const prevConsoleUrl = process.env.AISAAS_CONSOLE_URL
+      const prevConsoleTok = process.env.AISAAS_CONSOLE_TOKEN
       try {
-        // Business command (project init) is hard-blocked with exit 7 (GATE_FAILED)
-        const blockedRes = await runCli(['project', 'init', 'blocked-demo', '--json'])
+        // 1a. Solo Local mode (no Console token OR pure local auth:'none' command like project init) -> NEVER throws CLI_VERSION_BLOCKED!
+        delete process.env.AISAAS_CONSOLE_URL
+        delete process.env.AISAAS_CONSOLE_TOKEN
+        const soloDir = makeTempDir('aisaas-solo-local-init-')
+        const soloInitRes = await runCli(['project', 'init', 'solo-demo', '--json'], {
+          cwd: soloDir,
+        })
+        expect(soloInitRes.exitCode).toBe(EXIT_CODES.OK)
+        const soloInitJson = JSON.parse(soloInitRes.stdout)
+        expect(soloInitJson.ok).toBe(true)
+        expect(soloInitJson.notices.some((n: string) => n.includes('Update recommended:'))).toBe(
+          true,
+        )
+
+        // 1b. Console-connected mode + Console-interacting command (auth:'required' / 'optional') -> hard-blocked with CLI_VERSION_BLOCKED
+        process.env.AISAAS_CONSOLE_URL = 'https://console.example.test'
+        process.env.AISAAS_CONSOLE_TOKEN = 'tok_console_connected_123'
+        const blockedRes = await runCli(['project', 'list', '--json'])
         expect(blockedRes.exitCode).toBe(EXIT_CODES.GATE_FAILED)
         const blockedJson = JSON.parse(blockedRes.stdout)
         expect(blockedJson.ok).toBe(false)
         expect(blockedJson.error.code).toBe('CLI_VERSION_BLOCKED')
         expect(blockedJson.error.hint).toContain('aisaaskit update --apply')
 
+        // Even while logged into Console, pure local auth:'none' commands still downgrade to non-blocking notice
+        const loggedInLocalDir = makeTempDir('aisaas-loggedin-local-init-')
+        const localCmdRes = await runCli(['project', 'init', 'local-still-ok', '--json'], {
+          cwd: loggedInLocalDir,
+        })
+        expect(localCmdRes.exitCode).toBe(EXIT_CODES.OK)
+        expect(
+          JSON.parse(localCmdRes.stdout).notices.some((n: string) =>
+            n.includes('Update recommended:'),
+          ),
+        ).toBe(true)
+
         // Escape-hatch commands (version, schema) remain accessible so user can inspect & upgrade
         const verRes = await runCli(['version', '--json'])
         expect(verRes.exitCode).toBe(EXIT_CODES.OK)
 
         // 2. Console policy with min_required <= current < recommended -> allows execution with soft notice
+        delete process.env.AISAAS_CONSOLE_URL
+        delete process.env.AISAAS_CONSOLE_TOKEN
         await refreshGlobalCliPolicy({
           consoleUrl: 'https://console.example.test',
           fetchImpl: async () =>
@@ -687,6 +736,10 @@ describe('v0.3.2 Centralized Auth Gate, Zero Cross-Env Bleed, Clean Logout & dws
         expect(warnJson.notices.some((n: string) => n.includes('→ 9.9.0'))).toBe(true)
       } finally {
         delete process.env.AISAAS_ENFORCE_CLI_POLICY
+        if (prevConsoleUrl === undefined) delete process.env.AISAAS_CONSOLE_URL
+        else process.env.AISAAS_CONSOLE_URL = prevConsoleUrl
+        if (prevConsoleTok === undefined) delete process.env.AISAAS_CONSOLE_TOKEN
+        else process.env.AISAAS_CONSOLE_TOKEN = prevConsoleTok
       }
     })
   })

@@ -1,4 +1,4 @@
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { CliExecutionError } from './envelope.js'
 
 /**

@@ -1,7 +1,7 @@
 {
   "name": "create-aisaaskit",
-  "version": "0.3.33",
-  "description": "Create a new Edge-first AI SaaS app with AISaaS Kit (npm create aisaaskit@latest)",
+  "version": "0.7.9",
+  "description": "Create a new Edge-first AI SaaS app or HTML5 game portal with AISaaS Kit (npm create aisaaskit@latest)",
   "type": "module",
   "bin": {
     "create-aisaaskit": "./bin.js"
@@ -14,8 +14,11 @@
   "homepage": "https://aisaaskit.app",
   "repository": {
     "type": "git",
-    "url": "https://github.com/aisaaskit/kit.git",
+    "url": "git+https://github.com/aisaaskit/kit.git",
     "directory": "packages/create-aisaaskit"
+  },
+  "bugs": {
+    "url": "https://github.com/aisaaskit/kit/issues"
   },
   "keywords": [
     "create-aisaaskit",
@@ -25,8 +28,11 @@
     "starter",
     "cli"
   ],
+  "scripts": {
+    "prepublishOnly": "node ../../scripts/assert-clean-publish.mjs"
+  },
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=22.5.0"
   },
   "dependencies": {
     "@aisaaskit/cli": "workspace:*"

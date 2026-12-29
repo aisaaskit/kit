@@ -43,6 +43,130 @@ export type StreamTarget<
 const TRANSIENT_RETRY_STATUSES = new Set([502, 503, 504])
 const ROUTE_STRING_PATTERN = /^(GET|POST|PUT|PATCH|DELETE)\s+(\/[^\s]*)$/
 
+function extractTopLevelOutputKeys(
+  schema: unknown,
+  seen = new WeakSet<object>(),
+): Set<string> | null {
+  if (!schema || typeof schema !== 'object' || seen.has(schema)) return null
+  seen.add(schema)
+  const def = (schema as { _def?: Record<string, unknown> })._def
+  if (!def) return null
+  const typeName = def.typeName
+  if (typeName === 'ZodObject') {
+    const rawShape =
+      typeof def.shape === 'function'
+        ? (def.shape as () => Record<string, unknown>)()
+        : def.shape
+    return rawShape && typeof rawShape === 'object' ? new Set(Object.keys(rawShape)) : new Set()
+  }
+  if (typeName === 'ZodEffects' && def.schema && typeof def.schema === 'object') {
+    return extractTopLevelOutputKeys(def.schema, seen)
+  }
+  if (
+    (typeName === 'ZodOptional' ||
+      typeName === 'ZodNullable' ||
+      typeName === 'ZodDefault' ||
+      typeName === 'ZodReadonly' ||
+      typeName === 'ZodCatch' ||
+      typeName === 'ZodBranded') &&
+    (def.innerType || def.type)
+  ) {
+    return extractTopLevelOutputKeys(def.innerType ?? def.type, seen)
+  }
+  if (typeName === 'ZodPipeline' && def.in) {
+    return extractTopLevelOutputKeys(def.in, seen)
+  }
+  return null
+}
+
+function parseActionOutputPreservingPaywallFields<
+  TInputSchema extends z.ZodTypeAny,
+  TOutputSchema extends z.ZodTypeAny,
+>(
+  action: ActionDefinition<TInputSchema, TOutputSchema>,
+  rawData: unknown,
+): z.output<TOutputSchema> {
+  if (!rawData || typeof rawData !== 'object' || Array.isArray(rawData)) {
+    return action.parseOutput(rawData)
+  }
+  const rawObj = rawData as Record<string, unknown>
+  const stashedPrimary: Record<string, unknown> = {}
+  const stashedCompanion: Record<string, unknown> = {}
+
+  if (typeof rawObj.masked === 'boolean') {
+    stashedPrimary.masked = rawObj.masked
+  }
+  if (typeof rawObj.lockedCount === 'number' && Number.isFinite(rawObj.lockedCount)) {
+    stashedPrimary.lockedCount = rawObj.lockedCount
+  }
+  if (Array.isArray(rawObj.locked_preview)) {
+    stashedPrimary.locked_preview = rawObj.locked_preview
+  }
+  const hasPaywallMarker = Object.keys(stashedPrimary).length > 0
+  if (!hasPaywallMarker) {
+    return action.parseOutput(rawData)
+  }
+
+  if (typeof rawObj.masked === 'boolean') {
+    if (typeof rawObj.totalCount === 'number' && Number.isFinite(rawObj.totalCount)) {
+      stashedCompanion.totalCount = rawObj.totalCount
+    }
+    if (typeof rawObj.visibleCount === 'number' && Number.isFinite(rawObj.visibleCount)) {
+      stashedCompanion.visibleCount = rawObj.visibleCount
+    }
+    if (typeof rawObj.plan === 'string') {
+      stashedCompanion.plan = rawObj.plan
+    }
+  }
+
+  const declaredKeys = extractTopLevelOutputKeys(action.output)
+  const allPaywallKeys = new Set([
+    ...Object.keys(stashedPrimary),
+    ...Object.keys(stashedCompanion),
+  ])
+
+  let dataForParse: Record<string, unknown> = rawObj
+  if (declaredKeys !== null) {
+    const cleaned: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(rawObj)) {
+      if (allPaywallKeys.has(k) && !declaredKeys.has(k)) continue
+      cleaned[k] = v
+    }
+    dataForParse = cleaned
+  }
+
+  let parsedOutput: z.output<TOutputSchema>
+  try {
+    parsedOutput = action.parseOutput(dataForParse)
+  } catch (err) {
+    if (declaredKeys === null) {
+      const cleaned: Record<string, unknown> = {}
+      for (const [k, v] of Object.entries(rawObj)) {
+        if (allPaywallKeys.has(k)) continue
+        cleaned[k] = v
+      }
+      parsedOutput = action.parseOutput(cleaned)
+    } else {
+      throw err
+    }
+  }
+
+  if (parsedOutput && typeof parsedOutput === 'object' && !Array.isArray(parsedOutput)) {
+    const merged: Record<string, unknown> = {
+      ...(parsedOutput as Record<string, unknown>),
+    }
+    for (const [k, v] of Object.entries(stashedCompanion)) {
+      if (!Object.hasOwn(merged, k)) merged[k] = v
+    }
+    for (const [k, v] of Object.entries(stashedPrimary)) {
+      if (!Object.hasOwn(merged, k)) merged[k] = v
+    }
+    return merged as z.output<TOutputSchema>
+  }
+
+  return parsedOutput
+}
+
 function isActionDefinition(
   value: unknown,
 ): value is ActionDefinition<z.ZodTypeAny, z.ZodTypeAny> {
@@ -204,9 +328,11 @@ export function createActionClient(options: ActionClientOptions = {}) {
         )
       }
 
-      const validatedInput = action.parseInput(input)
+      // Validate locally for early errors, but send the RAW input: the server is the single
+      // parse point, so Zod transforms must not be applied here as well.
+      action.parseInput(input)
       const route = action.httpRoute
-      const { url, init } = buildRequestParts(route, validatedInput, 'application/json', callOptions)
+      const { url, init } = buildRequestParts(route, input, 'application/json', callOptions)
 
       const retryCfg = callOptions.retry ?? options.retry
       const canRetry = route.method === 'GET' || Boolean(callOptions.idempotencyKey)
@@ -252,7 +378,7 @@ export function createActionClient(options: ActionClientOptions = {}) {
           : json
       const terminal =
         envelope?.terminal === 'undone' ? ('undone' as const) : ('done' as const)
-      const parsedOutput = action.parseOutput(rawData)
+      const parsedOutput = parseActionOutputPreservingPaywallFields(action, rawData)
 
       return {
         ok: true,
@@ -267,7 +393,7 @@ export function createActionClient(options: ActionClientOptions = {}) {
       input?: unknown,
       callOptions: ActionCallOptions = {},
     ): AsyncGenerator<SseStreamFrame<TChunk>, void, void> {
-      let payload = input
+      const payload = input
       if (isActionDefinition(actionOrRoute)) {
         if (actionOrRoute.idempotency === 'required' && !callOptions.idempotencyKey) {
           throw new AisaasError(
@@ -275,7 +401,8 @@ export function createActionClient(options: ActionClientOptions = {}) {
             `Action "${actionOrRoute.name}" requires an idempotencyKey`,
           )
         }
-        payload = actionOrRoute.parseInput(input)
+        // Validate only; send raw input so the server remains the single parse point.
+        actionOrRoute.parseInput(input)
       }
 
       const route = resolveRoute(actionOrRoute, payload !== undefined)

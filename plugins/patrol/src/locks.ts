@@ -7,7 +7,7 @@ import {
   GlobalLockLease,
   GlobalLockLeaseSchema,
   TargetEnv,
-} from '@aisaaskit/core'
+} from '@aisaaskit/contracts'
 import { OrchestratorStore } from './store.js'
 import { LocalLockKind } from './registry.js'
 
@@ -186,8 +186,13 @@ export class CloudLockClient {
     }
 
     if (res.status === 409) {
-      const body = (await res.json().catch(() => ({}))) as { holder?: unknown; error?: string }
-      const holder = body.holder ? GlobalLockLeaseSchema.safeParse(body.holder) : null
+      const body = (await res.json().catch(() => ({}))) as {
+        current_holder?: unknown
+        holder?: unknown
+        error?: string
+      }
+      const holderRaw = body.current_holder ?? body.holder
+      const holder = holderRaw ? GlobalLockLeaseSchema.safeParse(holderRaw) : null
       return {
         ok: false,
         code: 'LOCK_CONFLICT',

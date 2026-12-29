@@ -2421,16 +2421,25 @@ function readEnvString(
   return trimmed.length > 0 ? trimmed : undefined
 }
 
+function normalizeTargetEnvCandidate(raw: string | undefined): TargetEnv | undefined {
+  const normalized = raw?.trim().toLowerCase()
+  if (normalized === 'local' || normalized === 'sandbox' || normalized === 'production') {
+    return normalized
+  }
+  return undefined
+}
+
 function resolveTargetEnvOption(
   explicit: TargetEnv | undefined,
   env: Record<string, unknown> | undefined,
 ): TargetEnv {
   if (explicit) return explicit
-  const fromEnv = readEnvString(env, 'AISAAS_ENV') ?? readEnvString(env, 'TARGET_ENV')
-  if (fromEnv === 'local' || fromEnv === 'sandbox' || fromEnv === 'production') {
-    return fromEnv
-  }
-  return 'production'
+  return (
+    normalizeTargetEnvCandidate(readEnvString(env, 'ENVIRONMENT')) ??
+    normalizeTargetEnvCandidate(readEnvString(env, 'AISAAS_ENV')) ??
+    normalizeTargetEnvCandidate(readEnvString(env, 'TARGET_ENV')) ??
+    'production'
+  )
 }
 
 function resolveSecretFromEnv(

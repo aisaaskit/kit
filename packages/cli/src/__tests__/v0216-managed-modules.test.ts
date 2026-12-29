@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { runCli } from '../index.js'
 import {
   detectManagedModules,
@@ -11,7 +11,7 @@ import {
   matchTemplateCopy,
   stripCodeComments,
   templateCopyHash,
-} from '../services/managed-modules.js'
+} from '../services/project/managed-modules.js'
 
 const tempDirs: string[] = []
 const savedTemplatesDir = process.env.AISAAS_TEMPLATES_DIR
@@ -254,7 +254,7 @@ describe('v0.2.16 app verify / app upgrade / app module integration', () => {
     expect(commerce.adopt_hint).toContain('aisaaskit project adopt commerce --dry-run')
     expect(JSON.stringify(out.notices ?? out.meta ?? out)).toContain('will NOT receive SDK fixes automatically')
 
-    const applied = await runCli(['project', 'upgrade', '--dir', app, '--apply', '--no-report', '--json'])
+    const applied = await runCli(['project', 'upgrade', '--dir', app, '--apply', '--json'])
     expect(applied.exitCode).toBe(EXIT_CODES.OK)
     const appliedOut = JSON.parse(applied.stdout)
     expect(appliedOut.data.ejected_modules.map((m: { module: string }) => m.module)).toEqual([

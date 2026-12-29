@@ -2,12 +2,12 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { resolveTemplatesDir } from '../core/constants.js'
 import { formatHuman } from '../core/format.js'
 import { createCliRuntime, runCli } from '../index.js'
-import { capabilityReport } from '../services/capabilities.js'
-import { runGoogleSuggest } from '../services/discover.js'
+import { capabilityReport } from '../services/project/capabilities/index.js'
+import { runGoogleSuggest } from '../services/discover/index.js'
 
 const tempDirs: string[] = []
 function makeTempDir(prefix: string): string {
@@ -79,8 +79,8 @@ describe('End-to-end SaaS audit defect regressions', () => {
           data: {
             verified: true,
             loaded: [
-              { plugin_id: 'aisaas-plugin-game', service: 'game', version: '0.1.0', command_count: 8, status: 'loaded' },
-              { plugin_id: 'aisaas-plugin-ml', service: 'ml', version: '0.1.0', command_count: 10, status: 'loaded' },
+              { plugin_id: 'aisaaskit-plugin-game', service: 'game', version: '0.1.0', command_count: 8, status: 'loaded' },
+              { plugin_id: 'aisaaskit-plugin-ml', service: 'ml', version: '0.1.0', command_count: 10, status: 'loaded' },
             ],
             rejected: [],
           },
@@ -91,7 +91,7 @@ describe('End-to-end SaaS audit defect regressions', () => {
       { color: false },
     )
     expect(pluginOut).toContain('2/2 loaded')
-    expect(pluginOut).toContain('aisaas-plugin-game')
+    expect(pluginOut).toContain('aisaaskit-plugin-game')
     expect(pluginOut).not.toContain('0/0 loaded')
 
     const graphOut = formatHuman(
@@ -135,7 +135,7 @@ describe('End-to-end SaaS audit defect regressions', () => {
     expect(initRes.exitCode).toBe(EXIT_CODES.OK)
 
     const wtRes = await runCli(
-      ['qa', 'walkthrough', '--dir', appDir, '--journey', 'core-tool', '--json'],
+      ['project', 'qa', 'walkthrough', '--dir', appDir, '--journey', 'core-tool', '--json'],
       { cwd: workDir },
     )
     expect(wtRes.exitCode).toBe(EXIT_CODES.OK)
@@ -163,7 +163,7 @@ describe('End-to-end SaaS audit defect regressions', () => {
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         )
       }
-      if (method === 'POST' && url.endsWith('/v1/control/action-center/dismiss')) {
+      if (method === 'POST' && /\/v1\/control\/action-center\/[^/]+\/dismiss$/.test(url)) {
         return new Response(
           JSON.stringify({ ok: true, item_id: body.item_id, status: 'dismissed' }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
@@ -299,7 +299,7 @@ describe('End-to-end SaaS audit defect regressions', () => {
     expect(errData.window_days).toBe(7)
     expect(errData.days).toBe(7)
     expect(errData.open_findings).toEqual(sampleFindings)
-    expect(errData.rows).toEqual(sampleFindings)
+    expect(errData.rows).toEqual(sampleFindings.map((item) => ({ ...item, source: 'open_findings' })))
 
     const mcpRes = await runCli([
       'growth',

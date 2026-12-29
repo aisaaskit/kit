@@ -7,16 +7,33 @@ import {
   type PackageVersionLine,
   type SdkVersionPolicy,
   type VersionComplianceStatus,
-} from '@aisaaskit/core/contracts'
+} from '@aisaaskit/contracts'
+import { getBooleanFlag, type FlagValue } from './argv.js'
 import { writeFileAtomicSecure } from './atomic-fs.js'
-import { resolveConsoleConnection } from './console-client.js'
+import { resolveConsoleConnection, type ConsoleTargetEnv } from './console-client.js'
 import { CLI_VERSION } from './constants.js'
 import { assertSecureConsoleUrl } from './context-store.js'
 import { resolveConfigDir } from './paths.js'
 
-const POLICY_CACHE_TTL_MS = 60 * 60 * 1000 // 1h
+export const POLICY_CACHE_TTL_MS = 15 * 60 * 1000 // 15m
+export const SYNC_POLICY_REFRESH_TIMEOUT_MS = 1_500 // 1.5s bounded sync refresh budget
 const DEFAULT_PUBLIC_CONSOLE_URL = 'https://console.aisaaskit.app'
 const NPM_LATEST_URL = 'https://registry.npmjs.org/aisaaskit/latest'
+
+/**
+ * Minimal command allowlist that bypasses the global CLI min_required gate and
+ * synchronous policy refresh so users can always inspect status, auth, schema, or upgrade.
+ */
+export const CLI_POLICY_BYPASS_COMMANDS = new Set<string>([
+  'base.update',
+  'base.version',
+  'base.login',
+  'base.logout',
+  'base.whoami',
+  'base.config',
+  'schema.query',
+  'console.policy.show',
+])
 
 export interface GlobalCliPolicyCache {
   checked_at: string
@@ -133,15 +150,99 @@ export function readCachedGlobalCliPolicy(
   return { cache: null, stale: true }
 }
 
-export function evaluateGlobalCliPolicy(opts?: {
+export interface EvaluateGlobalCliPolicyOptions {
   currentVersion?: string
   env?: NodeJS.ProcessEnv
   nowMs?: number
-}): GlobalCliPolicyEvaluation {
+  cacheOverride?: GlobalCliPolicyCache | null
+  /** Declared command auth requirement ('none' | 'optional' | 'required') */
+  commandAuth?: 'none' | 'optional' | 'required'
+  /** Declared remote side-effect level ('none' | 'read' | 'write' | 'destructive') */
+  remoteEffect?: 'none' | 'read' | 'write' | 'destructive'
+  flags?: Record<string, FlagValue>
+  cwd?: string
+  targetEnv?: ConsoleTargetEnv
+  /** Explicit override: when true, Solo Local mode downgrades min_required/blocked_versions to non-blocking warning */
+  soloLocal?: boolean
+}
+
+export function hasConfiguredConsoleCredentials(opts?: {
+  env?: NodeJS.ProcessEnv
+  flags?: Record<string, FlagValue>
+  cwd?: string
+  targetEnv?: ConsoleTargetEnv
+}): boolean {
+  const env = opts?.env ?? process.env
+  const flags = opts?.flags ?? {}
+  if (
+    opts?.targetEnv === 'local' ||
+    getBooleanFlag(flags, 'local') ||
+    getBooleanFlag(flags, 'offline')
+  ) {
+    return false
+  }
+  const probeEnvs: ConsoleTargetEnv[] = opts?.targetEnv
+    ? [opts.targetEnv]
+    : ['production', 'sandbox']
+  for (const targetEnv of probeEnvs) {
+    try {
+      const conn = resolveConsoleConnection({
+        targetEnv,
+        flags,
+        cwd: opts?.cwd,
+        processEnv: env,
+        allowMissing: true,
+      })
+      if (Boolean(conn.baseUrl?.trim() && conn.token?.trim())) {
+        return true
+      }
+    } catch {
+      // ignore invalid/missing context while probing
+    }
+  }
+  return false
+}
+
+export function isSoloLocalCliExecution(opts?: {
+  env?: NodeJS.ProcessEnv
+  commandAuth?: 'none' | 'optional' | 'required'
+  remoteEffect?: 'none' | 'read' | 'write' | 'destructive'
+  flags?: Record<string, FlagValue>
+  cwd?: string
+  targetEnv?: ConsoleTargetEnv
+  soloLocal?: boolean
+}): boolean {
+  if (opts?.soloLocal !== undefined) {
+    return opts.soloLocal
+  }
+  const flags = opts?.flags ?? {}
+  if (
+    opts?.commandAuth === 'none' ||
+    opts?.remoteEffect === 'none' ||
+    opts?.targetEnv === 'local' ||
+    getBooleanFlag(flags, 'local') ||
+    getBooleanFlag(flags, 'offline')
+  ) {
+    return true
+  }
+  return !hasConfiguredConsoleCredentials({
+    env: opts?.env,
+    flags: opts?.flags,
+    cwd: opts?.cwd,
+    targetEnv: opts?.targetEnv,
+  })
+}
+
+export function evaluateGlobalCliPolicy(
+  opts?: EvaluateGlobalCliPolicyOptions,
+): GlobalCliPolicyEvaluation {
   const env = opts?.env ?? process.env
   const currentVersion = opts?.currentVersion ?? CLI_VERSION
   const nowMs = opts?.nowMs ?? Date.now()
-  const { cache, stale } = readCachedGlobalCliPolicy(env, nowMs)
+  const { cache, stale } =
+    opts?.cacheOverride !== undefined
+      ? { cache: opts.cacheOverride, stale: false }
+      : readCachedGlobalCliPolicy(env, nowMs)
 
   if (!cache || !parseSemver(currentVersion)) {
     return {
@@ -166,11 +267,46 @@ export function evaluateGlobalCliPolicy(opts?: {
   const belowRecommended = compareSemver(currentVersion, recommended) < 0
   const belowLatest = compareSemver(currentVersion, latest) < 0
 
+  const hasExecutionScope =
+    opts?.soloLocal !== undefined ||
+    opts?.commandAuth !== undefined ||
+    opts?.remoteEffect !== undefined ||
+    opts?.flags !== undefined ||
+    opts?.targetEnv !== undefined
+  const soloLocal = hasExecutionScope ? isSoloLocalCliExecution(opts) : false
+
   if (blockedExact || belowMin) {
     const reason = blockedExact
       ? `CLI v${currentVersion} is blocked by policy (recommended: ${recommended}).`
       : `CLI v${currentVersion} is below the required minimum version ${min_required} (recommended: ${recommended}).`
     const upgradeCmd = '`aisaaskit update --apply` or `npm i -g aisaaskit@latest`'
+
+    // Solo Local mode (no configured Console token or pure local auth:'none' command):
+    // NEVER hard-block external developers with CLI_VERSION_BLOCKED; downgrade to non-blocking upgrade warning.
+    if (soloLocal) {
+      const target =
+        compareSemver(recommended, min_required) >= 0
+          ? compareSemver(latest, recommended) >= 0
+            ? latest
+            : recommended
+          : min_required
+      const msg = `Update recommended: ${currentVersion} → ${target} (${reason.replace(/\.$/, '')}). Run ${upgradeCmd}.`
+      return {
+        status: 'warn_recommended',
+        source: cache.source,
+        current_version: currentVersion,
+        latest,
+        recommended,
+        min_required,
+        blocked_versions,
+        blocked_by_exact_version: blockedExact,
+        reason,
+        banner: msg,
+        notice: msg,
+        stale,
+      }
+    }
+
     return {
       status: 'blocked_min_required',
       source: cache.source,
@@ -249,6 +385,51 @@ function resolvePolicyConsoleBaseUrl(env: NodeJS.ProcessEnv, explicitUrl?: strin
   }
 }
 
+class PolicyRefreshTimeoutError extends Error {
+  constructor(message = 'Policy refresh timeout') {
+    super(message)
+    this.name = 'PolicyRefreshTimeoutError'
+  }
+}
+
+async function fetchWithDeadline(
+  fetchImpl: typeof fetch,
+  url: string,
+  init: RequestInit,
+  remainingMs: number,
+): Promise<Response> {
+  if (remainingMs <= 0) {
+    throw new PolicyRefreshTimeoutError('Policy refresh deadline exceeded')
+  }
+  const controller = new AbortController()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort()
+      reject(new PolicyRefreshTimeoutError())
+    }, remainingMs)
+    timer.unref?.()
+  })
+  const fetchPromise = Promise.resolve().then(() =>
+    fetchImpl(url, { ...init, signal: controller.signal }),
+  )
+  // Prevent unhandled rejections if the timeout wins the race before fetch settles
+  fetchPromise.catch(() => {})
+  try {
+    return await Promise.race([fetchPromise, timeoutPromise])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
+function tryPersistPolicyCache(cachePath: string, payload: GlobalCliPolicyCache): void {
+  try {
+    writeFileAtomicSecure(cachePath, JSON.stringify(payload, null, 2) + '\n', 0o600)
+  } catch {
+    // Non-fatal in read-only or restricted environments (e.g. `env -i` sandboxes)
+  }
+}
+
 export async function refreshGlobalCliPolicy(opts?: {
   env?: NodeJS.ProcessEnv
   fetchImpl?: typeof fetch
@@ -257,20 +438,27 @@ export async function refreshGlobalCliPolicy(opts?: {
 }): Promise<GlobalCliPolicyCache | null> {
   const env = opts?.env ?? process.env
   const fetchImpl = opts?.fetchImpl ?? fetch
-  const timeoutMs = opts?.timeoutMs ?? 2_500
+  const timeoutMs = Math.max(1, opts?.timeoutMs ?? SYNC_POLICY_REFRESH_TIMEOUT_MS)
+  const deadline = Date.now() + timeoutMs
   const cachePath = resolveUpdateCachePath(env)
 
   // 1. Prefer AISaaS Console dual-line policy (GET /v1/sdk-policy, public read-only)
   const consoleBase = resolvePolicyConsoleBaseUrl(env, opts?.consoleUrl)
+  let consoleTimedOut = false
   try {
-    const res = await fetchImpl(`${consoleBase}/v1/sdk-policy`, {
-      headers: {
-        Accept: 'application/json',
-        'User-Agent': `aisaaskit-cli/${CLI_VERSION}`,
+    const remaining = deadline - Date.now()
+    const res = await fetchWithDeadline(
+      fetchImpl,
+      `${consoleBase}/v1/sdk-policy`,
+      {
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': `aisaaskit-cli/${CLI_VERSION}`,
+        },
+        redirect: 'error',
       },
-      redirect: 'error',
-      signal: AbortSignal.timeout(timeoutMs),
-    })
+      remaining,
+    )
     if (res.ok) {
       const parsed = (await res.json()) as Partial<SdkVersionPolicy> & { version?: unknown }
       const cliLine = normalizePackageLine(parsed?.packages?.['@aisaaskit/cli'])
@@ -282,7 +470,7 @@ export async function refreshGlobalCliPolicy(opts?: {
           cli: cliLine,
           policy_updated_at: typeof parsed.updated_at === 'string' ? parsed.updated_at : null,
         }
-        writeFileAtomicSecure(cachePath, JSON.stringify(payload, null, 2) + '\n', 0o600)
+        tryPersistPolicyCache(cachePath, payload)
         return payload
       }
       // Compatibility for unit tests mocking a simple `{ version: "9.9.9" }` response
@@ -293,24 +481,35 @@ export async function refreshGlobalCliPolicy(opts?: {
           source: 'npm',
           cli: { latest, recommended: latest, min_required: '0.1.0', blocked_versions: [] },
         }
-        writeFileAtomicSecure(cachePath, JSON.stringify(payload, null, 2) + '\n', 0o600)
+        tryPersistPolicyCache(cachePath, payload)
         return payload
       }
     }
-  } catch {
-    // Fall through to npm latest check
+  } catch (err) {
+    if (err instanceof PolicyRefreshTimeoutError) {
+      consoleTimedOut = true
+    }
+    // Fall through to npm latest check only if total deadline budget remains
   }
 
   // 2. Fallback: npm registry latest version (soft recommended line only; min_required stays 0.1.0)
+  const remainingForNpm = deadline - Date.now()
+  if (consoleTimedOut || remainingForNpm <= 100) {
+    return null
+  }
   try {
-    const res = await fetchImpl(NPM_LATEST_URL, {
-      headers: {
-        Accept: 'application/json',
-        'User-Agent': `aisaaskit-cli/${CLI_VERSION}`,
+    const res = await fetchWithDeadline(
+      fetchImpl,
+      NPM_LATEST_URL,
+      {
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': `aisaaskit-cli/${CLI_VERSION}`,
+        },
+        redirect: 'error',
       },
-      redirect: 'error',
-      signal: AbortSignal.timeout(timeoutMs),
-    })
+      remainingForNpm,
+    )
     if (!res.ok) return null
     const parsed = (await res.json()) as { version?: unknown }
     const latest = typeof parsed.version === 'string' ? parsed.version.trim() : ''
@@ -326,10 +525,89 @@ export async function refreshGlobalCliPolicy(opts?: {
         blocked_versions: [],
       },
     }
-    writeFileAtomicSecure(cachePath, JSON.stringify(payload, null, 2) + '\n', 0o600)
+    tryPersistPolicyCache(cachePath, payload)
     return payload
   } catch {
     return null
+  }
+}
+
+/**
+ * Evaluate the global CLI version policy, performing a bounded synchronous refresh
+ * (<= 1500ms) when the local cache is missing or past the 15-minute TTL.
+ *
+ * - Fresh cache (within 15m TTL): 0ms, zero network.
+ * - Stale/missing cache: awaits a short-timeout refresh so the 1st invocation immediately
+ *   observes newly published `min_required` versions and can auto-upgrade without a 2nd run.
+ * - Offline / timeout / error: silently degrades to the stale cache or allows offline work.
+ */
+export async function ensureFreshGlobalCliPolicy(opts?: {
+  currentVersion?: string
+  env?: NodeJS.ProcessEnv
+  nowMs?: number
+  fetchImpl?: typeof fetch
+  timeoutMs?: number
+  consoleUrl?: string
+  skipNetwork?: boolean
+  commandAuth?: 'none' | 'optional' | 'required'
+  remoteEffect?: 'none' | 'read' | 'write' | 'destructive'
+  flags?: Record<string, FlagValue>
+  cwd?: string
+  targetEnv?: ConsoleTargetEnv
+  soloLocal?: boolean
+}): Promise<{ evaluation: GlobalCliPolicyEvaluation; refreshed: boolean }> {
+  const env = opts?.env ?? process.env
+  const nowMs = opts?.nowMs ?? Date.now()
+  const scopeOpts = {
+    commandAuth: opts?.commandAuth,
+    remoteEffect: opts?.remoteEffect,
+    flags: opts?.flags,
+    cwd: opts?.cwd,
+    targetEnv: opts?.targetEnv,
+    soloLocal: opts?.soloLocal,
+  }
+  const initial = evaluateGlobalCliPolicy({
+    currentVersion: opts?.currentVersion,
+    env,
+    nowMs,
+    ...scopeOpts,
+  })
+  if (!initial.stale || opts?.skipNetwork) {
+    return { evaluation: initial, refreshed: false }
+  }
+  if (
+    env.AISAAS_NO_UPDATE_CHECK === '1' ||
+    env.AISAAS_NO_AUTO_UPDATE === '1' ||
+    env.AISAAS_SELF_UPDATED === '1' ||
+    env.CI === 'true' ||
+    env.CI === '1'
+  ) {
+    return { evaluation: initial, refreshed: false }
+  }
+
+  const boundedTimeoutMs = Math.min(
+    Math.max(1, opts?.timeoutMs ?? SYNC_POLICY_REFRESH_TIMEOUT_MS),
+    SYNC_POLICY_REFRESH_TIMEOUT_MS,
+  )
+  const fresh = await refreshGlobalCliPolicy({
+    env,
+    fetchImpl: opts?.fetchImpl,
+    timeoutMs: boundedTimeoutMs,
+    consoleUrl: opts?.consoleUrl,
+  })
+  if (!fresh) {
+    return { evaluation: initial, refreshed: false }
+  }
+
+  return {
+    evaluation: evaluateGlobalCliPolicy({
+      currentVersion: opts?.currentVersion,
+      env,
+      nowMs: Date.now(),
+      cacheOverride: fresh,
+      ...scopeOpts,
+    }),
+    refreshed: true,
   }
 }
 

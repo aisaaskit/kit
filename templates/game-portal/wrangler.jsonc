@@ -51,7 +51,7 @@
       "vars": {
         "ENVIRONMENT": "sandbox",
         "ROBOTS_NOINDEX": "true",
-        "AISAAS_DASHBOARD_URL": "https://console-sandbox.aisaaskit.app"
+        "AISAAS_DASHBOARD_URL": "https://console.aisaaskit.app"
       }
     },
     "production": {

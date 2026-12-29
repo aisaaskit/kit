@@ -9,26 +9,27 @@ import {
   utimesSync,
   writeFileSync,
 } from 'node:fs'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
 import ts from 'typescript'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { resolveMonorepoRoot } from '../core/constants.js'
 import { runCli } from '../index.js'
-import { uploadArtifactToDashboard } from '../services/artifacts.js'
+import { uploadArtifactToDashboard } from '../services/ops/artifacts.js'
 import {
   assertSafePublicHttpUrl,
   checkPortfolioCollisions,
   fetchSafePublicUrl,
   runCompetitorSpy,
-} from '../services/discover.js'
-import { syncQAEvents } from '../services/events-sync.js'
-import { analyzePromotionGap, resolvePromoteAppContext } from '../services/promote.js'
-import { detectStaleDist, resolveAuthAppGraphPages } from '../services/qa.js'
-import { auditHtmlDocument, auditProjectSeoGeo } from '../services/seo-audit.js'
+} from '../services/discover/index.js'
+import { syncQAEvents } from '../services/ops/events-sync.js'
+import { analyzePromotionGap, resolvePromoteAppContext } from '../services/growth/promote.js'
+import { detectStaleDist, resolveAuthAppGraphPages } from '../services/project/qa/index.js'
+import { auditHtmlDocument, auditProjectSeoGeo } from '../services/project/seo-audit.js'
 
 const REPO_ROOT = resolveMonorepoRoot()
 const tempDirs: string[] = []
@@ -323,8 +324,12 @@ async function loadToolFirstEnricher(): Promise<{
 }> {
   const kitSeo = await loadKitSeo()
   const kitBrowser = await loadKitBrowser()
+  const sharedPricing = evalTranspiledCjsModule(
+    resolve(REPO_ROOT, 'templates/tool-first/shared/pricing.ts'),
+  )
   const landing = evalTranspiledCjsModule(
     resolve(REPO_ROOT, 'templates/tool-first/web/src/data/landing.ts'),
+    { '../../../shared/pricing': sharedPricing },
   )
   const entryServer = loadTemplateTsxModule(
     resolve(REPO_ROOT, 'templates/tool-first/web/src/entry-server.tsx'),
@@ -526,6 +531,197 @@ describe('P0-1: React+Vite+Hono SSR parity & qa.ts React detection', () => {
     expect(seoAudit.passed, JSON.stringify(seoAudit.checks, null, 2)).toBe(true)
   })
 
+  it('merges conflicting Tailwind classes via tailwind-merge in templates/tool-first/web/src/lib/cn.ts', () => {
+    const cnPath = resolve(REPO_ROOT, 'templates/tool-first/web/src/lib/cn.ts')
+    const cnSrc = readFileSync(cnPath, 'utf8')
+    expect(cnSrc).toMatch(/import\s*\{\s*twMerge\s*\}\s*from\s*['"]tailwind-merge['"]/)
+
+    const tplPkg = JSON.parse(
+      readFileSync(resolve(REPO_ROOT, 'templates/tool-first/package.json'), 'utf8'),
+    ) as { dependencies?: Record<string, string> }
+    expect(tplPkg.dependencies?.['tailwind-merge']).toMatch(/^\^?\d+\.\d+\.\d+/)
+
+    // Use real tailwind-merge if installed alongside the template/workspace; otherwise inject
+    // a conflict-group merger spy to verify cn() filters falsy values and delegates to twMerge().
+    let twMergeImpl: ((input: string) => string) | null = null
+    for (const base of [
+      resolve(REPO_ROOT, 'templates/tool-first/package.json'),
+      import.meta.url,
+    ]) {
+      try {
+        const req = createRequire(base)
+        const mod = req('tailwind-merge') as { twMerge?: (input: string) => string }
+        if (typeof mod.twMerge === 'function') {
+          twMergeImpl = mod.twMerge
+          break
+        }
+      } catch {
+        // Not installed in this resolution root
+      }
+    }
+
+    const calls: string[] = []
+    const effectiveTwMerge =
+      twMergeImpl ??
+      ((joined: string) => {
+        calls.push(joined)
+        const tokens = joined.split(/\s+/).filter(Boolean)
+        const groupOf = (tok: string): string => {
+          if (/^(?:block|inline-block|inline|flex|inline-flex|grid|hidden)$/.test(tok)) return 'display'
+          if (/^px-/.test(tok)) return 'px'
+          if (/^py-/.test(tok)) return 'py'
+          if (/^border-(?:zinc|slate|gray|neutral|stone|red|rose|emerald|amber|white|black|transparent)/.test(tok)) {
+            return 'border-color'
+          }
+          return tok
+        }
+        const order: string[] = []
+        const latest = new Map<string, string>()
+        for (const tok of tokens) {
+          const g = groupOf(tok)
+          if (!latest.has(g)) order.push(g)
+          latest.set(g, tok)
+        }
+        return order.map((g) => latest.get(g)!).join(' ')
+      })
+
+    const { cn } = evalTranspiledCjsModule(cnPath, {
+      'tailwind-merge': { twMerge: effectiveTwMerge },
+    }) as { cn: (...classes: Array<string | false | null | undefined>) => string }
+
+    expect(cn('block px-2', 'flex px-4')).toBe('flex px-4')
+    expect(cn('border-zinc-200', 'border-zinc-950')).toBe('border-zinc-950')
+    expect(cn('px-2', false, null, undefined, 'px-4')).toBe('px-4')
+    if (!twMergeImpl) {
+      expect(calls).toEqual([
+        'block px-2 flex px-4',
+        'border-zinc-200 border-zinc-950',
+        'px-2 px-4',
+      ])
+    }
+
+    // Minimal SSR test harness fallback (when tailwind-merge is stubbed as {}) still joins cleanly
+    const { cn: cnFallback } = evalTranspiledCjsModule(cnPath, {
+      'tailwind-merge': {},
+    }) as { cn: (...classes: Array<string | false | null | undefined>) => string }
+    expect(cnFallback('flex', false, undefined, 'gap-2')).toBe('flex gap-2')
+  })
+
+  it('guards prerender.mjs against non-idempotent re-runs and wires /spa-shell.html cleanly in server/index.ts & workspace.ts', () => {
+    const prerenderSrc = readFileSync(
+      resolve(REPO_ROOT, 'templates/tool-first/scripts/prerender.mjs'),
+      'utf8',
+    )
+    expect(prerenderSrc).toContain("if (!clientTemplateHtml.includes('<!--AISAAS_SSR_ROOT-->'))")
+    expect(prerenderSrc).toContain('dist/index.html is already prerendered')
+
+    const serverIndexSrc = readFileSync(
+      resolve(REPO_ROOT, 'templates/tool-first/server/index.ts'),
+      'utf8',
+    )
+    expect(serverIndexSrc).toContain("'/spa-shell.html'")
+    expect(serverIndexSrc).toContain("'/spa-shell'")
+    expect(serverIndexSrc).toContain('PRERENDERED_STATIC_ROUTES')
+    expect(serverIndexSrc).toContain("'[::1]'")
+
+    const workspaceSrc = readFileSync(
+      resolve(REPO_ROOT, 'templates/tool-first/server/workspace.ts'),
+      'utf8',
+    )
+    expect(workspaceSrc).toContain("'[::1]'")
+    expect(workspaceSrc).toContain("path.startsWith('/api/credits')")
+
+    const billingSrc = readFileSync(
+      resolve(REPO_ROOT, 'templates/tool-first/web/src/pages/BillingPage.tsx'),
+      'utf8',
+    )
+    expect(billingSrc).toContain('const [hydrated, setHydrated] = useState(false)')
+    expect(billingSrc).toContain('min-h-[76px]')
+
+    const workspaceUiSrc = readFileSync(
+      resolve(REPO_ROOT, 'templates/tool-first/web/src/components/Workspace.tsx'),
+      'utf8',
+    )
+    expect(workspaceUiSrc).toContain('min-h-[36px]')
+    expect(workspaceUiSrc).toContain('to="/billing"')
+    expect(workspaceUiSrc).not.toContain('to="/login"')
+  })
+
+  it('renders repeatable credits_pack cards in BillingPage & PricingPage when available_plans includes top-ups and omits add-on section otherwise', async () => {
+    const { reactMod, reactDomServerMod } = createMinimalReactSsrHarness()
+    const kitSeo = await loadKitSeo()
+    const kitBrowser = await loadKitBrowser()
+
+    const mockUseAuth = (availablePlans: Array<Record<string, unknown>>) => ({
+      useAuth: () => ({
+        status: { authenticated: true, environment: 'sandbox', pro: true, active_plan: 'pro_monthly' },
+        authenticated: true,
+        pro: true,
+        activePlan: 'pro_monthly',
+        environment: 'sandbox',
+        availablePlans,
+        loading: false,
+        refresh: async () => {},
+      }),
+    })
+
+    const mockRouter = {
+      useRouter: () => ({ path: '/billing', search: '' }),
+      Link: ({ to, children, ...rest }: { to: string; children?: unknown; [k: string]: unknown }) =>
+        reactMod.createElement('a', { href: to, ...rest }, children),
+    }
+
+    const withCreditsPlans = [
+      { id: 'pro_monthly', label: 'Pro Monthly', configured: true, interval: 'month', amount_cents: 1900, credits: 2000 },
+      { id: 'lifetime', label: 'Lifetime Pass', configured: true, interval: 'one_time', amount_cents: 4900 },
+      {
+        id: 'credits_pack',
+        label: 'Credits Pack (1,000)',
+        configured: true,
+        interval: 'one_time',
+        amount_cents: 1500,
+        credits: 1000,
+        repeatable: true,
+        grants_pro: false,
+      },
+    ]
+    const basePlans = withCreditsPlans.slice(0, 2)
+
+    const renderPage = (relPath: string, plans: Array<Record<string, unknown>>) => {
+      const mod = loadTemplateTsxModule(resolve(REPO_ROOT, relPath), {
+        '@aisaaskit/kit/seo': kitSeo,
+        '@aisaaskit/kit/browser': kitBrowser,
+        '../lib/auth': mockUseAuth(plans),
+        '../lib/router': mockRouter,
+      })
+      const Comp = (mod.BillingPage ?? mod.PricingPage) as (props: Record<string, unknown>) => unknown
+      return reactDomServerMod.renderToString(reactMod.createElement(Comp, null))
+    }
+
+    const billingWithPack = renderPage('templates/tool-first/web/src/pages/BillingPage.tsx', withCreditsPlans)
+    expect(billingWithPack).toContain('data-addon-plans-section')
+    expect(billingWithPack).toContain('data-plan-card="credits_pack"')
+    expect(billingWithPack).toContain('data-checkout-plan="credits_pack"')
+    expect(billingWithPack).toContain('Top-up Pack')
+    expect(billingWithPack).toContain('$15')
+    expect(billingWithPack).toContain('1,000 credits')
+    expect(billingWithPack).toContain('Buy Credits Pack (1,000)')
+
+    const billingBase = renderPage('templates/tool-first/web/src/pages/BillingPage.tsx', basePlans)
+    expect(billingBase).not.toContain('data-addon-plans-section')
+    expect(billingBase).not.toContain('credits_pack')
+
+    const pricingWithPack = renderPage('templates/tool-first/web/src/pages/PricingPage.tsx', withCreditsPlans)
+    expect(pricingWithPack).toContain('data-addon-plans-section')
+    expect(pricingWithPack).toContain('data-plan-card="credits_pack"')
+    expect(pricingWithPack).toContain('href="/billing?plan=credits_pack"')
+    expect(pricingWithPack).toContain('$15')
+    expect(pricingWithPack).toContain('1,000 credits')
+
+    const pricingBase = renderPage('templates/tool-first/web/src/pages/PricingPage.tsx', basePlans)
+    expect(pricingBase).not.toContain('data-addon-plans-section')
+  })
+
   it('renders templates/game-portal HTML shell for /, guide, and solver routes passing auditHtmlDocument', async () => {
     const templateHtml = readFileSync(
       resolve(REPO_ROOT, 'templates/game-portal/index.html'),
@@ -612,7 +808,7 @@ describe('P0-1: React+Vite+Hono SSR parity & qa.ts React detection', () => {
     writeFileSync(join(dir, 'public', 'llms.txt'), '# Test\n')
     writeFileSync(join(dir, 'public', 'sitemap.xml'), '<urlset></urlset>')
 
-    const res = await runCli(['qa', 'seo', '--dir', dir, '--json'])
+    const res = await runCli(['project', 'qa', 'seo', '--dir', dir, '--json'])
     const parsed = JSON.parse(res.stdout) as {
       data: { checks: Array<{ id: string; message: string }> }
     }
@@ -643,7 +839,8 @@ describe('P0-2: Enforce assertSecureConsoleUrl and redirect: error on Bearer req
     })
     const badJsonRes = await checkPortfolioCollisions('invoice generator', safeFetch as unknown as typeof fetch)
     expect(badJsonRes.checked).toBe(false)
-    expect(safeFetch).toHaveBeenCalledTimes(1)
+    // Tries /v1/control/opportunities/portfolio-snapshot first, then falls back to /v1/control/projects (both with redirect: 'error').
+    expect(safeFetch).toHaveBeenCalledTimes(2)
   })
 
   it('uploadArtifactToDashboard rejects insecure http:// without calling fetch and enforces redirect: error', async () => {
@@ -800,7 +997,7 @@ describe('P0-4 & P0-5: fetch AbortSignal timeouts, walkthrough network isolation
     )
 
     const res = await runCli([
-      'qa',
+      'project', 'qa',
       'walkthrough',
       '--dir',
       dir,
@@ -836,7 +1033,7 @@ writeFileSync(process.env.AISAAS_AGENT_EVAL_OUT, JSON.stringify({
     const beforeSigint = process.listenerCount('SIGINT')
     const beforeSigterm = process.listenerCount('SIGTERM')
     const res = await runCli([
-      'ai',
+      'console', 'ai',
       'eval',
       'run',
       '--dir',
@@ -1099,7 +1296,7 @@ describe('Key P1 fixes: promote roi, ticket list/handoff/enums, growth indexnow/
       '--title',
       'Test',
       '--type',
-      'invalid_kind',
+      'INVALID TYPE!',
       '--json',
     ])
     expect(badType.exitCode).toBe(EXIT_CODES.INVALID_ARGS)
@@ -1250,7 +1447,7 @@ writeFileSync(process.env.AISAAS_AGENT_EVAL_OUT, JSON.stringify({
     )
 
     const res = await runCli([
-      'ai',
+      'console', 'ai',
       'eval',
       'run',
       '--project',
@@ -1277,8 +1474,8 @@ writeFileSync(process.env.AISAAS_AGENT_EVAL_OUT, JSON.stringify({
     expect(uploadedContent).toContain('[REDACTED_EMAIL]')
   })
 
-  it('growth.audit, ai.eval.run, and ai.eval.harvest report effects.remote === write accurately', async () => {
-    for (const cmdPath of ['growth audit', 'ai eval run', 'ai eval harvest']) {
+  it('growth.audit, console.ai.eval.run, and console.ai.eval.harvest report effects.remote === write accurately', async () => {
+    for (const cmdPath of ['growth audit', 'console ai eval run', 'console ai eval harvest']) {
       const res = await runCli(['schema', cmdPath, '--compact', '--json'])
       expect(res.exitCode).toBe(EXIT_CODES.OK)
       const spec = JSON.parse(res.stdout).data.command as { effects: { remote: string } }

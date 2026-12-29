@@ -3,7 +3,7 @@ import { createServer, type RequestListener, type Server } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { formatHuman } from '../core/format.js'
 import {
   auditHtmlDocument,
@@ -220,7 +220,7 @@ describe('2025-2026 SEO/GEO Audit Gates (auditHtmlDocument, auditProjectSeoGeo, 
       )
     })
 
-    const cliRes = await runCli(['qa', 'seo', '--url', `${live.url}/`, '--json'])
+    const cliRes = await runCli(['project', 'qa', 'seo', '--url', `${live.url}/`, '--json'])
     expect(cliRes.exitCode).toBe(EXIT_CODES.OK)
     const parsed = JSON.parse(cliRes.stdout) as {
       ok: boolean
@@ -257,15 +257,16 @@ describe('2025-2026 SEO/GEO Audit Gates (auditHtmlDocument, auditProjectSeoGeo, 
   })
 })
 
-describe('growth indexnow-push (auto-detect key, sitemap, dry-run, Bing Vault & SubmitFeed fallback)', () => {
-  it('registers growth indexnow-push and growth seo-matrix in schema growth --json', async () => {
+describe('growth indexnow (auto-detect key, sitemap, dry-run, Bing Vault & SubmitFeed fallback)', () => {
+  it('registers growth indexnow and growth seo-matrix in schema growth --json and removes legacy growth indexnow-push alias', async () => {
     const res = await runCli(['schema', 'growth', '--json'])
     expect(res.exitCode).toBe(EXIT_CODES.OK)
     const env = JSON.parse(res.stdout) as {
       data: { groups: Array<{ commands: Array<{ id: string; path: string }> }> }
     }
     const ids = new Set(env.data.groups.flatMap((g) => g.commands.map((c) => c.id)))
-    expect(ids.has('growth.indexnow.push')).toBe(true)
+    expect(ids.has('growth.indexnow')).toBe(true)
+    expect(ids.has('growth.indexnow.push')).toBe(false)
     expect(ids.has('growth.seo.matrix')).toBe(true)
   })
 
@@ -282,7 +283,7 @@ describe('growth indexnow-push (auto-detect key, sitemap, dry-run, Bing Vault & 
     const cliRes = await runCli(
       [
         'growth',
-        'indexnow-push',
+        'indexnow',
         '--domain',
         'aisaaskit.app',
         '--public-dir',
@@ -315,7 +316,7 @@ describe('growth indexnow-push (auto-detect key, sitemap, dry-run, Bing Vault & 
     expect(env.data.indexnow.attempted).toBe(false)
   })
 
-  it('supports unified `growth indexnow` with --domain, --public-dir, --with-bing, --dry-run and keeps `growth indexnow-push` alias behavior consistent', async () => {
+  it('supports unified `growth indexnow` with --domain, --public-dir, --with-bing, --dry-run and rejects retired `growth indexnow-push`', async () => {
     const dir = makeTempDir('aisaas-indexnow-unified-')
     const publicDir = join(dir, 'public')
     mkdirSync(publicDir, { recursive: true })
@@ -366,22 +367,12 @@ describe('growth indexnow-push (auto-detect key, sitemap, dry-run, Bing Vault & 
     expect(primaryEnv.data.bing.attempted).toBe(false)
     expect(primaryEnv.data.bing.method).toBe('SubmitUrlBatch')
 
-    const aliasRes = await runCli(['growth', 'indexnow-push', ...commonArgs], { cwd: dir })
-    expect(aliasRes.exitCode).toBe(EXIT_CODES.OK)
-    const aliasEnv = JSON.parse(aliasRes.stdout) as typeof primaryEnv
-    expect(aliasEnv.ok).toBe(true)
-    expect(aliasEnv.command_id).toBe('growth.indexnow.push')
-    expect(aliasEnv.data).toEqual(primaryEnv.data)
-    expect(aliasEnv.notices.some((n) => n.includes('growth indexnow'))).toBe(true)
-
-    // Verify schema documents unified primary command and alias recommendation
-    const schemaRes = await runCli(['schema', 'growth', '--json'])
-    const schemaEnv = JSON.parse(schemaRes.stdout) as {
-      data: { groups: Array<{ commands: Array<{ id: string; summary: string }> }> }
-    }
-    const allCmds = schemaEnv.data.groups.flatMap((g) => g.commands)
-    const aliasSpec = allCmds.find((c) => c.id === 'growth.indexnow.push')
-    expect(aliasSpec?.summary).toContain('growth indexnow')
+    // Retired legacy alias fails closed with UNKNOWN_COMMAND (exit 2)
+    const retiredRes = await runCli(['growth', 'indexnow-push', ...commonArgs], { cwd: dir })
+    expect(retiredRes.exitCode).toBe(EXIT_CODES.INVALID_ARGS)
+    const retiredEnv = JSON.parse(retiredRes.stdout) as { ok: boolean; error: { code: string } }
+    expect(retiredEnv.ok).toBe(false)
+    expect(retiredEnv.error.code).toBe('UNKNOWN_COMMAND')
   })
 
   it('submits sitemap URLs to IndexNow and Bing Vault SubmitUrlBatch, falling back to SubmitFeed on quota exceeded without leaking secrets', async () => {

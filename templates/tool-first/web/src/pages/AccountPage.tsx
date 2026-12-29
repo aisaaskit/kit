@@ -14,12 +14,19 @@ interface OrderRecord {
   amount_cents?: number
   currency?: string
   status?: string
-  created_at?: string
+  created_at?: string | number | null
 }
 
 interface AccountMeResponse {
   pro?: boolean
   active_plan?: string | null
+  auth_provider?: string | null
+  account?: {
+    id?: string
+    pro?: boolean
+    active_plan?: string | null
+    auth_provider?: string | null
+  }
   profile?: {
     email?: string | null
     display_name?: string | null
@@ -29,8 +36,151 @@ interface AccountMeResponse {
   orders?: OrderRecord[]
 }
 
+function formatAuthProviderLabel(provider?: string | null): string {
+  switch (provider) {
+    case 'google':
+      return 'Authenticated via Google OAuth 2.0'
+    case 'email':
+      return 'Authenticated via Email Magic Link'
+    case 'qa_session':
+      return 'Sandbox QA Session'
+    case 'local':
+      return 'Local Session'
+    default:
+      return 'Authenticated Session'
+  }
+}
+
+function titleCaseToken(raw: string): string {
+  return raw
+    .split(/[_-]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1).toLowerCase())
+    .join(' ')
+}
+
+export function formatOrderPlanLabel(plan?: string | null): string {
+  const normalized = (plan ?? '').trim().toLowerCase()
+  switch (normalized) {
+    case '':
+    case 'pro':
+      return 'Pro'
+    case 'pro_monthly':
+      return 'Pro Monthly'
+    case 'pro_annual':
+      return 'Pro Annual'
+    case 'lifetime':
+      return 'Lifetime Pass'
+    default:
+      return titleCaseToken(normalized)
+  }
+}
+
+export function formatOrderProviderLabel(provider?: string | null): string {
+  const normalized = (provider ?? '').trim().toLowerCase()
+  switch (normalized) {
+    case '':
+    case 'paddle':
+      return 'Paddle'
+    case 'stripe':
+      return 'Stripe'
+    case 'polar':
+      return 'Polar'
+    case 'creem':
+      return 'Creem'
+    case 'sandbox':
+    case 'sandbox_rehearsal':
+      return 'Sandbox Rehearsal'
+    case 'demo':
+      return 'Demo'
+    default:
+      return titleCaseToken(normalized)
+  }
+}
+
+const ZERO_DECIMAL_CURRENCIES = new Set([
+  'BIF',
+  'CLP',
+  'DJF',
+  'GNF',
+  'ISK',
+  'JPY',
+  'KMF',
+  'KRW',
+  'MGA',
+  'PYG',
+  'RWF',
+  'UGX',
+  'VND',
+  'VUV',
+  'XAF',
+  'XOF',
+  'XPF',
+])
+
+const THREE_DECIMAL_CURRENCIES = new Set(['BHD', 'IQD', 'JOD', 'KWD', 'LYD', 'OMR', 'TND'])
+
+export function formatOrderAmount(
+  amountMinor?: number | null,
+  currency?: string | null,
+): string {
+  if (typeof amountMinor !== 'number' || !Number.isFinite(amountMinor)) return '—'
+  const normalized = (currency ?? '').trim().toUpperCase()
+  if (normalized && (normalized === 'UNKNOWN' || !/^[A-Z]{3}$/.test(normalized))) {
+    return String(Math.round(amountMinor))
+  }
+  const code = normalized || 'USD'
+  const exponent = ZERO_DECIMAL_CURRENCIES.has(code)
+    ? 0
+    : THREE_DECIMAL_CURRENCIES.has(code)
+      ? 3
+      : 2
+  const major = exponent === 0 ? Math.round(amountMinor) : amountMinor / 10 ** exponent
+  try {
+    return new Intl.NumberFormat('en-US', {
+      style: 'currency',
+      currency: code,
+      minimumFractionDigits: exponent,
+      maximumFractionDigits: exponent,
+    }).format(major)
+  } catch {
+    return `${code} ${major.toFixed(exponent)}`
+  }
+}
+
+export function formatOrderDate(createdAt?: string | number | null): string {
+  if (createdAt === null || createdAt === undefined || createdAt === '') return '—'
+  let date: Date
+  if (typeof createdAt === 'number') {
+    if (!Number.isFinite(createdAt) || createdAt <= 0) return '—'
+    const ms = createdAt < 1e11 ? createdAt * 1000 : createdAt
+    date = new Date(ms)
+  } else {
+    const trimmed = createdAt.trim()
+    if (!trimmed) return '—'
+    if (/^\d+$/.test(trimmed)) {
+      const numeric = Number(trimmed)
+      if (!Number.isFinite(numeric) || numeric <= 0) return '—'
+      const ms = numeric < 1e11 ? numeric * 1000 : numeric
+      date = new Date(ms)
+    } else {
+      const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(trimmed)
+        ? `${trimmed.replace(' ', 'T')}Z`
+        : trimmed
+      date = new Date(normalized)
+    }
+  }
+  if (Number.isNaN(date.getTime())) return '—'
+  return date.toLocaleDateString('en-US', {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+    timeZone: 'UTC',
+  })
+}
+
 export function AccountPage() {
-  const { authenticated, loading: authLoading, signOut, refresh } = useAuth()
+  const { authenticated, loading: authLoading, signOut, refresh, status: authStatus } = useAuth()
   const [meLoading, setMeLoading] = useState(true)
   const [me, setMe] = useState<AccountMeResponse | null>(null)
   const [displayName, setDisplayName] = useState('')
@@ -76,7 +226,10 @@ export function AccountPage() {
     try {
       const res = await fetch('/api/account/profile', {
         method: 'PATCH',
-        headers: getTrackerRequestHeaders(),
+        headers: {
+          'Content-Type': 'application/json',
+          ...getTrackerRequestHeaders(),
+        },
         credentials: 'same-origin',
         body: JSON.stringify({
           display_name: displayName.trim(),
@@ -91,8 +244,9 @@ export function AccountPage() {
         setSaveStatus(data.error || `Failed to save profile (HTTP ${res.status}).`)
         return
       }
-      setSaveStatus('Profile saved.')
       await refresh()
+      setSaving(false)
+      setSaveStatus('Profile saved.')
     } catch {
       setSaveStatus('Network error saving profile.')
     } finally {
@@ -102,7 +256,15 @@ export function AccountPage() {
 
   const isLoading = authLoading || (authenticated && meLoading)
   const isPro = Boolean(me?.pro)
-  const email = me?.profile?.email || 'Signed-in Google Account'
+  const authProvider =
+    me?.auth_provider ??
+    me?.account?.auth_provider ??
+    authStatus?.auth_provider ??
+    authStatus?.account?.auth_provider ??
+    null
+  const email =
+    me?.profile?.email ||
+    (authProvider === 'google' ? 'Signed-in Google Account' : 'Signed-in Account')
   const avatarUrl = me?.profile?.avatar_url || ''
   const [avatarFailed, setAvatarFailed] = useState(false)
   const initials = (displayName || email).slice(0, 1).toUpperCase() || 'U'
@@ -181,13 +343,13 @@ export function AccountPage() {
                     <Badge
                       id="account-plan-badge"
                       data-tier={isPro ? 'pro' : 'free'}
-                      variant={isPro ? 'default' : 'secondary'}
+                      variant={isPro ? 'solid' : 'secondary'}
                     >
                       {isPro ? 'Pro Plan' : 'Free Plan'}
                     </Badge>
                   </div>
-                  <p className="m-0 mt-0.5 text-xs text-slate-500">
-                    Authenticated via Google OAuth 2.0
+                  <p id="account-auth-provider" className="m-0 mt-0.5 text-xs text-slate-500">
+                    {formatAuthProviderLabel(authProvider)}
                   </p>
                 </div>
               </div>
@@ -261,7 +423,10 @@ export function AccountPage() {
           <Card id="orders-section">
             <CardHeader className="flex flex-row items-center justify-between gap-3">
               <CardTitle>Billing Orders</CardTitle>
-              <Link to="/billing" className="text-sm font-semibold text-zinc-900 no-underline hover:underline">
+              <Link
+                to="/billing"
+                className="inline-flex min-h-[36px] shrink-0 items-center text-sm font-semibold text-zinc-900 no-underline hover:underline sm:min-h-0"
+              >
                 View plans →
               </Link>
             </CardHeader>
@@ -287,12 +452,10 @@ export function AccountPage() {
                       {orders.map((order) => (
                         <tr key={order.id} className="border-b border-slate-100 last:border-b-0">
                           <td className="px-3 py-2 font-mono text-xs text-slate-700">{order.id}</td>
-                          <td className="px-3 py-2 text-slate-900">{order.plan || 'pro'}</td>
-                          <td className="px-3 py-2 text-slate-600">{order.provider || 'paddle'}</td>
+                          <td className="px-3 py-2 text-slate-900">{formatOrderPlanLabel(order.plan)}</td>
+                          <td className="px-3 py-2 text-slate-600">{formatOrderProviderLabel(order.provider)}</td>
                           <td className="px-3 py-2 text-zinc-900 tabular-nums">
-                            {typeof order.amount_cents === 'number'
-                              ? `$${(order.amount_cents / 100).toFixed(2)}`
-                              : '—'}
+                            {formatOrderAmount(order.amount_cents, order.currency)}
                           </td>
                           <td className="px-3 py-2">
                             <Badge variant={order.status === 'paid' ? 'success' : 'secondary'}>
@@ -300,7 +463,7 @@ export function AccountPage() {
                             </Badge>
                           </td>
                           <td className="px-3 py-2 text-xs text-slate-500">
-                            {order.created_at ? new Date(order.created_at).toLocaleDateString() : '—'}
+                            {formatOrderDate(order.created_at)}
                           </td>
                         </tr>
                       ))}

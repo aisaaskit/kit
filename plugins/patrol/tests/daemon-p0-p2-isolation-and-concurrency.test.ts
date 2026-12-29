@@ -278,12 +278,12 @@ async function startUpgradeMockServer(opts: {
 describe('Daemon P0-1, P0-2, P1-5, P2-6 upgrades', () => {
   it('P0-1: skips other-runner and human tickets without head-of-line blocking and processes subsequent local ticket even with maxItems=1', async () => {
     const tmpRoot = makeTempDir()
-    const repoDir = join(tmpRoot, 'shopguard')
+    const repoDir = join(tmpRoot, 'dtcshield')
     mkdirSync(repoDir, { recursive: true })
     const appsJsonPath = join(tmpRoot, 'apps.json')
     writeFileSync(
       appsJsonPath,
-      JSON.stringify({ apps: { shopguard: { app_id: 'shopguard', local_dir: repoDir } } }),
+      JSON.stringify({ apps: { dtcshield: { app_id: 'dtcshield', local_dir: repoDir } } }),
       'utf8',
     )
 
@@ -291,14 +291,14 @@ describe('Daemon P0-1, P0-2, P1-5, P2-6 upgrades', () => {
       tickets: [
         {
           ticket_id: 'TK-hol-mac-dispatch',
-          project_id: 'shopguard',
+          project_id: 'dtcshield',
           title: 'Scheduled for mac-01 via cluster dispatch',
           priority: 'P0',
           created_at: '2026-12-24T01:00:00.000Z',
         },
         {
           ticket_id: 'TK-hol-mac-assignee',
-          project_id: 'shopguard',
+          project_id: 'dtcshield',
           title: 'Explicitly assigned to mac-neon-high',
           priority: 'P0',
           assignee_agent_id: 'mac-neon-high',
@@ -306,16 +306,16 @@ describe('Daemon P0-1, P0-2, P1-5, P2-6 upgrades', () => {
         },
         {
           ticket_id: 'TK-hol-human-owner',
-          project_id: 'shopguard',
+          project_id: 'dtcshield',
           title: 'Assigned to human-owner',
           priority: 'P0',
           assignee_agent_id: 'human-owner',
           created_at: '2026-12-24T01:02:00.000Z',
         },
         {
-          ticket_id: 'TK-hol-cloud-runner-target',
-          project_id: 'shopguard',
-          title: 'Local runner-01 ready ticket after other-runner tickets',
+          ticket_id: 'TK-hol-netcup-target',
+          project_id: 'dtcshield',
+          title: 'Local netcup-01 ready ticket after other-runner tickets',
           priority: 'P1',
           created_at: '2026-12-24T01:03:00.000Z',
         },
@@ -333,13 +333,13 @@ describe('Daemon P0-1, P0-2, P1-5, P2-6 upgrades', () => {
             status: 'scheduled',
           },
         },
-        'TK-hol-cloud-runner-target': {
-          dispatch_id: 'disp-cloud-runner-1',
-          ticket_id: 'TK-hol-cloud-runner-target',
+        'TK-hol-netcup-target': {
+          dispatch_id: 'disp-netcup-1',
+          ticket_id: 'TK-hol-netcup-target',
           dispatched: true,
           env: 'production',
           status: 'running',
-          selected_agent: { agent_id: 'cloud-runner-agy-coder-neon-01', runner_id: 'runner-01' },
+          selected_agent: { agent_id: 'netcup-agy-coder-neon-01', runner_id: 'netcup-01' },
         },
       },
     })
@@ -375,12 +375,12 @@ describe('Daemon P0-1, P0-2, P1-5, P2-6 upgrades', () => {
       const client = new DashboardHttpClient({ baseUrl: mock.baseUrl, token: 'tok' })
       const summary = await runDaemonTick({
         client,
-        runnerId: 'runner-01',
-        smokeUrl: 'https://shopguard.com',
+        runnerId: 'netcup-01',
+        smokeUrl: 'https://dtcshield.com',
         autonomy: 'A2',
         executor: 'agy',
         env: 'production',
-        projectId: 'shopguard',
+        projectId: 'dtcshield',
         maxItems: 1,
         maxConcurrent: 1,
         inMemoryStore: true,
@@ -390,12 +390,12 @@ describe('Daemon P0-1, P0-2, P1-5, P2-6 upgrades', () => {
 
       expect(summary.ok).toBe(true)
       expect(summary.status).toBe('completed')
-      expect(executedTickets).toEqual(['TK-hol-cloud-runner-target'])
+      expect(executedTickets).toEqual(['TK-hol-netcup-target'])
       expect(agyRunner).toHaveBeenCalledTimes(1)
-      expect(mock.state.claimCalls.map((c) => c.ticket_id)).toEqual(['TK-hol-cloud-runner-target'])
-      expect(mock.state.tickets.get('TK-hol-cloud-runner-target')?.status).toBe('done')
+      expect(mock.state.claimCalls.map((c) => c.ticket_id)).toEqual(['TK-hol-netcup-target'])
+      expect(mock.state.tickets.get('TK-hol-netcup-target')?.status).toBe('done')
       // Primary summary fields must point to the actually executed ticket, not the skipped head-of-line item
-      expect(summary.ticket_id).toBe('TK-hol-cloud-runner-target')
+      expect(summary.ticket_id).toBe('TK-hol-netcup-target')
       expect(summary.verdict).toBe('passed')
     } finally {
       await mock.close()
@@ -412,7 +412,7 @@ describe('Daemon P0-1, P0-2, P1-5, P2-6 upgrades', () => {
     const appsJsonPath = join(tmpRoot, 'apps.json')
     writeFileSync(
       appsJsonPath,
-      JSON.stringify({ apps: { shopguard: { app_id: 'shopguard', local_dir: repoDir } } }),
+      JSON.stringify({ apps: { dtcshield: { app_id: 'dtcshield', local_dir: repoDir } } }),
       'utf8',
     )
 
@@ -421,13 +421,13 @@ describe('Daemon P0-1, P0-2, P1-5, P2-6 upgrades', () => {
       tickets: [
         {
           ticket_id: 'TK-wt-success',
-          project_id: 'shopguard',
+          project_id: 'dtcshield',
           title: 'Ship SEO fix in isolated worktree',
           priority: 'P1',
         },
         {
           ticket_id: 'TK-wt-failure',
-          project_id: 'shopguard',
+          project_id: 'dtcshield',
           title: 'Trigger agy error to test finally worktree cleanup',
           priority: 'P2',
         },
@@ -486,7 +486,7 @@ describe('Daemon P0-1, P0-2, P1-5, P2-6 upgrades', () => {
         dead_ends: [],
         next_actions: [],
         open_blockers: [],
-        evidence_refs: ['https://shopguard.com'],
+        evidence_refs: ['https://dtcshield.com'],
       }
     })
 
@@ -494,12 +494,12 @@ describe('Daemon P0-1, P0-2, P1-5, P2-6 upgrades', () => {
       const client = new DashboardHttpClient({ baseUrl: mock.baseUrl, token: 'tok' })
       const summary = await runDaemonTick({
         client,
-        runnerId: 'runner-01',
-        smokeUrl: 'https://shopguard.com',
+        runnerId: 'netcup-01',
+        smokeUrl: 'https://dtcshield.com',
         autonomy: 'A2',
         executor: 'agy',
         env: 'production',
-        projectId: 'shopguard',
+        projectId: 'dtcshield',
         maxItems: 2,
         maxConcurrent: 1,
         inMemoryStore: true,
@@ -554,7 +554,7 @@ describe('Daemon P0-1, P0-2, P1-5, P2-6 upgrades', () => {
       // Also verify extractWorkerVersionIds across various wrangler/JSON formats
       expect(
         extractWorkerVersionIds({
-          summary: 'Uploaded shopguard (Version ID: 30c5e194-1111-2222-3333-444455556666)',
+          summary: 'Uploaded dtcshield (Version ID: 30c5e194-1111-2222-3333-444455556666)',
           verified_facts: ['Worker Version ID: 60baa3e7-aaaa-bbbb-cccc-ddddeeeeffff'],
           completed_steps: [],
           evidence_refs: [],
@@ -600,8 +600,8 @@ describe('Daemon P0-1, P0-2, P1-5, P2-6 upgrades', () => {
       appsJsonPath,
       JSON.stringify({
         apps: {
-          shopguard: { app_id: 'shopguard', local_dir: projADir },
-          rankcraft: { app_id: 'rankcraft', local_dir: projBDir },
+          dtcshield: { app_id: 'dtcshield', local_dir: projADir },
+          listvaro: { app_id: 'listvaro', local_dir: projBDir },
         },
       }),
       'utf8',
@@ -611,21 +611,21 @@ describe('Daemon P0-1, P0-2, P1-5, P2-6 upgrades', () => {
       tickets: [
         {
           ticket_id: 'TK-par-A1',
-          project_id: 'shopguard',
+          project_id: 'dtcshield',
           title: 'Project A task 1',
           priority: 'P0',
           created_at: '2026-12-24T01:00:00.000Z',
         },
         {
           ticket_id: 'TK-par-A2',
-          project_id: 'shopguard',
+          project_id: 'dtcshield',
           title: 'Project A task 2 (must wait for A1)',
           priority: 'P0',
           created_at: '2026-12-24T01:01:00.000Z',
         },
         {
           ticket_id: 'TK-par-B1',
-          project_id: 'rankcraft',
+          project_id: 'listvaro',
           title: 'Project B task 1 (must run in parallel with A1)',
           priority: 'P1',
           created_at: '2026-12-24T01:02:00.000Z',
@@ -681,12 +681,12 @@ describe('Daemon P0-1, P0-2, P1-5, P2-6 upgrades', () => {
       const client = new DashboardHttpClient({ baseUrl: mock.baseUrl, token: 'tok' })
       const summary = await runDaemonTick({
         client,
-        runnerId: 'runner-01',
-        smokeUrl: 'https://shopguard.com',
+        runnerId: 'netcup-01',
+        smokeUrl: 'https://dtcshield.com',
         autonomy: 'A2',
         executor: 'agy',
         env: 'production',
-        projectId: 'shopguard',
+        projectId: 'dtcshield',
         maxItems: 3,
         maxConcurrent: 2,
         inMemoryStore: true,
@@ -697,11 +697,11 @@ describe('Daemon P0-1, P0-2, P1-5, P2-6 upgrades', () => {
       expect(summary.ok).toBe(true)
       expect(summary.items_processed).toBe(3)
       expect(summary.results.every((r) => r.status === 'completed')).toBe(true)
-      // Cross-project tasks (shopguard + rankcraft) ran concurrently!
+      // Cross-project tasks (dtcshield + listvaro) ran concurrently!
       expect(peakGlobal).toBe(2)
-      // Same-project tasks (shopguard A1 & A2) NEVER ran concurrently!
-      expect(peakByProject.get('shopguard')).toBe(1)
-      expect(peakByProject.get('rankcraft')).toBe(1)
+      // Same-project tasks (dtcshield A1 & A2) NEVER ran concurrently!
+      expect(peakByProject.get('dtcshield')).toBe(1)
+      expect(peakByProject.get('listvaro')).toBe(1)
     } finally {
       await mock.close()
     }
@@ -712,7 +712,7 @@ describe('Daemon P0-1, P0-2, P1-5, P2-6 upgrades', () => {
     const { repoDir, initialSha } = createLocalRepoWithOrigin(tmpRoot, 'master')
     const subAppDir = join(repoDir, 'amazon-listing-audit')
     mkdirSync(join(subAppDir, 'node_modules', 'astro-mock'), { recursive: true })
-    writeFileSync(join(subAppDir, 'package.json'), '{"name":"rankcraft"}\n', 'utf8')
+    writeFileSync(join(subAppDir, 'package.json'), '{"name":"listvaro"}\n', 'utf8')
     writeFileSync(join(subAppDir, 'node_modules', 'astro-mock', 'index.js'), 'export default 1\n', 'utf8')
     gitSync(repoDir, ['add', 'amazon-listing-audit/package.json'])
     gitSync(repoDir, ['commit', '-m', 'chore: add amazon-listing-audit subdir'])
@@ -725,8 +725,8 @@ describe('Daemon P0-1, P0-2, P1-5, P2-6 upgrades', () => {
       appsJsonPath,
       JSON.stringify({
         apps: {
-          rankcraft: { app_id: 'rankcraft', local_dir: subAppDir },
-          shopguard: { app_id: 'shopguard', local_dir: join(tmpRoot, 'non-git-dir') },
+          listvaro: { app_id: 'listvaro', local_dir: subAppDir },
+          dtcshield: { app_id: 'dtcshield', local_dir: join(tmpRoot, 'non-git-dir') },
         },
       }),
       'utf8',
@@ -737,13 +737,13 @@ describe('Daemon P0-1, P0-2, P1-5, P2-6 upgrades', () => {
       tickets: [
         {
           ticket_id: 'TK-subdir-master',
-          project_id: 'rankcraft',
-          title: 'Subdir rankcraft ticket on origin/master',
+          project_id: 'listvaro',
+          title: 'Subdir listvaro ticket on origin/master',
           priority: 'P1',
         },
         {
           ticket_id: 'TK-serial-second',
-          project_id: 'shopguard',
+          project_id: 'dtcshield',
           title: 'Second project ticket under maxConcurrent=1',
           priority: 'P1',
         },
@@ -752,16 +752,16 @@ describe('Daemon P0-1, P0-2, P1-5, P2-6 upgrades', () => {
 
     let active = 0
     let peak = 0
-    let rankcraftWtCwd = ''
+    let listvaroWtCwd = ''
 
     const agyRunner = vi.fn(async (inv: AgyDaemonInvocationAllowed) => {
       active += 1
       peak = Math.max(peak, active)
       if (inv.prompt.includes('TK-subdir-master')) {
-        rankcraftWtCwd = inv.cwd!
-        expect(rankcraftWtCwd).toMatch(/^\/var\/tmp\/wt-tk-TK-subdir-master-.*\/amazon-listing-audit$/)
-        expect(lstatSync(join(rankcraftWtCwd, 'node_modules')).isSymbolicLink()).toBe(true)
-        expect(existsSync(join(rankcraftWtCwd, 'node_modules', 'astro-mock', 'index.js'))).toBe(true)
+        listvaroWtCwd = inv.cwd!
+        expect(listvaroWtCwd).toMatch(/^\/var\/tmp\/wt-tk-TK-subdir-master-.*\/amazon-listing-audit$/)
+        expect(lstatSync(join(listvaroWtCwd, 'node_modules')).isSymbolicLink()).toBe(true)
+        expect(existsSync(join(listvaroWtCwd, 'node_modules', 'astro-mock', 'index.js'))).toBe(true)
       }
       await new Promise((r) => setTimeout(r, 50))
       active -= 1
@@ -792,12 +792,12 @@ describe('Daemon P0-1, P0-2, P1-5, P2-6 upgrades', () => {
       const client = new DashboardHttpClient({ baseUrl: mock.baseUrl, token: 'tok' })
       const summary = await runDaemonTick({
         client,
-        runnerId: 'runner-01',
-        smokeUrl: 'https://rankcraft.com',
+        runnerId: 'netcup-01',
+        smokeUrl: 'https://listvaro.com',
         autonomy: 'A2',
         executor: 'agy',
         env: 'production',
-        projectId: 'rankcraft',
+        projectId: 'listvaro',
         maxItems: 2,
         maxConcurrent: 1,
         inMemoryStore: true,
@@ -808,8 +808,8 @@ describe('Daemon P0-1, P0-2, P1-5, P2-6 upgrades', () => {
       expect(summary.ok).toBe(true)
       expect(summary.items_processed).toBe(2)
       expect(peak).toBe(1)
-      expect(rankcraftWtCwd).toBeTruthy()
-      expect(existsSync(rankcraftWtCwd)).toBe(false)
+      expect(listvaroWtCwd).toBeTruthy()
+      expect(existsSync(listvaroWtCwd)).toBe(false)
       const ho = (mock.state.handoffs.get('TK-subdir-master') ?? [])[0]!
       expect(ho.base_commit).toBe(latestMasterSha)
       expect(ho.git_ref).toBe(`master@${latestMasterSha}`)

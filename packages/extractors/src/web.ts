@@ -178,6 +178,11 @@ function isBlockedIpv6(raw: string): boolean {
     return isBlockedIpv4Octets(a, b, c, d)
   }
 
+  // IPv4-translated ::ffff:0:0:0/96 (RFC 2765)
+  if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0xffff && g[5] === 0) {
+    return true
+  }
+
   // Deprecated IPv4-compatible ::/96
   if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
     return true
@@ -308,9 +313,12 @@ export function assertSafePublicUrl(url: string | URL, options: SafeUrlOptions =
   // Blocked local / internal / cloud metadata hostnames
   if (
     host === 'localhost' ||
+    host === 'localhost.localdomain' ||
     host.endsWith('.localhost') ||
     host.endsWith('.local') ||
     host.endsWith('.internal') ||
+    host === 'home.arpa' ||
+    host.endsWith('.home.arpa') ||
     host.endsWith('.localhost.localdomain') ||
     host === 'metadata.google.internal' ||
     host === 'metadata.goog' ||

@@ -1,11 +1,13 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import {
   appendFileSync,
   existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
+  renameSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { createRequire } from 'node:module'
@@ -15,7 +17,7 @@ import {
   LoopLogEntry,
   LoopLogEntrySchema,
   TargetEnv,
-} from '@aisaaskit/core'
+} from '@aisaaskit/contracts'
 import { DashboardHttpClient } from './dashboard-http-client.js'
 
 const require = createRequire(import.meta.url)
@@ -49,9 +51,14 @@ export interface ScanAgentSessionsOptions {
   agyBrainDir?: string
   claudeProjectsDir?: string
   codexSessionsDir?: string
+  /** Explicitly opt in to falling back to host ~/.gemini / ~/.claude / ~/.codex directories when explicit dirs are omitted. */
+  ingestHostSessions?: boolean
+  envVars?: NodeJS.ProcessEnv
   maxEntriesPerRun?: number
   clock?: () => Date
   env?: TargetEnv
+  /** If true, caller is responsible for committing cursor persistence via returned commitCursor(). */
+  deferCursorSave?: boolean
 }
 
 export type LoopLogSourceFilter = 'all' | 'cli' | 'friction'
@@ -173,7 +180,9 @@ const CURSOR_FILENAME = 'session-ingest-cursor.json'
 const MAX_COMMAND_LEN = 160
 const PLATFORM_REPO_NAMES = new Set([
   'aisaas',
-  'site-growth-patrol',
+  'aisaaskit',
+  'aisaas-dashboard',
+  'plugin-patrol',
   'orchestrator',
   'tmp',
   'temp',
@@ -182,6 +191,19 @@ const PLATFORM_REPO_NAMES = new Set([
   'home',
   'users',
 ])
+
+function isExcludedPlatformRepoName(candidate: string): boolean {
+  const lower = candidate.toLowerCase()
+  if (PLATFORM_REPO_NAMES.has(lower)) return true
+  const extraRaw = process.env.AISAAS_PATROL_EXCLUDED_REPOS?.trim()
+  if (extraRaw) {
+    for (const part of extraRaw.split(/[,:]/)) {
+      const cleaned = part.trim().toLowerCase()
+      if (cleaned && cleaned === lower) return true
+    }
+  }
+  return false
+}
 
 const VALID_PROJECT_SLUG_RE = /^[a-z0-9][a-z0-9._-]{1,62}$/i
 
@@ -226,10 +248,19 @@ function loadCursorFile(cursorPath: string): SessionIngestCursorFile {
 }
 
 function saveCursorFile(cursorPath: string, cursor: SessionIngestCursorFile): void {
+  const tmpPath = `${cursorPath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
   try {
     mkdirSync(dirname(cursorPath), { recursive: true })
-    writeFileSync(cursorPath, JSON.stringify(cursor, null, 2), 'utf8')
+    writeFileSync(tmpPath, JSON.stringify(cursor, null, 2), 'utf8')
+    renameSync(tmpPath, cursorPath)
   } catch {
+    try {
+      if (existsSync(tmpPath)) {
+        unlinkSync(tmpPath)
+      }
+    } catch {
+      // Ignore cleanup failure
+    }
     // Non-fatal: never crash ingestor on cursor write error
   }
 }
@@ -323,7 +354,7 @@ function inferProjectId(command: string, cwd?: string, projectHint?: string): st
   )
   if (flagMatch?.[1] && !flagMatch[1].startsWith('-')) {
     const candidate = flagMatch[1].trim()
-    if (VALID_PROJECT_SLUG_RE.test(candidate) && !PLATFORM_REPO_NAMES.has(candidate.toLowerCase())) {
+    if (VALID_PROJECT_SLUG_RE.test(candidate) && !isExcludedPlatformRepoName(candidate)) {
       return candidate
     }
   }
@@ -336,21 +367,21 @@ function inferProjectId(command: string, cwd?: string, projectHint?: string): st
       const candidate = repoMatch[1].trim()
       if (
         VALID_PROJECT_SLUG_RE.test(candidate) &&
-        !PLATFORM_REPO_NAMES.has(candidate.toLowerCase())
+        !isExcludedPlatformRepoName(candidate)
       ) {
         return candidate
       }
     }
   }
 
-  // 3. Claude project directory hint (e.g. -Users-maintainer-repos-copyscope)
+  // 3. Claude project directory hint (e.g. -Users-youziba-repos-draftlens)
   if (projectHint) {
     const hintMatch = /-repos-([a-zA-Z0-9][a-zA-Z0-9._-]{1,62})$/.exec(projectHint)
     if (hintMatch?.[1]) {
       const candidate = hintMatch[1].trim()
       if (
         VALID_PROJECT_SLUG_RE.test(candidate) &&
-        !PLATFORM_REPO_NAMES.has(candidate.toLowerCase())
+        !isExcludedPlatformRepoName(candidate)
       ) {
         return candidate
       }
@@ -561,12 +592,12 @@ const WRANGLER_D1_EXECUTE_RE = new RegExp(
   'i',
 )
 
-const AISAAS_CRED_EXEC_WRAPPER_RE = /\baisaas(?:kit)?\s+growth\s+cred\s+exec\b/i
+const AISAAS_CRED_EXEC_WRAPPER_RE = /\baisaas(?:kit)?\s+console\s+cred\s+exec\b/i
 
 /**
  * Returns true if a wrangler invocation is strictly read-only inspection (e.g. `whoami`, `tail`,
  * `deployments list`, `versions list`, `d1 list`, `d1 execute --command "SELECT ..."`) or a
- * playbook-sanctioned wrapper (`wrangler rollback`, `wrangler dev`, `wrangler types`, or invoked via `aisaaskit growth cred exec`).
+ * playbook-sanctioned wrapper (`wrangler rollback`, `wrangler dev`, `wrangler types`, or invoked via `aisaaskit console cred exec`).
  */
 export function isReadOnlyOrSanctionedWranglerCommand(rawCommand: string): boolean {
   const trimmed = rawCommand.trim()
@@ -672,8 +703,8 @@ export function deriveGraphNodeIdsFromPaths(
       continue
     }
 
-    // 7. Monorepo packages / plugins / orchestrator modules
-    const pkgMatch = /(?:^|\/)(?:packages|plugins)\/([^/]+)\//i.exec(clean)
+    // 7. Monorepo packages / plugins / services / orchestrator modules
+    const pkgMatch = /(?:^|\/)(?:packages|plugins|services)\/([^/]+)\//i.exec(clean)
     if (pkgMatch?.[1]) {
       nodes.add(`module:${pkgMatch[1]}`)
       continue
@@ -725,7 +756,7 @@ export function deriveGraphNodeIdsFromCommand(command: string): string[] {
   const candidates: string[] = []
   const urlMatch = /https?:\/\/[^\s'"]+/i.exec(command)
   const fileMatches = command.match(
-    /(?:^|\s)((?:src|web|worker|server|packages|plugins|skills|profiles|site|infra)\/[A-Za-z0-9._/-]+\.[A-Za-z0-9]+)(?=\s|$|['"])/g,
+    /(?:^|\s)((?:src|web|worker|server|packages|plugins|services|skills|profiles|site|infra)\/[A-Za-z0-9._/-]+\.[A-Za-z0-9]+)(?=\s|$|['"])/g,
   )
   if (fileMatches) {
     for (const m of fileMatches) {
@@ -751,10 +782,10 @@ const PLAYWRIGHT_SCRIPT_BODY_RE =
 const CHROME_FIND_ASSIGN_RE = /^(?:(?:export|local)\s+)?CHROME=\$\(\s*find\b/
 
 const AISAAS_LOOP_TARGET_RE =
-  /\baisaas(?:kit)?\s+(?:discover|qa|growth)\b|['"]aisaas(?:kit)?['"]\s*,\s*(?:\[\s*)?['"](?:discover|qa|growth)['"]/gi
+  /\baisaas(?:kit)?\s+(?:discover|project\s+qa|growth)\b|['"]aisaas(?:kit)?['"]\s*,\s*(?:\[\s*)?(?:['"](?:discover|growth)['"]|['"]project['"]\s*,\s*['"]qa['"])/gi
 
 const AISAAS_LOOP_EXEC_RE = new RegExp(
-  `^${PKG_RUNNER_PREFIX}aisaas(?:kit)?\\s+(?:discover|qa|growth)\\b`,
+  `^${PKG_RUNNER_PREFIX}aisaas(?:kit)?\\s+(?:discover|project\\s+qa|growth)\\b`,
   'i',
 )
 
@@ -796,7 +827,7 @@ export function classifyCommandFriction(
     codes.add(FRICTION_CODES.CLI_WORKAROUND_WRANGLER)
   }
 
-  // 2. Ad-hoc Playwright / Chromium script or CLI workaround instead of `aisaas qa walkthrough`
+  // 2. Ad-hoc Playwright / Chromium script or CLI workaround instead of `aisaaskit project qa walkthrough`
   const isDirectPlaywright = statements.some((_, idx) => {
     const ctrl = controlStripped[idx]!
     const cmd = stripped[idx]!
@@ -813,7 +844,7 @@ export function classifyCommandFriction(
     codes.add(FRICTION_CODES.CLI_WORKAROUND_PLAYWRIGHT)
   }
 
-  // 3. Batch wrapper script looping over `aisaas discover` / `aisaas qa` / `aisaas growth`
+  // 3. Batch wrapper script looping over `aisaaskit discover` / `aisaaskit project qa` / `aisaaskit growth`
   let isBatchWrapper = false
   let shellLoopDepth = 0
   for (let idx = 0; idx < statements.length; idx++) {
@@ -832,13 +863,13 @@ export function classifyCommandFriction(
       shellLoopDepth--
     }
 
-    // `xargs ... aisaaskit|aisaas discover|qa|growth`
-    if (/^xargs\b/i.test(cmd) && /\baisaas(?:kit)?\s+(?:discover|qa|growth)\b/i.test(cmd)) {
+    // `xargs ... aisaaskit|aisaas discover|project qa|growth`
+    if (/^xargs\b/i.test(cmd) && /\baisaas(?:kit)?\s+(?:discover|project\s+qa|growth)\b/i.test(cmd)) {
       isBatchWrapper = true
       break
     }
 
-    // Inline python/node wrapper looping or spawning `aisaas discover|qa|growth`
+    // Inline python/node wrapper looping or spawning `aisaaskit discover|project qa|growth`
     if (BATCH_SCRIPT_RUNNER_RE.test(cmd)) {
       const targetMatches = cmd.match(AISAAS_LOOP_TARGET_RE)
       if (
@@ -890,7 +921,7 @@ function selectRepresentativeCommandForCode(rawCommand: string, code: FrictionCo
     [FRICTION_CODES.CLI_WORKAROUND_BATCH_SCRIPT]: (stmt, _c, stripped) =>
       /^(?:for|while)\b/i.test(stmt) ||
       AISAAS_LOOP_EXEC_RE.test(stripped) ||
-      (/^xargs\b/i.test(stripped) && /\baisaas(?:kit)?\s+(?:discover|qa|growth)\b/i.test(stripped)) ||
+      (/^xargs\b/i.test(stripped) && /\baisaas(?:kit)?\s+(?:discover|project\s+qa|growth)\b/i.test(stripped)) ||
       BATCH_SCRIPT_RUNNER_RE.test(stripped),
     [FRICTION_CODES.COMMAND_FAILURE_PATTERN]: (_s, _c, stripped) =>
       MONITORED_COMMAND_EXEC_RE.test(stripped),
@@ -1313,6 +1344,65 @@ function scanAgyJsonlFile(
   // Queue of recently seen run_command tool calls so subsequent GENERIC exit-code lines can pair with them
   const pendingCommands: Array<{ command: string; cwd?: string; stepRef: string; timestamp?: string }> = []
 
+  // When resuming incrementally, look back up to 20 lines to recover unpaired run_command tool calls
+  if (startLine > 0) {
+    const tailScanStart = Math.max(0, startLine - 20)
+    for (let i = tailScanStart; i < startLine; i++) {
+      const trimmed = lines[i]?.trim() ?? ''
+      if (!trimmed) continue
+      let obj: Record<string, unknown> | null = null
+      try {
+        const parsed = JSON.parse(trimmed) as unknown
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          obj = parsed as Record<string, unknown>
+        }
+      } catch {
+        continue
+      }
+      if (!obj) continue
+      const lineTs =
+        typeof obj.created_at === 'string'
+          ? obj.created_at
+          : typeof obj.timestamp === 'string'
+            ? obj.timestamp
+            : undefined
+      const stepIndex = obj.step_index !== undefined ? String(obj.step_index) : `L${i + 1}`
+      if (Array.isArray(obj.tool_calls)) {
+        let tcIdx = 0
+        for (const rawTc of obj.tool_calls) {
+          if (!rawTc || typeof rawTc !== 'object') continue
+          const tc = rawTc as Record<string, unknown>
+          const name = String(tc.name ?? '')
+          const args = (tc.args ?? tc.arguments ?? tc.input) as Record<string, unknown> | undefined
+          if ((name === 'run_command' || name === 'Bash' || name === 'bash') && args && typeof args === 'object') {
+            const cmd =
+              typeof args.CommandLine === 'string'
+                ? args.CommandLine
+                : typeof args.command === 'string'
+                  ? args.command
+                  : ''
+            const cwd =
+              typeof args.Cwd === 'string'
+                ? args.Cwd
+                : typeof args.cwd === 'string'
+                  ? args.cwd
+                  : undefined
+            if (cmd.trim()) {
+              pendingCommands.push({ command: cmd, cwd, stepRef: `${stepIndex}_${tcIdx++}`, timestamp: lineTs })
+              if (pendingCommands.length > 10) pendingCommands.shift()
+            }
+          }
+        }
+      }
+      if (obj.type === 'GENERIC' && typeof obj.content === 'string') {
+        const exitCode = extractExitCodeFromText(obj.content)
+        if (exitCode !== null && pendingCommands.length > 0) {
+          pendingCommands.shift()
+        }
+      }
+    }
+  }
+
   for (let i = startLine; i < lines.length; i++) {
     const trimmed = lines[i]?.trim() ?? ''
     if (!trimmed) {
@@ -1531,6 +1621,66 @@ function scanClaudeJsonlFile(
     string,
     { command: string; cwd?: string; timestamp?: string; stepRef: string }
   >()
+
+  // When resuming incrementally, look back up to 20 lines to recover unpaired Bash tool_use calls
+  if (startLine > 0) {
+    const tailScanStart = Math.max(0, startLine - 20)
+    for (let i = tailScanStart; i < startLine; i++) {
+      const trimmed = lines[i]?.trim() ?? ''
+      if (!trimmed) continue
+      let obj: Record<string, unknown> | null = null
+      try {
+        const parsed = JSON.parse(trimmed) as unknown
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          obj = parsed as Record<string, unknown>
+        }
+      } catch {
+        continue
+      }
+      if (!obj) continue
+      const lineTs =
+        typeof obj.timestamp === 'string'
+          ? obj.timestamp
+          : typeof obj.created_at === 'string'
+            ? obj.created_at
+            : undefined
+      const cwd = typeof obj.cwd === 'string' ? obj.cwd : undefined
+      const msg = obj.message as Record<string, unknown> | undefined
+      const contentBlocks = Array.isArray(msg?.content)
+        ? (msg.content as Array<Record<string, unknown>>)
+        : []
+      for (let bIdx = 0; bIdx < contentBlocks.length; bIdx++) {
+        const block = contentBlocks[bIdx]
+        if (!block || typeof block !== 'object') continue
+        if (block.type === 'tool_use') {
+          const name = String(block.name ?? '')
+          const input = block.input as Record<string, unknown> | undefined
+          if ((name === 'Bash' || name === 'run_command' || name === 'bash') && input && typeof input === 'object') {
+            const cmd =
+              typeof input.command === 'string'
+                ? input.command
+                : typeof input.CommandLine === 'string'
+                  ? input.CommandLine
+                  : ''
+            const toolUseId = typeof block.id === 'string' ? block.id : ''
+            if (cmd.trim() && toolUseId) {
+              pendingBashCalls.set(toolUseId, {
+                command: cmd,
+                cwd,
+                timestamp: lineTs,
+                stepRef: `L${i + 1}_${bIdx}`,
+              })
+            }
+          }
+        } else if (block.type === 'tool_result') {
+          const toolUseId = typeof block.tool_use_id === 'string' ? block.tool_use_id : ''
+          if (toolUseId) {
+            pendingBashCalls.delete(toolUseId)
+          }
+        }
+      }
+    }
+  }
 
   for (let i = startLine; i < lines.length; i++) {
     const trimmed = lines[i]?.trim() ?? ''
@@ -2857,12 +3007,23 @@ export function formatLoopLogSummaryHuman(summary: LoopLogSummaryDigest): string
 export function scanAgentSessionsForFriction(
   opts: ScanAgentSessionsOptions,
 ): ScanAgentSessionsResult {
+  const envVars = opts.envVars ?? process.env
+  const allowHostFallback =
+    opts.ingestHostSessions !== false &&
+    (opts.ingestHostSessions === true || envVars.AISAAS_PATROL_INGEST_SESSIONS?.trim() === '1')
   const home = resolveDefaultHomeDir()
   const agyConversationsDir =
-    opts.agyConversationsDir ?? join(home, '.gemini', 'antigravity-cli', 'conversations')
-  const agyBrainDir = opts.agyBrainDir ?? join(home, '.gemini', 'antigravity', 'brain')
-  const claudeProjectsDir = opts.claudeProjectsDir ?? join(home, '.claude', 'projects')
-  const codexSessionsDir = opts.codexSessionsDir ?? join(home, '.codex', 'sessions')
+    opts.agyConversationsDir ??
+    (allowHostFallback ? join(home, '.gemini', 'antigravity-cli', 'conversations') : undefined)
+  const agyBrainDir =
+    opts.agyBrainDir ??
+    (allowHostFallback ? join(home, '.gemini', 'antigravity', 'brain') : undefined)
+  const claudeProjectsDir =
+    opts.claudeProjectsDir ??
+    (allowHostFallback ? join(home, '.claude', 'projects') : undefined)
+  const codexSessionsDir =
+    opts.codexSessionsDir ??
+    (allowHostFallback ? join(home, '.codex', 'sessions') : undefined)
   const maxEntries = Math.max(1, opts.maxEntriesPerRun ?? 200)
   const clock = opts.clock ?? (() => new Date())
   const env: TargetEnv = opts.env ?? 'production'
@@ -3024,8 +3185,14 @@ export function scanAgentSessionsForFriction(
     }
   }
 
-  if (filesScanned > 0 || existsSync(opts.stateDir)) {
-    saveCursorFile(cursorPath, cursor)
+  const persistCursor = () => {
+    if (filesScanned > 0 || existsSync(opts.stateDir)) {
+      saveCursorFile(cursorPath, cursor)
+    }
+  }
+
+  if (!opts.deferCursorSave) {
+    persistCursor()
   }
 
   return {
@@ -3034,17 +3201,22 @@ export function scanAgentSessionsForFriction(
     filesScanned,
     cursorPath,
     byCode,
-  }
+    commitCursor: persistCursor,
+  } as ScanAgentSessionsResult & { commitCursor: () => void }
 }
 
 /**
  * Scans incremental agent session friction entries, appends them to `<stateDir>/loop-logs.jsonl`,
  * and optionally flushes them to Dashboard `POST /v1/control/loop-logs/batch`.
+ * Persists advanced cursor ONLY after batch sync succeeds (or when sync is not configured/needed).
  */
 export async function ingestAndSyncSessionFriction(
   opts: IngestAndSyncSessionFrictionOptions,
 ): Promise<IngestAndSyncSessionFrictionResult> {
-  const scan = scanAgentSessionsForFriction(opts)
+  const scan = scanAgentSessionsForFriction({
+    ...opts,
+    deferCursorSave: true,
+  }) as ScanAgentSessionsResult & { commitCursor?: () => void }
   const jsonlPath = opts.jsonlPath ?? join(opts.stateDir, 'loop-logs.jsonl')
 
   if (scan.entries.length > 0) {
@@ -3082,6 +3254,10 @@ export async function ingestAndSyncSessionFriction(
     } catch (err) {
       syncError = err instanceof Error ? err.message : String(err)
     }
+  }
+
+  if (!syncError) {
+    scan.commitCursor?.()
   }
 
   return {

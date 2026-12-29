@@ -8,8 +8,12 @@ steps:
       status: 200
       h1_count: 1
       ssr_words_min: 60
+  # Keep payload aligned with AnalyzeInputSchema in shared/schemas.ts (verified statically by `aisaaskit project verify`).
   - action: submit
     endpoint: /api/tool/analyze
+    payload:
+      input: "Sample input for automated QA walkthrough"
+      mode: quick
     expect:
       status: 200
       events_emitted: [tool_started, tool_generated]

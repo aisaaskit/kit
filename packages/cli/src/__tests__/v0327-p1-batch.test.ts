@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { getStringFlag, parseArgv } from '../core/argv.js'
 import { createCliRuntime, runCli } from '../index.js'
 
@@ -145,7 +145,7 @@ describe('v0.3.27 P1 batch regression tests', () => {
   describe('TK-d7e64aec60d9: qa walkthrough exposes --paths alias and rerun_command schema', () => {
     it('declares --paths, --path, and rerun_command in qa.walkthrough spec', () => {
       const { registry } = createCliRuntime({ cwd: REPO_ROOT })
-      const spec = registry.getById('qa.walkthrough')?.spec
+      const spec = registry.getById('project.qa.walkthrough')?.spec
       const inProps = spec?.inputSchema?.properties as Record<string, { type?: string }> | undefined
       const outProps = spec?.outputSchema?.properties as Record<string, { type?: string }> | undefined
       expect(inProps?.['paths']?.type).toBe('string')
@@ -159,7 +159,7 @@ describe('v0.3.27 P1 batch regression tests', () => {
       await runCli(['project', 'init', 'WT App', '--template', 'tool-first', '--dir', appDir, '--json'], {
         cwd: root,
       })
-      const res = await runCli(['qa', 'walkthrough', '--dir', appDir, '--paths', ',,,', '--json'], {
+      const res = await runCli(['project', 'qa', 'walkthrough', '--dir', appDir, '--paths', ',,,', '--json'], {
         cwd: root,
       })
       expect(res.exitCode).toBe(EXIT_CODES.INVALID_ARGS)

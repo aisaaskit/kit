@@ -1,67 +1,38 @@
 ---
 name: aisaaskit-ml-loop
-description: L2 flywheel workflow for curating PII-redacted datasets, maintaining TS/Python rule parity, training and evaluating 3-5B vertical models, quantizing, and managing canary 4-tier routing.
+description: "[L2 Extension] 3-5B vertical small-model flywheel: fine-tune LoRA, PII-redacted trace datasets, TS/Python rule parity, budget-gated GPU training, frozen golden eval, FP8 quantization, and canary model routing. Not for project dev (use aisaaskit-dev)."
 ---
 
-# AISaaS 3–5B Vertical Small-Model Flywheel (L2)
+# AISaaS 3–5B Vertical Small-Model Flywheel (`aisaaskit-ml-loop`)
 
-Use this workflow to distill high-cost frontier LLM workflows into fast, low-cost 3–5B vertical LoRA models with deterministic rule-engine parity and strict quality/cost gates.
+> Layer: **L2** · Role: `specialist` · Stage: **S2–S5 (ML Vertical)** · Kind: `extension` · Entry: `aisaaskit-project-lifecycle`
 
-## Hard Governance Rules
+## 1. When to Use
+- Distilling high-cost frontier LLM workflows into fast, low-cost 3–5B vertical LoRA models with deterministic TS/Python rule parity, frozen golden evaluation, quantization, and cloud-locked canary routing.
 
-1. **Privacy & Consent Gate**: Export production traces ONLY from sites with `privacyConsent.trainingOptIn: true` and always keep PII redaction enabled (`--redact-pii`). Never include children's pages or unredacted PII.
-2. **Single-Source Rule Parity**: Never hand-edit generated TypeScript or Python rule files. Always compile from `spec/domain-rules.yaml` via `aisaaskit ml model sync-spec` and verify `parityPassed: true`.
-3. **Frozen Golden Evaluation**: Never evaluate candidate checkpoints on the training split and never mutate a frozen golden set in place.
-4. **A4 Human Approval Gates**:
-   - Over-budget GPU training runs in `aisaaskit ml model train` require explicit A4 human approval.
-   - Promoting a canary model to 100% production traffic (`aisaaskit ml model route --action promote`) requires explicit A4 human approval.
-5. **Single-Canary Mutex**: `aisaaskit ml model deploy` acquires the site-wide `canary_mutex`. Never deploy a concurrent ML canary while an SDK, growth, or skill canary holds the lock.
+## 2. When NOT to Use (Routing)
+- **Standard web app scaffolding, billing, or Worker deploys** → use `aisaaskit-dev`.
+- **Skill/DAG/Model-Routing meta-optimization across patrol agents** → use `aisaaskit-platform-evolve` (`L4_evolve`).
+- **General SaaS funnel or SEO growth work** → use `aisaaskit-loop-growth`.
 
-## Standard Sequence
+## 3. Core Pipeline & Commands
 
-### Auth Preflight (before Step 0)
-- Run `aisaaskit whoami --env <env> --json` for every env this workflow touches (`production` and `sandbox`); purely local steps (`--env local`, `--dir`) can skip.
-- If `data.authenticated` is false or that env's profile is missing, stop and ask the user to run `aisaaskit login --env <env>`; never work around it with raw wrangler/D1/curl.
-- Treat any result with `error.code == "AUTH_REQUIRED"` or notice `AUTH_REQUIRED_LOCAL_ONLY` as not logged in: never report that data as live Control Plane data.
-- Cloudflare-side commands (`deploy push`, `env set --remote`, `deploy releases --remote`) use Wrangler auth, separate from `aisaaskit login`.
+| Step | Action | Core Commands |
+|---|---|---|
+| **0. Auth & Providers** | Verify Console auth and GPU/lock provider readiness; deploy/upgrade the bundled Modal GPU worker (`L4,A10G,L40S,T4`) when needed | `aisaaskit whoami --env production --json` · `aisaaskit ml provider status --probe --json` · `aisaaskit ml provider deploy --provider modal --sync-console --env production --json` |
+| **1. Data Flywheel** | Export opted-in traces with `--redact-pii`, optionally synthesize, dedup & split into leak-free `train`/`val`/`frozen_golden`, then audit | `aisaaskit ml dataset export --from prod-traces --traces data/traces.json --policy data/policy.json --since 30d --redact-pii --json` · `aisaaskit ml dataset curate --dedup --verify-spec --split golden --spec spec/domain-rules.yaml --input data/exported.json --json` · `aisaaskit ml dataset audit --dataset data/curated.json --spec spec/domain-rules.yaml --json` |
+| **2. Rule Parity** | Compile `spec/domain-rules.yaml` into deterministic `rules.ts` & `rules.py` and verify `parityPassed: true` | `aisaaskit ml model sync-spec --spec spec/domain-rules.yaml --json` |
+| **3. Smoke Train, Wait & Test** | Run a 20–50 sample smoke run (~\$0.05) BEFORE full training; wait via `ml model status --job <id> --wait`, verify live inference via `ml model test --model <id> --prompt '<text>' --expect-json`, score on frozen golden suite, then quantize | `aisaaskit ml model train --stage sft --base qwen2.5-3b-instruct --config train_configs/sft.json --env sandbox --provider modal --submit --dataset data/curated.json --yes --json` · `aisaaskit ml model status --job <job-id> --provider modal --wait --json` · `aisaaskit ml model test --model <job-id> --prompt "..." --expect-json --json` · `aisaaskit ml model list --provider modal --json` · `aisaaskit ml model eval --candidate <ckpt> --suite golden --spec spec/domain-rules.yaml --predictions data/preds.json --json` · `aisaaskit ml model quantize --candidate <ckpt> --format fp8 --provider modal --submit --env sandbox --json` |
+| **4. Console Mount & Canary** | Register the verified model in AISaaS Console (`console ai gateways set` / `console ai models set` or `--register-console`), run 1–50% canary under `canary_mutex`, verify economics, then A4-gated promote | `aisaaskit ml model deploy --candidate <ckpt-fp8> --target modal-vllm --canary 10 --env sandbox --use-cloud-lock --submit --register-console --json` · `aisaaskit console ai models list --env production --json` · `aisaaskit ml model route --action status --env production --yes --json` · `aisaaskit growth economics --project <id> --days 7 --env production --json` |
 
-### 0. Online GPU Provider & Cloud Lock Readiness
-- Check configured compute providers (`together` for SFT/DPO + Serverless LoRA L1, `modal` for custom `rules.py` GRPO + 4B VLM L1.5, `cf-workers-ai` for edge LoRA, and `dashboard-locks` for cloud `canary_mutex`):
-  - `aisaaskit ml provider status --json`
-  - `aisaaskit ml provider status --probe --json`
+## 4. References (Load On Demand)
+- Full 11-command ML CLI runbook (synth, GRPO `--submit`, Console eval reporting, 100% promote & rollback): [references/ml-cli-runbook.md](./references/ml-cli-runbook.md)
+- Auth preflight contract: [../aisaaskit-dev/references/auth-preflight.md](../aisaaskit-dev/references/auth-preflight.md)
+- Action-First vs `O1–O4`/`S1–S4` human takeover rubric (S1 GPU spend & A4 full promotion): [../aisaaskit-intake-triage/references/human-takeover-policy.md](../aisaaskit-intake-triage/references/human-takeover-policy.md)
+- Daemon JSON, handoff & Vault credential contract: [../aisaaskit-platform-evolve/references/daemon-handoff-contract.md](../aisaaskit-platform-evolve/references/daemon-handoff-contract.md)
 
-### 1. Data Flywheel & Curated Splits
-- Export production escalations, L2 distillations, and guardrail DPO pairs with PII redaction:
-  - `aisaaskit ml dataset export --from prod-traces --traces data/traces.json --policy data/policy.json --since 30d --redact-pii --json`
-- Optionally execute a real `.py`/`.mjs` synthetic generator script (or built-in synthesizer) with deterministic ground-truth labels and normalized `[0..1000]` `bbox_norm`:
-  - `aisaaskit ml dataset synth --generator scripts/synth-labels.py --count 5000 --spec spec/domain-rules.yaml --json`
-- Deduplicate by content hash, verify labels against domain spec, and build leak-free `train`/`val`/`frozen_golden` splits:
-  - `aisaaskit ml dataset curate --dedup --verify-spec --split golden --spec spec/domain-rules.yaml --input data/exported.json --json`
-- Audit curated dataset for split leakage, residual PII, invalid citations, and class imbalance before spending GPU budget:
-  - `aisaaskit ml dataset audit --dataset data/curated.json --spec spec/domain-rules.yaml --json`
-
-### 2. Rule-vs-Model Parity Sync
-- Compile unified domain rules into deterministic TypeScript runtime (`rules.ts`) and Python verifier (`rules.py`) bundles and verify cross-language parity:
-  - `aisaaskit ml model sync-spec --spec spec/domain-rules.yaml --json`
-
-### 3. Budget-Gated Training, Golden Eval & Quantization
-- Plan first (`--provider` alone stays plan-only and never bills GPU); pass `--submit` explicitly to dispatch to `together` (SFT/DPO) or `modal` (SFT/DPO/GRPO with auto-bundled `rules.py` verifier):
-  - `aisaaskit ml model train --stage sft --base qwen3.5-4b --config train_configs/sft.json --env sandbox --provider together --dataset data/curated.json --json`
-  - `aisaaskit ml model train --stage sft --base qwen3.5-4b --config train_configs/sft.json --env sandbox --provider together --submit --dataset data/curated.json --json`
-  - `aisaaskit ml model train --stage grpo --base qwen3.5-4b --config train_configs/grpo.json --env sandbox --provider modal --submit --spec spec/domain-rules.yaml --dataset data/curated.json --json`
-- Evaluate candidate checkpoint on the frozen golden suite and optionally report the scorecard + ML flywheel snapshot to Dashboard (`/evolution`):
-  - `aisaaskit ml model eval --candidate <ckpt> --suite golden --spec spec/domain-rules.yaml --predictions data/preds.json --json`
-  - `aisaaskit ml model eval --candidate <ckpt> --suite golden --spec spec/domain-rules.yaml --predictions data/preds.json --report --project <id> --env production --json`
-- Quantize only a checkpoint that passed golden evaluation (pass `--submit` for remote Modal quantization):
-  - `aisaaskit ml model quantize --candidate <ckpt> --format fp8 --provider modal --submit --env sandbox --json`
-
-### 4. Cloud-Locked Canary Deployment, 4-Tier Routing & Unit Economics
-- Deploy candidate to canary traffic (1–50%) on `modal-vllm`, `together`, or `cf-workers-ai` while acquiring the Dashboard cloud `canary_mutex` (`/v1/control/locks/acquire`):
-  - `aisaaskit ml model deploy --candidate <ckpt-fp8> --target modal-vllm --canary 10 --env sandbox --use-cloud-lock --submit --json`
-- Monitor 4-tier routing status and verify AI token cost margin improvements:
-  - `aisaaskit ml model route --action status --env production --json`
-  - `aisaaskit growth economics --project <id> --days 7 --env production --json`
-  - `aisaaskit growth economics --env local --json`
-- Promote to 100% production traffic (A4 human approval required) or roll back immediately on regression:
-  - `aisaaskit ml model route --action promote --env production --candidate <ckpt-fp8> --use-cloud-lock --submit --json`
-  - `aisaaskit ml model route --action rollback --env production --use-cloud-lock --submit --json`
+## 5. Hard Invariants
+1. **Privacy & Consent Gate**: Export traces ONLY from sites with `privacyConsent.trainingOptIn: true` and always keep `--redact-pii` enabled; never include children's pages or raw PII.
+2. **Single-Source Rule Parity**: Never hand-edit generated `rules.ts` or `rules.py`; always compile via `ml model sync-spec` and assert `parityPassed: true`.
+3. **Frozen Golden Eval**: Never evaluate on the training split and never mutate a frozen golden set in place.
+4. **Permanent A4 Approval & Single-Canary Mutex**: Over-budget GPU runs and 100% production traffic promotion (`ml model route --action promote --env production`) require A4 human approval; never deploy a canary while another `canary_mutex` holds the site lock.

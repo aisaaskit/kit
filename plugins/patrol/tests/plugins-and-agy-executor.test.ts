@@ -4,18 +4,21 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  AgentRegistry,
   AgyDaemonInvocationAllowed,
   buildAgentsSnapshotFromYaml,
   buildAgyDaemonInvocation,
   ControlActionItem,
   DashboardHttpClient,
+  OrchestratorStore,
   parseAgyJsonOutput,
   parseDaemonCliArgs,
   runDaemonTick,
   signHumanApprovalToken,
+  StateMachineEngine,
 } from '../src/index.js'
 // Unified Patrol v2.0.1 plugin ESM adapter (imports built dist modules)
-import { execute as executePatrol } from '../plugins/patrol/entry.mjs'
+import { execute as executePatrol } from '../entry.mjs'
 
 const tempDirs: string[] = []
 function makeTempDir(): string {
@@ -300,11 +303,11 @@ function makeSampleActionItem(overrides: Partial<ControlActionItem> = {}): Contr
     status: 'open',
     dispatchable: true,
     payload: {
-      workflow_id: 'wf-saas-qa-repair',
+      workflow_id: 'aisaaskit-loop-qa',
       loop_id: 'L1_saas_qa_repair',
       required_role: 'inspector',
       action_kind: 'diagnose',
-      smoke_url: 'https://aisaas-demo-sandbox.example-org.workers.dev',
+      smoke_url: 'https://aisaas-demo-sandbox.convee-cn.workers.dev',
     },
     ...overrides,
   }
@@ -362,9 +365,9 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
     writeFileSync(candFile, JSON.stringify(candDataset), 'utf8')
 
     // 1. patrol.eval.run from fixture
-    const runRes = await executePatrol('patrol.eval.run', {
+    const runRes = await executePatrol('ops.patrol.eval.run', {
       cwd: dir,
-      flags: { suite: 'patrol-gates', target: 'wf-saas-qa-repair@1.0.0', fixture: baseFile },
+      flags: { suite: 'patrol-gates', target: 'aisaaskit-loop-qa@1.0.0', fixture: baseFile },
     })
     expect(runRes.eval_run_id).toMatch(/^eval-/)
     expect(runRes.source).toBe('fixture')
@@ -373,7 +376,7 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
     expect(runRes.snapshot.suite_id).toBe('patrol-gates')
 
     // 2. patrol.eval.compare -> improved
-    const cmpRes = await executePatrol('patrol.eval.compare', {
+    const cmpRes = await executePatrol('ops.patrol.eval.compare', {
       cwd: dir,
       flags: { suite: 'patrol-gates', baseline: baseFile, candidate: candFile },
     })
@@ -382,7 +385,7 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
     expect(cmpRes.requires_a4_human_approval).toBe(true)
 
     // 3. patrol.eval.compare with read-only protection zone violation -> regressed
-    const blockedCmp = await executePatrol('patrol.eval.compare', {
+    const blockedCmp = await executePatrol('ops.patrol.eval.compare', {
       cwd: dir,
       flags: {
         suite: 'patrol-gates',
@@ -400,7 +403,7 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
         {
           log_id: 'llog-1',
           loop_id: 'L1_saas_qa_repair',
-          workflow_id: 'wf-saas-qa-repair',
+          workflow_id: 'aisaaskit-loop-qa',
           project_id: 'site-alpha',
           env: 'sandbox',
           ticket_id: 'TK-1',
@@ -427,7 +430,7 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
         {
           log_id: 'llog-2',
           loop_id: 'L1_saas_qa_repair',
-          workflow_id: 'wf-saas-qa-repair',
+          workflow_id: 'aisaaskit-loop-qa',
           project_id: 'site-alpha',
           env: 'sandbox',
           ticket_id: 'TK-1',
@@ -454,10 +457,10 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
       ],
     })
     try {
-      const liveRun = await executePatrol('patrol.eval.run', {
+      const liveRun = await executePatrol('ops.patrol.eval.run', {
         flags: {
           suite: 'patrol-gates',
-          target: 'wf-saas-qa-repair@1.0.0',
+          target: 'aisaaskit-loop-qa@1.0.0',
           app: 'site-alpha',
           url: mock.baseUrl,
         },
@@ -466,7 +469,7 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
       expect(liveRun.sample_count).toBe(2)
       expect(liveRun.metrics.first_fix_rate.value).toBe(1)
 
-      const liveReport = await executePatrol('patrol.eval.report', {
+      const liveReport = await executePatrol('ops.patrol.eval.report', {
         positionals: ['run-live-1'],
         flags: {
           app: 'site-alpha',
@@ -487,7 +490,7 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
         {
           log_id: 'llog-dup-act-1',
           loop_id: 'L1_saas_qa_repair',
-          workflow_id: 'wf-saas-qa-repair',
+          workflow_id: 'aisaaskit-loop-qa',
           project_id: 'site-alpha',
           env: 'sandbox',
           ticket_id: 'TK-DUP',
@@ -514,7 +517,7 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
         {
           log_id: 'llog-dup-ver-1',
           loop_id: 'L1_saas_qa_repair',
-          workflow_id: 'wf-saas-qa-repair',
+          workflow_id: 'aisaaskit-loop-qa',
           project_id: 'site-alpha',
           env: 'sandbox',
           ticket_id: 'TK-DUP',
@@ -541,7 +544,7 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
         {
           log_id: 'llog-dup-ver-2',
           loop_id: 'L1_saas_qa_repair',
-          workflow_id: 'wf-saas-qa-repair',
+          workflow_id: 'aisaaskit-loop-qa',
           project_id: 'site-alpha',
           env: 'sandbox',
           ticket_id: 'TK-DUP',
@@ -568,7 +571,7 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
       ],
     })
     try {
-      const dupReport = await executePatrol('patrol.eval.report', {
+      const dupReport = await executePatrol('ops.patrol.eval.report', {
         flags: {
           id: 'run-dup-1',
           project: 'site-alpha', // legacy internal caller fallback
@@ -593,7 +596,7 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
         {
           log_id: 'llog-gap-1',
           loop_id: 'L1_saas_qa_repair',
-          workflow_id: 'wf-saas-qa-repair',
+          workflow_id: 'aisaaskit-loop-qa',
           project_id: 'site-alpha',
           env: 'sandbox',
           ticket_id: 'TK-10',
@@ -604,7 +607,7 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
           graph_node_ids: ['page:/pricing'],
           agent_id: 'triage-1',
           model_profile_id: 'gemini-pro',
-          skill_id: 'aisaaskit-app-walkthrough',
+          skill_id: 'aisaaskit-project-walkthrough',
           duration_ms: 800,
           tokens_in: 200,
           tokens_out: 50,
@@ -627,12 +630,12 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
     writeFileSync(
       localProposalsFile,
       JSON.stringify([
-        { proposal_id: 'evp-local-1', status: 'pending', target_workflow: 'wf-saas-qa-repair' },
-        { proposal_id: 'evp-local-2', status: 'promoted', target_workflow: 'wf-saas-qa-repair' },
+        { proposal_id: 'evp-local-1', status: 'pending', target_workflow: 'aisaaskit-loop-qa' },
+        { proposal_id: 'evp-local-2', status: 'promoted', target_workflow: 'aisaaskit-loop-qa' },
       ]),
       'utf8',
     )
-    const localListed = await executePatrol('patrol.evolve.list', {
+    const localListed = await executePatrol('ops.patrol.evolve.list', {
       cwd: dir,
       flags: { file: localProposalsFile, status: 'pending' },
     })
@@ -642,12 +645,12 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
 
     const mock = await startMockDashboard({
       evolutionProposals: [
-        { proposal_id: 'evp-cp-1', status: 'pending', target_workflow: 'wf-saas-qa-repair' },
-        { proposal_id: 'evp-cp-2', status: 'rejected', target_workflow: 'wf-saas-qa-repair' },
+        { proposal_id: 'evp-cp-1', status: 'pending', target_workflow: 'aisaaskit-loop-qa' },
+        { proposal_id: 'evp-cp-2', status: 'rejected', target_workflow: 'aisaaskit-loop-qa' },
       ],
     })
     try {
-      const cpListed = await executePatrol('patrol.evolve.list', {
+      const cpListed = await executePatrol('ops.patrol.evolve.list', {
         flags: { env: 'sandbox', status: 'pending', url: mock.baseUrl },
       })
       expect(cpListed.source).toBe('control_plane')
@@ -658,22 +661,22 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
     }
 
     // 1. patrol.evolve.propose from LoopLog evidence with --skill
-    const propRes = await executePatrol('patrol.evolve.propose', {
+    const propRes = await executePatrol('ops.patrol.evolve.propose', {
       cwd: dir,
       flags: {
-        workflow: 'wf-saas-qa-repair',
+        workflow: 'aisaaskit-loop-qa',
         run: 'run-121',
-        skill: 'aisaaskit-app-walkthrough',
+        skill: 'aisaaskit-project-walkthrough',
         file: logsFile,
       },
     })
     expect(propRes.proposal_id).toMatch(/^evp-/)
-    expect(propRes.skill).toBe('aisaaskit-app-walkthrough')
+    expect(propRes.skill).toBe('aisaaskit-project-walkthrough')
     expect(propRes.proposals).toHaveLength(1)
     expect(propRes.requires_a4_approval).toBe(true)
 
     // 2. patrol.evolve.test blocks read-only protection zone (supports positional <proposal-id>)
-    const zoneBlocked = await executePatrol('patrol.evolve.test', {
+    const zoneBlocked = await executePatrol('ops.patrol.evolve.test', {
       positionals: ['evp-bad'],
       flags: {
         suite: 'patrol-gates',
@@ -686,7 +689,7 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
     expect(zoneBlocked.protection_zone.allowed).toBe(false)
 
     // 3. patrol.evolve.promote MUST block without valid human A4 approval token
-    const blockedNoToken = await executePatrol('patrol.evolve.promote', {
+    const blockedNoToken = await executePatrol('ops.patrol.evolve.promote', {
       flags: { id: propRes.proposal_id, env: 'sandbox' },
     })
     expect(blockedNoToken.promoted).toBe(false)
@@ -703,7 +706,7 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
     })
     try {
       // 4. patrol.evolve.promote blocks read-only protection zone EVEN with approval token
-      const blockedZone = await executePatrol('patrol.evolve.promote', {
+      const blockedZone = await executePatrol('ops.patrol.evolve.promote', {
         flags: {
           id: propRes.proposal_id,
           'approval-token': validSignedToken,
@@ -715,13 +718,21 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
       expect(blockedZone.blocked).toBe(true)
       expect(blockedZone.decision).toBe('blocked_readonly')
 
-      // 5. patrol.evolve.promote succeeds with valid A4 signed human approval token & hashes token
-      const promoted = await executePatrol('patrol.evolve.promote', {
+      // 5. patrol.evolve.promote succeeds with valid A4 signed human approval token & passing blind replay comparison
+      const comparisonFile = join(dir, 'passing-comparison.json')
+      writeFileSync(
+        comparisonFile,
+        JSON.stringify({ verdict: 'improved', promotable: true, reasons: [] }),
+        'utf8',
+      )
+      const promoted = await executePatrol('ops.patrol.evolve.promote', {
+        cwd: dir,
         flags: {
           proposal: propRes.proposal_id,
           'approval-token': validSignedToken,
+          comparison: comparisonFile,
           env: 'sandbox',
-          'touched-paths': 'skills/loops/wf-saas-qa-repair/SKILL.md',
+          'touched-paths': 'skills/aisaaskit-project-walkthrough/SKILL.md',
           'dry-run': true,
         },
       })
@@ -736,11 +747,12 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
       else process.env.AISAAS_APPROVAL_SIGNING_SECRET = prevSigningSecret
     }
 
-    // 6. patrol.evolve.rollback
-    const rollback = await executePatrol('patrol.evolve.rollback', {
+    // 6. patrol.evolve.rollback (requires verifiable historical digest or --to-digest)
+    const rollback = await executePatrol('ops.patrol.evolve.rollback', {
       flags: {
-        workflow: 'wf-saas-qa-repair',
+        workflow: 'aisaaskit-loop-qa',
         'to-version': '1.0.0',
+        'to-digest': 'sha256:0123456789abcdef01234567',
         env: 'production',
         'dry-run': true,
       },
@@ -755,8 +767,8 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
     const dir = makeTempDir()
 
     // 1. patrol.plan compiles real workflow DAG from workflows.ts
-    const plan = await executePatrol('patrol.plan', {
-      flags: { app: 'example-audit', env: 'sandbox', workflow: 'wf-saas-qa-repair' },
+    const plan = await executePatrol('ops.patrol.plan', {
+      flags: { app: 'example-audit', env: 'sandbox', workflow: 'aisaaskit-loop-qa' },
     })
     expect(plan.valid).toBe(true)
     expect(plan.app).toBe('example-audit')
@@ -773,7 +785,7 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
 
     // 2. patrol.daemon delegates argv (including --max-tasks, --app & --url) to runDaemonCli
     const mockDaemonCli = vi.fn(async (_argv: string[]) => 0)
-    const daemonRes = await executePatrol('patrol.daemon', {
+    const daemonRes = await executePatrol('ops.patrol.daemon', {
       flags: {
         once: true,
         executor: 'agy',
@@ -812,7 +824,7 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
           log_id: 'llog-p1',
           project_id: 'example-audit',
           env: 'sandbox',
-          workflow_id: 'wf-saas-qa-repair',
+          workflow_id: 'aisaaskit-loop-qa',
           run_id: 'run-102',
           attempt_id: 'att-1',
           step_id: 'step_walkthrough',
@@ -830,7 +842,7 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
       locks: [{ lock_key: 'ticket:TK-1', fencing_token: 3 }],
     })
     try {
-      const statusRes = await executePatrol('patrol.status', {
+      const statusRes = await executePatrol('ops.patrol.status', {
         positionals: ['run-102'],
         flags: { tasks: true, url: mock.baseUrl },
       })
@@ -867,7 +879,7 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
         'utf8',
       )
 
-      const localRead = await executePatrol('patrol.loops', {
+      const localRead = await executePatrol('ops.patrol.loops', {
         cwd: dir,
         flags: { file: localLoopsJsonl, outcome: 'failed', limit: 10 },
       })
@@ -875,7 +887,7 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
       expect(localRead.count).toBe(1)
       expect(localRead.logs[0].log_id).toBe('llog-local-2')
 
-      const syncRes = await executePatrol('patrol.loops', {
+      const syncRes = await executePatrol('ops.patrol.loops', {
         cwd: dir,
         flags: {
           file: localLoopsJsonl,
@@ -888,7 +900,7 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
       expect(syncRes.synced).toBe(2)
       expect(syncRes.accepted).toEqual(['llog-local-1', 'llog-local-2'])
 
-      const remoteSandboxLoops = await executePatrol('patrol.loops', {
+      const remoteSandboxLoops = await executePatrol('ops.patrol.loops', {
         flags: {
           app: 'example-audit',
           env: 'sandbox',
@@ -898,7 +910,7 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
       expect(remoteSandboxLoops.source).toBe('dashboard')
       expect(remoteSandboxLoops.count).toBe(2)
 
-      const remoteAllLoops = await executePatrol('patrol.loops', {
+      const remoteAllLoops = await executePatrol('ops.patrol.loops', {
         flags: {
           app: 'example-audit',
           url: mock.baseUrl,
@@ -911,35 +923,46 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
     }
 
     // 4. Structured responses for patrol.run / resume / retry / cancel
-    const runResp = await executePatrol('patrol.run', {
+    const runStateDir = join(dir, 'run-state')
+    const runResp = await executePatrol('ops.patrol.run', {
       flags: {
         app: 'example-audit',
         env: 'production',
-        workflow: 'wf-saas-qa-repair',
+        workflow: 'aisaaskit-loop-qa',
         ticket: 'TK-777',
         autonomy: 'A2',
+        'state-dir': runStateDir,
       },
     })
     expect(runResp.ticket_id).toBe('TK-777')
     expect(runResp.status).toBe('awaiting_human_approval')
     expect(runResp.autonomy_decision.allowed).toBe(false)
 
-    const resumeResp = await executePatrol('patrol.resume', {
-      positionals: ['run-102'],
-      flags: { env: 'sandbox' },
+    // Resume a real persisted run (not a nonexistent run)
+    const resumeResp = await executePatrol('ops.patrol.resume', {
+      positionals: [runResp.run_id],
+      flags: { env: 'local', 'state-dir': runStateDir },
     })
     expect(resumeResp.action).toBe('resume')
     expect(resumeResp.reconcile_expired_leases).toBe(true)
 
-    const retryResp = await executePatrol('patrol.retry', {
-      flags: { id: 'run-102', task: 'step_walkthrough' },
+    // Mark a task as blocked so retry legally re-queues it
+    const retryStore = new OrchestratorStore(join(runStateDir, 'orchestrator.sqlite'))
+    try {
+      const retrySm = new StateMachineEngine(retryStore)
+      retrySm.transitionTask(`${runResp.run_id}:step_walkthrough`, 'blocked', 'test_blocked', 'test')
+    } finally {
+      retryStore.close()
+    }
+    const retryResp = await executePatrol('ops.patrol.retry', {
+      flags: { id: runResp.run_id, task: 'step_walkthrough', env: 'local', 'state-dir': runStateDir },
     })
     expect(retryResp.action).toBe('retry')
     expect(retryResp.task_id).toBe('step_walkthrough')
 
-    const cancelResp = await executePatrol('patrol.cancel', {
-      positionals: ['run-102'],
-      flags: {},
+    const cancelResp = await executePatrol('ops.patrol.cancel', {
+      positionals: [runResp.run_id],
+      flags: { env: 'local', 'state-dir': runStateDir },
     })
     expect(cancelResp.action).toBe('cancel')
     expect(cancelResp.reconcile_in_flight).toBe(true)
@@ -964,7 +987,7 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
       'utf8',
     )
 
-    const regRes = await executePatrol('patrol.agent.register', {
+    const regRes = await executePatrol('ops.patrol.agent.register', {
       cwd: dir,
       flags: { file: yamlPath, 'dry-run': true },
     })
@@ -980,7 +1003,7 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
       locks: [{ lock_key: 'ticket:TK-9', fencing_token: 2 }],
     })
     try {
-      const listed = await executePatrol('patrol.agent.list', {
+      const listed = await executePatrol('ops.patrol.agent.list', {
         flags: { url: mock.baseUrl, status: 'online' },
       })
       expect(listed.by_pool).toBe(false)
@@ -988,29 +1011,29 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
       expect(listed.instances[0].agent_id).toBe('code-a1')
       expect(listed.pools).toHaveLength(2)
 
-      const shown = await executePatrol('patrol.agent.show', {
+      const shown = await executePatrol('ops.patrol.agent.show', {
         flags: { url: mock.baseUrl, id: 'code-a1' },
       })
       expect(shown.agent_id).toBe('code-a1')
 
-      const shownPositional = await executePatrol('patrol.agent.show', {
+      const shownPositional = await executePatrol('ops.patrol.agent.show', {
         positionals: ['code-a1'],
         flags: { url: mock.baseUrl },
       })
       expect(shownPositional.agent_id).toBe('code-a1')
 
-      const notFound = await executePatrol('patrol.agent.show', {
+      const notFound = await executePatrol('ops.patrol.agent.show', {
         flags: { url: mock.baseUrl, id: 'does-not-exist' },
       })
       expect(notFound).toEqual({ error: 'agent_not_found', agent_id: 'does-not-exist' })
 
-      const probed = await executePatrol('patrol.agent.probe', {
+      const probed = await executePatrol('ops.patrol.agent.probe', {
         flags: { url: mock.baseUrl, id: 'code-a1' },
       })
       expect(probed.online).toBe(1)
       expect(probed.total).toBe(1)
 
-      const locks = await executePatrol('patrol.agent.locks', {
+      const locks = await executePatrol('ops.patrol.agent.locks', {
         flags: { url: mock.baseUrl },
       })
       expect(locks.locks).toHaveLength(1)
@@ -1025,12 +1048,12 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
       agents: [
         {
           agent_id: 'agy-insp-1',
-          runner_id: 'runner-01',
+          runner_id: 'netcup-01',
           runtime: 'workspace-cli',
           model_profile_id: 'gemini-2.5-pro',
           model_family: 'gemini',
           roles: ['inspector', 'triage'],
-          quota_group_id: 'agy_cloud-runner_account',
+          quota_group_id: 'agy_netcup_account',
           slots: 2,
           active_leases: 0,
           busy_state: 'idle',
@@ -1041,12 +1064,12 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
         },
         {
           agent_id: 'agy-rep-1',
-          runner_id: 'runner-01',
+          runner_id: 'netcup-01',
           runtime: 'workspace-cli',
           model_profile_id: 'gemini-2.5-pro',
           model_family: 'gemini',
           roles: ['inspector', 'repairer'],
-          quota_group_id: 'agy_cloud-runner_account',
+          quota_group_id: 'agy_netcup_account',
           slots: 1,
           active_leases: 1,
           busy_state: 'full',
@@ -1055,7 +1078,7 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
         },
         {
           agent_id: 'agy-drain-1',
-          runner_id: 'runner-01',
+          runner_id: 'netcup-01',
           runtime: 'workspace-cli',
           model_profile_id: 'gemini-2.5-pro',
           model_family: 'gemini',
@@ -1069,12 +1092,12 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
         },
         {
           agent_id: 'agy-off-1',
-          runner_id: 'runner-01',
+          runner_id: 'netcup-01',
           runtime: 'workspace-cli',
           model_profile_id: 'gemini-2.5-pro',
           model_family: 'gemini',
           roles: [],
-          quota_group_id: 'agy_cloud-runner_account',
+          quota_group_id: 'agy_netcup_account',
           slots: 1,
           active_leases: 0,
           busy_state: 'idle',
@@ -1084,7 +1107,7 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
       ],
       quotaGroups: [
         {
-          quota_group_id: 'agy_cloud-runner_account',
+          quota_group_id: 'agy_netcup_account',
           max_parallel: 3,
           active_count: 1,
           rpm_limit: null,
@@ -1106,7 +1129,7 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
 
     try {
       // 1. patrol.agent.list --by-pool aggregates by role sorted alphabetically, with unassigned fallback
-      const poolsRes = await executePatrol('patrol.agent.list', {
+      const poolsRes = await executePatrol('ops.patrol.agent.list', {
         flags: { url: mock.baseUrl, 'by-pool': true },
       })
       expect(poolsRes.by_pool).toBe(true)
@@ -1121,9 +1144,11 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
           idle: 1,
           busy: 1,
           draining: 0,
+          paused: 0,
           offline: 0,
+          other: 0,
           agents: ['agy-insp-1', 'agy-rep-1'],
-          quota_groups: ['agy_cloud-runner_account'],
+          quota_groups: ['agy_netcup_account'],
         },
         {
           role: 'repairer',
@@ -1132,9 +1157,11 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
           idle: 0,
           busy: 1,
           draining: 1,
+          paused: 0,
           offline: 0,
+          other: 0,
           agents: ['agy-rep-1', 'agy-drain-1'],
-          quota_groups: ['agy_cloud-runner_account', 'agy_backup_account'],
+          quota_groups: ['agy_netcup_account', 'agy_backup_account'],
         },
         {
           role: 'triage',
@@ -1143,9 +1170,11 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
           idle: 1,
           busy: 0,
           draining: 0,
+          paused: 0,
           offline: 0,
+          other: 0,
           agents: ['agy-insp-1'],
-          quota_groups: ['agy_cloud-runner_account'],
+          quota_groups: ['agy_netcup_account'],
         },
         {
           role: 'unassigned',
@@ -1154,14 +1183,16 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
           idle: 0,
           busy: 0,
           draining: 0,
+          paused: 0,
           offline: 1,
+          other: 0,
           agents: ['agy-off-1'],
-          quota_groups: ['agy_cloud-runner_account'],
+          quota_groups: ['agy_netcup_account'],
         },
       ])
 
       // 2. patrol.agent.drain --dry-run does NOT mutate Dashboard
-      const dryDrain = await executePatrol('patrol.agent.drain', {
+      const dryDrain = await executePatrol('ops.patrol.agent.drain', {
         flags: {
           url: mock.baseUrl,
           id: 'agy-insp-1',
@@ -1178,15 +1209,15 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
       })
       expect(mock.state.snapshots).toHaveLength(0)
 
-      // 3. patrol.agent.drain posts real snapshot & preserves all fields
-      const drained = await executePatrol('patrol.agent.drain', {
+      // 3. patrol.agent.drain posts full-runner snapshot preserving sibling agents & all fields
+      const drained = await executePatrol('ops.patrol.agent.drain', {
         positionals: ['agy-insp-1'],
         flags: { url: mock.baseUrl, env: 'sandbox' },
       })
       expect(drained).toEqual({
         ok: true,
         agent_id: 'agy-insp-1',
-        runner_id: 'runner-01',
+        runner_id: 'netcup-01',
         previous_status: 'online',
         status: 'draining',
         synced: true,
@@ -1197,42 +1228,54 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
         quota_groups: Array<Record<string, unknown>>
         instances: Array<Record<string, unknown>>
       }
-      expect(drainSnap.runner_id).toBe('runner-01')
+      expect(drainSnap.runner_id).toBe('netcup-01')
       expect(drainSnap.quota_groups).toEqual([
         {
-          quota_group_id: 'agy_cloud-runner_account',
+          quota_group_id: 'agy_netcup_account',
           max_parallel: 3,
           active_count: 1,
           daily_budget_usd: 25,
           cooldown_until: null,
         },
-      ])
-      expect(drainSnap.instances).toEqual([
         {
-          agent_id: 'agy-insp-1',
-          runner_id: 'runner-01',
-          runtime: 'workspace-cli',
-          model_profile_id: 'gemini-2.5-pro',
-          model_family: 'gemini',
-          roles: ['inspector', 'triage'],
-          quota_group_id: 'agy_cloud-runner_account',
-          slots: 2,
-          active_leases: 0,
-          status: 'draining',
-          credential_ref: 'file:~/.gemini/oauth',
-          config_digest: 'sha256:abc',
-          last_probe_at: probeTs,
+          quota_group_id: 'agy_backup_account',
+          max_parallel: 2,
+          active_count: 0,
+          rpm_limit: 60,
+          cooldown_until: null,
         },
+      ])
+      expect(drainSnap.instances).toHaveLength(4)
+      expect(drainSnap.instances.find((i) => i.agent_id === 'agy-insp-1')).toEqual({
+        agent_id: 'agy-insp-1',
+        runner_id: 'netcup-01',
+        runtime: 'workspace-cli',
+        model_profile_id: 'gemini-2.5-pro',
+        model_family: 'gemini',
+        roles: ['inspector', 'triage'],
+        quota_group_id: 'agy_netcup_account',
+        slots: 2,
+        active_leases: 0,
+        status: 'draining',
+        credential_ref: 'file:~/.gemini/oauth',
+        config_digest: 'sha256:abc',
+        last_probe_at: probeTs,
+      })
+      expect(drainSnap.instances.map((i) => i.agent_id)).toEqual([
+        'agy-insp-1',
+        'agy-rep-1',
+        'agy-drain-1',
+        'agy-off-1',
       ])
 
       // 4. patrol.agent.enable posts real snapshot transitioning draining -> online
-      const enabled = await executePatrol('patrol.agent.enable', {
+      const enabled = await executePatrol('ops.patrol.agent.enable', {
         flags: { url: mock.baseUrl, id: 'agy-insp-1', env: 'sandbox' },
       })
       expect(enabled).toEqual({
         ok: true,
         agent_id: 'agy-insp-1',
-        runner_id: 'runner-01',
+        runner_id: 'netcup-01',
         previous_status: 'draining',
         status: 'online',
         synced: true,
@@ -1243,7 +1286,7 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
 
       // 5. Missing agent throws agent_not_found
       await expect(
-        executePatrol('patrol.agent.drain', {
+        executePatrol('ops.patrol.agent.drain', {
           flags: { url: mock.baseUrl, id: 'missing-agent', env: 'sandbox' },
         }),
       ).rejects.toThrow(/agent_not_found/)
@@ -1306,7 +1349,7 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
 
     try {
       // 1. Default --env sandbox sends ?env=sandbox&active_only=true and excludes released/expired & production locks
-      const sandboxActive = await executePatrol('patrol.agent.locks', {
+      const sandboxActive = await executePatrol('ops.patrol.agent.locks', {
         flags: { url: mock.baseUrl, env: 'sandbox' },
       })
       expect(mock.state.lockQueries[0]).toBe('?env=sandbox&active_only=true')
@@ -1317,7 +1360,7 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
       ])
 
       // 2. --env sandbox --all passes all=true, includes released/expired sandbox locks, still excludes production locks
-      const sandboxAll = await executePatrol('patrol.agent.locks', {
+      const sandboxAll = await executePatrol('ops.patrol.agent.locks', {
         flags: { url: mock.baseUrl, env: 'sandbox', all: true },
       })
       expect(mock.state.lockQueries[1]).toBe('?env=sandbox&all=true')
@@ -1330,7 +1373,7 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
       ])
 
       // 3. No --env with default active_only=true returns only active locks across envs (no released production locks)
-      const activeOnly = await executePatrol('patrol.agent.locks', {
+      const activeOnly = await executePatrol('ops.patrol.agent.locks', {
         flags: { url: mock.baseUrl },
       })
       expect(mock.state.lockQueries[2]).toBe('?active_only=true')
@@ -1342,14 +1385,14 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
       ])
 
       // 4. --all without --env passes all=true and returns full history
-      const allLocks = await executePatrol('patrol.agent.locks', {
+      const allLocks = await executePatrol('ops.patrol.agent.locks', {
         flags: { url: mock.baseUrl, all: true },
       })
       expect(mock.state.lockQueries[3]).toBe('?all=true')
       expect(allLocks.locks).toHaveLength(7)
 
       // 5. --env sandbox --app demo passes project_id alongside env & active_only=true
-      await executePatrol('patrol.agent.locks', {
+      await executePatrol('ops.patrol.agent.locks', {
         flags: { url: mock.baseUrl, env: 'sandbox', app: 'demo' },
       })
       expect(mock.state.lockQueries[4]).toBe('?env=sandbox&active_only=true&project_id=demo')
@@ -1360,22 +1403,27 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
 
   it('resolves global ctx.dryRun, flags.url precedence over legacy dashboard-url, and flags.token / AISAAS_CONTROL_TOKEN', async () => {
     // 1. ctx.dryRun works as global CLI flag when flags['dry-run'] is omitted
-    const dryPlan = await executePatrol('patrol.plan', {
+    const dryPlan = await executePatrol('ops.patrol.plan', {
       dryRun: true,
-      flags: { app: 'example-audit', env: 'sandbox', workflow: 'wf-saas-qa-repair' },
+      flags: { app: 'example-audit', env: 'sandbox', workflow: 'aisaaskit-loop-qa' },
     })
     expect(dryPlan.dry_run).toBe(true)
 
-    const dryRunWf = await executePatrol('patrol.run', {
+    const dryRunWf = await executePatrol('ops.patrol.run', {
       dryRun: true,
-      flags: { app: 'example-audit', env: 'sandbox', workflow: 'wf-saas-qa-repair' },
+      flags: { app: 'example-audit', env: 'sandbox', workflow: 'aisaaskit-loop-qa' },
     })
     expect(dryRunWf.dry_run).toBe(true)
     expect(dryRunWf.status).toBe('dry_run_planned')
 
-    const dryRollback = await executePatrol('patrol.evolve.rollback', {
+    const dryRollback = await executePatrol('ops.patrol.evolve.rollback', {
       dryRun: true,
-      flags: { workflow: 'wf-saas-qa-repair', 'to-version': '1.0.0', env: 'sandbox' },
+      flags: {
+        workflow: 'aisaaskit-loop-qa',
+        'to-version': '1.0.0',
+        'to-digest': 'sha256:0123456789abcdef01234567',
+        env: 'sandbox',
+      },
     })
     expect(dryRollback.dry_run).toBe(true)
     expect(dryRollback.rolled_back).toBe(false)
@@ -1386,7 +1434,7 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
     })
     const prevControlTok = process.env.AISAAS_CONTROL_TOKEN
     try {
-      await executePatrol('patrol.agent.drain', {
+      await executePatrol('ops.patrol.agent.drain', {
         dryRun: true,
         flags: {
           url: mock.baseUrl,
@@ -1400,7 +1448,7 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
       expect(mock.state.snapshots).toHaveLength(0)
 
       process.env.AISAAS_CONTROL_TOKEN = 'control-env-tok'
-      await executePatrol('patrol.agent.list', {
+      await executePatrol('ops.patrol.agent.list', {
         flags: { url: mock.baseUrl },
       })
       expect(mock.state.authHeaders).toContain('Bearer control-env-tok')
@@ -1427,7 +1475,7 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
     expect(fromFlag.executor).toBe('agy')
     expect(fromFlag.agentsConfigPath).toBe('/tmp/custom-agents.yaml')
 
-    // Production cloud-runner systemd invocation compatibility (--project, --dashboard-url, --env-file)
+    // Production netcup systemd invocation compatibility (--project, --dashboard-url, --env-file)
     const systemdArgs = parseDaemonCliArgs(
       [
         '--interval',
@@ -1693,7 +1741,7 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
       const summary = await runDaemonTick({
         client,
         runnerId: 'runner-agy-test',
-        smokeUrl: 'https://aisaas-demo-sandbox.example-org.workers.dev',
+        smokeUrl: 'https://aisaas-demo-sandbox.convee-cn.workers.dev',
         autonomy: 'A2',
         executor: 'agy',
         env: 'sandbox',
@@ -1751,13 +1799,13 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
     }
   })
 
-  it('resolveAgyAgentConfig & buildAgyDaemonInvocation parse array-style model_profiles, cli_args, tier, and binary from cloud-runner agents.yaml', () => {
+  it('resolveAgyAgentConfig & buildAgyDaemonInvocation parse array-style model_profiles, cli_args, tier, and binary from netcup agents.yaml', () => {
     const dir = makeTempDir()
-    const yamlPath = join(dir, 'cloud-runner-agents.yaml')
+    const yamlPath = join(dir, 'netcup-agents.yaml')
     writeFileSync(
       yamlPath,
       [
-        'runner_id: runner-01',
+        'runner_id: netcup-01',
         'binary: /usr/local/bin/agy',
         'model_profiles:',
         '  - model_profile_id: gemini-helium-low',
@@ -1781,16 +1829,16 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
         '    cli_args: ["--model", "gemini-4-neon-high", "--effort", "high", "--output-format", "json"]',
         '    tier: flagship',
         'instances:',
-        '  - agent_id: cloud-runner-agy-triage-01',
+        '  - agent_id: netcup-agy-triage-01',
         '    model_profile_id: gemini-helium-low',
         '    roles: [triage, growth-analyst]',
-        '  - agent_id: cloud-runner-agy-coder-carbon-01',
+        '  - agent_id: netcup-agy-coder-carbon-01',
         '    model_profile_id: gemini-4-carbon-high',
         '    roles: [builder, repairer]',
-        '  - agent_id: cloud-runner-agy-judge-neon-01',
+        '  - agent_id: netcup-agy-judge-neon-01',
         '    model_profile_id: gemini-4-neon-high',
         '    roles: [planner, diagnostician, reviewer]',
-        '  - agent_id: cloud-runner-agy-visual-01',
+        '  - agent_id: netcup-agy-visual-01',
         '    model_profile_id: gemini-4-carbon-medium',
         '    roles: [inspector]',
       ].join('\n'),
@@ -1805,7 +1853,7 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
     expect(inspInv.allowed).toBe(true)
     if (!inspInv.allowed) return
     expect(inspInv.command).toBe('/usr/local/bin/agy')
-    expect(inspInv.agent_id).toBe('cloud-runner-agy-visual-01')
+    expect(inspInv.agent_id).toBe('netcup-agy-visual-01')
     expect(inspInv.model).toBe('gemini-4-carbon-medium')
     expect(inspInv.effort).toBe('medium')
 
@@ -1816,7 +1864,7 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
     })
     expect(repairInv.allowed).toBe(true)
     if (!repairInv.allowed) return
-    expect(repairInv.agent_id).toBe('cloud-runner-agy-coder-carbon-01')
+    expect(repairInv.agent_id).toBe('netcup-agy-coder-carbon-01')
     expect(repairInv.model).toBe('gemini-4-carbon-high')
     expect(repairInv.effort).toBe('high')
 
@@ -1827,7 +1875,7 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
     })
     expect(triageInv.allowed).toBe(true)
     if (!triageInv.allowed) return
-    expect(triageInv.agent_id).toBe('cloud-runner-agy-triage-01')
+    expect(triageInv.agent_id).toBe('netcup-agy-triage-01')
     expect(triageInv.model).toBe('gemini-helium-low')
     expect(triageInv.effort).toBe('low')
   })
@@ -1921,8 +1969,8 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
       const client = new DashboardHttpClient({ baseUrl: mock.baseUrl, token: 'tok' })
       const summary = await runDaemonTick({
         client,
-        runnerId: 'runner-01',
-        smokeUrl: 'https://aisaas-demo-sandbox.example-org.workers.dev',
+        runnerId: 'netcup-01',
+        smokeUrl: 'https://aisaas-demo-sandbox.convee-cn.workers.dev',
         autonomy: 'A2',
         executor: 'agy',
         env: 'sandbox',
@@ -1949,13 +1997,13 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
   it('buildAgentsSnapshotFromYaml preserves declared quota_groups array/map without creating spurious qg-<runner_id>', async () => {
     const fixedTs = '2026-12-20T08:15:00.000Z'
 
-    // 1. quota_groups as array (cloud-runner agents.yaml format) + instance-level override
+    // 1. quota_groups as array (netcup agents.yaml format) + instance-level override
     const fromArray = buildAgentsSnapshotFromYaml(
       {
-        runner_id: 'runner-01',
+        runner_id: 'netcup-01',
         quota_groups: [
           {
-            quota_group_id: 'agy_cloud-runner_account',
+            quota_group_id: 'agy_netcup_account',
             max_parallel: 3,
             daily_budget_usd: 25,
             rpm_limit: 60,
@@ -1984,15 +2032,15 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
           },
         ],
       },
-      'runner-01',
+      'netcup-01',
       fixedTs,
     )
 
     expect(fromArray).not.toBeNull()
-    expect(fromArray!.runner_id).toBe('runner-01')
+    expect(fromArray!.runner_id).toBe('netcup-01')
     expect(fromArray!.quota_groups).toEqual([
       {
-        quota_group_id: 'agy_cloud-runner_account',
+        quota_group_id: 'agy_netcup_account',
         max_parallel: 3,
         active_count: 1,
         rpm_limit: 60,
@@ -2007,9 +2055,9 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
         cooldown_until: null,
       },
     ])
-    // Must NEVER emit spurious qg-runner-01!
-    expect(fromArray!.quota_groups!.map((q) => q.quota_group_id)).not.toContain('qg-runner-01')
-    expect(fromArray!.instances![0]?.quota_group_id).toBe('agy_cloud-runner_account')
+    // Must NEVER emit spurious qg-netcup-01!
+    expect(fromArray!.quota_groups!.map((q) => q.quota_group_id)).not.toContain('qg-netcup-01')
+    expect(fromArray!.instances![0]?.quota_group_id).toBe('agy_netcup_account')
     expect(fromArray!.instances![1]?.quota_group_id).toBe('agy_overflow')
 
     // 2. quota_groups as map + instances array
@@ -2056,16 +2104,16 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
     writeFileSync(
       yamlPath,
       [
-        'runner_id: runner-01',
+        'runner_id: netcup-01',
         'quota_groups:',
-        '  - quota_group_id: agy_cloud-runner_account',
+        '  - quota_group_id: agy_netcup_account',
         '    max_parallel: 3',
         '    daily_budget_usd: 25',
         'instances:',
         '  - agent_id: agy-inspector-01',
         '    model_profile_id: gemini-2.5-pro',
         '    roles: [inspector, triage]',
-        '    quota_group_id: agy_cloud-runner_account',
+        '    quota_group_id: agy_netcup_account',
         '    slots: 2',
       ].join('\n'),
       'utf8',
@@ -2075,8 +2123,8 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
       const client = new DashboardHttpClient({ baseUrl: mock.baseUrl, token: 'tok' })
       const summary = await runDaemonTick({
         client,
-        runnerId: 'runner-01',
-        smokeUrl: 'https://aisaas-demo-sandbox.example-org.workers.dev',
+        runnerId: 'netcup-01',
+        smokeUrl: 'https://aisaas-demo-sandbox.convee-cn.workers.dev',
         autonomy: 'A1',
         executor: 'agy',
         env: 'sandbox',
@@ -2091,17 +2139,17 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
         quota_groups: Array<{ quota_group_id: string; max_parallel: number; daily_budget_usd?: number }>
         instances: Array<{ agent_id: string; quota_group_id: string }>
       }
-      expect(pushed.runner_id).toBe('runner-01')
+      expect(pushed.runner_id).toBe('netcup-01')
       expect(pushed.quota_groups).toHaveLength(1)
       expect(pushed.quota_groups[0]).toMatchObject({
-        quota_group_id: 'agy_cloud-runner_account',
+        quota_group_id: 'agy_netcup_account',
         max_parallel: 3,
         daily_budget_usd: 25,
       })
       expect(pushed.instances).toHaveLength(1)
       expect(pushed.instances[0]).toMatchObject({
         agent_id: 'agy-inspector-01',
-        quota_group_id: 'agy_cloud-runner_account',
+        quota_group_id: 'agy_netcup_account',
       })
     } finally {
       await mock.close()
@@ -2141,44 +2189,73 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
     )
 
     // 1. First register -> created; second register -> unchanged (persisted in SQLite!)
-    const reg1 = await executePatrol('patrol.agent.register', {
+    const reg1 = await executePatrol('ops.patrol.agent.register', {
       cwd: dir,
       flags: { file: yamlPath, env: 'local', 'state-dir': stateDir },
     })
     expect(reg1.actions.map((a: { action: string }) => a.action)).toEqual(['created', 'created'])
 
-    const reg2 = await executePatrol('patrol.agent.register', {
+    const reg2 = await executePatrol('ops.patrol.agent.register', {
       cwd: dir,
       flags: { file: yamlPath, env: 'local', 'state-dir': stateDir },
     })
     expect(reg2.actions.map((a: { action: string }) => a.action)).toEqual(['unchanged', 'unchanged'])
 
     // 2. Local list/show/probe/drain/enable without remote calls
-    const probed = await executePatrol('patrol.agent.probe', {
+    const probed = await executePatrol('ops.patrol.agent.probe', {
       flags: { env: 'local', 'state-dir': stateDir },
     })
     expect(probed.online).toBe(2)
 
-    const drained = await executePatrol('patrol.agent.drain', {
+    // When active_leases === 0, AgentRegistry.drainAgent transitions online -> draining -> disabled
+    const drained = await executePatrol('ops.patrol.agent.drain', {
       positionals: ['local-rep-1'],
       flags: { env: 'local', 'state-dir': stateDir },
     })
-    expect(drained.status).toBe('draining')
+    expect(drained.status).toBe('disabled')
 
-    await expect(
-      executePatrol('patrol.agent.probe', {
-        positionals: ['local-rep-1'],
-        flags: { env: 'local', 'state-dir': stateDir },
-      }),
-    ).rejects.toThrow(/draining/)
-
-    const enabled = await executePatrol('patrol.agent.enable', {
+    // Re-enable brings disabled agent back online through probeAgent
+    const enabled = await executePatrol('ops.patrol.agent.enable', {
       positionals: ['local-rep-1'],
       flags: { env: 'local', 'state-dir': stateDir },
     })
     expect(enabled.status).toBe('online')
 
-    const localList = await executePatrol('patrol.agent.list', {
+    // When active_leases > 0, AgentRegistry.drainAgent holds in 'draining' and probe rejects
+    const leaseStore = new OrchestratorStore(join(stateDir, 'orchestrator.sqlite'))
+    try {
+      leaseStore.db.prepare(`UPDATE agent_instances SET active_leases = 1 WHERE agent_id = 'local-rep-1'`).run()
+    } finally {
+      leaseStore.close()
+    }
+    const drainingBusy = await executePatrol('ops.patrol.agent.drain', {
+      positionals: ['local-rep-1'],
+      flags: { env: 'local', 'state-dir': stateDir },
+    })
+    expect(drainingBusy.status).toBe('draining')
+
+    await expect(
+      executePatrol('ops.patrol.agent.probe', {
+        positionals: ['local-rep-1'],
+        flags: { env: 'local', 'state-dir': stateDir },
+      }),
+    ).rejects.toThrow(/draining/)
+
+    // Release lease & finish drain -> re-enable
+    const releaseStore = new OrchestratorStore(join(stateDir, 'orchestrator.sqlite'))
+    try {
+      releaseStore.db.prepare(`UPDATE agent_instances SET active_leases = 0 WHERE agent_id = 'local-rep-1'`).run()
+      new AgentRegistry(releaseStore).completeDrainIfIdle('local-rep-1', 'test')
+    } finally {
+      releaseStore.close()
+    }
+    const reEnabled = await executePatrol('ops.patrol.agent.enable', {
+      positionals: ['local-rep-1'],
+      flags: { env: 'local', 'state-dir': stateDir },
+    })
+    expect(reEnabled.status).toBe('online')
+
+    const localList = await executePatrol('ops.patrol.agent.list', {
       flags: { env: 'local', 'state-dir': stateDir, 'by-pool': true },
     })
     expect(localList.total_instances).toBe(2)
@@ -2198,7 +2275,7 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
       process.env.AISAAS_BOOTSTRAPPED_TOKEN = '1'
       process.env.AISAAS_BOOTSTRAPPED_URL = 'https://console.aisaaskit.app'
 
-      await executePatrol('patrol.agent.list', {
+      await executePatrol('ops.patrol.agent.list', {
         flags: { url: mock.baseUrl },
       })
       expect(mock.state.authHeaders).toEqual([])
@@ -2218,12 +2295,12 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
     const stateDir = join(dir, 'state')
 
     // 1. Pipeline persistence: run -> status -> cancel -> resume terminal rejected
-    const createdRun = await executePatrol('patrol.run', {
+    const createdRun = await executePatrol('ops.patrol.run', {
       cwd: dir,
       flags: {
         app: 'site-alpha',
         env: 'local',
-        workflow: 'wf-saas-qa-repair',
+        workflow: 'aisaaskit-loop-qa',
         autonomy: 'A2',
         'state-dir': stateDir,
       },
@@ -2231,7 +2308,7 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
     expect(createdRun.persisted).toBe(true)
     expect(createdRun.status).toBe('queued')
 
-    const statusBefore = await executePatrol('patrol.status', {
+    const statusBefore = await executePatrol('ops.patrol.status', {
       cwd: dir,
       positionals: [createdRun.run_id],
       flags: { env: 'local', tasks: true, 'state-dir': stateDir },
@@ -2239,7 +2316,7 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
     expect(statusBefore.status).toBe('queued')
     expect(statusBefore.task_count).toBe(6)
 
-    const canceled = await executePatrol('patrol.cancel', {
+    const canceled = await executePatrol('ops.patrol.cancel', {
       cwd: dir,
       positionals: [createdRun.run_id],
       flags: { env: 'local', 'state-dir': stateDir },
@@ -2247,7 +2324,7 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
     expect(canceled.status).toBe('canceled')
 
     await expect(
-      executePatrol('patrol.resume', {
+      executePatrol('ops.patrol.resume', {
         cwd: dir,
         positionals: [createdRun.run_id],
         flags: { env: 'local', 'state-dir': stateDir },
@@ -2295,26 +2372,26 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
       'utf8',
     )
 
-    const evalBase = await executePatrol('patrol.eval.run', {
+    const evalBase = await executePatrol('ops.patrol.eval.run', {
       cwd: dir,
       flags: {
         suite: 'patrol-gates',
-        target: 'wf-saas-qa-repair@1.0.0',
+        target: 'aisaaskit-loop-qa@1.0.0',
         fixture: baseFixture,
         'state-dir': stateDir,
       },
     })
-    const evalCand = await executePatrol('patrol.eval.run', {
+    const evalCand = await executePatrol('ops.patrol.eval.run', {
       cwd: dir,
       flags: {
         suite: 'patrol-gates',
-        target: 'wf-saas-qa-repair@1.1.0',
+        target: 'aisaaskit-loop-qa@1.1.0',
         fixture: candFixture,
         'state-dir': stateDir,
       },
     })
 
-    const reportById = await executePatrol('patrol.eval.report', {
+    const reportById = await executePatrol('ops.patrol.eval.report', {
       cwd: dir,
       positionals: [evalBase.eval_run_id],
       flags: { 'state-dir': stateDir },
@@ -2322,12 +2399,12 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
     expect(reportById.source).toBe('local_eval_store')
     expect(reportById.eval_run_id).toBe(evalBase.eval_run_id)
 
-    const compareByVersionRef = await executePatrol('patrol.eval.compare', {
+    const compareByVersionRef = await executePatrol('ops.patrol.eval.compare', {
       cwd: dir,
       flags: {
         suite: 'patrol-gates',
-        baseline: 'wf-saas-qa-repair@1.0.0',
-        candidate: 'wf-saas-qa-repair@1.1.0',
+        baseline: 'aisaaskit-loop-qa@1.0.0',
+        candidate: 'aisaaskit-loop-qa@1.1.0',
         'state-dir': stateDir,
       },
     })
@@ -2342,7 +2419,7 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
         {
           log_id: 'll-ev-1',
           loop_id: 'L1_saas_qa_repair',
-          workflow_id: 'wf-saas-qa-repair',
+          workflow_id: 'aisaaskit-loop-qa',
           project_id: 'site-alpha',
           env: 'local',
           ticket_id: 'TK-EV1',
@@ -2353,7 +2430,7 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
           graph_node_ids: [],
           agent_id: 'insp-1',
           model_profile_id: 'gemini-pro',
-          skill_id: 'aisaaskit-app-walkthrough',
+          skill_id: 'aisaaskit-project-walkthrough',
           duration_ms: 500,
           tokens_in: 100,
           tokens_out: 40,
@@ -2372,7 +2449,7 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
     )
 
     // Protection zone blocks file-extension src/l0-gates.ts!
-    const blockedL0File = await executePatrol('patrol.evolve.test', {
+    const blockedL0File = await executePatrol('ops.patrol.evolve.test', {
       cwd: dir,
       positionals: ['evp-l0-file'],
       flags: { suite: 'patrol-gates', 'touched-paths': 'src/l0-gates.ts' },
@@ -2381,12 +2458,12 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
     expect(blockedL0File.protection_zone.allowed).toBe(false)
 
     // Multi-variable scope blocks touching two distinct skills!
-    const blockedMultiVar = await executePatrol('patrol.evolve.propose', {
+    const blockedMultiVar = await executePatrol('ops.patrol.evolve.propose', {
       cwd: dir,
       flags: {
-        workflow: 'wf-saas-qa-repair',
+        workflow: 'aisaaskit-loop-qa',
         file: loopLogsFile,
-        'touched-paths': 'skills/aisaaskit-dev/SKILL.md,skills/wf-saas-growth-conversion/SKILL.md',
+        'touched-paths': 'skills/aisaaskit-dev/SKILL.md,skills/aisaaskit-loop-growth/SKILL.md',
         'state-dir': stateDir,
       },
     })
@@ -2394,11 +2471,11 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
     expect(blockedMultiVar.rejected_by_single_variable_gate).toBe(true)
 
     // Valid single-variable propose persists -> list -> test -> promote rejects trivial token -> promote succeeds -> rollback updates status
-    const proposed = await executePatrol('patrol.evolve.propose', {
+    const proposed = await executePatrol('ops.patrol.evolve.propose', {
       cwd: dir,
       flags: {
-        workflow: 'wf-saas-qa-repair',
-        skill: 'aisaaskit-app-walkthrough',
+        workflow: 'aisaaskit-loop-qa',
+        skill: 'aisaaskit-project-walkthrough',
         env: 'local',
         file: loopLogsFile,
         'state-dir': stateDir,
@@ -2406,13 +2483,13 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
     })
     expect(proposed.proposal_id).toMatch(/^evp-/)
 
-    const listedBefore = await executePatrol('patrol.evolve.list', {
+    const listedBefore = await executePatrol('ops.patrol.evolve.list', {
       cwd: dir,
       flags: { env: 'local', status: 'pending', 'state-dir': stateDir },
     })
     expect(listedBefore.count).toBe(1)
 
-    const tested = await executePatrol('patrol.evolve.test', {
+    const tested = await executePatrol('ops.patrol.evolve.test', {
       cwd: dir,
       positionals: [proposed.proposal_id],
       flags: {
@@ -2425,7 +2502,7 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
     expect(tested.verdict).toBe('improved')
     expect(tested.promotable).toBe(true)
 
-    const trivialTokenBlocked = await executePatrol('patrol.evolve.promote', {
+    const trivialTokenBlocked = await executePatrol('ops.patrol.evolve.promote', {
       cwd: dir,
       positionals: [proposed.proposal_id],
       flags: { 'approval-token': '12345678', env: 'local', 'state-dir': stateDir },
@@ -2442,7 +2519,7 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
         secret: 'roundtrip-a4-signing-secret-2026',
         approver: 'maintainer@aisaaskit.app',
       })
-      realPromote = await executePatrol('patrol.evolve.promote', {
+      realPromote = await executePatrol('ops.patrol.evolve.promote', {
         cwd: dir,
         positionals: [proposed.proposal_id],
         flags: {
@@ -2459,7 +2536,7 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
     expect(realPromote.blocked).toBe(false)
 
     await expect(
-      executePatrol('patrol.evolve.rollback', {
+      executePatrol('ops.patrol.evolve.rollback', {
         cwd: dir,
         flags: {
           workflow: 'nonexistent-bogus-workflow',
@@ -2470,18 +2547,19 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
       }),
     ).rejects.toThrow(/Unknown workflow/)
 
-    const rolledBack = await executePatrol('patrol.evolve.rollback', {
+    const rolledBack = await executePatrol('ops.patrol.evolve.rollback', {
       cwd: dir,
       flags: {
-        workflow: 'wf-saas-qa-repair',
+        workflow: 'aisaaskit-loop-qa',
         'to-version': '1.0.0',
+        'to-digest': 'sha256:222222222222222222222222',
         env: 'local',
         'state-dir': stateDir,
       },
     })
     expect(rolledBack.rolled_back).toBe(true)
 
-    const listedRolledBack = await executePatrol('patrol.evolve.list', {
+    const listedRolledBack = await executePatrol('ops.patrol.evolve.list', {
       cwd: dir,
       flags: { env: 'local', status: 'rolled_back', 'state-dir': stateDir },
     })
@@ -2492,47 +2570,46 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
     const dir = makeTempDir()
     const stateDir = join(dir, 'state')
     const realNineSkills = new Set([
+      'aisaaskit-project-lifecycle',
       'aisaaskit-intake-triage',
       'aisaaskit-site-discovery',
-      'aisaaskit-topic-research',
-      'aisaaskit-competitor-research',
+      'aisaaskit-research',
       'aisaaskit-dev',
       'aisaaskit-ui-craft',
-      'aisaaskit-app-walkthrough',
-      'wf-saas-qa-repair',
-      'wf-sdk-cli-qa-repair',
-      'seo-geo-component-guard',
+      'aisaaskit-project-walkthrough',
+      'aisaaskit-loop-qa',
+      'aisaaskit-loop-sdk',
+      'aisaaskit-seo-geo',
       'aisaaskit-game-release',
       'aisaaskit-ml-loop',
-      'wf-saas-growth-conversion',
-      'wf-meta-skill-workflow-evolve',
+      'aisaaskit-loop-growth',
+      'aisaaskit-platform-evolve',
     ])
     const realRegisteredCommands = new Set([
       'base.doctor',
-      'deploy.plan',
+      'project.deploy.plan',
       'growth.diagnose',
       'growth.experiment.create',
       'growth.experiment.evaluate',
       'growth.sync.status',
       'ops.ticket.create',
-      'patrol.eval.compare',
-      'patrol.evolve.promote',
-      'patrol.evolve.propose',
-      'patrol.loops',
+      'ops.patrol.eval.compare',
+      'ops.patrol.evolve.promote',
+      'ops.patrol.evolve.propose',
+      'ops.patrol.loops',
       'project.graph.diff',
       'project.verify',
-      'qa.walkthrough',
-      'ticket.list',
+      'project.qa.walkthrough',
     ])
 
     // 1. patrol.plan across all 4 loops (using --loop alias as reported in TK-1e27ffec013d)
     for (const [loopId, expectedWorkflow] of [
-      ['L1_saas_qa_repair', 'wf-saas-qa-repair'],
-      ['L2_sdk_cli_qa_repair', 'wf-sdk-cli-qa-repair'],
-      ['L3_saas_growth_conversion', 'wf-saas-growth-conversion'],
-      ['L4_meta_evolve', 'wf-meta-skill-workflow-evolve'],
+      ['L1_saas_qa_repair', 'aisaaskit-loop-qa'],
+      ['L2_sdk_cli_qa_repair', 'aisaaskit-loop-sdk'],
+      ['L3_saas_growth_conversion', 'aisaaskit-loop-growth'],
+      ['L4_meta_evolve', 'aisaaskit-platform-evolve'],
     ] as const) {
-      const plan = await executePatrol('patrol.plan', {
+      const plan = await executePatrol('ops.patrol.plan', {
         flags: { app: 'hscodekit', env: 'sandbox', loop: loopId },
       })
       expect(plan.valid).toBe(true)
@@ -2593,7 +2670,7 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
         {
           log_id: 'llog-real-sdk-err',
           loop_id: 'L1_saas_qa_repair',
-          workflow_id: 'wf-saas-qa-repair',
+          workflow_id: 'aisaaskit-loop-qa',
           project_id: 'hscodekit',
           env: 'sandbox',
           ticket_id: 'TK-HK-9',
@@ -2604,7 +2681,7 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
           graph_node_ids: ['page:/'],
           agent_id: 'inspector-01',
           model_profile_id: 'vision-pro',
-          command: 'qa.walkthrough',
+          command: 'project.qa.walkthrough',
           duration_ms: 800,
           tokens_in: 100,
           tokens_out: 50,
@@ -2623,7 +2700,7 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
 
     try {
       // 2a. Default (no --create-tickets): typo filtered to ignored_user_input_errors; real SDK bug is a draft with ticket_created: false & ticket_id: null
-      const draftRes = await executePatrol('patrol.evolve.propose', {
+      const draftRes = await executePatrol('ops.patrol.evolve.propose', {
         cwd: dir,
         flags: {
           env: 'sandbox',
@@ -2647,7 +2724,7 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
       expect(mock.state.tickets.size).toBe(0)
 
       // 2b. With --create-tickets: actually persists ticket in Control Plane and returns real ticket_id + ticket_created: true
-      const createdRes = await executePatrol('patrol.evolve.propose', {
+      const createdRes = await executePatrol('ops.patrol.evolve.propose', {
         cwd: dir,
         flags: {
           env: 'sandbox',

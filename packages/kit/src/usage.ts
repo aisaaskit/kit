@@ -236,6 +236,32 @@ export class SqlQuotaLedgerStore implements QuotaLedgerStore {
             VALUES (?, ?, ?, ?, 'reserved', ?, ?)`
   }
 
+  private conditionalInsertReservationSql(): string {
+    if (this.dialect === 'postgres') {
+      return `INSERT INTO quota_reservations
+                (operation_id, actor_key, feature, amount, status, created_at_ms, expires_at_ms, reason)
+              SELECT ?, actor_key, feature, ?, 'reserved', ?, ?, ?
+              FROM quota_balances
+              WHERE actor_key = ? AND feature = ?
+                AND (limit_amount - used_amount - reserved_amount) >= ?
+              ON CONFLICT (operation_id) DO NOTHING`
+    }
+    if (this.dialect === 'mysql') {
+      return `INSERT IGNORE INTO quota_reservations
+                (operation_id, actor_key, feature, amount, status, created_at_ms, expires_at_ms, reason)
+              SELECT ?, actor_key, feature, ?, 'reserved', ?, ?, ?
+              FROM quota_balances
+              WHERE actor_key = ? AND feature = ?
+                AND (limit_amount - used_amount - reserved_amount) >= ?`
+    }
+    return `INSERT OR IGNORE INTO quota_reservations
+              (operation_id, actor_key, feature, amount, status, created_at_ms, expires_at_ms, reason)
+            SELECT ?, actor_key, feature, ?, 'reserved', ?, ?, ?
+            FROM quota_balances
+            WHERE actor_key = ? AND feature = ?
+              AND (limit_amount - used_amount - reserved_amount) >= ?`
+  }
+
   async reserveAtomic(input: Required<ReserveQuotaInput>): Promise<QuotaReservation> {
     const existing = await this.getReservation(input.operationId)
     if (existing) {
@@ -245,39 +271,71 @@ export class SqlQuotaLedgerStore implements QuotaLedgerStore {
     const expiresAtMs = input.nowMs + input.ttlMs
 
     if (this.adapter && typeof this.adapter.batch === 'function') {
-      const [updateRes, insertRes] = await this.adapter.batch([
+      const claimToken = `__claim:${crypto.randomUUID()}`
+      const needsRowLock = this.dialect === 'postgres' || this.dialect === 'mysql'
+      const batchStatements = [
+        ...(needsRowLock
+          ? [
+              {
+                sql: `SELECT 1 FROM quota_balances WHERE actor_key = ? AND feature = ? FOR UPDATE`,
+                params: [input.actorKey, input.feature],
+              },
+            ]
+          : []),
+        {
+          sql: this.conditionalInsertReservationSql(),
+          params: [
+            input.operationId,
+            input.amount,
+            input.nowMs,
+            expiresAtMs,
+            claimToken,
+            input.actorKey,
+            input.feature,
+            input.amount,
+          ],
+        },
         {
           sql: `UPDATE quota_balances
                 SET reserved_amount = reserved_amount + ?
                 WHERE actor_key = ? AND feature = ?
                   AND (limit_amount - used_amount - reserved_amount) >= ?
-                  AND NOT EXISTS (SELECT 1 FROM quota_reservations WHERE operation_id = ?)`,
+                  AND EXISTS (
+                    SELECT 1 FROM quota_reservations
+                    WHERE operation_id = ? AND reason = ?
+                  )`,
           params: [
             input.amount,
             input.actorKey,
             input.feature,
             input.amount,
             input.operationId,
+            claimToken,
           ],
         },
         {
-          sql: this.insertIgnoreReservationSql(),
-          params: [
-            input.operationId,
-            input.actorKey,
-            input.feature,
-            input.amount,
-            input.nowMs,
-            expiresAtMs,
-          ],
+          sql: `UPDATE quota_reservations
+                SET reason = NULL
+                WHERE operation_id = ? AND reason = ?`,
+          params: [input.operationId, claimToken],
         },
-      ])
+      ]
 
-      if ((updateRes?.changes ?? 0) === 0) {
-        if ((insertRes?.changes ?? 0) > 0) {
+      const batchRes = await this.adapter.batch(batchStatements)
+      const offset = needsRowLock ? 1 : 0
+      const insertRes = batchRes[offset]
+      const updateRes = batchRes[offset + 1]
+
+      if ((insertRes?.changes ?? 0) === 0 || (updateRes?.changes ?? 0) === 0) {
+        if ((insertRes?.changes ?? 0) > 0 && (updateRes?.changes ?? 0) === 0) {
           await this.adapter.run(
             `DELETE FROM quota_reservations WHERE operation_id = ? AND status = 'reserved'`,
             [input.operationId],
+          )
+        } else if ((insertRes?.changes ?? 0) === 0 && (updateRes?.changes ?? 0) > 0) {
+          await this.adapter.run(
+            `UPDATE quota_balances SET reserved_amount = reserved_amount - ? WHERE actor_key = ? AND feature = ?`,
+            [input.amount, input.actorKey, input.feature],
           )
         }
         const raced = await this.getReservation(input.operationId)
@@ -287,15 +345,6 @@ export class SqlQuotaLedgerStore implements QuotaLedgerStore {
           `Insufficient quota for actor "${input.actorKey}" on feature "${input.feature}"`,
           { details: { actorKey: input.actorKey, feature: input.feature, requested: input.amount } },
         )
-      }
-
-      if ((insertRes?.changes ?? 0) === 0) {
-        await this.adapter.run(
-          `UPDATE quota_balances SET reserved_amount = reserved_amount - ? WHERE actor_key = ? AND feature = ?`,
-          [input.amount, input.actorKey, input.feature],
-        )
-        const raced = await this.getReservation(input.operationId)
-        if (raced) return raced
       }
 
       return {

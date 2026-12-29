@@ -3,10 +3,11 @@ import {
   existsSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   statSync,
 } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import type { FlagValue } from './argv.js'
 import { getStringFlag } from './argv.js'
 import { writeFileAtomicSecure } from './atomic-fs.js'
@@ -395,7 +396,7 @@ export function scanLocalRepoRoot(rootDir: string): LocalRepoCandidate[] {
 
 /**
  * Reconciles local repo candidates with remote Dashboard projects so short IDs (e.g. `chaos`, `cc`, `nts`, `wac`)
- * link cleanly to their local repositories (`alchemix-game`, `goalpledge`, etc.).
+ * link cleanly to their local repositories (`marble-alchemy`, `challengecontract`, etc.).
  */
 export function reconcileAppsWithRemote(
   localCandidates: LocalRepoCandidate[],
@@ -483,18 +484,85 @@ export interface ResolvedTargetContext {
   appExplicitOrMatched: boolean
 }
 
+function canonicalPath(p: string): string {
+  const abs = resolve(p)
+  try {
+    return realpathSync(abs)
+  } catch {
+    return abs
+  }
+}
+
+function findLinkedAppForDir(dir: string, state: AppLinksState): string | undefined {
+  const absDir = canonicalPath(dir)
+  let best: { appId: string; len: number } | undefined
+  for (const entry of Object.values(state.apps ?? {})) {
+    if (!entry.local_dir) continue
+    const linkedAbs = canonicalPath(entry.local_dir)
+    if (absDir === linkedAbs || absDir.startsWith(linkedAbs + '/')) {
+      if (!best || linkedAbs.length > best.len) best = { appId: entry.app_id, len: linkedAbs.length }
+    }
+  }
+  return best?.appId
+}
+
+/**
+ * Return the explicitly declared project ID from aisaas.config.ts or .aisaas/profile.yaml
+ * in `dir` (walking up to 3 parent dirs). Unlike inspectLocalAppDir, never falls back to basename.
+ */
+function findDeclaredAppForDir(dir: string): { appId: string; source: string } | undefined {
+  let cur = canonicalPath(dir)
+  for (let i = 0; i < 4; i++) {
+    const cfgPath = join(cur, 'aisaas.config.ts')
+    if (existsSync(cfgPath)) {
+      try {
+        const rawCfg = readFileSync(cfgPath, 'utf8')
+        const idMatch = rawCfg.match(/(?:project_id|projectId|id)\s*:\s*['"]([^'"]+)['"]/)
+        const id = idMatch?.[1]?.trim()
+        if (id && !id.includes('{{')) {
+          return { appId: id, source: 'aisaas.config.ts' }
+        }
+      } catch {
+        // ignore
+      }
+    }
+    const profPath = join(cur, '.aisaas', 'profile.yaml')
+    if (existsSync(profPath)) {
+      try {
+        const parsed = parseYaml(readFileSync(profPath, 'utf8')) as Record<string, unknown>
+        const id = typeof parsed?.project_id === 'string' ? parsed.project_id.trim() : ''
+        if (id && !id.includes('{{')) {
+          return { appId: id, source: '.aisaas/profile.yaml' }
+        }
+      } catch {
+        // ignore
+      }
+    }
+    const parent = dirname(cur)
+    if (parent === cur) break
+    cur = parent
+  }
+  return undefined
+}
+
 function findContainingAppFromCwd(
   cwd: string,
   state: AppLinksState,
 ): { appId?: string; projectDir?: string } {
   const absCwd = resolve(cwd)
+  const canonCwd = canonicalPath(cwd)
 
-  // 1. Match against statically linked app local_dirs
+  // 1. Match against statically linked app local_dirs (comparing canonical paths for symlinks,
+  // while preserving the caller's path spelling when non-symlinked e.g. macOS /var vs /private/var)
   for (const entry of Object.values(state.apps ?? {})) {
     if (!entry.local_dir) continue
     const linkedAbs = resolve(entry.local_dir)
-    if (absCwd === linkedAbs || absCwd.startsWith(linkedAbs + '/')) {
-      return { appId: entry.app_id, projectDir: linkedAbs }
+    const canonLinked = canonicalPath(entry.local_dir)
+    if (canonCwd === canonLinked || canonCwd.startsWith(canonLinked + '/')) {
+      return {
+        appId: entry.app_id,
+        projectDir: absCwd === linkedAbs || absCwd.startsWith(linkedAbs + '/') ? linkedAbs : canonLinked,
+      }
     }
   }
 
@@ -576,6 +644,37 @@ export function resolveTargetContext(opts: {
     if (projectDir && !appId) {
       const fromDir = findContainingAppFromCwd(projectDir, state)
       appId = fromDir.appId
+    } else if (projectDir && appId && explicitDir && !opts.allowUnlinkedCwdMismatch) {
+      // Explicit --project + --dir must agree. Check both linked apps (with symlink resolution)
+      // and explicit projectId declarations in aisaas.config.ts / .aisaas/profile.yaml.
+      // Same-project unlinked worktrees keep matching projectId and stay allowed.
+      const dirLinkedApp = findLinkedAppForDir(projectDir, state)
+      if (dirLinkedApp && dirLinkedApp.toLowerCase() !== appId.toLowerCase()) {
+        throw new CliExecutionError({
+          code: 'TARGET_CONFLICT',
+          category: 'args',
+          reason: `Conflicting target: --project "${appId}" but --dir "${projectDir}" is linked to project "${dirLinkedApp}".`,
+          exitCode: EXIT_CODES.INVALID_ARGS,
+          hint: `Pass a matching pair, e.g. --project ${dirLinkedApp} --dir ${projectDir}, or drop one of the flags.`,
+          details: { flag_project: appId, dir_linked_project: dirLinkedApp, dir: projectDir },
+        })
+      }
+      const dirDeclared = findDeclaredAppForDir(projectDir)
+      if (dirDeclared && dirDeclared.appId.toLowerCase() !== appId.toLowerCase()) {
+        throw new CliExecutionError({
+          code: 'TARGET_CONFLICT',
+          category: 'args',
+          reason: `Conflicting target: --project "${appId}" but --dir "${projectDir}" declares project "${dirDeclared.appId}" in ${dirDeclared.source}.`,
+          exitCode: EXIT_CODES.INVALID_ARGS,
+          hint: `Pass --project ${dirDeclared.appId} --dir ${projectDir}, or point --dir to the "${appId}" repository.`,
+          details: {
+            flag_project: appId,
+            dir_declared_project: dirDeclared.appId,
+            declared_source: dirDeclared.source,
+            dir: projectDir,
+          },
+        })
+      }
     }
 
     return {

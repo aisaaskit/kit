@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -9,12 +9,14 @@ import {
   DEFAULT_CLI_REBUILD_TIMEOUT_MS,
   DEFAULT_ORPHAN_WORKTREE_MAX_AGE_MS,
   DEFAULT_ORPHAN_WORKTREE_SWEEP_INTERVAL_MS,
+  DEFAULT_SKILL_SYNC_TIMEOUT_MS,
   DEFAULT_SMOKE_URL,
   getActiveWorktreePaths,
   maybeSweepOrphanWorktrees,
   prepareIsolatedWorktree,
   resetOrphanWorktreeSweepThrottle,
   resolveProjectLocalDir,
+  runGlobalSkillSyncFromRepo,
   sweepOrphanWorktrees,
   syncMainRepoAfterWorktreePush,
 } from '../src/cli-daemon.js'
@@ -44,7 +46,7 @@ describe('Patrol Daemon 4-point hardening', () => {
       const logs: string[] = []
 
       const res = await syncMainRepoAfterWorktreePush(
-        { mainRepoPath: '/mock/repos/adpulse-web', projectId: 'adpulse' },
+        { mainRepoPath: '/mock/repos/launch-lens', projectId: 'anglecue' },
         {
           exists: () => true,
           runGit: async (args) => {
@@ -70,10 +72,10 @@ describe('Patrol Daemon 4-point hardening', () => {
         cliRebuilt: false,
       })
       expect(gitCalls).toEqual([
-        ['-C', '/mock/repos/adpulse-web', 'status', '--porcelain'],
-        ['-C', '/mock/repos/adpulse-web', 'rev-parse', 'HEAD'],
-        ['-C', '/mock/repos/adpulse-web', 'pull', '--ff-only'],
-        ['-C', '/mock/repos/adpulse-web', 'rev-parse', 'HEAD'],
+        ['-C', '/mock/repos/launch-lens', 'status', '--porcelain'],
+        ['-C', '/mock/repos/launch-lens', 'rev-parse', 'HEAD'],
+        ['-C', '/mock/repos/launch-lens', 'pull', '--ff-only'],
+        ['-C', '/mock/repos/launch-lens', 'rev-parse', 'HEAD'],
       ])
       expect(runBuild).not.toHaveBeenCalled()
     })
@@ -241,6 +243,109 @@ describe('Patrol Daemon 4-point hardening', () => {
       expect(dashRes.cliRebuilt).toBe(false)
       expect(dashBuild).not.toHaveBeenCalled()
     })
+
+    it('syncs global agent skills immediately after aisaas CLI rebuild and stays non-fatal on sync error', async () => {
+      const logs: string[] = []
+      const skillCalls: Array<{ repoDir: string; timeoutMs: number }> = []
+      let headReads = 0
+
+      const okRes = await syncMainRepoAfterWorktreePush(
+        { mainRepoPath: '/mock/repos/aisaas', projectId: '_platform' },
+        {
+          exists: () => true,
+          runGit: async (args) => {
+            if (args.includes('status')) return { ok: true, stdout: '', stderr: '' }
+            if (args.includes('rev-parse')) {
+              headReads += 1
+              return { ok: true, stdout: headReads === 1 ? 'aaaa111' : 'bbbb222', stderr: '' }
+            }
+            return { ok: true, stdout: '', stderr: '' }
+          },
+          runBuild: async () => ({ ok: true, stdout: 'build ok', stderr: '' }),
+          runSkillSync: async (repoDir, timeoutMs) => {
+            skillCalls.push({ repoDir, timeoutMs })
+            return {
+              ok: true,
+              stdout: JSON.stringify({
+                ok: true,
+                data: { installed_count: 24, unchanged_count: 60, pruned_legacy_count: 0 },
+              }),
+              stderr: '',
+            }
+          },
+          log: (m) => logs.push(m),
+        },
+      )
+
+      expect(okRes).toMatchObject({
+        synced: true,
+        headAdvanced: true,
+        cliRebuilt: true,
+        cliBuildOk: true,
+        skillsSynced: true,
+        skillsSyncOk: true,
+      })
+      expect(skillCalls).toEqual([
+        { repoDir: '/mock/repos/aisaas', timeoutMs: DEFAULT_SKILL_SYNC_TIMEOUT_MS },
+      ])
+      expect(
+        logs.some((l) => l.includes('global skills sync succeeded') && l.includes('updated=24')),
+      ).toBe(true)
+
+      // When CLI build fails, global skill sync must NOT run
+      let buildFailReads = 0
+      const skippedSkillSync = vi.fn(async () => ({ ok: true, stdout: '', stderr: '' }))
+      const buildFailRes = await syncMainRepoAfterWorktreePush(
+        { mainRepoPath: '/mock/repos/aisaas', projectId: '_platform' },
+        {
+          exists: () => true,
+          runGit: async (args) => {
+            if (args.includes('status')) return { ok: true, stdout: '', stderr: '' }
+            if (args.includes('rev-parse')) {
+              buildFailReads += 1
+              return { ok: true, stdout: buildFailReads === 1 ? 'bbbb222' : 'cccc333', stderr: '' }
+            }
+            return { ok: true, stdout: '', stderr: '' }
+          },
+          runBuild: async () => ({ ok: false, stdout: '', stderr: 'build failed' }),
+          runSkillSync: skippedSkillSync,
+          log: () => {},
+        },
+      )
+      expect(buildFailRes.cliBuildOk).toBe(false)
+      expect(buildFailRes.skillsSynced).toBeUndefined()
+      expect(skippedSkillSync).not.toHaveBeenCalled()
+
+      // Non-fatal on global skill sync error
+      let syncFailReads = 0
+      const syncFailLogs: string[] = []
+      const syncFailRes = await syncMainRepoAfterWorktreePush(
+        { mainRepoPath: '/mock/repos/aisaas', projectId: '_platform' },
+        {
+          exists: () => true,
+          runGit: async (args) => {
+            if (args.includes('status')) return { ok: true, stdout: '', stderr: '' }
+            if (args.includes('rev-parse')) {
+              syncFailReads += 1
+              return { ok: true, stdout: syncFailReads === 1 ? 'cccc333' : 'dddd444', stderr: '' }
+            }
+            return { ok: true, stdout: '', stderr: '' }
+          },
+          runBuild: async () => ({ ok: true, stdout: 'build ok', stderr: '' }),
+          runSkillSync: async () => ({ ok: false, stdout: '', stderr: 'EACCES skills dir' }),
+          log: (m) => syncFailLogs.push(m),
+        },
+      )
+      expect(syncFailRes).toMatchObject({
+        synced: true,
+        cliRebuilt: true,
+        cliBuildOk: true,
+        skillsSynced: true,
+        skillsSyncOk: false,
+        error: 'EACCES skills dir',
+      })
+      expect(syncFailLogs.some((l) => l.includes('global skills sync failed'))).toBe(true)
+    })
   })
 
   describe('2. _console repository routing & worktree isolation', () => {
@@ -266,7 +371,7 @@ describe('Patrol Daemon 4-point hardening', () => {
           }),
         ).toBe(aisaasDir)
 
-        // With inMemoryStore=true and no explicit reposRootDir, never auto-probe real host /workspace/projects
+        // With inMemoryStore=true and no explicit reposRootDir, never auto-probe real host /root/repos
         expect(
           resolveProjectLocalDir('_console', {
             inMemoryStore: true,
@@ -384,7 +489,7 @@ describe('Patrol Daemon 4-point hardening', () => {
       })
 
       const res = await client.pushAgentsSnapshot({
-        runner_id: 'runner-01',
+        runner_id: 'netcup-01',
         quota_groups: [{ quota_group_id: 'qg-1', max_parallel: 2 }],
         instances: [
           {
@@ -604,6 +709,106 @@ describe('Patrol Daemon 4-point hardening', () => {
       )
       expect(forced).not.toBeNull()
       expect(readdir).toHaveBeenCalledTimes(3)
+    })
+  })
+
+  describe('5. [P0-8] Safe global skill sync (no default --force) & configurable fallback node_modules symlinks', () => {
+    it('omits --force in runGlobalSkillSyncFromRepo by default and only passes --force when AISAAS_PATROL_FORCE_SKILL_SYNC=1', async () => {
+      const repoDir = mkdtempSync(join(tmpdir(), 'patrol-skill-sync-'))
+      try {
+        mkdirSync(join(repoDir, 'packages', 'cli', 'dist'), { recursive: true })
+        mkdirSync(join(repoDir, 'skills'), { recursive: true })
+        writeFileSync(join(repoDir, 'packages', 'cli', 'dist', 'bin.js'), '// mock cli\n', 'utf8')
+
+        const seenArgs: string[][] = []
+        const mockExec = async (_file: string, args: string[]) => {
+          seenArgs.push([...args])
+          return {
+            stdout: JSON.stringify({ ok: true, data: { installed_count: 1, unchanged_count: 13 } }),
+            stderr: '',
+          }
+        }
+
+        // Default: MUST NOT pass --force
+        const defaultRes = await runGlobalSkillSyncFromRepo(repoDir, 5_000, {
+          envVars: {},
+          execFileFn: mockExec,
+        })
+        expect(defaultRes.ok).toBe(true)
+        expect(seenArgs[0]).not.toContain('--force')
+        expect(seenArgs[0]).toEqual([
+          join(repoDir, 'packages', 'cli', 'dist', 'bin.js'),
+          'skill',
+          'install',
+          '--global',
+          '--agent',
+          'all',
+          '--json',
+        ])
+
+        // Explicit opt-in: AISAAS_PATROL_FORCE_SKILL_SYNC=1 -> passes --force
+        const forcedRes = await runGlobalSkillSyncFromRepo(repoDir, 5_000, {
+          envVars: { AISAAS_PATROL_FORCE_SKILL_SYNC: '1' },
+          execFileFn: mockExec,
+        })
+        expect(forcedRes.ok).toBe(true)
+        expect(seenArgs[1]).toContain('--force')
+      } finally {
+        rmSync(repoDir, { recursive: true, force: true })
+      }
+    })
+
+    it('reads AISAAS_PATROL_FALLBACK_NODE_MODULES instead of hardcoded personal subdirs when preparing worktrees', async () => {
+      const root = mkdtempSync(join(tmpdir(), 'patrol-fallback-nm-'))
+      const prevEnv = process.env.AISAAS_PATROL_FALLBACK_NODE_MODULES
+      try {
+        const originDir = join(root, 'origin.git')
+        const repoDir = join(root, 'repo')
+        const wtBase = join(root, 'wts')
+        mkdirSync(originDir, { recursive: true })
+        mkdirSync(repoDir, { recursive: true })
+        gitSync(originDir, ['init', '--bare'])
+        gitSync(repoDir, ['init', '-b', 'main'])
+        gitSync(repoDir, ['config', 'user.email', 'test@aisaaskit.app'])
+        gitSync(repoDir, ['config', 'user.name', 'Test'])
+        mkdirSync(join(repoDir, 'custom-subapp', 'node_modules', 'pkg-x'), { recursive: true })
+        writeFileSync(join(repoDir, 'custom-subapp', 'package.json'), '{"name":"subapp"}\n', 'utf8')
+        writeFileSync(
+          join(repoDir, 'custom-subapp', 'node_modules', 'pkg-x', 'index.js'),
+          'export default 1\n',
+          'utf8',
+        )
+        gitSync(repoDir, ['add', 'custom-subapp/package.json'])
+        gitSync(repoDir, ['commit', '-m', 'init'])
+        gitSync(repoDir, ['remote', 'add', 'origin', originDir])
+        gitSync(repoDir, ['push', '-u', 'origin', 'main'])
+
+        // 1. Default empty AISAAS_PATROL_FALLBACK_NODE_MODULES -> does NOT symlink arbitrary subdir when workdir is repo root
+        delete process.env.AISAAS_PATROL_FALLBACK_NODE_MODULES
+        const wtDefault = await prepareIsolatedWorktree({
+          workdir: repoDir,
+          ticketId: 'TK-nm-default',
+          baseDir: wtBase,
+        })
+        expect(existsSync(join(wtDefault.worktreePath, 'custom-subapp', 'node_modules'))).toBe(false)
+        await cleanupIsolatedWorktree(wtDefault)
+
+        // 2. Configured AISAAS_PATROL_FALLBACK_NODE_MODULES -> symlinks configured subdir node_modules
+        process.env.AISAAS_PATROL_FALLBACK_NODE_MODULES = 'custom-subapp/node_modules:../ignored'
+        const wtConfigured = await prepareIsolatedWorktree({
+          workdir: repoDir,
+          ticketId: 'TK-nm-configured',
+          baseDir: wtBase,
+        })
+        expect(
+          lstatSync(join(wtConfigured.worktreePath, 'custom-subapp', 'node_modules')).isSymbolicLink(),
+        ).toBe(true)
+        await cleanupIsolatedWorktree(wtConfigured)
+      } finally {
+        if (prevEnv === undefined) delete process.env.AISAAS_PATROL_FALLBACK_NODE_MODULES
+        else process.env.AISAAS_PATROL_FALLBACK_NODE_MODULES = prevEnv
+        rmSync(root, { recursive: true, force: true })
+      }
     })
   })
 })

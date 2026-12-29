@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { runCli } from '../index.js'
 
 const HERE = fileURLToPath(new URL('.', import.meta.url))
@@ -81,7 +81,7 @@ describe('v0.3.29 P1 DX optimizations (isomorphic React SSR prerender, walkthrou
     // Create an untracked file to trigger DIRTY_GIT_HEAD
     writeFileSync(join(appDir, 'UNTRACKED_NOTE.md'), 'temp\n', 'utf8')
 
-    const planRes = await runCli(['deploy', 'plan', '--dir', appDir, '--env', 'local', '--json'], {
+    const planRes = await runCli(['project', 'deploy', 'plan', '--dir', appDir, '--env', 'local', '--json'], {
       cwd: root,
     })
     expect(planRes.exitCode).toBe(EXIT_CODES.OK)

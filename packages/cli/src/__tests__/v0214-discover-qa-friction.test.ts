@@ -4,7 +4,7 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { resolveTemplatesDir } from '../core/constants.js'
 import { runCli, runPlaywrightWalkthrough } from '../index.js'
 import {
@@ -13,13 +13,13 @@ import {
   normalizeAndDedupeSpyUrls,
   runCompetitorSpyBatch,
   type FetchLike,
-} from '../services/discover.js'
+} from '../services/discover/index.js'
 import {
   DEFAULT_BEFORE_WAIT_MS,
   MAX_BEFORE_WAIT_MS,
   parseBeforeClickSelectors,
   parseBeforeWaitMs,
-} from '../services/qa.js'
+} from '../services/project/qa/index.js'
 
 const tempDirs: string[] = []
 function makeTempDir(prefix: string): string {
@@ -234,7 +234,7 @@ describe('v0.2.14 Feature 3A: discover.spy batch mode (--urls)', () => {
       has_llms_txt: 1,
       has_sitemap_xml: 1,
       has_pricing_link: 1,
-      avg_sitemap_url_count: 1,
+      avg_sitemap_url_count: 2,
     })
     expect(env.data.comparison.avg_title_length).toBeGreaterThan(0)
   })
@@ -345,7 +345,7 @@ describe('v0.2.14 Feature 3A: discover.spy batch mode (--urls)', () => {
 
 describe('v0.2.14 Feature 3B: qa.walkthrough --before-click & --before-wait-ms', () => {
   it('registers --before-click, --before-wait-ms, and before_click_actions in qa.walkthrough schema', async () => {
-    const res = await runCli(['schema', 'qa', 'walkthrough', '--json'])
+    const res = await runCli(['schema', 'project qa', 'walkthrough', '--json'])
     expect(res.exitCode).toBe(EXIT_CODES.OK)
     const spec = JSON.parse(res.stdout).data.command
     expect(spec.inputSchema.properties).toHaveProperty('before-click')
@@ -606,7 +606,7 @@ module.exports = {
     try {
       process.env.AISAAS_PLAYWRIGHT_PATH = mockPwPath
       const res = await runCli([
-        'qa',
+        'project', 'qa',
         'walkthrough',
         '--dir',
         projectDir,

@@ -12,7 +12,7 @@ import {
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import {
   applyContextProfileToEnv,
   resolveBootstrapContext,
@@ -21,7 +21,7 @@ import {
 import {
   PROD_D1_PLACEHOLDER,
   SANDBOX_D1_PLACEHOLDER,
-} from '../services/control.js'
+} from '../services/console/console.js'
 
 const tempDirs: string[] = []
 const savedEnv = {
@@ -58,7 +58,7 @@ function createDashboardSourceFixture(baseDir: string): string {
   writeFileSync(join(srcDir, 'src', 'worker', 'index.ts'), 'export default { fetch() { return new Response("ok") } }\n', 'utf8')
   writeFileSync(join(srcDir, 'package.json'), JSON.stringify({ name: 'aisaas-dashboard', private: true }, null, 2), 'utf8')
 
-  // Include JSONC comments, trailing commas, upstream aisaaskit.app & aisaaskit.app routes, hardcoded D1 IDs, and internal service binding
+  // Include JSONC comments, trailing commas, upstream convee.cn & aisaaskit.app routes, hardcoded D1 IDs, and internal service binding
   const wranglerJsonc = `{
   // Upstream Control Plane Wrangler config
   "$schema": "node_modules/wrangler/config-schema.json",
@@ -67,7 +67,7 @@ function createDashboardSourceFixture(baseDir: string): string {
   "workers_dev": true,
   "routes": [
     { "pattern": "dashboard-sandbox.aisaaskit.app", "custom_domain": true },
-    { "pattern": "aisaas-sandbox.aisaaskit.app", "custom_domain": true },
+    { "pattern": "aisaas-sandbox.convee.cn", "custom_domain": true },
   ],
   "vars": {
     "DASHBOARD_ENV": "sandbox",
@@ -98,7 +98,7 @@ function createDashboardSourceFixture(baseDir: string): string {
         {
           "binding": "DB",
           "database_name": "aisaas-dashboard-prod",
-          "database_id": "00000000-0000-4000-8000-000000000001",
+          "database_id": "2ad9ca1f-6e4b-40ce-bfb5-883c90744a3e",
           "migrations_dir": "database/migrations",
         },
       ],
@@ -110,8 +110,8 @@ function createDashboardSourceFixture(baseDir: string): string {
       ],
       "services": [
         {
-          "binding": "AISAASKIT_DASHBOARD",
-          "service": "aisaaskit-dashboard",
+          "binding": "CONVEE_DASHBOARD",
+          "service": "convee-dashboard",
         },
       ],
     },
@@ -475,7 +475,7 @@ describe('v0.2.24 Multi-Context Config Management (context) & Self-Hosted Contro
       expect(dryData.next_steps.length).toBeGreaterThan(0)
       expect(existsSync(dryDest)).toBe(false)
 
-      // Real init without custom domains -> strips upstream aisaaskit.app & aisaaskit.app routes + D1 IDs
+      // Real init without custom domains -> strips upstream convee.cn & aisaaskit.app routes + D1 IDs
       const destNoDomain = join(workRoot, 'acme-ctrl')
       const initRes = await runCli(
         [
@@ -510,11 +510,11 @@ describe('v0.2.24 Multi-Context Config Management (context) & Self-Hosted Contro
 
       // Verify sanitized wrangler.jsonc
       const patchedRaw = readFileSync(join(destNoDomain, 'wrangler.jsonc'), 'utf8')
-      expect(patchedRaw).not.toContain('aisaaskit.app')
+      expect(patchedRaw).not.toContain('convee.cn')
       expect(patchedRaw).not.toContain('aisaaskit.app')
       expect(patchedRaw).not.toContain('8ddbae8a-0c6d-46bf-a9dc-0780fb41ac2f')
-      expect(patchedRaw).not.toContain('00000000-0000-4000-8000-000000000001')
-      expect(patchedRaw).not.toContain('aisaaskit-dashboard')
+      expect(patchedRaw).not.toContain('2ad9ca1f-6e4b-40ce-bfb5-883c90744a3e')
+      expect(patchedRaw).not.toContain('convee-dashboard')
       const patched = JSON.parse(patchedRaw)
       expect(patched.name).toBe('acme-ctrl-sandbox')
       expect(patched.routes).toBeUndefined()
@@ -645,6 +645,7 @@ describe('v0.2.24 Multi-Context Config Management (context) & Self-Hosted Contro
         target_url: string
         register_context: string
       }
+      const expectedWranglerPath = join(ctrlDir, 'wrangler.jsonc')
       expect(dryPlanData.dry_run).toBe(true)
       expect(dryPlanData.env).toBe('sandbox')
       expect(dryPlanData.migrations_command).toEqual([
@@ -654,8 +655,15 @@ describe('v0.2.24 Multi-Context Config Management (context) & Self-Hosted Contro
         'apply',
         'DB',
         '--remote',
+        '--config',
+        expectedWranglerPath,
       ])
-      expect(dryPlanData.deploy_command).toEqual(['wrangler', 'deploy'])
+      expect(dryPlanData.deploy_command).toEqual([
+        'wrangler',
+        'deploy',
+        '--config',
+        expectedWranglerPath,
+      ])
       expect(dryPlanData.target_url).toBe('https://ctrl-sbx.example.org')
       expect(dryPlanData.register_context).toBe('my-sbx')
 
@@ -683,10 +691,19 @@ describe('v0.2.24 Multi-Context Config Management (context) & Self-Hosted Contro
         'apply',
         'DB',
         '--remote',
+        '--config',
+        expectedWranglerPath,
         '--env',
         'production',
       ])
-      expect(prodPlanData.deploy_command).toEqual(['wrangler', 'deploy', '--env', 'production'])
+      expect(prodPlanData.deploy_command).toEqual([
+        'wrangler',
+        'deploy',
+        '--config',
+        expectedWranglerPath,
+        '--env',
+        'production',
+      ])
       expect(prodPlanData.target_url).toBe('https://ctrl.example.org')
 
       // 3. Real control deploy blocks on placeholder D1 IDs with CONTROL_BINDINGS_UNPROVISIONED (GATE_FAILED)
@@ -764,8 +781,8 @@ describe('v0.2.24 Multi-Context Config Management (context) & Self-Hosted Contro
 
       const calls = readFileSync(wranglerLog, 'utf8').trim().split('\n')
       expect(calls).toEqual([
-        'd1 migrations apply DB --remote',
-        'deploy',
+        `d1 migrations apply DB --remote --config ${expectedWranglerPath}`,
+        `deploy --config ${expectedWranglerPath}`,
       ])
 
       // Context was persisted to config.json and activated
@@ -815,15 +832,26 @@ describe('v0.2.24 Multi-Context Config Management (context) & Self-Hosted Contro
       expect(vercelErr.error.reason).toContain('control.config.json')
     })
 
-    it('registers context and control services in schema catalog and bootstraps dist/bin.js from config.json with legacy prod.env fallback', async () => {
+    it('registers console domain (with profile, init, status, deploy groups) in schema catalog and bootstraps dist/bin.js from config.json with legacy prod.env fallback', async () => {
       const schemaRes = await runCli(['schema', '--json'])
       expect(schemaRes.exitCode).toBe(EXIT_CODES.OK)
-      const services = (
-        JSON.parse(schemaRes.stdout).data as { services: Array<{ service: string }> }
-      ).services.map((s) => s.service)
+      const catalogServices = (
+        JSON.parse(schemaRes.stdout).data as {
+          services: Array<{ service: string; groups: string[] }>
+        }
+      ).services
+      const services = catalogServices.map((s) => s.service)
       expect(services).toContain('console')
+      expect(services).not.toContain('platform')
       expect(services).not.toContain('context')
       expect(services).not.toContain('control')
+      const consoleSvc = catalogServices.find((s) => s.service === 'console')
+      expect(consoleSvc?.groups).toContain('profile')
+      expect(consoleSvc?.groups).toContain('init')
+      expect(consoleSvc?.groups).toContain('status')
+      expect(consoleSvc?.groups).toContain('deploy')
+      expect(consoleSvc?.groups).not.toContain('context')
+      expect(consoleSvc?.groups).not.toContain('control')
 
       const binPath = resolve(process.cwd(), 'dist', 'bin.js')
       expect(existsSync(binPath)).toBe(true)

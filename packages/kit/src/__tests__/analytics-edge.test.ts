@@ -12,6 +12,8 @@ import {
   forwardEventsToDashboard,
   forwardPaymentFactsToDashboard,
   forwardUsageCostsToDashboard,
+  parseAckCounts,
+  recordServerConversion,
   recordServerEvent,
   shouldLoadGa4,
   type DashboardPaymentFact,
@@ -291,7 +293,7 @@ describe('@aisaaskit/kit/analytics: 5-layer anti-bot/QA filter, /e ingest, clien
     // 1. Chunking 105 events -> 2 chunks (100 + 5) and resolves URL from baseUrl + projectId + env
     const sentChunks: Array<{ url: string; auth: string | null; count: number }> = []
     const chunkRes = await forwardEventsToDashboard(makeEvents(105), {
-      baseUrl: 'https://console.aisaaskit.app/',
+      baseUrl: 'https://aisaas.convee.cn/',
       projectId: 'demo',
       env: 'production',
       token: 'tok_secret_1',
@@ -316,21 +318,23 @@ describe('@aisaaskit/kit/analytics: 5-layer anti-bot/QA filter, /e ingest, clien
     expect(chunkRes).toEqual({
       ok: true,
       attempted: 105,
+      queued: 0,
       accepted: 105,
       duplicates: 0,
       rejected: 0,
+      unconfirmed: 0,
       chunksSent: 2,
       failedChunks: 0,
       errors: [],
     })
     expect(sentChunks).toEqual([
       {
-        url: 'https://console.aisaaskit.app/v1/projects/demo/environments/production/events/batch',
+        url: 'https://aisaas.convee.cn/v1/projects/demo/environments/production/events/batch',
         auth: 'Bearer tok_secret_1',
         count: 100,
       },
       {
-        url: 'https://console.aisaaskit.app/v1/projects/demo/environments/production/events/batch',
+        url: 'https://aisaas.convee.cn/v1/projects/demo/environments/production/events/batch',
         auth: 'Bearer tok_secret_1',
         count: 5,
       },
@@ -339,7 +343,7 @@ describe('@aisaaskit/kit/analytics: 5-layer anti-bot/QA filter, /e ingest, clien
     // 2. Retries HTTP 503 then succeeds
     let retryAttempts = 0
     const retryRes = await forwardEventsToDashboard(makeEvents(3), {
-      ingestUrl: 'https://console.aisaaskit.app/v1/projects/demo/environments/sandbox/events/batch',
+      ingestUrl: 'https://aisaas.convee.cn/v1/projects/demo/environments/sandbox/events/batch',
       token: 'tok_secret_2',
       maxRetries: 1,
       fetchImpl: async () => {
@@ -357,9 +361,11 @@ describe('@aisaaskit/kit/analytics: 5-layer anti-bot/QA filter, /e ingest, clien
     expect(retryRes).toEqual({
       ok: true,
       attempted: 3,
+      queued: 0,
       accepted: 2,
       duplicates: 1,
       rejected: 0,
+      unconfirmed: 0,
       chunksSent: 1,
       failedChunks: 0,
       errors: [],
@@ -370,7 +376,7 @@ describe('@aisaaskit/kit/analytics: 5-layer anti-bot/QA filter, /e ingest, clien
       throw new Error('onError threw too')
     })
     const failRes = await forwardEventsToDashboard(makeEvents(2), {
-      ingestUrl: 'https://console.aisaaskit.app/v1/projects/demo/environments/production/events/batch',
+      ingestUrl: 'https://aisaas.convee.cn/v1/projects/demo/environments/production/events/batch',
       token: 'tok_secret_3',
       maxRetries: 1,
       onError,
@@ -390,7 +396,7 @@ describe('@aisaaskit/kit/analytics: 5-layer anti-bot/QA filter, /e ingest, clien
     // 4. createDashboardEventForwarder.forwardInBackground wires into ctx.waitUntil and falls back cleanly
     const waited: Promise<unknown>[] = []
     const forwarder = createDashboardEventForwarder({
-      baseUrl: 'https://console.aisaaskit.app',
+      baseUrl: 'https://aisaas.convee.cn',
       projectId: 'demo',
       env: 'production',
       token: 'tok_secret_4',
@@ -551,9 +557,11 @@ describe('@aisaaskit/kit/analytics: 5-layer anti-bot/QA filter, /e ingest, clien
     expect(usageRes).toEqual({
       ok: true,
       attempted: 3,
+      queued: 0,
       accepted: 3,
       duplicates: 0,
       rejected: 0,
+      unconfirmed: 0,
       chunksSent: 1,
       failedChunks: 0,
       errors: [],
@@ -791,11 +799,351 @@ describe('@aisaaskit/kit/edge: safeFetch SSRF, 206 Range, @->%40, CronBudgetMana
     expect(res).toMatchObject({
       ok: true,
       attempted: 2,
+      queued: 0,
       accepted: 1,
       duplicates: 1,
       rejected: 0,
+      unconfirmed: 0,
       chunksSent: 1,
       failedChunks: 0,
+    })
+  })
+
+  it('P0-05 & P0-06: enforces strict JSON business-receipt acks (200 HTML, empty, bad counts, rejected, partial, queued, 429) and blocks unvalidated envs', async () => {
+    const sampleFact: DashboardPaymentFact = {
+      provider: 'paddle',
+      event_id: 'evt_p005_1',
+      actor_key: 'user:u1',
+      fact_type: 'one_time_charge',
+      plan_mode: 'one_time',
+      billing_interval: 'one_time',
+      gross_minor: 4900,
+      gross_usd: 49,
+      currency: 'USD',
+      status: 'paid',
+      occurred_at: '2026-12-27T00:00:00.000Z',
+    }
+    const makeEvents = (ids: string[]): FirstPartyEvent[] =>
+      ids.map((id) => ({
+        event_id: id,
+        project_id: 'demo',
+        env: 'production',
+        event_name: 'page_view',
+        occurred_at: '2026-12-27T00:00:00.000Z',
+        actor_key: 'anon:v1',
+        visitor_id: 'v1',
+        path: '/',
+        is_internal: false,
+        traffic: 'human',
+        schema_version: '1.0.0',
+        props: {},
+      }))
+
+    // 1. Direct parseAckCounts strict checks
+    expect(parseAckCounts(null, 2)).toMatchObject({ valid: false, accepted: 0, unconfirmed: 2 })
+    expect(parseAckCounts({ ok: true }, 2)).toMatchObject({
+      valid: false,
+      accepted: 0,
+      unconfirmed: 2,
+      reason: 'missing_ack_counts',
+    })
+    expect(parseAckCounts({ accepted: 5, duplicates: 0, rejected: 0 }, 2)).toMatchObject({
+      valid: false,
+      accepted: 0,
+      unconfirmed: 2,
+    })
+    expect(parseAckCounts({ accepted: -1 }, 1)).toMatchObject({ valid: false, accepted: 0, unconfirmed: 1 })
+    expect(parseAckCounts({ queued: 2 }, 2)).toMatchObject({
+      valid: true,
+      queued: 2,
+      accepted: 0,
+      unconfirmed: 0,
+    })
+
+    // 2. Payment-fact forwarder receiving HTTP 200 HTML MUST return ok: false, unconfirmed: 1, accepted: 0!
+    const htmlPayRes = await forwardPaymentFactsToDashboard([sampleFact], {
+      ingestUrl: 'https://dash.example.test/billing/facts',
+      token: 'tok',
+      maxRetries: 0,
+      fetchImpl: async () =>
+        new Response('<!doctype html><html><body>Access Login</body></html>', {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        }),
+    })
+    expect(htmlPayRes).toMatchObject({
+      ok: false,
+      attempted: 1,
+      queued: 0,
+      accepted: 0,
+      duplicates: 0,
+      rejected: 0,
+      unconfirmed: 1,
+      chunksSent: 0,
+      failedChunks: 1,
+      unconfirmedIds: ['evt_p005_1'],
+    })
+
+    // 3. HTTP 200 empty body & unparseable JSON & `{ ok: true }` without counts -> all ok: false, unconfirmed: batchSize, accepted: 0
+    for (const [label, resFactory] of [
+      ['empty body', () => new Response('', { status: 200 })],
+      ['malformed json', () => new Response('{not-json', { status: 200, headers: { 'content-type': 'application/json' } })],
+      ['missing counts {ok:true}', () => new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } })],
+      ['impossible count 5 for batch 2', () => new Response(JSON.stringify({ accepted: 5 }), { status: 200, headers: { 'content-type': 'application/json' } })],
+    ] as const) {
+      const r = await forwardEventsToDashboard(makeEvents(['e1', 'e2']), {
+        ingestUrl: 'https://dash.example.test/events/batch',
+        token: 'tok',
+        maxRetries: 0,
+        fetchImpl: async () => resFactory(),
+      })
+      expect(r.ok, `${label} must set ok=false`).toBe(false)
+      expect(r.accepted, `${label} must set accepted=0`).toBe(0)
+      expect(r.unconfirmed, `${label} must set unconfirmed=2`).toBe(2)
+      expect(r.failedChunks, `${label} must mark failedChunks=1`).toBe(1)
+    }
+
+    // 4. Explicit rejected item (`rejected: 1`) MUST return ok: false!
+    const rejRes = await forwardEventsToDashboard(makeEvents(['e_rej_1']), {
+      ingestUrl: 'https://dash.example.test/events/batch',
+      token: 'tok',
+      maxRetries: 0,
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ accepted: 0, duplicates: 0, rejected: 1 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+    })
+    expect(rejRes).toMatchObject({
+      ok: false,
+      attempted: 1,
+      accepted: 0,
+      duplicates: 0,
+      rejected: 1,
+      unconfirmed: 0,
+    })
+
+    // 5. Partial acceptance (1 accepted, 1 rejected, 1 unaccounted -> unconfirmed=1, ok=false, exact IDs)
+    const partialRes = await forwardEventsToDashboard(makeEvents(['e1', 'e2', 'e3']), {
+      ingestUrl: 'https://dash.example.test/events/batch',
+      token: 'tok',
+      maxRetries: 0,
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            accepted: ['e1'],
+            duplicates: [],
+            rejected: [{ event_id: 'e2', reason: 'invalid_schema' }],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+    })
+    expect(partialRes).toMatchObject({
+      ok: false,
+      attempted: 3,
+      accepted: 1,
+      duplicates: 0,
+      rejected: 1,
+      unconfirmed: 1,
+      rejectedIds: ['e2'],
+      unconfirmedIds: ['e3'],
+    })
+
+    // 6. Queued receipt distinguishes queued from accepted
+    const queuedRes = await forwardEventsToDashboard(makeEvents(['eq1', 'eq2']), {
+      ingestUrl: 'https://dash.example.test/events/batch',
+      token: 'tok',
+      maxRetries: 0,
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({ queued: 2, accepted: 0, duplicates: 0, rejected: 0 }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+    })
+    expect(queuedRes).toMatchObject({
+      ok: true,
+      queued: 2,
+      accepted: 0,
+      duplicates: 0,
+      rejected: 0,
+      unconfirmed: 0,
+    })
+
+    // 7. HTTP 429 retry recovers cleanly
+    let rateAttempts = 0
+    const rateRes = await forwardPaymentFactsToDashboard([sampleFact], {
+      ingestUrl: 'https://dash.example.test/billing/facts',
+      token: 'tok',
+      maxRetries: 1,
+      fetchImpl: async () => {
+        rateAttempts += 1
+        if (rateAttempts === 1) return new Response('Too Many Requests', { status: 429 })
+        return new Response(JSON.stringify({ accepted: ['evt_p005_1'], duplicates: [], rejected: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      },
+    })
+    expect(rateAttempts).toBe(2)
+    expect(rateRes.ok).toBe(true)
+    expect(rateRes.accepted).toBe(1)
+
+    // 8. P0-06 forwarder env guard: missing/invalid env or remote local env makes 0 fetch calls
+    const blockedFetch = vi.fn(async () => new Response('should not run', { status: 200 }))
+    const missingEnvRes = await forwardPaymentFactsToDashboard([sampleFact], {
+      baseUrl: 'https://dash.example.test',
+      projectId: 'demo',
+      token: 'tok',
+      fetchImpl: blockedFetch,
+    })
+    expect(missingEnvRes.ok).toBe(false)
+    expect(missingEnvRes.unconfirmed).toBe(1)
+    expect(blockedFetch).not.toHaveBeenCalled()
+
+    const localRemoteRes = await forwardEventsToDashboard(makeEvents(['eloc1']), {
+      baseUrl: 'https://dash.example.test',
+      projectId: 'demo',
+      env: 'local',
+      token: 'tok',
+      fetchImpl: blockedFetch,
+    })
+    expect(localRemoteRes.ok).toBe(false)
+    expect(localRemoteRes.unconfirmed).toBe(1)
+    expect(blockedFetch).not.toHaveBeenCalled()
+  })
+
+  it('aligns queued ACK confirmation, tracks queuedIds in partial chunks, and rejects non-ID array elements', async () => {
+    const makeEvents = (ids: string[]): FirstPartyEvent[] =>
+      ids.map((id) => ({
+        event_id: id,
+        event_name: 'page_view',
+        occurred_at: '2026-12-27T00:00:00.000Z',
+        actor_key: 'anon:v1',
+        visitor_id: 'v1',
+        path: '/',
+        is_internal: false,
+        traffic: 'human',
+        schema_version: '1.0.0',
+        props: {},
+      }))
+
+    // 1. recordServerConversion treats { queued: 1 } as confirmed delivery and records dedup
+    const dedupStore = new Set<string>()
+    let forwardCalls = 0
+    const queuedForwarder = createDashboardEventForwarder({
+      ingestUrl: 'https://dash.example.test/events/batch',
+      token: 'tok',
+      maxRetries: 0,
+      fetchImpl: async () => {
+        forwardCalls += 1
+        return new Response(JSON.stringify({ queued: 1 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      },
+    })
+
+    const firstConv = await recordServerConversion({
+      projectId: 'demo',
+      env: 'sandbox',
+      actorKey: 'user:queued_1',
+      eventName: 'checkout_completed',
+      visitorId: 'v_queued_1',
+      path: '/billing',
+      idempotencyKey: 'order:queued_1',
+      dedupStore,
+      forwarder: queuedForwarder,
+    })
+    expect(firstConv.ok).toBe(true)
+    expect(firstConv.confirmed).toBe(true)
+    expect(firstConv.forwardResult?.queued).toBe(1)
+    expect(firstConv.deduplicated).toBe(false)
+    expect(forwardCalls).toBe(1)
+
+    const secondConv = await recordServerConversion({
+      projectId: 'demo',
+      env: 'sandbox',
+      actorKey: 'user:queued_1',
+      eventName: 'checkout_completed',
+      visitorId: 'v_queued_1',
+      path: '/billing',
+      idempotencyKey: 'order:queued_1',
+      dedupStore,
+      forwarder: queuedForwarder,
+    })
+    expect(secondConv.deduplicated).toBe(true)
+    expect(forwardCalls).toBe(1)
+
+    // 2. parseAckCounts exposes queuedIds and partial { queued: ['e1'] } on 2-event chunk only flags ['e2']
+    const parsedQueued = parseAckCounts({ queued: ['e1'] }, 2)
+    expect(parsedQueued).toMatchObject({
+      valid: true,
+      queued: 1,
+      accepted: 0,
+      duplicates: 0,
+      rejected: 0,
+      unconfirmed: 1,
+      queuedIds: ['e1'],
+    })
+
+    const partialQueuedRes = await forwardEventsToDashboard(makeEvents(['e1', 'e2']), {
+      ingestUrl: 'https://dash.example.test/events/batch',
+      token: 'tok',
+      maxRetries: 0,
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ queued: ['e1'] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+    })
+    expect(partialQueuedRes).toMatchObject({
+      ok: false,
+      attempted: 2,
+      queued: 1,
+      accepted: 0,
+      duplicates: 0,
+      rejected: 0,
+      unconfirmed: 1,
+      unconfirmedIds: ['e2'],
+    })
+
+    // 3. Strict array ID validation rejects malformed elements instead of trusting val.length
+    for (const malformed of [
+      { accepted: [null, 123] },
+      { queued: ['e1', ''] },
+      { duplicates: [{}] },
+      { rejected: [42] },
+      { accepted: ['e1', undefined] },
+    ]) {
+      expect(parseAckCounts(malformed, 2)).toMatchObject({
+        valid: false,
+        queued: 0,
+        accepted: 0,
+        duplicates: 0,
+        rejected: 0,
+        unconfirmed: 2,
+        reason: 'malformed_ack_counts',
+      })
+    }
+
+    const malformedRes = await forwardEventsToDashboard(makeEvents(['e1', 'e2']), {
+      ingestUrl: 'https://dash.example.test/events/batch',
+      token: 'tok',
+      maxRetries: 0,
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ accepted: [null, 123] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+    })
+    expect(malformedRes).toMatchObject({
+      ok: false,
+      attempted: 2,
+      queued: 0,
+      accepted: 0,
+      unconfirmed: 2,
+      failedChunks: 1,
+      unconfirmedIds: ['e1', 'e2'],
     })
   })
 })

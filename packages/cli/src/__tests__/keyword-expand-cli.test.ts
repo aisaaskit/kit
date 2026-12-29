@@ -1,6 +1,6 @@
 import { createServer, type RequestListener, type Server } from 'node:http'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { formatHuman } from '../core/format.js'
 import {
   buildExpansionQueries,
@@ -40,18 +40,18 @@ afterEach(async () => {
 describe('growth keyword-expand core algorithms', () => {
   it('auto-extracts seeds from Console GSC top_queries, OpenSEO zero_hit_prompts, and sitemap routes', () => {
     const sitemapEntries = parseSitemapEntries([
-      'https://shopguard.com/',
-      'https://shopguard.com/about',
-      'https://shopguard.com/privacy',
-      'https://shopguard.com/tools/supplement-facts-generator',
-      'https://shopguard.com/tools/fda-warning-letter-search',
-      'https://shopguard.com/guides/allergen-labeling-checklist',
+      'https://dtcshield.com/',
+      'https://dtcshield.com/about',
+      'https://dtcshield.com/privacy',
+      'https://dtcshield.com/tools/supplement-facts-generator',
+      'https://dtcshield.com/tools/fda-warning-letter-search',
+      'https://dtcshield.com/guides/allergen-labeling-checklist',
     ])
 
     const seoPayload = {
       top_queries: [
-        { query: '"aisaaskit"', impressions: 100, clicks: 0, position: 2 },
-        { query: 'shopguard', impressions: 90, clicks: 10, position: 1 },
+        { query: '"convee"', impressions: 100, clicks: 0, position: 2 },
+        { query: 'dtcshield', impressions: 90, clicks: 10, position: 1 },
         { query: '21 cfr 101.36', impressions: 42, clicks: 3, position: 12 },
         { query: 'supplement facts label', impressions: 25, clicks: 1, position: 18 },
         { query: 'structure function claims', impressions: 15, clicks: 0, position: 21 },
@@ -77,15 +77,15 @@ describe('growth keyword-expand core algorithms', () => {
     const seeds = extractAutoSeeds({
       seoPayload,
       sitemapEntries,
-      domain: 'shopguard.com',
-      projectId: 'shopguard',
+      domain: 'dtcshield.com',
+      projectId: 'dtcshield',
       lang: 'en',
       maxSeeds: 6,
     })
 
     expect(seeds.length).toBe(6)
-    expect(seeds.map((s) => s.seed)).not.toContain('aisaaskit')
-    expect(seeds.map((s) => s.seed)).not.toContain('shopguard')
+    expect(seeds.map((s) => s.seed)).not.toContain('convee')
+    expect(seeds.map((s) => s.seed)).not.toContain('dtcshield')
     expect(seeds.filter((s) => s.source === 'gsc_top_query').length).toBe(3)
     expect(seeds.filter((s) => s.source === 'openseo_zero_hit_prompt').length).toBe(2)
     expect(seeds.filter((s) => s.source === 'sitemap_route').length).toBe(1)
@@ -94,10 +94,10 @@ describe('growth keyword-expand core algorithms', () => {
 
   it('classifies candidates into already_covered, expand_existing, and new_page to prevent cannibalization', () => {
     const sitemapEntries = parseSitemapEntries([
-      'https://worksheetlab.com/',
-      'https://worksheetlab.com/cursive-name-tracing',
-      'https://worksheetlab.com/preschool-name-tracing-worksheets',
-      'https://worksheetlab.com/es/hojas-trazar-nombres',
+      'https://nametracingsheets.com/',
+      'https://nametracingsheets.com/cursive-name-tracing',
+      'https://nametracingsheets.com/preschool-name-tracing-worksheets',
+      'https://nametracingsheets.com/es/hojas-trazar-nombres',
     ])
 
     const covered = classifyCandidateAgainstSite({
@@ -106,7 +106,7 @@ describe('growth keyword-expand core algorithms', () => {
       lang: 'en',
     })
     expect(covered.classification).toBe('already_covered')
-    expect(covered.matched_url).toBe('https://worksheetlab.com/cursive-name-tracing')
+    expect(covered.matched_url).toBe('https://nametracingsheets.com/cursive-name-tracing')
     expect(covered.overlap_score).toBe(1)
 
     const expand = classifyCandidateAgainstSite({
@@ -115,7 +115,7 @@ describe('growth keyword-expand core algorithms', () => {
       lang: 'en',
     })
     expect(expand.classification).toBe('expand_existing')
-    expect(expand.matched_url).toBe('https://worksheetlab.com/cursive-name-tracing')
+    expect(expand.matched_url).toBe('https://nametracingsheets.com/cursive-name-tracing')
 
     const newPage = classifyCandidateAgainstSite({
       keyword: 'kindergarten sight words worksheet generator',
@@ -149,7 +149,7 @@ describe('growth keyword-expand core algorithms', () => {
 
     expect(detectKeywordIntent('supplement facts generator online')).toBe('tool')
     expect(detectKeywordIntent('21 cfr 101.36 template printable pdf')).toBe('template')
-    expect(detectKeywordIntent('shopguard vs recipal alternative')).toBe('comparison')
+    expect(detectKeywordIntent('dtcshield vs recipal alternative')).toBe('comparison')
     expect(detectKeywordIntent('how to label dietary supplement allergens')).toBe('guide')
 
     const queries = buildExpansionQueries([{ seed: 'name tracing', source: 'flag' }], ['free', 'pdf'], true)
@@ -213,7 +213,7 @@ describe('growth keyword-expand end-to-end orchestration (--with-volume, --track
 
     const existingDuplicateSlug = '/free-allergen-checklist-generator'
     const existingFingerprint = buildExpansionTicketFingerprint(
-      'shopguard',
+      'dtcshield',
       'en',
       existingDuplicateSlug,
     )
@@ -302,7 +302,7 @@ describe('growth keyword-expand end-to-end orchestration (--with-volume, --track
               id: 1,
               result: {
                 structuredContent: {
-                  projects: [{ id: 'os-proj-1', domain: 'shopguard.com', locationCode: 2840, languageCode: 'en' }],
+                  projects: [{ id: 'os-proj-1', domain: 'dtcshield.com', locationCode: 2840, languageCode: 'en' }],
                 },
               },
             }),
@@ -341,7 +341,7 @@ describe('growth keyword-expand end-to-end orchestration (--with-volume, --track
                   configs: [
                     {
                       id: 'tracker-uuid-1',
-                      domain: 'shopguard.com',
+                      domain: 'dtcshield.com',
                       scheduleInterval: 'weekly',
                       isActive: true,
                     },
@@ -430,14 +430,14 @@ describe('growth keyword-expand end-to-end orchestration (--with-volume, --track
     }))
 
     const baseInput = {
-      projectId: 'shopguard',
-      domain: 'shopguard.com',
+      projectId: 'dtcshield',
+      domain: 'dtcshield.com',
       env: 'production' as const,
       seeds: ['supplement facts panel', 'allergen checklist'],
       modifiers: ['free', 'template'],
       sitemapUrls: [
-        'https://shopguard.com/',
-        'https://shopguard.com/tools/supplement-facts-panel',
+        'https://dtcshield.com/',
+        'https://dtcshield.com/tools/supplement-facts-panel',
       ],
       seoPayload: { top_queries: [] },
       withVolume: true,
@@ -554,25 +554,25 @@ describe('growth keyword-expand end-to-end orchestration (--with-volume, --track
     const mockFetch = vi.fn(async (input: string | URL | Request) => {
       const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
 
-      if (urlStr === 'https://habitpledge.com/ru/what-is-winter-arc') {
+      if (urlStr === 'https://winterarccontract.com/ru/what-is-winter-arc') {
         htmlFetchedUrls.push(urlStr)
         return new Response(
           `<!doctype html><html lang="ru"><head><title>Винтер арк — это что такое? Зимняя арка простыми словами</title></head><body><h1>Винтер арк это что такое</h1></body></html>`,
           { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } },
         )
       }
-      if (urlStr === 'https://habitpledge.com/ru/winter-arc-start-date') {
+      if (urlStr === 'https://winterarccontract.com/ru/winter-arc-start-date') {
         htmlFetchedUrls.push(urlStr)
         return new Response(
           `<!doctype html><html lang="ru"><head><title>Когда начинается Winter Arc 2026: даты и обратный отсчёт</title></head><body><h1>Когда начинается Winter Arc</h1></body></html>`,
           { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } },
         )
       }
-      if (urlStr === 'https://habitpledge.com/ru/winter-arc-rules') {
+      if (urlStr === 'https://winterarccontract.com/ru/winter-arc-rules') {
         htmlFetchedUrls.push(urlStr)
         return new Response('upstream error', { status: 502 })
       }
-      if (urlStr.startsWith('https://habitpledge.com/')) {
+      if (urlStr.startsWith('https://winterarccontract.com/')) {
         htmlFetchedUrls.push(urlStr)
         return new Response('<html><head><title>Winter Arc</title></head><body><h1>Winter Arc</h1></body></html>', {
           status: 200,
@@ -605,18 +605,18 @@ describe('growth keyword-expand end-to-end orchestration (--with-volume, --track
     })
 
     const sitemapUrls = [
-      'https://habitpledge.com/',
-      'https://habitpledge.com/what-is-winter-arc',
-      'https://habitpledge.com/ru/what-is-winter-arc',
-      'https://habitpledge.com/ru/winter-arc-start-date',
-      'https://habitpledge.com/ru/winter-arc-rules',
-      'https://habitpledge.com/ru/privacy',
+      'https://winterarccontract.com/',
+      'https://winterarccontract.com/what-is-winter-arc',
+      'https://winterarccontract.com/ru/what-is-winter-arc',
+      'https://winterarccontract.com/ru/winter-arc-start-date',
+      'https://winterarccontract.com/ru/winter-arc-rules',
+      'https://winterarccontract.com/ru/privacy',
     ]
 
     const ruRes = await executeKeywordExpand(
       {
         projectId: 'wac',
-        domain: 'habitpledge.com',
+        domain: 'winterarccontract.com',
         lang: 'ru',
         seeds: ['винтер арк'],
         modifiers: ['онлайн'],
@@ -628,10 +628,10 @@ describe('growth keyword-expand end-to-end orchestration (--with-volume, --track
     )
 
     expect(ruRes.locale_titles_fetched).toBe(2)
-    expect(htmlFetchedUrls).toContain('https://habitpledge.com/ru/what-is-winter-arc')
-    expect(htmlFetchedUrls).toContain('https://habitpledge.com/ru/winter-arc-start-date')
+    expect(htmlFetchedUrls).toContain('https://winterarccontract.com/ru/what-is-winter-arc')
+    expect(htmlFetchedUrls).toContain('https://winterarccontract.com/ru/winter-arc-start-date')
     // Boilerplate `/ru/privacy` should be skipped
-    expect(htmlFetchedUrls).not.toContain('https://habitpledge.com/ru/privacy')
+    expect(htmlFetchedUrls).not.toContain('https://winterarccontract.com/ru/privacy')
 
     const newPageKws = ruRes.clusters.new_page.flatMap((c) => c.keywords)
     const newPageSlugs = ruRes.clusters.new_page.map((c) => c.suggested_slug)
@@ -655,7 +655,7 @@ describe('growth keyword-expand end-to-end orchestration (--with-volume, --track
     const enRes = await executeKeywordExpand(
       {
         projectId: 'wac',
-        domain: 'habitpledge.com',
+        domain: 'winterarccontract.com',
         lang: 'en',
         seeds: ['winter arc'],
         modifiers: ['free'],
@@ -712,12 +712,12 @@ describe('growth keyword-expand end-to-end orchestration (--with-volume, --track
     // 1. >8 explicit seeds without --max-seeds: truncates to 8 AND emits explicit notice + truncated_seeds
     const truncatedRes = await executeKeywordExpand(
       {
-        projectId: 'rankcraft',
-        domain: 'rankcraft.com',
+        projectId: 'listvaro',
+        domain: 'listvaro.com',
         lang: 'en',
         seeds: ['s1 email extractor', ...tenSeeds], // includes duplicate s1 to verify dedupe-before-cap
         modifiers: ['online'],
-        sitemapUrls: ['https://rankcraft.com/'],
+        sitemapUrls: ['https://listvaro.com/'],
         seoPayload: { top_queries: [] },
         dryRun: true,
       },
@@ -730,13 +730,13 @@ describe('growth keyword-expand end-to-end orchestration (--with-volume, --track
     // 2. --max-seeds 10 keeps all 10 seeds with no truncation notice
     const expandedCapRes = await executeKeywordExpand(
       {
-        projectId: 'rankcraft',
-        domain: 'rankcraft.com',
+        projectId: 'listvaro',
+        domain: 'listvaro.com',
         lang: 'en',
         seeds: tenSeeds,
         maxSeeds: 10,
         modifiers: ['online'],
-        sitemapUrls: ['https://rankcraft.com/'],
+        sitemapUrls: ['https://listvaro.com/'],
         seoPayload: { top_queries: [] },
         dryRun: true,
       },
@@ -749,13 +749,13 @@ describe('growth keyword-expand end-to-end orchestration (--with-volume, --track
     // 3. Alphabet mode with >2 seeds emits explicit notice about first-2-seed alphabet cap
     const alphabetRes = await executeKeywordExpand(
       {
-        projectId: 'rankcraft',
-        domain: 'rankcraft.com',
+        projectId: 'listvaro',
+        domain: 'listvaro.com',
         lang: 'en',
         seeds: eightFairSeeds.slice(0, 4),
         modifiers: ['online'],
         alphabet: true,
-        sitemapUrls: ['https://rankcraft.com/'],
+        sitemapUrls: ['https://listvaro.com/'],
         seoPayload: { top_queries: [] },
         dryRun: true,
       },
@@ -766,13 +766,13 @@ describe('growth keyword-expand end-to-end orchestration (--with-volume, --track
     // 4. 8 seeds under default maxCandidates=40: every seed (including late-alphabet json/lead/email verifier) is represented
     const balancedRes = await executeKeywordExpand(
       {
-        projectId: 'rankcraft',
-        domain: 'rankcraft.com',
+        projectId: 'listvaro',
+        domain: 'listvaro.com',
         lang: 'en',
         seeds: eightFairSeeds,
         modifiers: ['online'],
         maxCandidates: 40,
-        sitemapUrls: ['https://rankcraft.com/'],
+        sitemapUrls: ['https://listvaro.com/'],
         seoPayload: { top_queries: [] },
         dryRun: true,
       },

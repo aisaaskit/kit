@@ -13,11 +13,11 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
-import { CliEnvelopeSchema, EXIT_CODES } from '@aisaaskit/core/contracts'
+import { CliEnvelopeSchema, EXIT_CODES } from '@aisaaskit/contracts'
 import { runCli } from '../index.js'
-import { auditTemplateMigrationDrift, extractSqlSchemaObjects } from '../services/app.js'
-import { inspectStalePublicStaticAssets } from '../services/deploy.js'
-import { compileAppGraph } from '../services/graph.js'
+import { auditTemplateMigrationDrift, extractSqlSchemaObjects } from '../services/project/index.js'
+import { inspectStalePublicStaticAssets } from '../services/project/deploy/index.js'
+import { compileAppGraph } from '../services/project/graph.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = resolve(__dirname, '..', '..', '..', '..')
@@ -60,6 +60,7 @@ function linkWorkspaceNodeModules(appDir: string): void {
   mkdirSync(scopeDir, { recursive: true })
   symlinkSync(resolve(REPO_ROOT, 'packages', 'core'), join(scopeDir, 'core'), 'dir')
   symlinkSync(resolve(REPO_ROOT, 'packages', 'kit'), join(scopeDir, 'kit'), 'dir')
+  symlinkSync(resolve(REPO_ROOT, 'packages', 'agent'), join(scopeDir, 'agent'), 'dir')
 
   // Link direct runtime/type deps used by server/agent.ts & tests/agent.eval.ts
   for (const dep of ['hono', 'zod']) {
@@ -229,20 +230,20 @@ process.stdout.write(JSON.stringify({
         encoding: 'utf8',
       })
       expect(probeRun.status, `actor probe failed:\n${probeRun.stderr}`).toBe(0)
-      const probeData = JSON.parse(probeRun.stdout) as Record<string, string>
+      const probeData = JSON.parse(probeRun.stdout) as Record<string, string | undefined>
       expect(probeData.fromSession).toBe('acct_user_42')
-      expect(probeData.fromVisitor).toBe('v_abc123456789')
-      expect(probeData.fromUuid).toBe('550e8400-e29b-41d4-a716-446655440000')
-      expect(probeData.fromInvalid1).toMatch(/^anon_[0-9a-f-]{36}$/i)
-      expect(probeData.fromInvalid2).toMatch(/^anon_[0-9a-f-]{36}$/i)
-      expect(probeData.fromInvalid1).not.toBe(probeData.fromInvalid2)
-      expect(probeData.fromNone1).toMatch(/^anon_[0-9a-f-]{36}$/i)
-      expect(probeData.fromNone1).not.toBe(probeData.fromNone2)
-      expect(probeData.fromNone1).not.toBe('default')
+      // Security hardening (B05 R2): unsigned X-Visitor-Id headers are never trusted as actor keys;
+      // unauthenticated requests return undefined so createAgentHandlers binds HttpOnly aisaas_agent_sid cookie.
+      expect(probeData.fromVisitor).toBeUndefined()
+      expect(probeData.fromUuid).toBeUndefined()
+      expect(probeData.fromInvalid1).toBeUndefined()
+      expect(probeData.fromInvalid2).toBeUndefined()
+      expect(probeData.fromNone1).toBeUndefined()
+      expect(probeData.fromNone2).toBeUndefined()
 
       // E2E run of scaffolded tests/agent.eval.ts via `aisaas ai eval run --json`
       const evalRunRes = await runCli([
-        'ai',
+        'console', 'ai',
         'eval',
         'run',
         '--dir',
@@ -305,7 +306,7 @@ process.stdout.write(JSON.stringify({
         'utf8',
       )
 
-      const diffOk = await runCli(['env', 'diff', '--env', 'local', '--dir', appDir, '--json'])
+      const diffOk = await runCli(['project', 'env', 'diff', '--env', 'local', '--dir', appDir, '--json'])
       expect(diffOk.exitCode).toBe(EXIT_CODES.OK)
       const diffOkData = JSON.parse(diffOk.stdout).data as {
         in_sync: boolean
@@ -346,9 +347,7 @@ process.stdout.write(JSON.stringify({
         'AI_GATEWAY_URL=https://gateway.example.test/v1\n',
         'utf8',
       )
-      const diffMissingReq = await runCli([
-        'env',
-        'diff',
+      const diffMissingReq = await runCli(['project', 'env', 'diff',
         '--env',
         'local',
         '--dir',
@@ -452,6 +451,7 @@ export default app
         'llms.txt',
         'og-image.svg',
         'preview-placeholder.svg',
+        '_headers',
         'robots.txt',
         'sitemap.xml',
         'js/account-page.js',
@@ -478,7 +478,7 @@ export default app
 
       // 1. deploy plan fails closed with STALE_STATIC_ASSETS
       const stalePlan = await runCli([
-        'deploy',
+        'project', 'deploy',
         'plan',
         '--env',
         'sandbox',
@@ -490,7 +490,7 @@ export default app
       const staleEnv = CliEnvelopeSchema.parse(JSON.parse(stalePlan.stdout))
       expect(staleEnv.ok).toBe(false)
       expect(staleEnv.error?.code).toBe('STALE_STATIC_ASSETS')
-      expect(staleEnv.error?.hint).toContain('Run npm run build before deploy plan')
+      expect(staleEnv.error?.hint).toContain('Run npm run build before project deploy plan')
       const staleData = staleEnv.data as {
         assets_dir: string
         stale_assets: Array<{
@@ -533,7 +533,7 @@ export default app
       const port = (server.address() as { port: number }).port
       try {
         const verifyStale = await runCli([
-          'deploy',
+          'project', 'deploy',
           'verify',
           '--env',
           'sandbox',
@@ -577,7 +577,7 @@ export default app
         'git init -b main && git add . && git -c user.name=Test -c user.email=test@example.invalid -c commit.gpgsign=false commit -m synced',
         { cwd: appDir, stdio: 'ignore' },
       )
-      const okPlan = await runCli(['deploy', 'plan', '--env', 'sandbox', '--dir', appDir, '--json'])
+      const okPlan = await runCli(['project', 'deploy', 'plan', '--env', 'sandbox', '--dir', appDir, '--json'])
       expect(okPlan.exitCode).toBe(EXIT_CODES.OK)
       const planId = (JSON.parse(okPlan.stdout).data as { plan_id: string }).plan_id
 
@@ -588,7 +588,7 @@ export default app
         'utf8',
       )
       const stalePush = await runCli([
-        'deploy',
+        'project', 'deploy',
         'push',
         '--env',
         'sandbox',

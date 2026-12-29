@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { runCli } from '../index.js'
 
 const tempDirs: string[] = []
@@ -72,7 +72,7 @@ describe('v0.3.10 CLI ai sandbox verify, --sandbox-provider & Protocol v2 AgentC
     expect(chatSrc).toContain('rotateStaleSession({ preserveMessages: true })')
     expect(chatSrc).toContain('markSessionPersisted(nextId)')
 
-    const verify = await runCli(['ai', 'sandbox', 'verify', '--dir', appDir, '--json'])
+    const verify = await runCli(['console', 'ai', 'sandbox', 'verify', '--dir', appDir, '--json'])
     expect(verify.exitCode).toBe(EXIT_CODES.OK)
     const report = JSON.parse(verify.stdout).data as {
       verdict: string
@@ -113,7 +113,7 @@ describe('v0.3.10 CLI ai sandbox verify, --sandbox-provider & Protocol v2 AgentC
     const chatPath = join(appDir, 'web', 'src', 'components', 'AgentChat.tsx')
     writeFileSync(chatPath, 'export function AgentChat() { return null }\n', 'utf8')
 
-    const verify = await runCli(['ai', 'sandbox', 'verify', '--dir', appDir, '--json'])
+    const verify = await runCli(['console', 'ai', 'sandbox', 'verify', '--dir', appDir, '--json'])
     expect(verify.exitCode).toBe(EXIT_CODES.GATE_FAILED)
     const report = JSON.parse(verify.stdout).data as {
       verdict: string
@@ -268,7 +268,7 @@ describe('v0.3.10 CLI ai sandbox verify, --sandbox-provider & Protocol v2 AgentC
 
     try {
       const verify = await runCli([
-        'ai',
+        'console', 'ai',
         'sandbox',
         'verify',
         '--sandbox-url',
@@ -299,7 +299,7 @@ describe('v0.3.10 CLI ai sandbox verify, --sandbox-provider & Protocol v2 AgentC
   })
 
   it('registers ai.sandbox.verify cleanly in `schema` with full CommandSpec metadata', async () => {
-    const schema = await runCli(['schema', 'ai', 'sandbox', 'verify', '--json'])
+    const schema = await runCli(['schema', 'console ai', 'sandbox', 'verify', '--json'])
     expect(schema.exitCode).toBe(EXIT_CODES.OK)
     const parsed = JSON.parse(schema.stdout).data as {
       id?: string
@@ -307,6 +307,6 @@ describe('v0.3.10 CLI ai sandbox verify, --sandbox-provider & Protocol v2 AgentC
       spec?: { id?: string; auth?: string; examples?: string[] }
     }
     const spec = parsed.command ?? parsed.spec ?? parsed
-    expect(spec.id).toBe('ai.sandbox.verify')
+    expect(spec.id).toBe('console.ai.sandbox.verify')
   })
 })

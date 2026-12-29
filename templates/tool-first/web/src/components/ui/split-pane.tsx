@@ -45,7 +45,7 @@ export function StudioTopBar({ left, right, children, className, ...props }: Stu
       ) : (
         <>
           <div className="flex min-w-0 items-center gap-2.5">{left}</div>
-          {right && <div className="flex shrink-0 items-center gap-2">{right}</div>}
+          {right && <div className="flex min-w-0 flex-wrap items-center gap-2">{right}</div>}
         </>
       )}
     </div>
@@ -75,12 +75,18 @@ export function StudioSplitBody({ className, children, ...props }: StudioSplitBo
 
 export interface SplitPaneProps extends HTMLAttributes<HTMLDivElement> {
   children: ReactNode
+  spanClassName?: string
 }
 
-export function SplitPaneLeft({ className, children, ...props }: SplitPaneProps) {
+export function SplitPaneLeft({
+  spanClassName = 'lg:col-span-5',
+  className,
+  children,
+  ...props
+}: SplitPaneProps) {
   return (
     <div
-      className={cn('flex min-w-0 flex-col bg-white p-4 sm:p-5 lg:col-span-5', className)}
+      className={cn('flex min-w-0 flex-col bg-white p-4 sm:p-5', spanClassName, className)}
       {...props}
     >
       {children}
@@ -88,10 +94,15 @@ export function SplitPaneLeft({ className, children, ...props }: SplitPaneProps)
   )
 }
 
-export function SplitPaneRight({ className, children, ...props }: SplitPaneProps) {
+export function SplitPaneRight({
+  spanClassName = 'lg:col-span-7',
+  className,
+  children,
+  ...props
+}: SplitPaneProps) {
   return (
     <div
-      className={cn('flex min-w-0 flex-col bg-zinc-50/40 p-4 sm:p-5 lg:col-span-7', className)}
+      className={cn('flex min-w-0 flex-col bg-zinc-50/40 p-4 sm:p-5', spanClassName, className)}
       {...props}
     >
       {children}

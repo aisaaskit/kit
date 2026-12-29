@@ -7,6 +7,7 @@ import {
   DagScheduler,
   compileTaskDag,
   checkIndependenceGate,
+  executeQueuedRunWithScheduler,
   verifyModelReceipt,
   STANDARD_ROLES,
 } from '../src/index.js'
@@ -240,7 +241,7 @@ describe('Registry, DAG Compiler, QuotaGroup Concurrency, 429 Fallback, COI & Fe
 
     const run = sm.createRun({
       run_id: 'run-qg',
-      workflow_id: 'wf-saas-qa-repair',
+      workflow_id: 'aisaaskit-loop-qa',
       loop_id: 'L1_saas_qa_repair',
       project_id: 'example-audit',
       env: 'sandbox',
@@ -361,7 +362,7 @@ describe('Registry, DAG Compiler, QuotaGroup Concurrency, 429 Fallback, COI & Fe
     registry.probeAgent('code-b1')
     const run = sm.createRun({
       run_id: 'run-coi',
-      workflow_id: 'wf-saas-qa-repair',
+      workflow_id: 'aisaaskit-loop-qa',
       loop_id: 'L1_saas_qa_repair',
       project_id: 'example-audit',
       env: 'sandbox',
@@ -395,7 +396,7 @@ describe('Registry, DAG Compiler, QuotaGroup Concurrency, 429 Fallback, COI & Fe
 
     const run = sm.createRun({
       run_id: 'run-fence',
-      workflow_id: 'wf-saas-qa-repair',
+      workflow_id: 'aisaaskit-loop-qa',
       loop_id: 'L1_saas_qa_repair',
       project_id: 'example-audit',
       env: 'sandbox',
@@ -517,6 +518,176 @@ describe('Registry, DAG Compiler, QuotaGroup Concurrency, 429 Fallback, COI & Fe
     const supersededCount = sm.supersedeStaleVerdicts(run.run_id, 'art-v2')
     expect(supersededCount).toBe(2)
     expect(sm.getVerdict(vRetryPass.verdict_id)!.superseded).toBe(true)
+
+    store.close()
+  })
+
+  it('[P0-8] enforces strict independent_verified === true on verifying -> succeeded in StateMachineEngine and executeQueuedRunWithScheduler', async () => {
+    const store = new OrchestratorStore()
+    const registry = new AgentRegistry(store)
+    const sm = new StateMachineEngine(store)
+    const localLocks = new LocalLockManager(store)
+    const scheduler = new DagScheduler(store, registry, sm, localLocks)
+
+    registry.registerFromYamlOrJson(SAMPLE_AGENTS_YAML)
+    registry.probeAgent('code-a1')
+    registry.probeAgent('judge-01')
+
+    // 1. Direct StateMachineEngine check: omitted options or undefined independent_verified MUST throw!
+    const runDirect = sm.createRun({
+      run_id: 'run-strict-verify',
+      workflow_id: 'aisaaskit-loop-qa',
+      loop_id: 'L1_saas_qa_repair',
+      project_id: 'demo-app',
+      env: 'sandbox',
+    })
+    const repairTask = sm.createTask({
+      task_id: 'repair-strict-1',
+      run_id: runDirect.run_id,
+      project_id: 'demo-app',
+      env: 'sandbox',
+      role_id: 'repairer',
+      verification_criteria: 'tests pass',
+    })
+    const { attempt } = sm.leaseTaskAttempt({
+      task_id: repairTask.task_id,
+      agent_id: 'code-a1',
+      model_profile_id: 'coder-pro-a',
+    })
+    sm.startAttempt(attempt.attempt_id, attempt.fencing_token, 'code-a1')
+    const rep = sm.reportAttemptResult({
+      attempt_id: attempt.attempt_id,
+      fencing_token: attempt.fencing_token,
+      outcome: 'succeeded',
+      actor_id: 'code-a1',
+    })
+    expect(rep.task?.status).toBe('verifying')
+
+    expect(() =>
+      sm.transitionTask(repairTask.task_id, 'succeeded', 'unverified_omit', 'scheduler'),
+    ).toThrow(/without independent verification/)
+    expect(() =>
+      sm.transitionTask(repairTask.task_id, 'succeeded', 'unverified_undef', 'scheduler', {
+        fencing_token: attempt.fencing_token,
+      }),
+    ).toThrow(/without independent verification/)
+    expect(() =>
+      sm.transitionTask(repairTask.task_id, 'succeeded', 'unverified_false', 'scheduler', {
+        fencing_token: attempt.fencing_token,
+        independent_verified: false,
+      }),
+    ).toThrow(/without independent verification/)
+
+    const verifiedOk = sm.transitionTask(
+      repairTask.task_id,
+      'succeeded',
+      'verified_explicit_true',
+      'judge-01',
+      {
+        fencing_token: attempt.fencing_token,
+        independent_verified: true,
+      },
+    )
+    expect(verifiedOk.status).toBe('succeeded')
+
+    // 2. executeQueuedRunWithScheduler WITHOUT downstream verifier task and WITHOUT verifyTask callback
+    //    must NOT self-certify builder/repairer task to 'succeeded'!
+    const runSolo = sm.createRun({
+      run_id: 'run-solo-builder',
+      workflow_id: 'aisaaskit-loop-qa',
+      loop_id: 'L1_saas_qa_repair',
+      project_id: 'demo-app',
+      env: 'sandbox',
+    })
+    scheduler.submitDag({
+      run_id: runSolo.run_id,
+      project_id: 'demo-app',
+      env: 'sandbox',
+      nodes: [
+        {
+          task_id: 'solo-build',
+          role_id: 'builder',
+          base_commit: 'abc1234',
+          verification_criteria: 'must be independently verified',
+        },
+      ],
+    })
+    const soloOut = await executeQueuedRunWithScheduler({
+      runId: runSolo.run_id,
+      store,
+      registry,
+      stateMachine: sm,
+      scheduler,
+      localLocks,
+    })
+    expect(soloOut.tasks[0]?.status).toBe('verifying')
+    expect(soloOut.succeeded_tasks).toBe(0)
+    expect(soloOut.status).not.toBe('completed')
+
+    // 3. executeQueuedRunWithScheduler WITH explicit verifyTask callback: false -> failed, true -> succeeded
+    const runCbFail = sm.createRun({
+      run_id: 'run-cb-fail',
+      workflow_id: 'aisaaskit-loop-qa',
+      loop_id: 'L1_saas_qa_repair',
+      project_id: 'demo-app',
+      env: 'sandbox',
+    })
+    scheduler.submitDag({
+      run_id: runCbFail.run_id,
+      project_id: 'demo-app',
+      env: 'sandbox',
+      nodes: [
+        {
+          task_id: 'cb-fail-build',
+          role_id: 'repairer',
+          base_commit: 'abc1234',
+          verification_criteria: 'callback verification',
+        },
+      ],
+    })
+    const cbFailOut = await executeQueuedRunWithScheduler({
+      runId: runCbFail.run_id,
+      store,
+      registry,
+      stateMachine: sm,
+      scheduler,
+      localLocks,
+      verifyTask: async () => ({ verified: false, reason: 'regression test failed' }),
+    })
+    expect(cbFailOut.tasks[0]?.status).toBe('failed')
+    expect(cbFailOut.status).toBe('failed')
+
+    const runCbPass = sm.createRun({
+      run_id: 'run-cb-pass',
+      workflow_id: 'aisaaskit-loop-qa',
+      loop_id: 'L1_saas_qa_repair',
+      project_id: 'demo-app',
+      env: 'sandbox',
+    })
+    scheduler.submitDag({
+      run_id: runCbPass.run_id,
+      project_id: 'demo-app',
+      env: 'sandbox',
+      nodes: [
+        {
+          task_id: 'cb-pass-build',
+          role_id: 'repairer',
+          base_commit: 'abc1234',
+          verification_criteria: 'callback verification',
+        },
+      ],
+    })
+    const cbPassOut = await executeQueuedRunWithScheduler({
+      runId: runCbPass.run_id,
+      store,
+      registry,
+      stateMachine: sm,
+      scheduler,
+      localLocks,
+      verifyTask: async () => true,
+    })
+    expect(cbPassOut.tasks[0]?.status).toBe('succeeded')
+    expect(cbPassOut.status).toBe('completed')
 
     store.close()
   })

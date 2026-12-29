@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash } from 'node:crypto'
 import {
   ActionCenterClaimSchema,
   AutonomyPolicy,
@@ -9,7 +9,7 @@ import {
   PipelineRunStatus,
   TargetEnv,
   Verdict,
-} from '@aisaaskit/core'
+} from '@aisaaskit/contracts'
 import { OrchestratorStore } from './store.js'
 import { AgentRegistry, StandardRoleId } from './registry.js'
 import { PipelineRunRecord, StateMachineEngine, TaskAttemptRecord, TaskRecord } from './state-machine.js'
@@ -46,6 +46,7 @@ export interface PipelineDaemonOptions {
   getProjectPolicy: (projectId: string) => ProjectAutonomyBudgetState | null
   fetchFn?: typeof fetch
   pollIntervalMs?: number
+  onPollError?: (err: unknown) => void
 }
 
 export interface PollItemOutcome {
@@ -82,6 +83,13 @@ export type ScheduledTaskExecutor = (
   input: ScheduledTaskExecutionInput,
 ) => Promise<ScheduledTaskExecutionOutput> | ScheduledTaskExecutionOutput
 
+export type ScheduledTaskVerifier = (
+  input: ScheduledTaskExecutionInput & { output: ScheduledTaskExecutionOutput },
+) =>
+  | Promise<boolean | { verified: boolean; reason?: string }>
+  | boolean
+  | { verified: boolean; reason?: string }
+
 export interface ExecuteQueuedRunResult {
   run: PipelineRunRecord
   status: PipelineRunStatus
@@ -108,8 +116,11 @@ export async function executeQueuedRunWithScheduler(params: {
   scheduler?: DagScheduler
   loopLog?: LoopLogEmitter
   taskExecutor?: ScheduledTaskExecutor
+  verifyTask?: ScheduledTaskVerifier
+  independentVerifier?: ScheduledTaskVerifier
   actorId?: string
   maxIterations?: number
+  maxTaskAttempts?: number
 }): Promise<ExecuteQueuedRunResult> {
   const actorId = params.actorId ?? 'scheduler:patrol-run'
   const localLocks = params.localLocks ?? new LocalLockManager(params.store)
@@ -117,6 +128,7 @@ export async function executeQueuedRunWithScheduler(params: {
     params.scheduler ??
     new DagScheduler(params.store, params.registry, params.stateMachine, localLocks)
   const maxIterations = Math.max(1, params.maxIterations ?? 64)
+  const maxTaskAttempts = Math.max(1, params.maxTaskAttempts ?? 3)
 
   let run = params.stateMachine.getRun(params.runId)
   if (!run) {
@@ -145,6 +157,27 @@ export async function executeQueuedRunWithScheduler(params: {
   let dispatchedAttempts = 0
 
   for (let iter = 0; iter < maxIterations; iter++) {
+    // Re-queue eligible retry_wait tasks before promoting/dispatching so transient first failures can retry
+    const preTasks = params.stateMachine.listTasksForRun(run.run_id)
+    for (const t of preTasks) {
+      if (t.status !== 'retry_wait') continue
+      if (t.attempt_count < maxTaskAttempts) {
+        params.stateMachine.transitionTask(
+          t.task_id,
+          'queued',
+          'retry_wait_requeued',
+          actorId,
+        )
+      } else {
+        params.stateMachine.transitionTask(
+          t.task_id,
+          'failed',
+          'max_retries_exceeded',
+          actorId,
+        )
+      }
+    }
+
     scheduler.promoteReadyTasks(run.run_id, actorId)
     const runTasks = params.stateMachine.listTasksForRun(run.run_id)
     const queuedForRun = scheduler.sortQueuedTasks(
@@ -208,20 +241,83 @@ export async function executeQueuedRunWithScheduler(params: {
           duration_ms: execOut.duration_ms ?? 1,
         })
 
-        // StateMachine invariant: reportAttemptResult moves builder/repairer tasks to 'verifying';
-        // complete the deterministic verification transition to 'succeeded' so downstream DAG nodes unblock!
+        // StateMachine invariant: reportAttemptResult moves builder/repairer tasks to 'verifying'.
+        // Never self-certify independent_verified=true without either:
+        //   (1) an explicit independent verifier callback passing, OR
+        //   (2) a downstream verification DAG task (validator / reviewer / evaluator) completing & passing.
         let currentTask = repRes.task ?? params.stateMachine.getTask(queuedTask.task_id)!
-        if (execOut.outcome === 'succeeded' && currentTask.status === 'verifying') {
-          currentTask = params.stateMachine.transitionTask(
-            currentTask.task_id,
-            'succeeded',
-            'dag_verification_gate_passed',
-            actorId,
-            {
-              fencing_token: attempt.fencing_token,
-              independent_verified: true,
-            },
-          )
+        const explicitVerifier = params.verifyTask ?? params.independentVerifier
+        if (
+          execOut.outcome === 'succeeded' &&
+          currentTask.status === 'verifying' &&
+          typeof explicitVerifier === 'function'
+        ) {
+          const verifyOut = await explicitVerifier({
+            run,
+            task: currentTask,
+            attempt,
+            output: execOut,
+          })
+          const passedVerify =
+            typeof verifyOut === 'boolean' ? verifyOut : verifyOut?.verified === true
+          if (passedVerify) {
+            currentTask = params.stateMachine.transitionTask(
+              currentTask.task_id,
+              'succeeded',
+              'explicit_verifier_gate_passed',
+              actorId,
+              {
+                fencing_token: attempt.fencing_token,
+                independent_verified: true,
+              },
+            )
+          } else {
+            currentTask = params.stateMachine.transitionTask(
+              currentTask.task_id,
+              'failed',
+              'independent_verification_failed',
+              actorId,
+              {
+                fencing_token: attempt.fencing_token,
+              },
+            )
+          }
+        }
+
+        const isVerifierTask =
+          currentTask.role_id === 'validator' ||
+          currentTask.role_id === 'reviewer' ||
+          currentTask.role_id === 'evaluator'
+        if (isVerifierTask && currentTask.depends_on.length > 0) {
+          const verifyPassed =
+            execOut.outcome === 'succeeded' &&
+            (execOut.verdict === undefined || execOut.verdict === 'passed')
+          for (const depId of currentTask.depends_on) {
+            const depTask = params.stateMachine.getTask(depId)
+            if (!depTask || depTask.status !== 'verifying') continue
+            if (verifyPassed) {
+              params.stateMachine.transitionTask(
+                depTask.task_id,
+                'succeeded',
+                'dag_verification_gate_passed',
+                actorId,
+                {
+                  fencing_token: depTask.fencing_token,
+                  independent_verified: true,
+                },
+              )
+            } else {
+              params.stateMachine.transitionTask(
+                depTask.task_id,
+                'failed',
+                'dag_verification_gate_failed',
+                actorId,
+                {
+                  fencing_token: depTask.fencing_token,
+                },
+              )
+            }
+          }
         }
 
         if (params.loopLog) {
@@ -324,6 +420,7 @@ export class PipelineDaemon {
   private readonly baseUrl: string
   private readonly fetchFn: typeof fetch
   private timer: ReturnType<typeof setInterval> | null = null
+  private inFlight = false
 
   constructor(private readonly opts: PipelineDaemonOptions) {
     this.baseUrl = opts.dashboardBaseUrl.replace(/\/+$/, '')
@@ -405,12 +502,13 @@ export class PipelineDaemon {
       }
     }
 
-    // 4. Atomic idempotent claim on Dashboard
-    const runId = `run-${randomUUID().slice(0, 8)}`
+    // 4. Atomic idempotent claim on Dashboard (deterministic run_id based on action_item_id/ticket_id)
+    const runIdSeed = `${item.item_id}:${item.ticket_id ?? ''}`
+    const deterministicRunId = `run-${createHash('sha256').update(runIdSeed).digest('hex').slice(0, 12)}`
     const idempotencyKey = `claim:${item.item_id}:${this.opts.runnerId}`
     const claimBody = ActionCenterClaimSchema.parse({
       runner_id: this.opts.runnerId,
-      run_id: runId,
+      run_id: deterministicRunId,
       idempotency_key: idempotencyKey,
     })
 
@@ -433,6 +531,7 @@ export class PipelineDaemon {
     }
 
     const claimData = (await claimRes.json()) as { ticket_id?: string; run_id?: string }
+    const runId = claimData.run_id?.trim() || deterministicRunId
     const ticketId = claimData.ticket_id ?? item.ticket_id ?? `TK-${item.item_id}`
 
     // 5. Persist claim & create PipelineRun atomically
@@ -440,10 +539,15 @@ export class PipelineDaemon {
       const now = new Date().toISOString()
       this.opts.store.db
         .prepare(
-          `INSERT INTO claimed_action_items (item_id, idempotency_key, run_id, ticket_id, claimed_at)
+          `INSERT OR IGNORE INTO claimed_action_items (item_id, idempotency_key, run_id, ticket_id, claimed_at)
            VALUES (?, ?, ?, ?, ?)`,
         )
         .run(item.item_id, idempotencyKey, runId, ticketId, now)
+
+      const existingRun = this.opts.stateMachine.getRun(runId)
+      if (existingRun) {
+        return existingRun
+      }
 
       const created = this.opts.stateMachine.createRun({
         run_id: runId,
@@ -481,8 +585,19 @@ export class PipelineDaemon {
     if (this.timer) return
     const interval = this.opts.pollIntervalMs ?? 120_000
     this.timer = setInterval(() => {
+      if (this.inFlight) return
+      this.inFlight = true
       void this.pollOnce()
+        .catch((err) => {
+          this.opts.onPollError?.(err)
+        })
+        .finally(() => {
+          this.inFlight = false
+        })
     }, interval)
+    if (typeof (this.timer as { unref?: () => void }).unref === 'function') {
+      ;(this.timer as { unref: () => void }).unref()
+    }
   }
 
   public stop(): void {

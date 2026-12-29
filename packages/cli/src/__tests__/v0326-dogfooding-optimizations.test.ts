@@ -3,15 +3,15 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { parseYaml } from '../core/yaml.js'
 import { runCli } from '../index.js'
-import { renderAgentChatTsxSource } from '../services/agent-chat-react.js'
+import { renderAgentChatTsxSource } from '../services/project/agent-chat-react.js'
 import {
   CREDITS_LEDGER_SQL_SCHEMA_CANONICAL,
   EMAIL_SUBSCRIBERS_SQL_SCHEMA_CANONICAL,
   WORKSPACE_FS_SQL_SCHEMA_CANONICAL,
-} from '../services/capabilities.js'
+} from '../services/project/capabilities/index.js'
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..')
 
@@ -99,10 +99,13 @@ describe('v0.3.26 dogfooding CLI optimizations', () => {
       files_written: string[]
       capabilities: string[]
     }
-    expect(addData.state).toBe('installed')
+    // Scaffolds SQL + server/credits.ts, but custom minimal server lacks server/commerce.ts & enabled -> honestly reports 'declared' and leaves server/index.ts untouched
+    expect(addData.state).toBe('declared')
     expect(addData.already_enabled).toBe(false)
     expect(addData.migration_file).toBe('database/migrations/0006_kit_credits_ledger.sql')
     expect(addData.capabilities).toContain('credits')
+    expect(readFileSync(join(appDir, 'server', 'index.ts'), 'utf8')).not.toContain("app.get('/api/credits'")
+    expect(readFileSync(join(appDir, 'server', 'index.ts'), 'utf8')).not.toContain('./commerce')
 
     const sql = readFileSync(
       join(appDir, 'database', 'migrations', '0006_kit_credits_ledger.sql'),
@@ -276,20 +279,35 @@ describe('v0.3.26 dogfooding CLI optimizations', () => {
     expect(legacyData.files_written.some((f) => f.includes('workspace_fs'))).toBe(false)
   })
 
-  it('aliases qa seo-audit -> qa seo and qa sdk-audit -> doctor --scope contract with polite notices', async () => {
+  it('rejects removed qa seo-audit / qa sdk-audit aliases under v0.5.0 zero-compatibility and runs canonical project qa seo & doctor --scope contract', async () => {
+    for (const retiredArgv of [
+      ['qa', 'seo-audit', '--json'],
+      ['project', 'qa', 'seo-audit', '--json'],
+    ]) {
+      const res = await runCli(retiredArgv, { cwd: REPO_ROOT })
+      expect(res.exitCode, retiredArgv.join(' ')).toBe(EXIT_CODES.INVALID_ARGS)
+      expect(res.result.envelope.error?.code, retiredArgv.join(' ')).toBe('UNKNOWN_COMMAND')
+      expect(res.result.envelope.error?.hint, retiredArgv.join(' ')).toContain('aisaaskit project qa seo')
+    }
+
+    for (const retiredArgv of [
+      ['qa', 'sdk-audit', '--json'],
+      ['project', 'qa', 'sdk-audit', '--json'],
+    ]) {
+      const res = await runCli(retiredArgv, { cwd: REPO_ROOT })
+      expect(res.exitCode, retiredArgv.join(' ')).toBe(EXIT_CODES.INVALID_ARGS)
+      expect(res.result.envelope.error?.code, retiredArgv.join(' ')).toBe('UNKNOWN_COMMAND')
+    }
+
     const seoRes = await runCli(
-      ['qa', 'seo-audit', '--dir', join(REPO_ROOT, 'templates', 'tool-first'), '--json'],
+      ['project', 'qa', 'seo', '--dir', join(REPO_ROOT, 'templates', 'tool-first'), '--json'],
       { cwd: REPO_ROOT },
     )
-    expect(seoRes.result.envelope.command_id).toBe('qa.seo')
+    expect(seoRes.result.envelope.command_id).toBe('project.qa.seo')
     expect(seoRes.exitCode).toBe(EXIT_CODES.OK)
-    expect(seoRes.result.envelope.notices.join('\n')).toContain('aisaaskit qa seo')
-    expect(seoRes.stderr).toContain('aisaaskit qa seo')
 
-    const sdkRes = await runCli(['qa', 'sdk-audit', '--json'], { cwd: REPO_ROOT })
+    const sdkRes = await runCli(['doctor', '--scope', 'contract', '--json'], { cwd: REPO_ROOT })
     expect(sdkRes.result.envelope.command_id).toBe('base.doctor')
     expect((sdkRes.result.envelope.data as { scope?: string })?.scope).toBe('contract')
-    expect(sdkRes.result.envelope.notices.join('\n')).toContain('aisaaskit doctor --scope contract')
-    expect(sdkRes.stderr).toContain('aisaaskit doctor --scope contract')
   })
 })

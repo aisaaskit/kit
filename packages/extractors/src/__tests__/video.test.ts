@@ -256,6 +256,22 @@ describe('createVideoExtractor', () => {
     expect(res.attempts[0]).toMatchObject({ provider: 'oembed', skipped: true })
     expect(res.attempts[1]).toMatchObject({ provider: 'custom_ig', ok: true })
   })
+
+  it('returns { ok: false, error } without throwing when extract() receives empty or invalid URLs', async () => {
+    const extractor = createVideoExtractor({
+      providers: [createOEmbedVideoProvider()],
+      fetchImpl: vi.fn(async () => jsonResp({})),
+    })
+
+    for (const bad of ['', '   ', 'javascript:alert(1)', 'https://user:pass@www.tiktok.com/@a/video/7493123456789012345']) {
+      const res = await extractor.extract(bad)
+      expect(res.ok).toBe(false)
+      expect(res.video).toBeNull()
+      expect(res.attempts).toEqual([])
+      expect(typeof res.error).toBe('string')
+      expect(res.error!.length).toBeGreaterThan(0)
+    }
+  })
 })
 
 describe('cleanShareTextUrl & normalizeSocialVideoUrl', () => {

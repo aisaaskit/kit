@@ -4,8 +4,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { it, expect } from 'vitest'
 import { runCli } from '../index.js'
-import { runBusinessJourney } from '../services/business-journey.js'
-import { auditHtmlDocument } from '../services/seo-audit.js'
+import { runBusinessJourney } from '../services/project/business-journey.js'
+import { auditHtmlDocument } from '../services/project/seo-audit.js'
 
 it('checks both HTTP robots headers and meta directives against the target environment', async () => {
   const server = createServer((req, res) => {
@@ -18,7 +18,7 @@ it('checks both HTTP robots headers and meta directives against the target envir
     if (!addr || typeof addr === 'string') throw Error('Missing port')
     const smoke = async (path: string, env: string) => {
       const url = 'http://127.0.0.1:' + addr.port + path
-      const result = await runCli(['qa', 'smoke', '--url', url, '--env', env, '--json'])
+      const result = await runCli(['project', 'qa', 'smoke', '--url', url, '--env', env, '--json'])
       return JSON.parse(result.stdout).data.checks.find((c: { id: string }) => c.id === 'smoke.noindex')
     }
     expect(await smoke('/hidden', 'production')).toMatchObject({
@@ -57,7 +57,7 @@ it('runs an explicitly selected project journey, enforcing nonempty and unique s
     ).rejects.toThrow()
     await expect(execute('process.exit(1)')).rejects.toThrow()
     const remote = await runCli([
-      'qa',
+      'project', 'qa',
       'walkthrough',
       '--url',
       'https://example.com',

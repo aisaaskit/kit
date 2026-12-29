@@ -29,6 +29,7 @@ import {
   CrossLoopArbitrator,
   DashboardHttpClient,
   deriveEvalDatasetFromLoopLogs,
+  deriveGraphNodeIdsFromCommand,
   deriveGraphNodeIdsFromPaths,
   evaluateScopedRepairEvidenceGate,
   extractVendorModelFamily,
@@ -54,7 +55,7 @@ import {
   verifyHumanApprovalToken,
   withLeaseRenewal,
 } from '../src/index.js'
-import { execute as executePatrol } from '../plugins/patrol/entry.mjs'
+import { execute as executePatrol } from '../entry.mjs'
 
 const tempDirs: string[] = []
 function makeTempDir(prefix = 'aisaas-2pc-sec-'): string {
@@ -680,12 +681,18 @@ describe('Batch 1: Unified Execution Brain, Fencing Lease Safety, Host 2PC & Mul
       'utf8',
     )
 
-    const runOut = await executePatrol('patrol.run', {
+    const runOut = await executePatrol('ops.patrol.run', {
       cwd: dir,
+      taskExecutor: async ({ task }: { task: { task_id: string } }) => ({
+        outcome: 'succeeded' as const,
+        verdict: 'passed' as const,
+        artifact_digest: `sha256:${task.task_id}`,
+        evidence_refs: [`evidence://${task.task_id}`],
+      }),
       flags: {
         app: 'demo-app',
         env: 'local',
-        workflow: 'wf-saas-qa-repair',
+        workflow: 'aisaaskit-loop-qa',
         autonomy: 'A2',
         'agents-config': agentsYaml,
         'state-dir': stateDir,
@@ -698,7 +705,7 @@ describe('Batch 1: Unified Execution Brain, Fencing Lease Safety, Host 2PC & Mul
 
     // Verify --env all and --max-concurrent are forwarded cleanly by patrol.daemon
     let capturedArgv: string[] = []
-    await executePatrol('patrol.daemon', {
+    await executePatrol('ops.patrol.daemon', {
       flags: {
         env: 'all',
         once: true,
@@ -778,7 +785,7 @@ describe('Batch 1: Unified Execution Brain, Fencing Lease Safety, Host 2PC & Mul
     const appsJson = join(root, 'apps.json')
     writeFileSync(
       appsJson,
-      JSON.stringify({ apps: { shopguard: { app_id: 'shopguard', local_dir: repoDir } } }),
+      JSON.stringify({ apps: { dtcshield: { app_id: 'dtcshield', local_dir: repoDir } } }),
       'utf8',
     )
 
@@ -786,7 +793,7 @@ describe('Batch 1: Unified Execution Brain, Fencing Lease Safety, Host 2PC & Mul
       tickets: [
         makeTicket({
           ticket_id: 'TK-timeout-ghost',
-          project_id: 'shopguard',
+          project_id: 'dtcshield',
           env: 'production',
           priority: 'P1',
         }),
@@ -830,11 +837,11 @@ describe('Batch 1: Unified Execution Brain, Fencing Lease Safety, Host 2PC & Mul
       const summary = await runDaemonTick({
         client,
         runnerId: 'runner-reconcile',
-        smokeUrl: 'https://shopguard.com',
+        smokeUrl: 'https://dtcshield.com',
         autonomy: 'A2',
         executor: 'agy',
         env: 'production',
-        projectId: 'shopguard',
+        projectId: 'dtcshield',
         stateDir,
         worktreeBaseDir: wtBase,
         appsConfigPath: appsJson,
@@ -958,12 +965,12 @@ describe('Batch 1: Unified Execution Brain, Fencing Lease Safety, Host 2PC & Mul
         projectId: 'demo',
         inMemoryStore: true,
         qaRunner: async (url) => ({
-          command_id: 'qa.smoke',
+          command_id: 'project.qa.smoke',
           ok: true,
           status: 'completed',
           verdict: 'passed',
           duration_ms: 10,
-          command: 'aisaaskit qa smoke',
+          command: 'aisaaskit project qa smoke',
           data: { url, status_code: 200, passed: true, checks: [], metrics: {} },
           error: null,
         }),
@@ -1418,7 +1425,7 @@ describe('Batch 2: Prompt Injection Sandbox, Playbook Auto-Load, Telemetry Fidel
       backend.seedTicket({
         ticket_id: `TK-${ticketType}`,
         type: ticketType,
-        project_id: 'adpulse',
+        project_id: 'anglecue',
         env: 'production',
         status: 'ready',
         priority: 'P2',
@@ -1429,7 +1436,7 @@ describe('Batch 2: Prompt Injection Sandbox, Playbook Auto-Load, Telemetry Fidel
       })
       const checkout = await handoffClient.checkoutTicket({
         ticket_id: `TK-${ticketType}`,
-        project_id: 'adpulse',
+        project_id: 'anglecue',
         runner_id: 'runner-1',
         agent_id: 'growth-ag-1',
         model_profile_id: 'gemini-4-neon-medium',
@@ -1443,11 +1450,11 @@ describe('Batch 2: Prompt Injection Sandbox, Playbook Auto-Load, Telemetry Fidel
     // 1. Read-only / playbook-sanctioned wrangler commands produce 0 L2 CLI friction
     const sanctioned = [
       'npx wrangler whoami',
-      'wrangler deployments list --name shopguard',
-      'wrangler d1 execute shopguard-db --remote --command "SELECT count(*) FROM events WHERE is_qa = 0"',
-      'wrangler tail shopguard --format json',
+      'wrangler deployments list --name dtcshield',
+      'wrangler d1 execute dtcshield-db --remote --command "SELECT count(*) FROM events WHERE is_qa = 0"',
+      'wrangler tail dtcshield --format json',
       'wrangler rollback 8f0f9d2a-1111-4444-8888-abcdef123456 --config wrangler.jsonc',
-      'aisaaskit growth cred exec --keys CF_TOKEN --env production --cmd "wrangler d1 info prod_db"',
+      'aisaaskit console cred exec --keys CF_TOKEN --env production --cmd "wrangler d1 info prod_db"',
     ]
     for (const cmd of sanctioned) {
       expect(classifyCommandFriction(cmd, 0), `Expected 0 friction for: ${cmd}`).toEqual([])
@@ -1459,14 +1466,14 @@ describe('Batch 2: Prompt Injection Sandbox, Playbook Auto-Load, Telemetry Fidel
 
     // 2. Expanded PII & secret redaction (/root/..., 40-char CF token, pdl_*, re_*, rk_*/whsec_*, 1//0*, Ed25519)
     const leaky = [
-      '/' + 'root/repos/aisaas/packages/cli',
+      '/root/repos/aisaas/packages/cli',
       'CF=Ab9Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9St0Uv1Wx2Yz3A',
-      'pdl_' + 'live_apikey_1234567890abcdef123456',
-      're_' + '98765432_abcdefghijklmnopqrstuvwx',
-      'rk_' + 'live_51NabcDEF1234567890ghijklMNOP',
-      'whsec_' + '1234567890abcdef1234567890abcdef',
-      '1//' + '0gABCDEF1234567890-_zyxwvutsrqponmlkjihgfedcba',
-      '-----BEGIN ' + 'PRIVATE KEY----- MC4CAQAwBQYDK2VwBCIEID1234567890 -----END PRIVATE KEY-----',
+      'pdl_live_apikey_1234567890abcdef123456',
+      're_98765432_abcdefghijklmnopqrstuvwx',
+      ['rk', 'live', '51NabcDEF1234567890ghijklMNOP'].join('_'),
+      'whsec_1234567890abcdef1234567890abcdef',
+      '1//0gABCDEF1234567890-_zyxwvutsrqponmlkjihgfedcba',
+      '-----BEGIN PRIVATE KEY----- MC4CAQAwBQYDK2VwBCIEID1234567890 -----END PRIVATE KEY-----',
     ].join(' ')
     const redacted = sanitizeCommandSignal(leaky, 800)
     expect(redacted).toContain('~/repos/aisaas/packages/cli')
@@ -1490,6 +1497,8 @@ describe('Batch 2: Prompt Injection Sandbox, Playbook Auto-Load, Telemetry Fidel
         'worker/routes/api/checkout.ts',
         'packages/kit/src/components/HeroBanner.tsx',
         'db/migrations/0004_init.sql',
+        'services/sandbox-runner/src/server.ts',
+        'server/services/billing.ts',
       ]),
     ).toEqual(
       expect.arrayContaining([
@@ -1497,8 +1506,13 @@ describe('Batch 2: Prompt Injection Sandbox, Playbook Auto-Load, Telemetry Fidel
         'api:/api/checkout',
         'component:HeroBanner',
         'db:0004_init',
+        'module:sandbox-runner',
+        'action:billing',
       ]),
     )
+    expect(
+      deriveGraphNodeIdsFromCommand('pnpm vitest run services/sandbox-runner/src/server.ts'),
+    ).toEqual(['module:sandbox-runner'])
 
     // 4. posix.normalize protection zone blocks ../ path traversal and protects orchestrator, references, scripts, tests
     const traversalTargets = [
@@ -1522,7 +1536,7 @@ describe('Batch 2: Prompt Injection Sandbox, Playbook Auto-Load, Telemetry Fidel
       schema_version: '1.0',
       log_id: id,
       loop_id: 'L1_saas_qa_repair',
-      workflow_id: 'wf-saas-qa-repair',
+      workflow_id: 'aisaaskit-loop-qa',
       project_id: projectId,
       env: 'sandbox',
       ticket_id: `tk-${id}`,
@@ -1548,12 +1562,12 @@ describe('Batch 2: Prompt Injection Sandbox, Playbook Auto-Load, Telemetry Fidel
     })
 
     const ds = deriveEvalDatasetFromLoopLogs([
-      mkLog('1', 'shopguard', 'detect', 'failed', 'BROKEN_CANONICAL', '2026-12-20T01:00:00.000Z'),
-      mkLog('2', 'shopguard', 'verify', 'completed', null, '2026-12-20T02:00:00.000Z'),
+      mkLog('1', 'dtcshield', 'detect', 'failed', 'BROKEN_CANONICAL', '2026-12-20T01:00:00.000Z'),
+      mkLog('2', 'dtcshield', 'verify', 'completed', null, '2026-12-20T02:00:00.000Z'),
       // Same (project_id, failure_code) recurs AFTER verified fix -> must increment recurred_same_root_cause!
-      mkLog('3', 'shopguard', 'detect', 'failed', 'BROKEN_CANONICAL', '2026-12-21T01:00:00.000Z'),
+      mkLog('3', 'dtcshield', 'detect', 'failed', 'BROKEN_CANONICAL', '2026-12-21T01:00:00.000Z'),
       // Different failure_code -> not a recurrence
-      mkLog('4', 'shopguard', 'detect', 'failed', 'CLS_SHIFT', '2026-12-21T03:00:00.000Z'),
+      mkLog('4', 'dtcshield', 'detect', 'failed', 'CLS_SHIFT', '2026-12-21T03:00:00.000Z'),
     ])
     expect(ds.recurred_same_root_cause).toBe(1)
     expect(ds.completed_observation_findings).toBeGreaterThanOrEqual(1)
@@ -1585,7 +1599,7 @@ describe('Batch 2: Prompt Injection Sandbox, Playbook Auto-Load, Telemetry Fidel
     )
 
     // Baseline eval run in real isolated worktree -> 0/5 pass before skill upgrade
-    const baseEval = await executePatrol('patrol.eval.run', {
+    const baseEval = await executePatrol('ops.patrol.eval.run', {
       cwd: repoDir,
       flags: {
         suite: 'skill-worktree-suite',
@@ -1607,7 +1621,7 @@ describe('Batch 2: Prompt Injection Sandbox, Playbook Auto-Load, Telemetry Fidel
       JSON.stringify({
         proposal_id: 'evp-wt-1',
         status: 'pending',
-        target_workflow: 'wf-saas-qa-repair',
+        target_workflow: 'aisaaskit-loop-qa',
         target_skill: 'aisaaskit-dev',
         touched_paths: ['skills/aisaaskit-dev/SKILL.md'],
         candidate_files: {
@@ -1623,7 +1637,7 @@ describe('Batch 2: Prompt Injection Sandbox, Playbook Auto-Load, Telemetry Fidel
       'utf8',
     )
 
-    const evolveTestOut = await executePatrol('patrol.evolve.test', {
+    const evolveTestOut = await executePatrol('ops.patrol.evolve.test', {
       cwd: repoDir,
       flags: {
         id: 'evp-wt-1',
@@ -1641,7 +1655,7 @@ describe('Batch 2: Prompt Injection Sandbox, Playbook Auto-Load, Telemetry Fidel
     setTempEnv('AISAAS_APPROVAL_SIGNING_SECRET', 'super-strong-hmac-signing-secret-2026')
 
     // Plain 8+ char string (old weak check) MUST BE REJECTED!
-    const forgedPlain = await executePatrol('patrol.evolve.promote', {
+    const forgedPlain = await executePatrol('ops.patrol.evolve.promote', {
       cwd: repoDir,
       flags: {
         id: 'evp-wt-1',
@@ -1659,7 +1673,7 @@ describe('Batch 2: Prompt Injection Sandbox, Playbook Auto-Load, Telemetry Fidel
       proposalId: 'evp-other-999',
       secret: 'super-strong-hmac-signing-secret-2026',
     })
-    const wrongPropRes = await executePatrol('patrol.evolve.promote', {
+    const wrongPropRes = await executePatrol('ops.patrol.evolve.promote', {
       cwd: repoDir,
       flags: {
         id: 'evp-wt-1',
@@ -1695,7 +1709,7 @@ describe('Batch 2: Prompt Injection Sandbox, Playbook Auto-Load, Telemetry Fidel
     })
     expect(tamperedHmacCheck.valid).toBe(false)
     expect(tamperedHmacCheck.reason).toContain('HMAC-SHA256')
-    const tamperedHmacPromote = await executePatrol('patrol.evolve.promote', {
+    const tamperedHmacPromote = await executePatrol('ops.patrol.evolve.promote', {
       cwd: repoDir,
       flags: {
         id: 'evp-wt-1',
@@ -1720,7 +1734,7 @@ describe('Batch 2: Prompt Injection Sandbox, Playbook Auto-Load, Telemetry Fidel
       secret: 'super-strong-hmac-signing-secret-2026',
     })
     expect(wrongSecretCheck.valid).toBe(false)
-    const wrongSecretPromote = await executePatrol('patrol.evolve.promote', {
+    const wrongSecretPromote = await executePatrol('ops.patrol.evolve.promote', {
       cwd: repoDir,
       flags: {
         id: 'evp-wt-1',
@@ -1760,7 +1774,7 @@ describe('Batch 2: Prompt Injection Sandbox, Playbook Auto-Load, Telemetry Fidel
     expect(tamperedEdCheck.valid).toBe(false)
     expect(tamperedEdCheck.reason).toContain('Ed25519')
     setTempEnv('AISAAS_APPROVAL_PUBLIC_KEY', pubPem)
-    const tamperedEdPromote = await executePatrol('patrol.evolve.promote', {
+    const tamperedEdPromote = await executePatrol('ops.patrol.evolve.promote', {
       cwd: repoDir,
       flags: {
         id: 'evp-wt-1',
@@ -1788,7 +1802,7 @@ describe('Batch 2: Prompt Injection Sandbox, Playbook Auto-Load, Telemetry Fidel
     })
     expect(expiredCheck.valid).toBe(false)
     expect(expiredCheck.reason).toContain('expired')
-    const expiredPromote = await executePatrol('patrol.evolve.promote', {
+    const expiredPromote = await executePatrol('ops.patrol.evolve.promote', {
       cwd: repoDir,
       flags: {
         id: 'evp-wt-1',
@@ -1808,7 +1822,7 @@ describe('Batch 2: Prompt Injection Sandbox, Playbook Auto-Load, Telemetry Fidel
       secret: 'super-strong-hmac-signing-secret-2026',
       approver: 'principal-maintainer',
     })
-    const promoted = await executePatrol('patrol.evolve.promote', {
+    const promoted = await executePatrol('ops.patrol.evolve.promote', {
       cwd: repoDir,
       flags: {
         id: 'evp-wt-1',
@@ -1830,12 +1844,13 @@ describe('Batch 2: Prompt Injection Sandbox, Playbook Auto-Load, Telemetry Fidel
     expect(lockDoc.skills['aisaaskit-dev']?.proposal_id).toBe('evp-wt-1')
     expect(lockDoc.skills['aisaaskit-dev']?.digest).toMatch(/^sha256:/)
 
-    // Rollback updates aisaas.lock back to 1.0.0 cleanly
-    const rolledBack = await executePatrol('patrol.evolve.rollback', {
+    // Rollback updates aisaas.lock back to 1.0.0 cleanly with verifiable --to-digest
+    const rolledBack = await executePatrol('ops.patrol.evolve.rollback', {
       cwd: repoDir,
       flags: {
         workflow: 'aisaaskit-dev',
         'to-version': '1.0.0',
+        'to-digest': 'sha256:111111111111111111111111',
         env: 'local',
         'lock-file': lockFilePath,
         'state-dir': stateDir,

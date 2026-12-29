@@ -2,12 +2,12 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { createCliRuntime, runCli } from '../index.js'
 import {
   inspectDeprecatedDashboardServiceBindings,
   patchDeprecatedDashboardServiceBinding,
-} from '../services/env.js'
+} from '../services/project/env/index.js'
 
 const tempDirs: string[] = []
 function makeTempDir(prefix: string): string {
@@ -69,7 +69,7 @@ describe('v0.2.14 TK-b1cfe9a8b163 / TK-6121a07ddcd3 / TK-1f79574ca202', () => {
       const cleanRaw = readFileSync(wranglerPath, 'utf8')
 
       // 1. Clean template config has dashboard_binding_drift=false
-      const cleanCheck = await runCli(['env', 'check', '--env', 'sandbox', '--dir', appDir, '--json'])
+      const cleanCheck = await runCli(['project', 'env', 'check', '--env', 'sandbox', '--dir', appDir, '--json'])
       expect(cleanCheck.exitCode).toBe(EXIT_CODES.OK)
       const cleanData = JSON.parse(cleanCheck.stdout).data as {
         dashboard_binding_drift: boolean
@@ -86,7 +86,7 @@ describe('v0.2.14 TK-b1cfe9a8b163 / TK-6121a07ddcd3 / TK-1f79574ca202', () => {
       expect(driftedRaw).not.toBe(cleanRaw)
       writeFileSync(wranglerPath, driftedRaw, 'utf8')
 
-      const driftCheck = await runCli(['env', 'check', '--env', 'sandbox', '--dir', appDir, '--json'])
+      const driftCheck = await runCli(['project', 'env', 'check', '--env', 'sandbox', '--dir', appDir, '--json'])
       expect(driftCheck.exitCode).toBe(EXIT_CODES.OK)
       const driftEnv = JSON.parse(driftCheck.stdout) as {
         notices: string[]
@@ -132,7 +132,7 @@ service = "aisaas-dashboard"
         'utf8',
       )
 
-      const tomlCheck = await runCli(['env', 'check', '--env', 'sandbox', '--dir', tomlDir, '--json'])
+      const tomlCheck = await runCli(['project', 'env', 'check', '--env', 'sandbox', '--dir', tomlDir, '--json'])
       expect(tomlCheck.exitCode).toBe(EXIT_CODES.OK)
       const tomlData = JSON.parse(tomlCheck.stdout).data as {
         dashboard_binding_drift: boolean
@@ -234,7 +234,7 @@ service = "aisaas-dashboard"
       expect(inspectDeprecatedDashboardServiceBindings(appDir).bindings).toEqual([])
 
       // 3. Re-running env.check and app.upgrade --dry-run confirms drift is resolved
-      const afterCheck = await runCli(['env', 'check', '--env', 'sandbox', '--dir', appDir, '--json'])
+      const afterCheck = await runCli(['project', 'env', 'check', '--env', 'sandbox', '--dir', appDir, '--json'])
       expect(JSON.parse(afterCheck.stdout).data.dashboard_binding_drift).toBe(false)
 
       const afterDry = await runCli(['project', 'upgrade', '--dir', appDir, '--dry-run', '--json'])
@@ -280,7 +280,7 @@ service = "aisaas-dashboard"
         process.env.AISAAS_WRANGLER_BIN = mockWrangler
 
         // 1. Offline without local keys -> not_configured & null
-        const offlineRes = await runCli(['env', 'check', '--env', 'sandbox', '--dir', appDir, '--json'])
+        const offlineRes = await runCli(['project', 'env', 'check', '--env', 'sandbox', '--dir', appDir, '--json'])
         expect(offlineRes.exitCode).toBe(EXIT_CODES.OK)
         const offlineCreds = JSON.parse(offlineRes.stdout).data.credentials_readiness as {
           paddle_key_prefix_ok: boolean | null
@@ -292,9 +292,7 @@ service = "aisaas-dashboard"
         expect(offlineCreds.paddle_key_inspections).toEqual([])
 
         // 2. With --remote-secrets (names only, no local values) -> unknown_remote_name_only & null
-        const remoteRes = await runCli([
-          'env',
-          'check',
+        const remoteRes = await runCli(['project', 'env', 'check',
           '--env',
           'sandbox',
           '--remote-secrets',
@@ -347,9 +345,7 @@ service = "aisaas-dashboard"
 
         // 3. Mixed: PADDLE_PRICE_ID locally readable in .env.sandbox, while PADDLE_API_KEY is remote-only -> still unknown_remote_name_only & null
         writeFileSync(join(appDir, '.env.sandbox'), 'PADDLE_PRICE_ID=pri_01localprice\n', 'utf8')
-        const mixedRes = await runCli([
-          'env',
-          'check',
+        const mixedRes = await runCli(['project', 'env', 'check',
           '--env',
           'sandbox',
           '--remote-secrets',
@@ -380,9 +376,7 @@ service = "aisaas-dashboard"
           ].join('\n'),
           'utf8',
         )
-        const verifiedRes = await runCli([
-          'env',
-          'check',
+        const verifiedRes = await runCli(['project', 'env', 'check',
           '--env',
           'sandbox',
           '--remote-secrets',
@@ -402,7 +396,7 @@ service = "aisaas-dashboard"
           'PADDLE_API_KEY=pdl_live_apikey_wrong_env_999999\n',
           'utf8',
         )
-        const mismatchRes = await runCli(['env', 'check', '--env', 'sandbox', '--dir', appDir, '--json'])
+        const mismatchRes = await runCli(['project', 'env', 'check', '--env', 'sandbox', '--dir', appDir, '--json'])
         expect(mismatchRes.exitCode).toBe(EXIT_CODES.GATE_FAILED)
         expect(mismatchRes.stdout).not.toContain('pdl_live_apikey_wrong_env_999999')
         const mismatchCreds = JSON.parse(mismatchRes.stdout).data.credentials_readiness as typeof creds
@@ -419,7 +413,7 @@ service = "aisaas-dashboard"
     it('exposes --verify-paddle in env.check schema and reports PADDLE_API_KEY_VALUE_UNAVAILABLE_REMOTELY when key is not locally readable', async () => {
       const appDir = await initSampleApp('Catalog Remote Only')
       const { registry } = createCliRuntime({ cwd: appDir })
-      const spec = registry.getById('env.check')?.spec
+      const spec = registry.getById('project.env.check')?.spec
       const inProps = spec?.inputSchema?.properties as Record<string, { type?: string }> | undefined
       const outProps = spec?.outputSchema?.properties as Record<string, { type?: string }> | undefined
       expect(inProps?.['verify-paddle']?.type).toBe('boolean')
@@ -436,9 +430,7 @@ service = "aisaas-dashboard"
       try {
         process.env.AISAAS_WRANGLER_BIN = mockWrangler
 
-        const res = await runCli([
-          'env',
-          'check',
+        const res = await runCli(['project', 'env', 'check',
           '--env',
           'sandbox',
           '--remote-secrets',
@@ -528,9 +520,7 @@ service = "aisaas-dashboard"
       })
       vi.stubGlobal('fetch', fetchMock)
 
-      const res = await runCli([
-        'env',
-        'check',
+      const res = await runCli(['project', 'env', 'check',
         '--env',
         'sandbox',
         '--verify-paddle',
@@ -595,36 +585,36 @@ service = "aisaas-dashboard"
       ])
     })
 
-    it('flags shared fixture product mismatch (e.g. ShopGuard) and price drift as warning in sandbox and blocking error in production', async () => {
+    it('flags shared fixture product mismatch (e.g. DTCShield) and price drift as warning in sandbox and blocking error in production', async () => {
       const appDir = await initSampleApp('ReturnFlow')
 
       const sdbxKey = 'pdl_sdbx_apikey_fixture_mismatch_123'
       const liveKey = 'pdl_live_apikey_fixture_mismatch_456'
       writeFileSync(
         join(appDir, '.env.sandbox'),
-        `PADDLE_API_KEY=${sdbxKey}\nPADDLE_PRICE_ID=pri_01shared_shopguard\n`,
+        `PADDLE_API_KEY=${sdbxKey}\nPADDLE_PRICE_ID=pri_01shared_dtcshield\n`,
         'utf8',
       )
       writeFileSync(
         join(appDir, '.env.production'),
-        `PADDLE_API_KEY=${liveKey}\nPADDLE_PRICE_ID=pri_01shared_shopguard\n`,
+        `PADDLE_API_KEY=${liveKey}\nPADDLE_PRICE_ID=pri_01shared_dtcshield\n`,
         'utf8',
       )
 
       const fetchMock = vi.fn(async (input: string | URL) => {
         const url = String(input)
         expect(url).toMatch(
-          /^https:\/\/(?:sandbox-api|api)\.paddle\.com\/prices\/pri_01shared_shopguard\?include=product$/,
+          /^https:\/\/(?:sandbox-api|api)\.paddle\.com\/prices\/pri_01shared_dtcshield\?include=product$/,
         )
         return new Response(
           JSON.stringify({
             data: {
-              id: 'pri_01shared_shopguard',
-              product_id: 'pro_01shopguard',
+              id: 'pri_01shared_dtcshield',
+              product_id: 'pro_01dtcshield',
               status: 'active',
               billing_cycle: { interval: 'month', frequency: 1 },
               unit_price: { amount: '2900', currency_code: 'USD' },
-              product: { id: 'pro_01shopguard', name: 'ShopGuard Pro Monthly', status: 'active' },
+              product: { id: 'pro_01dtcshield', name: 'DTCShield Pro Monthly', status: 'active' },
             },
           }),
           { status: 200, headers: { 'content-type': 'application/json' } },
@@ -633,9 +623,7 @@ service = "aisaas-dashboard"
       vi.stubGlobal('fetch', fetchMock)
 
       // 1. Sandbox: warning only (non-blocking)
-      const sbRes = await runCli([
-        'env',
-        'check',
+      const sbRes = await runCli(['project', 'env', 'check',
         '--env',
         'sandbox',
         '--verify-paddle',
@@ -663,10 +651,10 @@ service = "aisaas-dashboard"
       expect(sbEnv.data.paddle_catalog_check.checked).toBe(true)
       expect(sbEnv.data.paddle_catalog_check.api_base_url).toBe('https://sandbox-api.paddle.com')
       expect(sbEnv.data.paddle_catalog_check.prices[0]?.app_name_match).toBe(false)
-      expect(sbEnv.data.paddle_catalog_check.prices[0]?.product_name).toBe('ShopGuard Pro Monthly')
+      expect(sbEnv.data.paddle_catalog_check.prices[0]?.product_name).toBe('DTCShield Pro Monthly')
       expect(sbEnv.data.paddle_catalog_check.errors).toEqual([])
       expect(
-        sbEnv.data.paddle_catalog_check.warnings.some((w) => w.includes('ShopGuard Pro Monthly')),
+        sbEnv.data.paddle_catalog_check.warnings.some((w) => w.includes('DTCShield Pro Monthly')),
       ).toBe(true)
       expect(
         sbEnv.data.findings.some(
@@ -680,9 +668,7 @@ service = "aisaas-dashboard"
       ).toBe(true)
 
       // 2. Production: calls api.paddle.com and blocks with GATE_FAILED!
-      const prodRes = await runCli([
-        'env',
-        'check',
+      const prodRes = await runCli(['project', 'env', 'check',
         '--env',
         'production',
         '--verify-paddle',
@@ -699,7 +685,7 @@ service = "aisaas-dashboard"
       expect(prodData.paddle_catalog_check.prices[0]?.app_name_match).toBe(false)
       expect(prodData.paddle_catalog_check.warnings).toEqual([])
       expect(
-        prodData.paddle_catalog_check.errors.some((e) => e.includes('ShopGuard Pro Monthly')),
+        prodData.paddle_catalog_check.errors.some((e) => e.includes('DTCShield Pro Monthly')),
       ).toBe(true)
       expect(
         prodData.findings.some(
@@ -734,9 +720,7 @@ service = "aisaas-dashboard"
         ),
       )
 
-      const res = await runCli([
-        'env',
-        'check',
+      const res = await runCli(['project', 'env', 'check',
         '--env',
         'sandbox',
         '--verify-paddle',

@@ -7,9 +7,15 @@ import { app, enrichPortalHtml, isKnownPortalRoute } from '../server/index.js'
 import { HOME_FAQS } from '../web/src/data/home.js'
 import { render } from '../web/src/entry-server.js'
 import {
+  attachPortalGameIframe,
+  bindPortalGameLifecycle,
+  buildPortalAdSnippet,
+} from '../web/src/lib/game-sdk.js'
+import {
   DEFAULT_INDEXABLE_ROBOTS,
   getPlayNextGames,
   normalizePortalRobots,
+  resolveTargetEnv,
   type PortalCatalog,
 } from '../web/src/lib/portal.js'
 
@@ -28,6 +34,31 @@ function extractJsonLdTypes(html: string): string[] {
   return types
 }
 
+const HTML_ENTITIES: Record<string, string> = {
+  '&amp;': '&',
+  '&#x27;': "'",
+  '&#39;': "'",
+  '&apos;': "'",
+  '&quot;': '"',
+  '&lt;': '<',
+  '&gt;': '>',
+}
+
+/** First <h1> text with React SSR text-boundary comments (`<!-- -->`), tags removed, and HTML entities decoded. */
+function h1Text(html: string): string | null {
+  const match = /<h1\b[^>]*>([\s\S]*?)<\/h1>/i.exec(html)
+  if (!match) return null
+  return match[1]
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<[^>]+>/g, '')
+    .replace(
+      /&(?:amp|#x27|#39|apos|quot|lt|gt);/gi,
+      (entity) => HTML_ENTITIES[entity.toLowerCase()] ?? entity,
+    )
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
 describe('{{APP_SLUG}} game-portal server & SEO', () => {
   it('enriches play page as noindex, follow in production with isomorphic React SSR', () => {
     const html = enrichPortalHtml(
@@ -38,7 +69,7 @@ describe('{{APP_SLUG}} game-portal server & SEO', () => {
     )
     expect(html).toContain('<meta name="robots" content="noindex, follow" />')
     expect(html).toContain('<link rel="canonical" href="https://{{DOMAIN}}/games/water-sort-alchemy/play/" />')
-    expect(html).toMatch(/<h1\b[^>]*>Play Water Sort Alchemy<\/h1>/)
+    expect(h1Text(html)).toBe('Play Water Sort Alchemy')
     expect(html).not.toContain('ssr-shell')
   })
 
@@ -53,6 +84,15 @@ describe('{{APP_SLUG}} game-portal server & SEO', () => {
       '<meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1" />',
     )
     expect(guideHtml).toContain('<link rel="canonical" href="https://{{DOMAIN}}/games/water-sort-alchemy/" />')
+    expect(guideHtml).toContain('<meta property="og:url" content="https://{{DOMAIN}}/games/water-sort-alchemy/" />')
+    expect(guideHtml).toContain('<meta property="og:title" content="Water Sort Alchemy — Guide &amp; Play | {{APP_NAME}}" />')
+    expect(guideHtml).toContain('<meta name="twitter:title" content="Water Sort Alchemy — Guide &amp; Play | {{APP_NAME}}" />')
+    expect(guideHtml).toContain(
+      '<meta property="og:description" content="Pour elemental potions between glass flasks until every tube holds a single pure color." />',
+    )
+    expect(guideHtml).toContain(
+      '<meta name="twitter:description" content="Pour elemental potions between glass flasks until every tube holds a single pure color." />',
+    )
     expect(extractJsonLdTypes(guideHtml)).toEqual(['VideoGame', 'FAQPage', 'BreadcrumbList'])
 
     const solverHtml = enrichPortalHtml(
@@ -85,7 +125,7 @@ describe('{{APP_SLUG}} game-portal server & SEO', () => {
       '<meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1" />',
     )
     expect(aboutHtml).toContain('<link rel="canonical" href="https://{{DOMAIN}}/about/" />')
-    expect(aboutHtml).toMatch(new RegExp(`<h1\\b[^>]*>About ${catalog.site_name}</h1>`))
+    expect(h1Text(aboutHtml)).toBe(`About ${catalog.site_name}`)
   })
 
   it('renders >= 75 visible SSR words and valid SEO head on all trust/info routes', () => {
@@ -99,7 +139,7 @@ describe('{{APP_SLUG}} game-portal server & SEO', () => {
     for (const route of infoRoutes) {
       const html = enrichPortalHtml(indexHtml, route.path, false, render(route.path))
       expect(html).toContain(`<link rel="canonical" href="${route.canonical}" />`)
-      expect(html).toMatch(new RegExp(`<h1\\b[^>]*>${route.h1}</h1>`))
+      expect(h1Text(html)).toBe(route.h1)
       expect(html).toContain('rel="icon"')
       const titleMatch = /<title>([\s\S]*?)<\/title>/i.exec(html)
       expect(titleMatch).not.toBeNull()
@@ -126,7 +166,7 @@ describe('{{APP_SLUG}} game-portal server & SEO', () => {
       render('/does-not-exist'),
     )
     expect(unknownHtml).toContain('<meta name="robots" content="noindex, nofollow" />')
-    expect(unknownHtml).toMatch(/<h1\b[^>]*>Page Not Found<\/h1>/)
+    expect(h1Text(unknownHtml)).toBe('Page Not Found')
 
     const res = await app.request(
       'https://example.test/does-not-exist',
@@ -247,5 +287,51 @@ describe('{{APP_SLUG}} game-portal server & SEO', () => {
     expect(slugs).not.toContain('water-sort-alchemy')
     expect(next.every((g) => !g.archived && Boolean(g.slug))).toBe(true)
     expect(getPlayNextGames(catalog, 'unknown-game')).toEqual([])
+  })
+
+  it('defaults resolveTargetEnv unknown/empty environment safely to local and wires @aisaaskit/game-sdk ads & iframe host', () => {
+    expect(resolveTargetEnv('')).toBe('local')
+    expect(resolveTargetEnv('staging')).toBe('local')
+    expect(resolveTargetEnv('local')).toBe('local')
+    expect(resolveTargetEnv('sandbox')).toBe('sandbox')
+    expect(resolveTargetEnv('production')).toBe('production')
+
+    const prevEnv = process.env.ENVIRONMENT
+    const prevAisaasEnv = process.env.AISAAS_ENV
+    const prevNoindex = process.env.ROBOTS_NOINDEX
+    try {
+      delete process.env.ENVIRONMENT
+      delete process.env.AISAAS_ENV
+      delete process.env.ROBOTS_NOINDEX
+      expect(resolveTargetEnv()).toBe('local')
+    } finally {
+      if (prevEnv !== undefined) process.env.ENVIRONMENT = prevEnv
+      if (prevAisaasEnv !== undefined) process.env.AISAAS_ENV = prevAisaasEnv
+      if (prevNoindex !== undefined) process.env.ROBOTS_NOINDEX = prevNoindex
+    }
+
+    const normalAd = buildPortalAdSnippet(catalog, catalog.games[0], {
+      publisherId: 'ca-pub-1234567890',
+    })
+    expect(normalAd.enabled).toBe(true)
+    expect(normalAd.provider).toBe('h5_ads')
+
+    const kidsAd = buildPortalAdSnippet(catalog, { kids: true })
+    expect(kidsAd.enabled).toBe(false)
+    expect(kidsAd.reason).toBe('kids_or_school_page_zero_ads')
+
+    const qaAd = buildPortalAdSnippet(catalog, catalog.games[0], { isQaTraffic: true })
+    expect(qaAd.enabled).toBe(false)
+
+    const lifecycle = bindPortalGameLifecycle({}, { env: {} })
+    expect(lifecycle.bridge.host).toBe('headless')
+    lifecycle.unbind()
+
+    const host = attachPortalGameIframe({
+      iframe: { contentWindow: null },
+      allowedOrigins: ['https://games.example.test'],
+    })
+    expect(host.allowedOrigins).toEqual(['https://games.example.test'])
+    host.dispose()
   })
 })

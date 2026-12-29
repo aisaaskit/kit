@@ -1,53 +1,38 @@
 ---
 name: aisaaskit-game-release
-description: L2 release workflow for HTML5 portal and CN mini-game targets (WeChat, Douyin, XHS) covering asset size budgets, gameplay walkthroughs, ad hygiene audits, and qualification-gated publishing.
+description: "[L2 Extension] HTML5 game portal & CN mini-game (WeChat/Douyin/XHS) release: game build, 4MB package budgets, portal channel packs, canvas gameplay QA, ad hygiene audit, and A4-gated publishing. Not for SaaS apps (use aisaaskit-dev)."
 ---
 
-# AISaaS Game & Mini-Game Release Workflow (L2)
+# AISaaS Game & Mini-Game Release (`aisaaskit-game-release`)
 
-Use this workflow when adding, building, packaging, verifying, or preparing a release for HTML5 game portals (Playgama, Poki, CrazyGames, GameDistribution, Itch, Y8, Kongregate) or CN mini-game platforms (WeChat `wx`, Douyin `tt`, Xiaohongshu `xhs`).
+> Layer: **L2** · Role: `specialist` · Stage: **S2–S4 (Game Vertical)** · Kind: `extension` · Entry: `aisaaskit-project-lifecycle`
 
-## Hard Release Invariants
+## 1. When to Use
+- Scaffolding, building, packaging, verifying, or preparing a release for HTML5 game portals (Playgama, Poki, CrazyGames, GameDistribution, Itch, Y8, Kongregate) or CN mini-games (WeChat `wx`, Douyin `tt`, Xiaohongshu `xhs`).
 
-1. **4.00 MB Primary Package Budget**: CN mini-game primary packages (`wx`, `tt`, `xhs`) MUST pass the strict `4.00 MB` budget gate in `aisaaskit game build`. Offload heavy media/levels to subpackages or CDN bundles.
-2. **Channel Strip Hygiene**: External portal packs (`aisaaskit game pack`) MUST strip main-site navigation shells, AdSense scripts, and blocked external font links.
-3. **Single Ad Provider Atomicity & Kids Rule**: Maintain exactly one active `ad_provider`, zero leftover `stripAdsense` residue, valid `ads.txt`, and strictly zero ads on kids/school routes.
-4. **A4 Qualification & Submission Gate**: Official channel submission and qualification actions (software copyright, ICP/ISBN filing, age-rating attestation) are permanently A4 human-gated. Never attempt `--bypass-qualification` or unattended official submission.
+## 2. When NOT to Use (Routing)
+- **Standard tool/AI SaaS development, billing, or Cloudflare deploys** → use `aisaaskit-dev`.
+- **Generic DOM/React UI craft or non-game SEO audits** → use `aisaaskit-ui-craft` or `aisaaskit-seo-geo`.
+- **Cross-site growth experiments and unit economics** → use `aisaaskit-loop-growth`.
 
-## Standard Sequence
+## 3. Core Pipeline & Commands
 
-### 0. Auth Preflight
-- Run `aisaaskit whoami --env <env> --json` for every env this workflow touches (`production` and `sandbox`); purely local steps (`--env local`, `--dir`) can skip.
-- If `data.authenticated` is false or that env's profile is missing, stop and ask the user to run `aisaaskit login --env <env>`; never work around it with raw wrangler/D1/curl.
-- Treat any result with `error.code == "AUTH_REQUIRED"` or notice `AUTH_REQUIRED_LOCAL_ONLY` as not logged in: never report that data as live Control Plane data.
-- Cloudflare-side commands (`deploy push`, `env set --remote`, `deploy releases --remote`) use Wrangler auth, separate from `aisaaskit login`.
+| Step | Action | Core Commands |
+|---|---|---|
+| **0. Auth Preflight** | Check Control Plane auth before remote policy/distribution calls | `aisaaskit whoami --env production --json` |
+| **1. Add & Build** | Register title in `games.json` and build target bundle with 4.00 MB primary budget gate + XHS shim | `aisaaskit game add <slug> --engine <html5\|cocos\|phaser> --json` · `aisaaskit game build <slug> --target <web\|wx\|tt\|xhs> --json` |
+| **2. Channel Pack** | Package channel-compliant artifact stripping main-site nav, AdSense & blocked fonts; confirm 0 violations | `aisaaskit game pack <slug> --channel <playgama\|crazygames\|gd\|poki\|itch\|y8\|kongregate\|wx\|tt\|xhs> --json` |
+| **3. Walkthrough, Playtest & Ads** | Verify Canvas/WebGL non-blank boot, screenshots, blur pause/resume, scroll lock, CLS=0, interactive playtest (pixel/state delta + FPS), Play Next reachability & single ad-provider hygiene | `aisaaskit game walkthrough <slug> --target <web\|portal\|minigame> --json` · `aisaaskit game playtest <slug> --json` · `aisaaskit game ads audit --env production --json` |
+| **4. Policy & Publish** | Sync channel policies, check qualifications, upload preview with `--yes` (A4 human gate for official submission) & log distribution | `aisaaskit game policy sync --channel <channel> --json` · `aisaaskit game policy check <slug> --channel <channel> --json` · `aisaaskit game publish <slug> --channel <channel> --env sandbox --dry-run --json` · `aisaaskit game publish <slug> --channel <channel> --env sandbox --mode preview_upload --yes --json` · `aisaaskit growth distribution add --project <id> --env production --channel <channel> --target-name "<portal listing>" --status submitted --json` |
 
-### 1. Scaffold & Build (with 4.00 MB Budget Gate)
-- Scaffold a new game entry and register it in `games.json` (when creating a new title):
-  - `aisaaskit game add <slug> --engine <html5|cocos|phaser> --json`
-- Build target bundle with asset-db integrity retry, XHS shim injection (for `xhs`), and primary budget check:
-  - `aisaaskit game build <slug> --target <web|wx|tt|xhs> --json`
-  - `aisaaskit game build --all --target xhs --json`
+## 4. References (Load On Demand)
+- Full channel matrix, 4.00 MB budget & zip packaging, ad audit, preview upload & distribution CLI runbook: [references/game-channel-runbook.md](./references/game-channel-runbook.md)
+- Auth preflight contract: [../aisaaskit-dev/references/auth-preflight.md](../aisaaskit-dev/references/auth-preflight.md)
+- Action-First vs `O1–O4`/`S1–S4` human takeover rubric (S2/A4 legal & channel filings): [../aisaaskit-intake-triage/references/human-takeover-policy.md](../aisaaskit-intake-triage/references/human-takeover-policy.md)
+- Daemon JSON, handoff & Vault credential contract: [../aisaaskit-platform-evolve/references/daemon-handoff-contract.md](../aisaaskit-platform-evolve/references/daemon-handoff-contract.md)
 
-### 2. Channel Packaging
-- Package clean channel-compliant build artifacts:
-  - `aisaaskit game pack <slug> --channel <playgama|crazygames|gd|poki|itch|y8|kongregate|wx|tt|xhs> --json`
-- Confirm `violations` is empty and total `bytes` meets target channel constraints.
-
-### 3. Gameplay Walkthrough & Ad Monetization Audit
-- Verify Canvas/WebGL readiness, blur pause/resume, scroll lock, async CLS=0, and Play Next graph reachability (zero `orphanSlugs`):
-  - `aisaaskit game walkthrough <slug> --target <web|portal|minigame> --json`
-- Audit ad provider configuration, `ads.txt`, fill-loss ratios, kids/school zero-ad rule, and country/ASN effective RPM anomalies:
-  - `aisaaskit game ads audit --env production --json`
-
-### 4. Policy Sync, Qualification Precheck, Gated Publish & Distribution Tracking
-- Sync versioned channel policy packs before preflight checks:
-  - `aisaaskit game policy sync --channel <wx|tt|xhs|playgama|itch|poki|adsense> --json`
-- Run channel compliance preflight (qualifications, age ratings, package budget, AI redlines, AdSense readiness):
-  - `aisaaskit game policy check <slug> --channel <wx|tt|xhs|playgama|itch|poki|adsense> --json`
-- Preview upload or prepare the A4-gated release plan (human signs off official submission):
-  - `aisaaskit game publish <slug> --channel <channel> --env sandbox --dry-run --json`
-  - `aisaaskit game publish <slug> --channel <channel> --env sandbox --mode preview_upload --json`
-- Log external portal submission and monitor per-game engagement:
-  - `aisaaskit growth distribution add --project <id> --env production --channel <channel> --target-name "<portal listing>" --status submitted --json`
-  - `aisaaskit growth breakdown --project <id> --by game --days 7 --env production --json`
+## 5. Hard Invariants
+1. **4.00 MB Primary Package Budget**: CN mini-game primary packages (`wx`, `tt`, `xhs`) MUST pass the strict `4.00 MB` budget gate; offload heavy media/levels to subpackages or CDN.
+2. **Channel Strip Hygiene**: External portal packs MUST strip main-site navigation shells, AdSense scripts, and blocked external font links.
+3. **Single Ad Provider & Zero-Ad Kids Rule**: Maintain exactly one active `ad_provider`, valid `ads.txt`, zero `stripAdsense` residue, and strictly zero ads on kids/school routes.
+4. **Permanent A4 Qualification Gate**: Official channel submissions and filings (software copyright, ICP/ISBN, age ratings) are permanently human-gated; never bypass qualification or submit unattended.

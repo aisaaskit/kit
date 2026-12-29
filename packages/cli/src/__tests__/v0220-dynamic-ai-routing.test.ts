@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
-import { CliEnvelopeSchema, EXIT_CODES } from '@aisaaskit/core/contracts'
+import { CliEnvelopeSchema, EXIT_CODES } from '@aisaaskit/contracts'
 import { runCli } from '../index.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -85,6 +85,7 @@ function linkWorkspaceNodeModules(appDir: string): void {
   mkdirSync(scopeDir, { recursive: true })
   symlinkSync(resolve(REPO_ROOT, 'packages', 'core'), join(scopeDir, 'core'), 'dir')
   symlinkSync(resolve(REPO_ROOT, 'packages', 'kit'), join(scopeDir, 'kit'), 'dir')
+  symlinkSync(resolve(REPO_ROOT, 'packages', 'agent'), join(scopeDir, 'agent'), 'dir')
 
   for (const dep of ['hono', 'zod']) {
     const candidates = [
@@ -138,30 +139,42 @@ export class Hono<E extends { Bindings?: object } = { Bindings?: object }> {
 
 describe('v0.2.20 Dashboard Dynamic AI Model Routing CLI & Scaffold', () => {
   it('registers agent gateways and agent routing commands in progressive schema discovery', async () => {
-    const svcRes = await runCli(['schema', 'ai', '--json'])
+    const svcRes = await runCli(['schema', 'console ai', '--json'])
     expect(svcRes.exitCode).toBe(EXIT_CODES.OK)
     const svcData = JSON.parse(svcRes.stdout).data as {
+      level: string
       service: string
-      groups: Array<{ group: string; commands: Array<{ id: string }> }>
+      resource: string
+      commands: Array<{ id: string; path: string }>
     }
-    expect(svcData.service).toBe('ai')
-    expect(svcData.groups.map((g) => g.group)).toEqual([
+    expect(svcData.level).toBe('resource')
+    expect(svcData.service).toBe('console')
+    expect(svcData.resource).toBe('console ai')
+    const aiSubgroups = Array.from(
+      new Set(svcData.commands.map((c) => c.path.split(' ')[2])),
+    ).sort()
+    expect(aiSubgroups).toEqual([
       'capabilities',
       'eval',
       'gateways',
+      'models',
       'routing',
       'sandbox',
     ])
 
-    const gwRes = await runCli(['schema', 'ai gateways', '--json'])
+    const gwRes = await runCli(['schema', 'console ai gateways', '--json'])
     expect(gwRes.exitCode).toBe(EXIT_CODES.OK)
     const gwData = JSON.parse(gwRes.stdout).data as { commands: Array<{ id: string }> }
-    expect(gwData.commands.map((c) => c.id)).toEqual(['ai.gateways.list', 'ai.gateways.set'])
+    expect(gwData.commands.map((c) => c.id)).toEqual([
+      'console.ai.gateways.delete',
+      'console.ai.gateways.list',
+      'console.ai.gateways.set',
+    ])
 
-    const rtRes = await runCli(['schema', 'ai routing', '--json'])
+    const rtRes = await runCli(['schema', 'console ai routing', '--json'])
     expect(rtRes.exitCode).toBe(EXIT_CODES.OK)
     const rtData = JSON.parse(rtRes.stdout).data as { commands: Array<{ id: string }> }
-    expect(rtData.commands.map((c) => c.id)).toEqual(['ai.routing.set', 'ai.routing.show'])
+    expect(rtData.commands.map((c) => c.id)).toEqual(['console.ai.routing.set', 'console.ai.routing.show'])
   })
 
   it('executes agent gateways list and agent gateways set against mock Dashboard HTTP API', async () => {
@@ -193,7 +206,7 @@ describe('v0.2.20 Dashboard Dynamic AI Model Routing CLI & Scaffold', () => {
           JSON.stringify({
             ok: true,
             gateways: storedGateways,
-            updated_by: 'ops@example.com',
+            updated_by: 'ops@convee.cn',
             updated_at: '2026-12-22T10:00:00.000Z',
           }),
         )
@@ -219,7 +232,7 @@ describe('v0.2.20 Dashboard Dynamic AI Model Routing CLI & Scaffold', () => {
 
     // 1. GET /v1/control/ai/gateways
     const listRes = await runCli([
-      'ai',
+      'console', 'ai',
       'gateways',
       'list',
       '--env',
@@ -233,11 +246,11 @@ describe('v0.2.20 Dashboard Dynamic AI Model Routing CLI & Scaffold', () => {
     expect(listRes.exitCode).toBe(EXIT_CODES.OK)
     const listEnv = CliEnvelopeSchema.parse(JSON.parse(listRes.stdout))
     expect(listEnv.ok).toBe(true)
-    expect(listEnv.command_id).toBe('ai.gateways.list')
+    expect(listEnv.command_id).toBe('console.ai.gateways.list')
     expect(listEnv.data).toMatchObject({
       env: 'sandbox',
       gateway_count: 1,
-      updated_by: 'ops@example.com',
+      updated_by: 'ops@convee.cn',
       updated_at: '2026-12-22T10:00:00.000Z',
     })
     expect(mock.requests[0]).toMatchObject({
@@ -275,7 +288,7 @@ describe('v0.2.20 Dashboard Dynamic AI Model Routing CLI & Scaffold', () => {
     writeFileSync(gwFile, JSON.stringify(nextGatewaysPayload, null, 2), 'utf8')
 
     const drySetRes = await runCli([
-      'ai',
+      'console', 'ai',
       'gateways',
       'set',
       '--env',
@@ -295,7 +308,7 @@ describe('v0.2.20 Dashboard Dynamic AI Model Routing CLI & Scaffold', () => {
     expect(mock.requests).toHaveLength(1)
 
     const setRes = await runCli([
-      'ai',
+      'console', 'ai',
       'gateways',
       'set',
       '--env',
@@ -311,7 +324,7 @@ describe('v0.2.20 Dashboard Dynamic AI Model Routing CLI & Scaffold', () => {
     expect(setRes.exitCode).toBe(EXIT_CODES.OK)
     const setEnv = CliEnvelopeSchema.parse(JSON.parse(setRes.stdout))
     expect(setEnv.ok).toBe(true)
-    expect(setEnv.command_id).toBe('ai.gateways.set')
+    expect(setEnv.command_id).toBe('console.ai.gateways.set')
     expect(setEnv.data).toMatchObject({
       env: 'production',
       dry_run: false,
@@ -326,7 +339,7 @@ describe('v0.2.20 Dashboard Dynamic AI Model Routing CLI & Scaffold', () => {
 
     // 3. Unauthorized token returns AWAITING_AUTH (exit 4) with login hint
     const unauthRes = await runCli([
-      'ai',
+      'console', 'ai',
       'gateways',
       'list',
       '--env',
@@ -343,12 +356,12 @@ describe('v0.2.20 Dashboard Dynamic AI Model Routing CLI & Scaffold', () => {
     expect(unauthEnv.error?.hint).toContain('aisaaskit login')
 
     // 4. Missing credentials fails closed with AUTH_REQUIRED (exit 4)
-    const missingAuth = await runCli(['ai', 'gateways', 'list', '--env', 'sandbox', '--json'])
+    const missingAuth = await runCli(['console', 'ai', 'gateways', 'list', '--env', 'sandbox', '--json'])
     expect(missingAuth.exitCode).toBe(EXIT_CODES.AWAITING_AUTH)
     expect(JSON.parse(missingAuth.stdout).error?.code).toBe('AUTH_REQUIRED')
 
     // 5. Missing --env on write command fails with INVALID_ARGS
-    const missingEnv = await runCli(['ai', 'gateways', 'set', '--file', gwFile, '--json'])
+    const missingEnv = await runCli(['console', 'ai', 'gateways', 'set', '--file', gwFile, '--json'])
     expect(missingEnv.exitCode).toBe(EXIT_CODES.INVALID_ARGS)
   })
 
@@ -398,7 +411,7 @@ describe('v0.2.20 Dashboard Dynamic AI Model Routing CLI & Scaffold', () => {
               },
               fallbacks: [],
             },
-            updated_by: 'ops@example.com',
+            updated_by: 'ops@convee.cn',
             updated_at: '2026-12-22T10:30:00.000Z',
           }),
         )
@@ -442,11 +455,11 @@ describe('v0.2.20 Dashboard Dynamic AI Model Routing CLI & Scaffold', () => {
 
     // 1. GET /v1/projects/:app/environments/:env/ai/routing
     const showRes = await runCli([
-      'ai',
+      'console', 'ai',
       'routing',
       'show',
       '--project',
-      'alchemix',
+      'chaoschemy',
       '--env',
       'production',
       '--url',
@@ -458,16 +471,16 @@ describe('v0.2.20 Dashboard Dynamic AI Model Routing CLI & Scaffold', () => {
     expect(showRes.exitCode).toBe(EXIT_CODES.OK)
     const showEnv = CliEnvelopeSchema.parse(JSON.parse(showRes.stdout))
     expect(showEnv.ok).toBe(true)
-    expect(showEnv.command_id).toBe('ai.routing.show')
+    expect(showEnv.command_id).toBe('console.ai.routing.show')
     expect(showEnv.data).toMatchObject({
-      project_id: 'alchemix',
+      project_id: 'chaoschemy',
       env: 'production',
       configured: true,
-      updated_by: 'ops@example.com',
+      updated_by: 'ops@convee.cn',
     })
     expect(mock.requests[0]).toMatchObject({
       method: 'GET',
-      url: '/v1/projects/alchemix/environments/production/ai/routing',
+      url: '/v1/projects/chaoschemy/environments/production/ai/routing',
     })
 
     // 2. PUT /v1/projects/:app/environments/:env/ai/routing
@@ -493,11 +506,11 @@ describe('v0.2.20 Dashboard Dynamic AI Model Routing CLI & Scaffold', () => {
     writeFileSync(routingFile, JSON.stringify(routingPayload, null, 2), 'utf8')
 
     const dryRes = await runCli([
-      'ai',
+      'console', 'ai',
       'routing',
       'set',
       '--project',
-      'alchemix',
+      'chaoschemy',
       '--env',
       'sandbox',
       '--file',
@@ -507,19 +520,19 @@ describe('v0.2.20 Dashboard Dynamic AI Model Routing CLI & Scaffold', () => {
     ])
     expect(dryRes.exitCode).toBe(EXIT_CODES.OK)
     expect(JSON.parse(dryRes.stdout).data).toMatchObject({
-      project_id: 'alchemix',
+      project_id: 'chaoschemy',
       env: 'sandbox',
       dry_run: true,
-      endpoint: 'PUT /v1/projects/alchemix/environments/sandbox/ai/routing',
+      endpoint: 'PUT /v1/projects/chaoschemy/environments/sandbox/ai/routing',
     })
     expect(mock.requests).toHaveLength(1)
 
     const setRes = await runCli([
-      'ai',
+      'console', 'ai',
       'routing',
       'set',
       '--project',
-      'alchemix',
+      'chaoschemy',
       '--env',
       'sandbox',
       '--file',
@@ -533,9 +546,9 @@ describe('v0.2.20 Dashboard Dynamic AI Model Routing CLI & Scaffold', () => {
     expect(setRes.exitCode).toBe(EXIT_CODES.OK)
     const setEnv = CliEnvelopeSchema.parse(JSON.parse(setRes.stdout))
     expect(setEnv.ok).toBe(true)
-    expect(setEnv.command_id).toBe('ai.routing.set')
+    expect(setEnv.command_id).toBe('console.ai.routing.set')
     expect(setEnv.data).toMatchObject({
-      project_id: 'alchemix',
+      project_id: 'chaoschemy',
       env: 'sandbox',
       dry_run: false,
       configured: true,
@@ -543,7 +556,7 @@ describe('v0.2.20 Dashboard Dynamic AI Model Routing CLI & Scaffold', () => {
     })
     expect(mock.requests[1]).toMatchObject({
       method: 'PUT',
-      url: '/v1/projects/alchemix/environments/sandbox/ai/routing',
+      url: '/v1/projects/chaoschemy/environments/sandbox/ai/routing',
       body: routingPayload,
     })
 
@@ -555,7 +568,7 @@ describe('v0.2.20 Dashboard Dynamic AI Model Routing CLI & Scaffold', () => {
       'utf8',
     )
     const inferredRes = await runCli([
-      'ai',
+      'console', 'ai',
       'routing',
       'show',
       '--dir',
@@ -578,7 +591,7 @@ describe('v0.2.20 Dashboard Dynamic AI Model Routing CLI & Scaffold', () => {
     const emptyDir = makeTempDir('aisaas-empty-')
     const missingApp = await runCli(
       [
-        'ai',
+        'console', 'ai',
         'routing',
         'show',
         '--env',
@@ -595,11 +608,11 @@ describe('v0.2.20 Dashboard Dynamic AI Model Routing CLI & Scaffold', () => {
     expect(JSON.parse(missingApp.stdout).error?.code).toBe('MISSING_PROJECT_ID')
 
     const badEnv = await runCli([
-      'ai',
+      'console', 'ai',
       'routing',
       'show',
       '--project',
-      'alchemix',
+      'chaoschemy',
       '--env',
       'local',
       '--url',

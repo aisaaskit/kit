@@ -9,7 +9,7 @@ import {
   runPlaywrightWalkthrough,
   sampleDynamicAuditPages,
   type BrowserAuditPageTarget,
-} from '../services/qa.js'
+} from '../services/project/qa/index.js'
 
 const tempDirs: string[] = []
 
@@ -371,7 +371,7 @@ describe('v0.3.30 qa walkthrough: BrowserContext reuse & --sample-dynamic', () =
 
       const registry = new CommandRegistry()
       registerQaService(registry)
-      const spec = registry.getById('qa.walkthrough')?.spec
+      const spec = registry.getById('project.qa.walkthrough')?.spec
       expect(spec).toBeDefined()
       const inputProps = spec?.inputSchema.properties as Record<string, unknown> | undefined
       const outputProps = spec?.outputSchema.properties as Record<string, unknown> | undefined

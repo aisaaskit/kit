@@ -4,30 +4,23 @@ import { Badge } from '../components/ui/badge'
 import { Button, buttonClasses } from '../components/ui/button'
 import { Card, CardContent, CardFooter, CardHeader, CardTitle } from '../components/ui/card'
 import { useAuth, type PlanInfo } from '../lib/auth'
+import {
+  getBillingPlanCtaState,
+  isIncludedInActivePlan,
+  isPlanCheckoutBlocked,
+  isRepeatablePlan,
+} from '../lib/billing-plan-state'
 import { cn } from '../lib/cn'
 import { Link, useRouter } from '../lib/router'
 import { getTrackerRequestHeaders } from '../lib/tracker'
+import { formatPlanPrice, PRICING_PLANS } from '../../../shared/pricing'
 
-const FALLBACK_PLANS: Record<string, { label: string; price: string; suffix: string }> = {
-  pro_monthly: { label: 'Pro Monthly', price: '$19', suffix: '/ month' },
-  lifetime: { label: 'Lifetime Pass', price: '$49', suffix: 'one-time' },
-}
-
-function formatPlanPrice(
-  plan: PlanInfo | undefined,
-  planId: string,
-): { price: string; suffix: string } {
-  const fb = FALLBACK_PLANS[planId] ?? { price: '$19', suffix: '/ month' }
-  if (typeof plan?.amount_cents === 'number' && plan.amount_cents > 0) {
-    const dollars = Math.round(plan.amount_cents / 100)
-    const suffix = plan.interval === 'month' ? '/ month' : 'one-time'
-    return { price: `$${dollars}`, suffix }
-  }
-  return { price: fb.price, suffix: fb.suffix }
-}
-
-function normalizeQueryPlan(raw: string | null): 'pro_monthly' | 'lifetime' | null {
+function normalizeQueryPlan(
+  raw: string | null,
+  extraPlanIds?: ReadonlySet<string>,
+): string | null {
   const normalized = (raw ?? '').trim().toLowerCase()
+  if (!normalized) return null
   if (normalized === 'pro_monthly' || normalized === 'pro' || normalized === 'monthly') {
     return 'pro_monthly'
   }
@@ -39,7 +32,53 @@ function normalizeQueryPlan(raw: string | null): 'pro_monthly' | 'lifetime' | nu
   ) {
     return 'lifetime'
   }
+  if (extraPlanIds && extraPlanIds.has(normalized)) {
+    return normalized
+  }
   return null
+}
+
+export function sanitizeReturnTo(raw: string | null): string | null {
+  if (!raw || /[\u0000-\u001f\u007f]/.test(raw)) return null
+  const trimmed = raw.trim()
+  if (
+    !trimmed.startsWith('/') ||
+    trimmed.startsWith('//') ||
+    trimmed.includes('\\')
+  ) {
+    return null
+  }
+  const lower = trimmed.toLowerCase()
+  if (
+    lower === '/login' ||
+    lower.startsWith('/login?') ||
+    lower.startsWith('/login/') ||
+    lower.startsWith('/login#')
+  ) {
+    return null
+  }
+  try {
+    const parsed = new URL(trimmed, 'https://a.invalid')
+    if (parsed.origin !== 'https://a.invalid') return null
+    const parsedPath = parsed.pathname.toLowerCase()
+    if (parsedPath === '/login' || parsedPath.startsWith('/login/')) return null
+  } catch {
+    return null
+  }
+  return trimmed
+}
+
+export function buildBillingLoginHref(
+  requestedPlan: string | null,
+  rawReturnTo: string | null,
+): string {
+  const nextParams = new URLSearchParams()
+  if (requestedPlan) nextParams.set('plan', requestedPlan)
+  const safeReturnTo = sanitizeReturnTo(rawReturnTo)
+  if (safeReturnTo) nextParams.set('returnTo', safeReturnTo)
+  const nextQuery = nextParams.toString()
+  const nextPath = nextQuery ? `/billing?${nextQuery}` : '/billing'
+  return `/login?next=${encodeURIComponent(nextPath)}`
 }
 
 export function BillingPage() {
@@ -54,7 +93,10 @@ export function BillingPage() {
     loading,
     refresh,
   } = useAuth()
-  const requestedPlan = normalizeQueryPlan(new URLSearchParams(search).get('plan'))
+  const [hydrated, setHydrated] = useState(false)
+  useEffect(() => {
+    setHydrated(true)
+  }, [])
   const [fallbackPlans, setFallbackPlans] = useState<PlanInfo[]>([])
   const [busyPlan, setBusyPlan] = useState<string | null>(null)
   const [rehearsalBusy, setRehearsalBusy] = useState(false)
@@ -79,6 +121,16 @@ export function BillingPage() {
   }, [availablePlans.length])
 
   const plans = availablePlans.length > 0 ? availablePlans : fallbackPlans
+  const extraPlans = plans.filter((p) => p.id !== 'pro_monthly' && p.id !== 'lifetime')
+  const extraPlanIds = new Set(extraPlans.map((p) => p.id.toLowerCase()))
+  // Gate query-string-derived highlight/badge/login-link state behind client hydration so initial
+  // hydrateRoot() on /billing?plan=* matches prerendered dist/billing/index.html (search === '').
+  const searchParams = hydrated ? new URLSearchParams(search) : null
+  const requestedPlan = searchParams
+    ? normalizeQueryPlan(searchParams.get('plan'), extraPlanIds)
+    : null
+  const safeReturnTo = searchParams ? sanitizeReturnTo(searchParams.get('returnTo')) : null
+  const guestLoginHref = buildBillingLoginHref(requestedPlan, safeReturnTo)
   const findPlan = (id: string) => plans.find((p) => p.id === id)
   const isConfigured = (plan: PlanInfo | undefined) =>
     plans.length === 0 ? true : Boolean(plan?.configured)
@@ -89,14 +141,55 @@ export function BillingPage() {
   const lifetimeConfigured = isConfigured(lifetimePlan)
   const monthlyPrice = formatPlanPrice(monthlyPlan, 'pro_monthly')
   const lifetimePrice = formatPlanPrice(lifetimePlan, 'lifetime')
+  const monthlyCta = getBillingPlanCtaState({
+    planId: 'pro_monthly',
+    plan: monthlyPlan,
+    configured: monthlyConfigured,
+    pro,
+    activePlan,
+    busyPlan,
+    defaultLabel: 'Upgrade to Pro Monthly',
+  })
+  const lifetimeCta = getBillingPlanCtaState({
+    planId: 'lifetime',
+    plan: lifetimePlan,
+    configured: lifetimeConfigured,
+    pro,
+    activePlan,
+    busyPlan,
+    defaultLabel: 'Buy Lifetime Pass',
+  })
 
-  const startCheckout = async (planId: 'pro_monthly' | 'lifetime') => {
+  const monthlyIncludedInActive = isIncludedInActivePlan(
+    pro,
+    activePlan,
+    'pro_monthly',
+    monthlyPlan,
+  )
+  const monthlySelected = requestedPlan === 'pro_monthly' && !monthlyCta.checkoutBlocked
+  const lifetimeSelected = requestedPlan === 'lifetime' && !lifetimeCta.checkoutBlocked
+
+  const startCheckout = async (planId: string) => {
+    if (loading) return
+    const targetPlan = findPlan(planId)
+    if (isPlanCheckoutBlocked(pro, activePlan, planId, targetPlan)) {
+      setMessage({
+        text: isIncludedInActivePlan(pro, activePlan, planId, targetPlan)
+          ? 'Your Lifetime Pass already includes all Pro Monthly features. Manage your plan in Account Center.'
+          : 'This plan is already active on your account. Manage it in Account Center.',
+        tone: 'info',
+      })
+      return
+    }
     setBusyPlan(planId)
     setMessage(null)
     try {
       const res = await fetch('/api/billing/checkout', {
         method: 'POST',
-        headers: getTrackerRequestHeaders(),
+        headers: {
+          'Content-Type': 'application/json',
+          ...getTrackerRequestHeaders(),
+        },
         credentials: 'same-origin',
         body: JSON.stringify({ plan: planId }),
       })
@@ -106,7 +199,7 @@ export function BillingPage() {
         message?: string
       }
       if (res.status === 401) {
-        window.location.assign(`/login?next=${encodeURIComponent(`/billing?plan=${planId}`)}`)
+        window.location.assign(buildBillingLoginHref(planId, safeReturnTo))
         return
       }
       if (!res.ok || !data.url) {
@@ -134,12 +227,20 @@ export function BillingPage() {
           : '/api/billing/sandbox-refund'
       const res = await fetch(endpoint, {
         method: 'POST',
-        headers: getTrackerRequestHeaders(),
+        headers: {
+          'Content-Type': 'application/json',
+          ...getTrackerRequestHeaders(),
+        },
         credentials: 'same-origin',
         body:
           action === 'activate'
-            ? JSON.stringify({ plan: requestedPlan ?? 'pro_monthly' })
-            : undefined,
+            ? JSON.stringify({
+                plan:
+                  requestedPlan === 'pro_monthly' || requestedPlan === 'lifetime'
+                    ? requestedPlan
+                    : 'pro_monthly',
+              })
+            : JSON.stringify({}),
       })
       const data = (await res.json().catch(() => ({}))) as {
         pro?: boolean
@@ -169,12 +270,17 @@ export function BillingPage() {
   }
 
   const envVariant = environment === 'production' ? 'success' : 'warning'
+  const envBadgeLabel = loading
+    ? 'Checking…'
+    : environment === 'production'
+      ? 'Paddle Secure Checkout'
+      : environment.toUpperCase()
   const showRehearsal = !loading && status !== null && environment !== 'production'
 
   return (
-    <article>
-      <header className="flex flex-wrap items-start justify-between gap-4">
-        <div>
+    <article className="min-h-[calc(100vh-140px)]">
+      <header className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+        <div className="min-w-0 max-w-2xl">
           <h1 className="m-0 mb-2 text-3xl font-bold tracking-tight text-zinc-950">
             Billing &amp; Plans
           </h1>
@@ -182,14 +288,19 @@ export function BillingPage() {
             Upgrade your workspace for unlimited CSV exports and account history.
           </p>
         </div>
-        <Badge id="billing-env-badge" data-env={environment} variant={envVariant}>
-          {loading ? 'Checking…' : environment.toUpperCase()}
+        <Badge
+          id="billing-env-badge"
+          data-env={environment}
+          variant={envVariant}
+          className="shrink-0 self-start"
+        >
+          {envBadgeLabel}
         </Badge>
       </header>
 
       <section
         id="billing-status-bar"
-        className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-200 bg-white px-4 py-3 text-sm font-medium text-zinc-800 shadow-2xs"
+        className="mt-5 flex min-h-[76px] flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded-xl border border-zinc-200 bg-white px-4 py-3 text-sm font-medium text-zinc-800 shadow-2xs sm:min-h-[46px] sm:gap-3"
       >
         <span id="billing-current-plan">
           {loading
@@ -201,11 +312,14 @@ export function BillingPage() {
                 : 'Not signed in · Free public access active'}
         </span>
         {!loading && !authenticated && (
-          <span id="billing-guest-prompt">
-            <Link to="/login?next=%2Fbilling" className="font-semibold text-zinc-950 underline underline-offset-4">
+          <span id="billing-guest-prompt" className="inline-flex flex-wrap items-center gap-1">
+            <Link
+              to={guestLoginHref}
+              className="inline-flex min-h-[36px] items-center font-semibold text-zinc-950 underline underline-offset-4 sm:min-h-0"
+            >
               Sign in with Google
             </Link>{' '}
-            to upgrade
+            <span>to upgrade</span>
           </span>
         )}
       </section>
@@ -231,7 +345,7 @@ export function BillingPage() {
         <Card className="flex flex-col justify-between">
           <div>
             <CardHeader>
-              <div className="mb-2 min-h-6" />
+              <div className="mb-2 flex min-h-7 flex-wrap items-center gap-2" />
               <CardTitle>Free</CardTitle>
               <p className="mt-2 mb-1">
                 <strong className="text-3xl font-bold tracking-tight text-zinc-950 tabular-nums">$0</strong>{' '}
@@ -268,19 +382,25 @@ export function BillingPage() {
         <Card
           data-plan-card="pro_monthly"
           data-plan-state={monthlyConfigured ? 'configured' : 'unconfigured'}
-          data-plan-selected={requestedPlan === 'pro_monthly' ? 'true' : undefined}
+          data-plan-active={monthlyCta.isActive ? 'true' : undefined}
+          data-plan-selected={monthlySelected ? 'true' : undefined}
           className={cn(
             'flex flex-col justify-between shadow-sm',
-            requestedPlan === 'lifetime' ? 'border-zinc-200' : 'border-zinc-950',
-            requestedPlan === 'pro_monthly' && 'ring-2 ring-zinc-950/15',
+            requestedPlan === 'lifetime' || monthlyCta.checkoutBlocked
+              ? 'border-zinc-200'
+              : 'border-zinc-950',
+            monthlySelected && 'ring-2 ring-zinc-950/15',
             !monthlyConfigured && 'opacity-75',
           )}
         >
           <div>
             <CardHeader>
-              <div className="mb-2 flex min-h-6 flex-wrap items-center gap-2">
-                <Badge variant="default">Most Popular</Badge>
-                {requestedPlan === 'pro_monthly' && (
+              <div className="mb-2 flex min-h-7 flex-wrap items-center gap-2">
+                <Badge variant="solid">Most Popular</Badge>
+                {monthlyCta.isActive && (
+                  <Badge variant="success">Current Plan</Badge>
+                )}
+                {monthlySelected && (
                   <Badge variant="success">Selected</Badge>
                 )}
                 {!monthlyConfigured && (
@@ -289,7 +409,7 @@ export function BillingPage() {
                   </Badge>
                 )}
               </div>
-              <CardTitle>{monthlyPlan?.label || 'Pro Monthly'}</CardTitle>
+              <CardTitle>{monthlyPlan?.label || PRICING_PLANS.pro_monthly.label}</CardTitle>
               <p className="mt-2 mb-1">
                 <strong className="text-3xl font-bold tracking-tight text-zinc-950 tabular-nums">
                   {monthlyPrice.price}
@@ -321,37 +441,46 @@ export function BillingPage() {
               </ul>
             </CardContent>
           </div>
-          <CardFooter>
+          <CardFooter className="flex-col items-stretch gap-2">
             <Button
               type="button"
               data-checkout-plan="pro_monthly"
-              disabled={!monthlyConfigured || busyPlan !== null}
+              disabled={loading || monthlyCta.disabled}
               onClick={() => void startCheckout('pro_monthly')}
               className="w-full"
             >
-              {!monthlyConfigured
-                ? 'Coming Soon'
-                : busyPlan === 'pro_monthly'
-                  ? 'Opening checkout…'
-                  : 'Upgrade to Pro Monthly'}
+              {monthlyCta.label}
             </Button>
+            {monthlyCta.showManageLink && (
+              <Link
+                to="/account"
+                data-manage-plan="pro_monthly"
+                className={buttonClasses('outline', 'md', 'w-full')}
+              >
+                {monthlyIncludedInActive ? 'Manage Plan' : 'Manage Subscription'}
+              </Link>
+            )}
           </CardFooter>
         </Card>
 
         <Card
           data-plan-card="lifetime"
           data-plan-state={lifetimeConfigured ? 'configured' : 'unconfigured'}
-          data-plan-selected={requestedPlan === 'lifetime' ? 'true' : undefined}
+          data-plan-active={lifetimeCta.isActive ? 'true' : undefined}
+          data-plan-selected={lifetimeSelected ? 'true' : undefined}
           className={cn(
             'flex flex-col justify-between',
-            requestedPlan === 'lifetime' && 'border-zinc-950 shadow-sm ring-2 ring-zinc-950/15',
+            lifetimeSelected && 'border-zinc-950 shadow-sm ring-2 ring-zinc-950/15',
             !lifetimeConfigured && 'opacity-75',
           )}
         >
           <div>
             <CardHeader>
-              <div className="mb-2 flex min-h-6 flex-wrap items-center gap-2">
-                {requestedPlan === 'lifetime' && (
+              <div className="mb-2 flex min-h-7 flex-wrap items-center gap-2">
+                {lifetimeCta.isActive && (
+                  <Badge variant="success">Current Plan</Badge>
+                )}
+                {lifetimeSelected && (
                   <Badge variant="success">Selected</Badge>
                 )}
                 {!lifetimeConfigured && (
@@ -360,7 +489,7 @@ export function BillingPage() {
                   </Badge>
                 )}
               </div>
-              <CardTitle>{lifetimePlan?.label || 'Lifetime Pass'}</CardTitle>
+              <CardTitle>{lifetimePlan?.label || PRICING_PLANS.lifetime.label}</CardTitle>
               <p className="mt-2 mb-1">
                 <strong className="text-3xl font-bold tracking-tight text-zinc-950 tabular-nums">
                   {lifetimePrice.price}
@@ -388,24 +517,150 @@ export function BillingPage() {
               </ul>
             </CardContent>
           </div>
-          <CardFooter>
+          <CardFooter className="flex-col items-stretch gap-2">
             <Button
               type="button"
               variant="outline"
               data-checkout-plan="lifetime"
-              disabled={!lifetimeConfigured || busyPlan !== null}
+              disabled={loading || lifetimeCta.disabled}
               onClick={() => void startCheckout('lifetime')}
               className="w-full"
             >
-              {!lifetimeConfigured
-                ? 'Coming Soon'
-                : busyPlan === 'lifetime'
-                  ? 'Opening checkout…'
-                  : 'Buy Lifetime Pass'}
+              {lifetimeCta.label}
             </Button>
+            {lifetimeCta.showManageLink && (
+              <Link
+                to="/account"
+                data-manage-plan="lifetime"
+                className={buttonClasses('outline', 'md', 'w-full')}
+              >
+                Manage Plan
+              </Link>
+            )}
           </CardFooter>
         </Card>
       </section>
+
+      {extraPlans.length > 0 && (
+        <section className="mt-8" aria-label="Credit packs and add-ons" data-addon-plans-section>
+          <div className="mb-4">
+            <h2 className="m-0 text-xl font-semibold tracking-tight text-zinc-950">
+              Credit Packs &amp; Add-ons
+            </h2>
+            <p className="m-0 mt-1 text-sm text-zinc-600">
+              One-time top-up packs that stack with Free or Pro plans and can be purchased again anytime.
+            </p>
+          </div>
+          <div className="grid grid-cols-1 gap-5 md:grid-cols-2 lg:grid-cols-3">
+            {extraPlans.map((plan) => {
+              const configured = isConfigured(plan)
+              const repeatable = isRepeatablePlan(plan)
+              const price = formatPlanPrice(plan, plan.id)
+              const defaultLabel = repeatable
+                ? `Buy ${plan.label || plan.id}`
+                : `Choose ${plan.label || plan.id}`
+              const cta = getBillingPlanCtaState({
+                planId: plan.id,
+                plan,
+                configured,
+                pro,
+                activePlan,
+                busyPlan,
+                defaultLabel,
+              })
+              const isSelected = requestedPlan === plan.id.toLowerCase() && !cta.checkoutBlocked
+              return (
+                <Card
+                  key={plan.id}
+                  data-plan-card={plan.id}
+                  data-plan-state={configured ? 'configured' : 'unconfigured'}
+                  data-plan-active={cta.isActive ? 'true' : undefined}
+                  data-plan-selected={isSelected ? 'true' : undefined}
+                  className={cn(
+                    'flex flex-col justify-between',
+                    isSelected && 'border-zinc-950 shadow-sm ring-2 ring-zinc-950/15',
+                    !configured && 'opacity-75',
+                  )}
+                >
+                  <div>
+                    <CardHeader>
+                      <div className="mb-2 flex min-h-7 flex-wrap items-center gap-2">
+                        <Badge variant="outline">
+                          {repeatable ? 'Top-up Pack' : 'Add-on'}
+                        </Badge>
+                        {cta.isActive && (
+                          <Badge variant="success">Current Plan</Badge>
+                        )}
+                        {isSelected && (
+                          <Badge variant="success">Selected</Badge>
+                        )}
+                        {!configured && (
+                          <Badge variant="outline" data-plan-badge={plan.id}>
+                            Coming Soon
+                          </Badge>
+                        )}
+                      </div>
+                      <CardTitle>{plan.label || plan.id}</CardTitle>
+                      <p className="mt-2 mb-1">
+                        <strong className="text-3xl font-bold tracking-tight text-zinc-950 tabular-nums">
+                          {price.price}
+                        </strong>{' '}
+                        <span className="text-sm text-zinc-500">{price.suffix}</span>
+                      </p>
+                      <p className="m-0 text-sm text-zinc-600">
+                        {typeof plan.credits === 'number' && plan.credits > 0
+                          ? `Add ${plan.credits.toLocaleString()} credits to your account balance.`
+                          : 'One-time workspace add-on pack.'}
+                      </p>
+                    </CardHeader>
+                    <CardContent>
+                      <ul className="m-0 list-none space-y-2 p-0 text-sm text-zinc-700">
+                        {typeof plan.credits === 'number' && plan.credits > 0 && (
+                          <li className="flex items-start gap-2">
+                            <Check className="mt-0.5 h-4 w-4 shrink-0 text-zinc-900" aria-hidden="true" />
+                            <span>{plan.credits.toLocaleString()} credits granted immediately after checkout</span>
+                          </li>
+                        )}
+                        {repeatable && (
+                          <li className="flex items-start gap-2">
+                            <Check className="mt-0.5 h-4 w-4 shrink-0 text-zinc-900" aria-hidden="true" />
+                            <span>Purchase again anytime — stacks with active plans</span>
+                          </li>
+                        )}
+                        <li className="flex items-start gap-2">
+                          <Check className="mt-0.5 h-4 w-4 shrink-0 text-zinc-900" aria-hidden="true" />
+                          <span>Receipt and balance tracked in Account Center</span>
+                        </li>
+                      </ul>
+                    </CardContent>
+                  </div>
+                  <CardFooter className="flex-col items-stretch gap-2">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      data-checkout-plan={plan.id}
+                      disabled={loading || cta.disabled}
+                      onClick={() => void startCheckout(plan.id)}
+                      className="w-full"
+                    >
+                      {cta.label}
+                    </Button>
+                    {cta.showManageLink && (
+                      <Link
+                        to="/account"
+                        data-manage-plan={plan.id}
+                        className={buttonClasses('outline', 'md', 'w-full')}
+                      >
+                        Manage Plan
+                      </Link>
+                    )}
+                  </CardFooter>
+                </Card>
+              )
+            })}
+          </div>
+        </section>
+      )}
 
       {showRehearsal && (
         <section

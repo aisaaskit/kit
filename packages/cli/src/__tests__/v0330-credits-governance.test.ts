@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { runCli } from '../index.js'
 import {
   auditCloudflareInsightsCsp,
@@ -12,8 +12,8 @@ import {
   classifyExhaustedCreditsResponse,
   detectExhaustedCreditsContract,
   detectWelcomeCreditsFromSource,
-} from '../services/credits-governance.js'
-import { autoDetectBillingConfig } from '../services/qa-billing.js'
+} from '../services/project/credits-governance.js'
+import { autoDetectBillingConfig } from '../services/project/qa-billing.js'
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..')
 
@@ -356,8 +356,8 @@ export function attach(c: any) {
       writeFileSync(
         join(dir, 'wrangler.jsonc'),
         JSON.stringify({
-          name: 'rankcraft-demo',
-          d1_databases: [{ binding: 'DB', database_name: 'rankcraft-db', database_id: 'local-db' }],
+          name: 'listvaro-demo',
+          d1_databases: [{ binding: 'DB', database_name: 'listvaro-db', database_id: 'local-db' }],
         }),
         'utf8',
       )
@@ -384,7 +384,7 @@ export function handleDepleted(c: any) {
       expect(detected.exhausted_credits_contract.uses_429_limit_scope_credits).toBe(true)
       expect(detected.exhausted_credits_contract.note).toContain('limitScope: "credits"')
 
-      const dryRes = await runCli(['qa', 'billing', '--dir', dir, '--dry-run', '--json'])
+      const dryRes = await runCli(['project', 'qa', 'billing', '--dir', dir, '--dry-run', '--json'])
       expect(dryRes.exitCode).toBe(EXIT_CODES.OK)
       const parsed = JSON.parse(dryRes.stdout)
       expect(parsed.data.diagnostics.expected_welcome_credits).toBe(25)

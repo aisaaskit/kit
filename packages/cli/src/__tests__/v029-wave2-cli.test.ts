@@ -2,10 +2,10 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { runCli } from '../index.js'
-import { capabilityReport } from '../services/capabilities.js'
-import { compileAppGraph } from '../services/graph.js'
+import { capabilityReport } from '../services/project/capabilities/index.js'
+import { compileAppGraph } from '../services/project/graph.js'
 
 const tempDirs: string[] = []
 function makeTempDir(prefix: string): string {
@@ -29,7 +29,7 @@ describe('v0.2.9 Wave 2 CLI P1 defect fixes', () => {
       mkdirSync(join(dir, 'shared'), { recursive: true })
       mkdirSync(join(dir, 'database'), { recursive: true })
 
-      writeFileSync(join(dir, 'aisaas.config.ts'), `export default { projectId: 'feedpulse-demo' }\n`, 'utf8')
+      writeFileSync(join(dir, 'aisaas.config.ts'), `export default { projectId: 'feedfinch-demo' }\n`, 'utf8')
       writeFileSync(
         join(dir, 'database', 'schema.ts'),
         `export const archives = sqliteTable('archives', {})\n`,
@@ -149,10 +149,10 @@ export default app
   describe('TK-b994eed157c4: app verify --strict supports pure Google OAuth apps without legacy workspace.ts routes', () => {
     it('passes capability.auth, capability.billing, and app verify --strict when legacy workspace auth/demo/export routes are removed and archive/export lives in server/archive.ts', async () => {
       const root = makeTempDir('aisaas-pure-oauth-')
-      const appDir = join(root, 'feedpulse')
+      const appDir = join(root, 'feedfinch')
 
       const initRes = await runCli(
-        ['project', 'init', 'FeedPulse', '--template', 'tool-first', '--dir', appDir, '--json'],
+        ['project', 'init', 'FeedFinch', '--template', 'tool-first', '--dir', appDir, '--json'],
         { cwd: root },
       )
       expect(initRes.exitCode).toBe(EXIT_CODES.OK)
@@ -306,7 +306,7 @@ export function registerArchive(app: Hono<any>) {
       )
 
       // No .env.example exists!
-      const resNoExample = await runCli(['env', 'diff', '--env', 'sandbox', '--dir', dir, '--json'])
+      const resNoExample = await runCli(['project', 'env', 'diff', '--env', 'sandbox', '--dir', dir, '--json'])
       expect(resNoExample.exitCode).toBe(EXIT_CODES.OK)
       const dataNoExample = JSON.parse(resNoExample.stdout).data as {
         in_sync: boolean
@@ -358,7 +358,7 @@ export function registerArchive(app: Hono<any>) {
 
       // When .env.example IS present, extra_keys and present_keys compare accurately against it
       writeFileSync(join(dir, '.env.example'), 'ENVIRONMENT=\nSHARED_FLAG=\nREQUIRED_MISSING=\n', 'utf8')
-      const resWithExample = await runCli(['env', 'diff', '--env', 'sandbox', '--dir', dir, '--json'])
+      const resWithExample = await runCli(['project', 'env', 'diff', '--env', 'sandbox', '--dir', dir, '--json'])
       expect(resWithExample.exitCode).toBe(EXIT_CODES.OK)
       const dataWithExample = JSON.parse(resWithExample.stdout).data as {
         in_sync: boolean

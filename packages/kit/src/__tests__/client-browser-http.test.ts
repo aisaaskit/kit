@@ -381,11 +381,11 @@ describe('@aisaaskit/kit/browser — zero-dependency browser telemetry tracker',
 
     const tracker = createBrowserTracker({
       endpoint: '/e',
-      projectId: 'shopguard',
+      projectId: 'dtcshield',
       env: 'production',
       flushIntervalMs: 0,
       maxBatchSize: 50,
-      locationHref: 'https://shopguard.com/scanner',
+      locationHref: 'https://dtcshield.com/scanner',
       fetchImpl,
     })
 
@@ -1090,5 +1090,246 @@ describe('@aisaaskit/kit/http — Fetch, Hono, Next.js & SSE route handlers', ()
     )
     expect(invalidBearerRes.status).toBe(401)
     expect((await invalidBearerRes.json()).code).toBe('UNAUTHORIZED')
+  })
+})
+
+describe('@aisaaskit/kit/http — A06 action input transforms run exactly once per request', () => {
+  const cases = [
+    { label: 'identity', fn: (x: string): string | number => x, expected: '42' },
+    { label: 'number', fn: (x: string): string | number => Number(x), expected: 42 },
+    { label: 'append', fn: (x: string): string | number => `${x}!`, expected: '42!' },
+  ] as const
+
+  function makeProbe(
+    fn: (x: string) => string | number,
+    opts: { auth?: 'public' | 'required'; entitlement?: boolean; idempotency?: 'none' | 'optional' } = {},
+  ) {
+    const counts = { transform: 0, handler: 0 }
+    const action = defineAction({
+      name: 'probe',
+      summary: 'Transform probe',
+      input: z.object({
+        x: z.string().transform((x) => {
+          counts.transform++
+          return fn(x)
+        }),
+        mode: z.enum(['ok', 'throw', 'badOutput']).default('ok'),
+      }),
+      output: z.union([z.string(), z.number()]),
+      effect: 'write',
+      auth: opts.auth ?? 'public',
+      idempotency: opts.idempotency ?? 'none',
+      ...(opts.entitlement ? { entitlement: { feature: 'probe', reserve: 1, bucket: 'delivery' as const } } : {}),
+      expose: { http: 'POST /probe' },
+      handler: (ctx, { x, mode }) => {
+        counts.handler++
+        if (mode === 'throw') throw new Error('handler boom')
+        if (mode === 'badOutput') return ctx.done({ not: 'valid' } as unknown as string)
+        return ctx.done(x)
+      },
+    })
+    return { action, counts }
+  }
+
+  const post = (body: unknown, headers: Record<string, string> = {}) =>
+    new Request('http://localhost/probe', {
+      method: 'POST',
+      body: JSON.stringify(body),
+      headers: { 'content-type': 'application/json', ...headers },
+    })
+
+  for (const c of cases) {
+    it(`direct/Fetch/Hono/Next produce the same value with one transform and one handler call (${c.label})`, async () => {
+      const direct = makeProbe(c.fn)
+      const d = await direct.action.execute({ requestId: 'r', operationId: 'o' }, { x: '42' })
+      expect(d.data).toStrictEqual(c.expected)
+      expect(direct.counts).toEqual({ transform: 1, handler: 1 })
+
+      const entries: Array<[string, (a: ReturnType<typeof makeProbe>['action']) => (req: Request) => Promise<Response>]> = [
+        ['fetch', (a) => (req) => createFetchActionHandler(a)(req, {})],
+        [
+          'hono',
+          (a) => (req) =>
+            createHonoActionRoute(a)({ req: { raw: req }, env: {} } as unknown as Parameters<
+              ReturnType<typeof createHonoActionRoute>
+            >[0]),
+        ],
+        ['next', (a) => (req) => createNextRouteHandler(a)(req, {})],
+      ]
+      for (const [entry, make] of entries) {
+        const probe = makeProbe(c.fn)
+        const res = await make(probe.action)(post({ x: '42' }))
+        expect(res.status, entry).toBe(200)
+        expect((await res.json()).data, entry).toStrictEqual(c.expected)
+        expect(probe.counts, entry).toEqual({ transform: 1, handler: 1 })
+      }
+    })
+  }
+
+  function makeEngine(opts: { exhausted?: boolean } = {}) {
+    const stats = { require: 0, settle: 0, release: 0 }
+    const engine = {
+      async require() {
+        stats.require++
+        if (opts.exhausted) throw new AisaasError('QUOTA_EXCEEDED', 'quota exhausted')
+        return {
+          operationId: 'op',
+          deduplicatedDelivery: false,
+          reservation: null,
+          async settle() {
+            stats.settle++
+          },
+          async release() {
+            stats.release++
+          },
+          async markPendingReconcile() {},
+        }
+      },
+    }
+    return { engine: engine as unknown as NonNullable<Parameters<typeof createFetchActionHandler>[1]>['entitlementEngine'], stats }
+  }
+
+  it('controls: invalid input, unauthorized, handler failure, invalid output, quota exhausted, duplicate idempotency key', async () => {
+    // invalid input -> 400, nothing reserved, handler not called
+    {
+      const p = makeProbe((x) => `${x}!`, { entitlement: true })
+      const { engine, stats } = makeEngine()
+      const res = await createFetchActionHandler(p.action, { entitlementEngine: engine })(post({ x: 42 }), {})
+      expect(res.status).toBe(400)
+      expect((await res.json()).code).toBe('VALIDATION_ERROR')
+      expect(p.counts.handler).toBe(0)
+      expect(stats).toEqual({ require: 0, settle: 0, release: 0 })
+    }
+    // unauthorized -> 401 before parsing/reserving
+    {
+      const p = makeProbe((x) => `${x}!`, { auth: 'required', entitlement: true })
+      const { engine, stats } = makeEngine()
+      const res = await createFetchActionHandler(p.action, { entitlementEngine: engine })(post({ x: '42' }), {})
+      expect(res.status).toBe(401)
+      expect(p.counts).toEqual({ transform: 0, handler: 0 })
+      expect(stats.require).toBe(0)
+    }
+    // handler failure -> 500, reservation released once, never settled
+    {
+      const p = makeProbe((x) => `${x}!`, { entitlement: true })
+      const { engine, stats } = makeEngine()
+      const res = await createFetchActionHandler(p.action, { entitlementEngine: engine })(
+        post({ x: '42', mode: 'throw' }),
+        {},
+      )
+      expect(res.status).toBe(500)
+      expect(p.counts).toEqual({ transform: 1, handler: 1 })
+      expect(stats).toEqual({ require: 1, settle: 0, release: 1 })
+    }
+    // invalid output -> 500, reservation released once, never settled
+    {
+      const p = makeProbe((x) => `${x}!`, { entitlement: true })
+      const { engine, stats } = makeEngine()
+      const res = await createFetchActionHandler(p.action, { entitlementEngine: engine })(
+        post({ x: '42', mode: 'badOutput' }),
+        {},
+      )
+      expect(res.status).toBe(500)
+      expect(p.counts).toEqual({ transform: 1, handler: 1 })
+      expect(stats).toEqual({ require: 1, settle: 0, release: 1 })
+    }
+    // quota exhausted -> handler never runs, nothing settled
+    {
+      const p = makeProbe((x) => `${x}!`, { entitlement: true })
+      const { engine, stats } = makeEngine({ exhausted: true })
+      const res = await createFetchActionHandler(p.action, { entitlementEngine: engine })(post({ x: '42' }), {})
+      expect(res.ok).toBe(false)
+      expect((await res.json()).code).toBe('QUOTA_EXCEEDED')
+      expect(p.counts.handler).toBe(0)
+      expect(stats).toEqual({ require: 1, settle: 0, release: 0 })
+    }
+    // success + duplicate idempotency key -> one handler run, one settle, replay returns same data
+    {
+      const p = makeProbe((x) => `${x}!`, { entitlement: true, idempotency: 'optional' })
+      const { engine, stats } = makeEngine()
+      const handler = createFetchActionHandler(p.action, {
+        entitlementEngine: engine,
+        idempotencyStore: new IdempotencyStore(),
+      })
+      const first = await handler(post({ x: '42' }, { 'idempotency-key': 'k-1' }), {})
+      expect(first.status).toBe(200)
+      expect((await first.json()).data).toBe('42!')
+      expect(p.counts).toEqual({ transform: 1, handler: 1 })
+      const second = await handler(post({ x: '42' }, { 'idempotency-key': 'k-1' }), {})
+      expect(second.status).toBe(200)
+      expect(second.headers.get('x-idempotency-replayed')).toBe('true')
+      expect((await second.json()).data).toBe('42!')
+      expect(p.counts.handler).toBe(1)
+      expect(p.counts.transform).toBe(2) // once per request, never twice within one request
+      expect(stats).toEqual({ require: 1, settle: 1, release: 0 })
+    }
+  })
+})
+
+describe('@aisaaskit/kit client → http — A06 end-to-end transforms run once on the server', () => {
+  const cases = [
+    { label: 'identity', fn: (x: string): string | number => x, expected: '42' },
+    { label: 'number', fn: (x: string): string | number => Number(x), expected: 42 },
+    { label: 'append', fn: (x: string): string | number => `${x}!`, expected: '42!' },
+  ] as const
+
+  function makeProbe(fn: (x: string) => string | number) {
+    const counts = { transform: 0, handler: 0 }
+    const action = defineAction({
+      name: 'probe',
+      summary: 'Transform probe',
+      input: z.object({
+        x: z.string().transform((x) => {
+          counts.transform++
+          return fn(x)
+        }),
+      }),
+      output: z.union([z.string(), z.number()]),
+      effect: 'read',
+      auth: 'public',
+      expose: { http: 'POST /probe' },
+      handler: (ctx, { x }) => {
+        counts.handler++
+        return ctx.done(x)
+      },
+    })
+    return { action, counts }
+  }
+
+  for (const c of cases) {
+    it(`createActionClient.call → createFetchActionHandler yields ${JSON.stringify(c.expected)} with 1 server transform (${c.label})`, async () => {
+      // Separate definitions so client-side validation and server parsing are counted independently.
+      const client = makeProbe(c.fn)
+      const server = makeProbe(c.fn)
+      const sentBodies: unknown[] = []
+      const serverHandler = createFetchActionHandler(server.action)
+      const api = createActionClient({
+        baseUrl: 'http://localhost',
+        fetchImpl: async (input, init) => {
+          sentBodies.push(JSON.parse(String(init?.body)))
+          return serverHandler(new Request(String(input), init), {})
+        },
+      })
+      const res = await api.call(client.action, { x: '42' })
+      expect(res.data).toStrictEqual(c.expected)
+      expect(sentBodies).toEqual([{ x: '42' }])
+      expect(server.counts).toEqual({ transform: 1, handler: 1 })
+      expect(client.counts.handler).toBe(0)
+    })
+  }
+
+  it('client validation still rejects invalid input before any request; stream sends raw input', async () => {
+    const { action } = makeProbe((x) => `${x}!`)
+    const fetchImpl = vi.fn(async () => new Response('data: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } }))
+    const api = createActionClient({ baseUrl: 'http://localhost', fetchImpl })
+    await expect(api.call(action, { x: 42 })).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
+    expect(fetchImpl).not.toHaveBeenCalled()
+
+    for await (const _frame of api.stream(action, { x: '42' })) {
+      // drain
+    }
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+    const init = (fetchImpl.mock.calls[0] as unknown as [string, RequestInit])[1]
+    expect(JSON.parse(String(init.body))).toEqual({ x: '42' })
   })
 })

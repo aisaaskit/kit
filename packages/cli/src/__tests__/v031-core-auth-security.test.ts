@@ -16,7 +16,7 @@ import { dirname, join, resolve } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { parseArgv, resolveOutputFormat } from '../core/argv.js'
 import { writeFileAtomicSecure } from '../core/atomic-fs.js'
 import {
@@ -37,7 +37,7 @@ import {
   runCli,
   runMcpStdioServer,
 } from '../index.js'
-import { buildBrowserOpenCommand } from '../services/base.js'
+import { buildBrowserOpenCommand } from '../services/essentials/base.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const CLI_ROOT = resolve(HERE, '..', '..')
@@ -511,14 +511,17 @@ describe('v0.3.1 Core, Auth, Context, MCP, Plugins & Packaging Security Hardenin
       expect(JSON.parse(injectRes.stdout).error.code).toBe('INVALID_CONTROL_SOURCE')
     })
 
-    it('contains zero hardcoded aisaaskit/goalfy brand identifiers in control.ts and app-links.ts', () => {
-      const controlSrc = readFileSync(join(CLI_ROOT, 'src', 'services', 'control.ts'), 'utf8')
-      expect(controlSrc).not.toContain('aisaaskit.app')
-      expect(controlSrc).not.toContain('aisaaskit-dashboard')
-      expect(controlSrc).not.toContain('AISAASKIT_DASHBOARD')
+    it('contains zero hardcoded convee/goalfy brand identifiers in console.ts and app-links.ts', () => {
+      const controlSrc = readFileSync(
+        join(CLI_ROOT, 'src', 'services', 'console', 'console.ts'),
+        'utf8',
+      )
+      expect(controlSrc).not.toContain('convee.cn')
+      expect(controlSrc).not.toContain('convee-dashboard')
+      expect(controlSrc).not.toContain('CONVEE_DASHBOARD')
 
       const appLinksSrc = readFileSync(join(CLI_ROOT, 'src', 'core', 'app-links.ts'), 'utf8')
-      expect(appLinksSrc).not.toContain('aisaaskit-dashboard')
+      expect(appLinksSrc).not.toContain('convee-dashboard')
       expect(appLinksSrc).not.toContain('goalfyapp-sdk')
     })
   })
@@ -809,7 +812,7 @@ describe('v0.3.1 Core, Auth, Context, MCP, Plugins & Packaging Security Hardenin
         throw new Error('fetch must not be called for unconfigured --env local')
       })
 
-      const localRes = await runCli(['workspace', 'list', '--env', 'local', '--json'])
+      const localRes = await runCli(['console', 'workspace', 'list', '--env', 'local', '--json'])
       expect(localRes.exitCode).toBe(EXIT_CODES.AWAITING_AUTH)
       expect(JSON.parse(localRes.stdout).error.code).toBe('AUTH_REQUIRED')
       expect(fetchMock).not.toHaveBeenCalled()
@@ -838,7 +841,7 @@ describe('v0.3.1 Core, Auth, Context, MCP, Plugins & Packaging Security Hardenin
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         ),
       )
-      const listRes = await runCli(['workspace', 'list', '--json'])
+      const listRes = await runCli(['console', 'workspace', 'list', '--json'])
       expect(listRes.exitCode).toBe(EXIT_CODES.OK)
       expect(JSON.parse(listRes.stdout).data.workspaces[0]?.active).toBe(true)
     })

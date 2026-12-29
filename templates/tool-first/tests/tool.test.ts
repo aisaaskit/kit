@@ -3,9 +3,13 @@ import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 import { analyzeTool } from '../server/actions/analyzeTool.js'
-import { enrichHtmlForRoute, isKnownAppRoute } from '../server/index.js'
+import { app, enrichHtmlForRoute, isKnownAppRoute } from '../server/index.js'
 import { runAnalysis } from '../server/services/analyzer.js'
 import { PRERENDER_ROUTES, render } from '../web/src/entry-server.js'
+import { getBillingPlanCtaState, isPlanActive, isPlanCheckoutBlocked } from '../web/src/lib/billing-plan-state.js'
+import { cn } from '../web/src/lib/cn.js'
+import { formatOrderAmount } from '../web/src/pages/AccountPage.js'
+import { formatPlanPrice } from '../shared/pricing.js'
 import { DEFAULT_INDEXABLE_ROBOTS } from '@aisaaskit/kit/seo'
 import { classifyTraffic } from '@aisaaskit/kit/tracking'
 
@@ -80,5 +84,87 @@ describe('{{APP_SLUG}} core tool & isomorphic React SSR', () => {
     const notFoundHtml = enrichHtmlForRoute(indexHtml, '/unknown-route', false, render('/unknown-route'))
     expect(notFoundHtml).toContain('<meta name="robots" content="noindex, nofollow" />')
     expect(notFoundHtml).toMatch(/<h1\b[^>]*>Page Not Found<\/h1>/)
+  })
+
+  it('merges conflicting Tailwind classes via tailwind-merge in cn()', () => {
+    expect(cn('block px-2', 'flex px-4')).toBe('flex px-4')
+    expect(cn('border-zinc-200', 'border-zinc-950')).toBe('border-zinc-950')
+    expect(cn('px-2', false, null, undefined, 'px-4')).toBe('px-4')
+  })
+
+  it('blocks direct requests to /spa-shell.html and /spa-shell with HTTP 404 noindex', async () => {
+    for (const blockedPath of ['/spa-shell.html', '/spa-shell', '/SPA-SHELL.HTML']) {
+      const res = await app.request(`https://example.com${blockedPath}`)
+      expect(res.status).toBe(404)
+      expect(res.headers.get('x-robots-tag') || '').toContain('noindex')
+    }
+  })
+
+  it('allows repeatable top-up credit packs for active Pro users and formats pack pricing', () => {
+    const creditsPack = {
+      id: 'credits_pack',
+      label: 'Credits Pack (1,000)',
+      configured: true,
+      interval: 'one_time',
+      amount_cents: 1500,
+      credits: 1000,
+      repeatable: true,
+      grants_pro: false,
+    }
+    expect(formatPlanPrice(creditsPack, 'credits_pack')).toEqual({
+      price: '$15',
+      suffix: 'one-time',
+    })
+    expect(isPlanCheckoutBlocked(true, 'pro_monthly', 'credits_pack', creditsPack)).toBe(false)
+    const cta = getBillingPlanCtaState({
+      planId: 'credits_pack',
+      plan: creditsPack,
+      configured: true,
+      pro: true,
+      activePlan: 'pro_monthly',
+      busyPlan: null,
+      defaultLabel: 'Buy Credits Pack (1,000)',
+    })
+    expect(cta.disabled).toBe(false)
+    expect(cta.checkoutBlocked).toBe(false)
+    expect(cta.label).toBe('Buy Credits Pack (1,000)')
+  })
+
+  it('formats order amounts using ISO currency minor-unit exponents and treats active non-repeatable extra plans as Current Plan', () => {
+    expect(formatOrderAmount(1900, 'USD')).toBe('$19.00')
+    expect(formatOrderAmount(1900)).toBe('$19.00')
+    expect(formatOrderAmount(1900, 'eur')).toBe('€19.00')
+    expect(formatOrderAmount(2550, 'GBP')).toBe('£25.50')
+    expect(formatOrderAmount(12000, 'JPY')).toBe('¥12,000')
+    expect(formatOrderAmount(15000, 'KRW')).toBe('₩15,000')
+    expect(formatOrderAmount(12500, 'KWD')).toMatch(/KWD\s+12\.500/)
+    expect(formatOrderAmount(12000, 'UNKNOWN')).toBe('12000')
+    expect(formatOrderAmount(undefined, 'USD')).toBe('—')
+
+    const annualPlan = {
+      id: 'pro_annual',
+      label: 'Pro Annual',
+      configured: true,
+      mode: 'subscription',
+      interval: 'year',
+      amount_cents: 18000,
+    }
+    expect(isPlanActive(true, 'pro_annual', 'pro_annual')).toBe(true)
+    const annualCta = getBillingPlanCtaState({
+      planId: 'pro_annual',
+      plan: annualPlan,
+      configured: true,
+      pro: true,
+      activePlan: 'pro_annual',
+      busyPlan: null,
+      defaultLabel: 'Choose Pro Annual',
+    })
+    expect(annualCta).toMatchObject({
+      isActive: true,
+      checkoutBlocked: true,
+      disabled: true,
+      label: 'Current Plan',
+      showManageLink: true,
+    })
   })
 })

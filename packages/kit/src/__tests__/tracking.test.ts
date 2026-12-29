@@ -431,7 +431,7 @@ describe('@aisaaskit/kit/browser — tracker singleton & env detection', () => {
     expect(detectBrowserEnv('localhost')).toBe('local')
     expect(detectBrowserEnv('[::1]')).toBe('local')
     expect(detectBrowserEnv('myapp.local')).toBe('local')
-    expect(detectBrowserEnv('demo.example-org.workers.dev')).toBe('sandbox')
+    expect(detectBrowserEnv('demo.convee-cn.workers.dev')).toBe('sandbox')
     expect(detectBrowserEnv('sandbox.returnflow.app')).toBe('sandbox')
     expect(detectBrowserEnv('returnflow-sandbox.example.com')).toBe('sandbox')
     expect(detectBrowserEnv('https://returnflow.app/pricing')).toBe('production')

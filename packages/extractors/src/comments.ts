@@ -106,7 +106,7 @@ const SPAM_PATTERNS: RegExp[] = [
   /\b(?:dm|message|text|whatsapp|telegram)\s+(?:me|us)\s+(?:for|on|at)\b/i,
   /\b(?:crypto|forex|binary\s+options|guaranteed\s+profit|make\s+\$\d+k?\s+(?:daily|weekly|a\s+day))\b/i,
   /\b(?:follow\s+for\s+follow|f4f|l4l|check\s+my\s+bio\s+for\s+free)\b/i,
-  /(https?:\/\/\S+){3,}/i,
+  /(?:https?:\/\/\S+(?:\s+|$)){3,}/i,
   /(.)\1{9,}/u,
 ]
 

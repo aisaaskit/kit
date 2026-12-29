@@ -4,7 +4,7 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { CLI_VERSION } from '../core/constants.js'
 import { runCli } from '../index.js'
 
@@ -26,13 +26,13 @@ afterEach(() => {
 })
 
 describe('AISaaS CLI v0.2.3 Concurrency-Safe App × Env Model & Bidirectional --project Resolution', () => {
-  it('enforces max command path depth <= 3, removes ws/use/obs complexity, and includes built-in app link, app list, growth, and ticket', async () => {
+  it('enforces v0.6.0 Option A 7-domain + CLI tools service topology, strict <=4 depth bounds, removes ws/use/obs/platform complexity, and registers core project/growth/console/ops commands', async () => {
     const schemaRes = await runCli(['schema', '--all', '--json'])
     expect(schemaRes.exitCode).toBe(EXIT_CODES.OK)
     const data = JSON.parse(schemaRes.stdout).data as {
       cli_version: string
       cli_api: string
-      services: Array<{ service: string; command_count: number }>
+      services: Array<{ service: string; command_count: number; group_counts: Record<string, number> }>
       commands: Array<{ id: string; path: string[]; summary: string }>
     }
 
@@ -41,43 +41,60 @@ describe('AISaaS CLI v0.2.3 Concurrency-Safe App × Env Model & Bidirectional --
 
     const services = data.services.map((s) => s.service)
     expect(services).toEqual([
-      'ai',
       'base',
       'console',
-      'db',
-      'deploy',
       'discover',
-      'env',
+      'game',
       'growth',
-      'mail',
       'mcp',
+      'ml',
       'ops',
       'plugin',
       'project',
-      'qa',
       'schema',
       'skill',
+    ])
+    for (const removed of [
+      'platform',
+      'ai',
+      'deploy',
+      'mail',
+      'meta',
+      'qa',
       'wiki',
       'workspace',
-    ])
-    expect(services).not.toContain('app')
-    expect(services).not.toContain('control')
-    expect(services).not.toContain('context')
-    expect(services).not.toContain('agent')
-    expect(services).not.toContain('ticket')
-    expect(services).not.toContain('promote')
-    expect(services).not.toContain('obs')
-    expect(services).not.toContain('ws')
+      'db',
+      'env',
+      'app',
+      'control',
+      'context',
+      'agent',
+      'ticket',
+      'promote',
+      'obs',
+      'ws',
+    ]) {
+      expect(services).not.toContain(removed)
+    }
 
-    // Max depth strictly <= 4 across the entire CLI (allowing nested sub-resources like `ops cluster category list|set`)
+    // Strict depth <= 4 across ALL commands (0 depth-5 commands!), and <= 3 for `project`, `growth`, and non-wiki `discover`
     for (const cmd of data.commands) {
       expect(cmd.path.length, `Command "${cmd.path.join(' ')}" exceeds depth 4`).toBeLessThanOrEqual(4)
+      if (
+        cmd.path[0] === 'project' ||
+        cmd.path[0] === 'growth' ||
+        (cmd.path[0] === 'discover' && cmd.path[1] !== 'wiki')
+      ) {
+        expect(cmd.path.length, `Command "${cmd.path.join(' ')}" exceeds depth 3`).toBeLessThanOrEqual(3)
+      }
     }
 
     const paths = new Set(data.commands.map((c) => c.path.join(' ')))
     for (const expected of [
       'update',
       'doctor',
+      'discover wiki query',
+      'discover wiki topic list',
       'console init',
       'console status',
       'console deploy',
@@ -85,22 +102,24 @@ describe('AISaaS CLI v0.2.3 Concurrency-Safe App × Env Model & Bidirectional --
       'console policy show',
       'console policy set',
       'console policy sync',
-      'workspace list',
+      'console workspace list',
       'project list',
       'project link',
       'project register',
       'project freeze',
       'project logs',
-      'env secrets',
-      'env set',
-      'env diff',
-      'env provision',
-      'ai gateways list',
-      'ai routing show',
-      'ai eval run',
-      'qa smoke',
-      'qa walkthrough',
-      'qa seo',
+      'project env secrets',
+      'project env set',
+      'project env diff',
+      'project env provision',
+      'project deploy status',
+      'project deploy push',
+      'console ai gateways list',
+      'console ai routing show',
+      'console ai eval run',
+      'project qa smoke',
+      'project qa walkthrough',
+      'project qa seo',
       'growth audit',
       'growth diagnose',
       'growth breakdown',
@@ -111,18 +130,23 @@ describe('AISaaS CLI v0.2.3 Concurrency-Safe App × Env Model & Bidirectional --
       'growth sync status',
       'growth sync run',
       'growth promote kit',
+      'growth mail list',
       'ops ticket list',
       'ops ticket create',
       'ops ticket claim',
       'ops ticket close',
       'ops memory search',
+      'ops meta next',
+      'ops meta gate',
       'skill install',
+      'plugin list',
+      'plugin install',
       'mcp serve',
     ]) {
       expect(paths.has(expected), `Expected command "${expected}" to be registered`).toBe(true)
     }
 
-    // Retired stateful ws/use and legacy v0.1.x duplicates MUST NOT exist
+    // Retired stateful ws/use, v0.5 `platform *` wrapper, and legacy v0.1.x duplicates MUST NOT exist
     for (const retired of [
       'use',
       'ws init',
@@ -156,18 +180,59 @@ describe('AISaaS CLI v0.2.3 Concurrency-Safe App × Env Model & Bidirectional --
       'ticket checkout',
       'app gen',
       'env sync',
+      'platform console status',
+      'platform ops ticket list',
+      'platform skill install',
+      'platform mcp serve',
+      'platform ai gateways list',
+      'platform wiki query',
+      'platform mail list',
     ]) {
       expect(paths.has(retired), `Retired command "${retired}" should be removed`).toBe(false)
     }
 
+    const discoverSvc = data.services.find((s) => s.service === 'discover')
     const projectSvc = data.services.find((s) => s.service === 'project')
+    const growthSvc = data.services.find((s) => s.service === 'growth')
+    const gameSvc = data.services.find((s) => s.service === 'game')
+    const mlSvc = data.services.find((s) => s.service === 'ml')
     const consoleSvc = data.services.find((s) => s.service === 'console')
+    const opsSvc = data.services.find((s) => s.service === 'ops')
     const skillSvc = data.services.find((s) => s.service === 'skill')
-    expect(projectSvc?.command_count).toBe(18)
-    expect(consoleSvc?.command_count).toBe(11)
+    const pluginSvc = data.services.find((s) => s.service === 'plugin')
+    const mcpSvc = data.services.find((s) => s.service === 'mcp')
+    expect(discoverSvc?.command_count).toBe(30)
+    expect(discoverSvc?.group_counts.wiki).toBe(23)
+    expect(projectSvc?.command_count).toBe(46)
+    expect(projectSvc?.group_counts.deploy).toBe(7)
+    expect(projectSvc?.group_counts.qa).toBe(6)
+    expect(growthSvc?.command_count).toBe(46)
+    expect(growthSvc?.group_counts.mail).toBe(6)
+    expect(gameSvc?.command_count).toBe(9)
+    expect(gameSvc?.group_counts.policy).toBe(2)
+    expect(gameSvc?.group_counts.ads).toBe(1)
+    expect(mlSvc?.command_count).toBe(15)
+    expect(mlSvc?.group_counts.dataset).toBe(4)
+    expect(mlSvc?.group_counts.model).toBe(9)
+    expect(mlSvc?.group_counts.provider).toBe(2)
+    expect(consoleSvc?.command_count).toBe(40)
+    expect(consoleSvc?.group_counts.ai).toBe(15)
+    expect(consoleSvc?.group_counts.workspace).toBe(6)
+    expect(opsSvc?.command_count).toBe(34)
+    expect(opsSvc?.group_counts.cluster).toBe(12)
+    expect(opsSvc?.group_counts.ticket).toBe(9)
+    expect(opsSvc?.group_counts.lock).toBe(2)
+    expect(opsSvc?.group_counts.meta).toBe(2)
     expect(skillSvc?.command_count).toBe(8)
+    expect(pluginSvc?.command_count).toBe(2)
+    expect(mcpSvc?.command_count).toBe(2)
+    expect(data.commands.length).toBe(241)
 
-    for (const policyId of ['console.policy.show', 'console.policy.set', 'console.policy.sync']) {
+    for (const policyId of [
+      'console.policy.show',
+      'console.policy.set',
+      'console.policy.sync',
+    ]) {
       const cmd = data.commands.find((c) => c.id === policyId)
       expect(cmd?.summary.startsWith('[Console Global] ')).toBe(true)
     }
@@ -178,34 +243,34 @@ describe('AISaaS CLI v0.2.3 Concurrency-Safe App × Env Model & Bidirectional --
     process.env.AISAAS_HOME_DIR = fakeHome
 
     const reposRoot = makeTempDir('aisaas-apps-repos-')
-    const marbleDir = join(reposRoot, 'alchemix-game')
-    const ccDir = join(reposRoot, 'goalpledge')
+    const marbleDir = join(reposRoot, 'marble-alchemy')
+    const ccDir = join(reposRoot, 'challengecontract')
     mkdirSync(marbleDir, { recursive: true })
     mkdirSync(ccDir, { recursive: true })
 
     writeFileSync(
       join(marbleDir, 'package.json'),
       JSON.stringify({
-        name: 'alchemix-site',
+        name: 'chaoschemy-site',
         dependencies: { '@aisaaskit/core': '^0.2.3', '@aisaaskit/kit': '^0.2.4' },
       }),
       'utf8',
     )
     writeFileSync(
       join(marbleDir, 'astro.config.mjs'),
-      "export default { site: 'https://alchemix.com' }\n",
+      "export default { site: 'https://chaoschemy.com' }\n",
       'utf8',
     )
     writeFileSync(
       join(marbleDir, 'wrangler.toml'),
-      'name = "alchemix"\ncompatibility_date = "2026-10-01"\n',
+      'name = "chaoschemy"\ncompatibility_date = "2026-10-01"\n',
       'utf8',
     )
 
-    writeFileSync(join(ccDir, 'package.json'), JSON.stringify({ name: 'goalpledge' }), 'utf8')
+    writeFileSync(join(ccDir, 'package.json'), JSON.stringify({ name: 'challengecontract' }), 'utf8')
     writeFileSync(
       join(ccDir, 'wrangler.toml'),
-      'name = "goalpledge"\nroutes = [{ pattern = "goalpledge.com", custom_domain = true }]\n',
+      'name = "challengecontract"\nroutes = [{ pattern = "challengecontract.com", custom_domain = true }]\n',
       'utf8',
     )
 
@@ -219,15 +284,15 @@ describe('AISaaS CLI v0.2.3 Concurrency-Safe App × Env Model & Bidirectional --
             projects: [
               {
                 project_id: 'chaos',
-                name: 'Alchemix',
-                domain: 'alchemix.com',
+                name: 'Chaoschemy',
+                domain: 'chaoschemy.com',
                 site_type: 'game_portal',
                 is_frozen: false,
               },
               {
                 project_id: 'cc',
-                name: 'GoalPledge',
-                domain: 'goalpledge.com',
+                name: 'ChallengeContract',
+                domain: 'challengecontract.com',
                 site_type: 'tool',
                 is_frozen: false,
               },
@@ -298,13 +363,13 @@ describe('AISaaS CLI v0.2.3 Concurrency-Safe App × Env Model & Bidirectional --
 
       // 3. Direction A: From an unrelated outside directory, `--project chaos` resolves local_dir for local commands!
       const outsideDir = makeTempDir('aisaas-outside-')
-      const envListRes = await runCli(['env', 'list', '--project', 'chaos', '--json'], {
+      const envListRes = await runCli(['project', 'env', 'list', '--project', 'chaos', '--json'], {
         cwd: outsideDir,
       })
       expect(envListRes.exitCode).toBe(EXIT_CODES.OK)
       expect(JSON.parse(envListRes.stdout).data.config_path).toContain('wrangler.toml')
 
-      // 4. Direction B: Inside `alchemix-game` directory, running `growth diagnose` with ZERO `--project` flag infers `chaos`!
+      // 4. Direction B: Inside `marble-alchemy` directory, running `growth diagnose` with ZERO `--project` flag infers `chaos`!
       const diagFromCwd = await runCli(['growth', 'diagnose', '--url', mockUrl, '--token', 'test-token', '--json'], {
         cwd: marbleDir,
       })

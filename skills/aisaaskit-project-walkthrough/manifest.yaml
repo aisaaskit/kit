@@ -1,0 +1,58 @@
+id: aisaaskit-project-walkthrough
+version: 3.0.1
+layer: L1
+role_group: project_pipeline
+stage: S3-S4
+kind: workflow
+work_order_type: qa
+default_autonomy: A2
+summary: AppGraph-targeted, QA-isolated browser and business-journey walkthrough, smoke verification, ticket triage, and cross-agent handoff
+triggers:
+  categories: [qa, walkthrough, smoke, regression, browser]
+  symptoms: [route_changed, funnel_drop, post_deploy_verify, broken_page, business_journey_failed, paid_but_not_activated, webhook_duplicate, webhook_out_of_order, lost_anonymous_result_after_login, oauth_callback_failed, mobile_overflow, horizontal_overflow, mobile_button_occluded, cta_clipped, tap_target_too_small, cls_shift]
+requires:
+  skills:
+    - aisaaskit-dev
+    - aisaaskit-intake-triage
+    - aisaaskit-platform-evolve
+    - aisaaskit-ui-craft
+  commands:
+    - base.whoami
+    - base.login
+    - project.list
+    - project.link
+    - project.graph.export
+    - project.graph.query
+    - project.graph.diff
+    - project.logs
+    - project.qa.smoke
+    - project.qa.walkthrough
+    - project.qa.seo
+    - project.qa.billing
+    - project.qa.mcp
+    - project.deploy.rollback
+    - growth.change.log
+    - growth.indexnow
+    - ops.ticket.create
+    - ops.ticket.list
+    - ops.ticket.show
+    - ops.ticket.claim
+    - ops.ticket.comment
+    - ops.ticket.update
+    - ops.ticket.handoff
+    - ops.ticket.close
+    - ops.loops
+  permissions: [qa.run, qa.write, logs.read, dashboard.write, workspace.read]
+  optional: [base.login]
+  permission_map:
+    dashboard.read: dashboard.write
+  step_permissions:
+    project.link: [workspace.write]
+    project.graph.export: [workspace.write]
+    project.deploy.rollback: [deploy.rollback]
+    growth.indexnow: [network.write]
+    ops.ticket.create: [workspace.write]
+    ops.ticket.claim: [locks.acquire]
+    ops.ticket.comment: [workspace.write]
+    ops.ticket.update: [workspace.write]
+    ops.ticket.close: [workspace.write]

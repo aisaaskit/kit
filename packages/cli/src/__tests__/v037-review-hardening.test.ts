@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { parseArgv } from '../core/argv.js'
 import { runCli } from '../index.js'
-import { compileAppGraph } from '../services/graph.js'
+import { compileAppGraph } from '../services/project/graph.js'
 
 describe('v0.3.7 architecture & CLI contract review hardening', () => {
   it('parses all newly registered boolean flags without swallowing following positionals and maps -v/-V', () => {
@@ -39,17 +39,28 @@ describe('v0.3.7 architecture & CLI contract review hardening', () => {
     expect(retired.exitCode).toBe(2)
     expect(retired.result.envelope.error?.hint).toContain('aisaaskit project init')
 
-    const aliasedVerify = await runCli(['app', 'verify', '--help', '--json'])
-    expect(aliasedVerify.exitCode).toBe(0)
-    expect(aliasedVerify.result.envelope.command_id).toBe('project.verify')
-    expect(aliasedVerify.result.envelope.notices.join('\n')).toContain('aisaaskit project verify')
-
-    const aliasedAudit = await runCli(['qa', 'sdk-audit', '--json'])
-    expect(aliasedAudit.result.envelope.command_id).toBe('base.doctor')
-    expect((aliasedAudit.result.envelope.data as { scope?: string })?.scope).toBe('contract')
-    expect(aliasedAudit.result.envelope.notices.join('\n')).toContain(
-      'aisaaskit doctor --scope contract',
+    // v0.5.0 zero-compatibility: retired legacy aliases (`app verify`, `project qa sdk-audit`) fail closed with UNKNOWN_COMMAND
+    const retiredVerify = await runCli(['app', 'verify', '--help', '--json'])
+    expect(retiredVerify.exitCode).toBe(2)
+    expect(retiredVerify.result.envelope.error?.code).toBe('UNKNOWN_COMMAND')
+    expect((retiredVerify.result.envelope.data as { suggestions?: string[] })?.suggestions?.[0]).toBe(
+      'project verify',
     )
+    expect(retiredVerify.result.envelope.error?.hint).toContain('aisaaskit project verify')
+
+    const retiredAudit = await runCli(['project', 'qa', 'sdk-audit', '--json'])
+    expect(retiredAudit.exitCode).toBe(2)
+    expect(retiredAudit.result.envelope.error?.code).toBe('UNKNOWN_COMMAND')
+
+    // Canonical contract audit and v0.5.0 safe short alias work cleanly
+    const canonicalAudit = await runCli(['doctor', '--scope', 'contract', '--json'])
+    expect(canonicalAudit.exitCode).toBe(0)
+    expect(canonicalAudit.result.envelope.command_id).toBe('base.doctor')
+    expect((canonicalAudit.result.envelope.data as { scope?: string })?.scope).toBe('contract')
+
+    const safeLsAlias = await runCli(['project', 'ls', '--help', '--json'])
+    expect(safeLsAlias.exitCode).toBe(0)
+    expect(safeLsAlias.result.envelope.command_id).toBe('project.list')
   })
 
   it('allows --message alias on ops ticket comment without requiring --body', async () => {
@@ -78,13 +89,13 @@ describe('v0.3.7 architecture & CLI contract review hardening', () => {
     const tmp = mkdtempSync(join(tmpdir(), 'aisaas-db-replace-'))
     try {
       const okRes = await runCli(
-        ['db', 'query', '--sql', "SELECT REPLACE('a-b', '-', '_') AS clean", '--env', 'local', '--dry-run', '--json'],
+        ['project', 'db', 'query', '--sql', "SELECT REPLACE('a-b', '-', '_') AS clean", '--env', 'local', '--dry-run', '--json'],
         { cwd: tmp },
       )
       expect(okRes.exitCode).toBe(0)
 
       const blockedRes = await runCli(
-        ['db', 'query', '--sql', "REPLACE INTO users (id) VALUES ('1')", '--env', 'local', '--dry-run', '--json'],
+        ['project', 'db', 'query', '--sql', "REPLACE INTO users (id) VALUES ('1')", '--env', 'local', '--dry-run', '--json'],
         { cwd: tmp },
       )
       expect(blockedRes.exitCode).toBe(6)

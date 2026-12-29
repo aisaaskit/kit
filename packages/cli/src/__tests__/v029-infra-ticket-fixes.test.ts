@@ -10,7 +10,7 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import {
   hasLocalOrGlobalWrangler,
   isWranglerMissingOutput,
@@ -18,7 +18,7 @@ import {
   resolveWranglerBin,
 } from '../core/wrangler.js'
 import { createCliRuntime, runCli } from '../index.js'
-import { resolveLocalSqlitePath, resolveLocalSqliteTarget } from '../services/db.js'
+import { resolveLocalSqlitePath, resolveLocalSqliteTarget } from '../services/project/db.js'
 
 const tempDirs: string[] = []
 function makeTempDir(prefix: string): string {
@@ -79,7 +79,7 @@ VALUES ('ev-wrangler-1', 'page_view', 'v-1', '/', '2026-12-21T00:00:00.000Z');
     )
 
     // Dry-run resolves Wrangler D1 and does not create .aisaas/local.sqlite
-    const seedDry = await runCli(['db', 'seed', '--env', 'local', '--dry-run', '--dir', appDir, '--json'])
+    const seedDry = await runCli(['project', 'db', 'seed', '--env', 'local', '--dry-run', '--dir', appDir, '--json'])
     expect(seedDry.exitCode).toBe(EXIT_CODES.OK)
     const seedDryData = JSON.parse(seedDry.stdout).data as {
       db_path: string
@@ -92,7 +92,7 @@ VALUES ('ev-wrangler-1', 'page_view', 'v-1', '/', '2026-12-21T00:00:00.000Z');
     expect(existsSync(join(appDir, '.aisaas', 'local.sqlite'))).toBe(false)
 
     // Real seed writes into the existing Wrangler local D1 sqlite (no split DB!)
-    const seed1 = await runCli(['db', 'seed', '--env', 'local', '--dir', appDir, '--json'])
+    const seed1 = await runCli(['project', 'db', 'seed', '--env', 'local', '--dir', appDir, '--json'])
     expect(seed1.exitCode).toBe(EXIT_CODES.OK)
     const seed1Data = JSON.parse(seed1.stdout).data as {
       executed: boolean
@@ -107,14 +107,12 @@ VALUES ('ev-wrangler-1', 'page_view', 'v-1', '/', '2026-12-21T00:00:00.000Z');
     expect(existsSync(join(appDir, '.aisaas', 'local.sqlite'))).toBe(false)
 
     // Re-running db.seed is idempotent on the same Wrangler D1 sqlite
-    const seed2 = await runCli(['db', 'seed', '--env', 'local', '--dir', appDir, '--json'])
+    const seed2 = await runCli(['project', 'db', 'seed', '--env', 'local', '--dir', appDir, '--json'])
     expect(seed2.exitCode).toBe(EXIT_CODES.OK)
     expect(JSON.parse(seed2.stdout).data.source).toBe('wrangler_d1')
 
     // db.query resolves the exact same Wrangler D1 sqlite and sees both pre-existing + seeded rows
-    const querySeeded = await runCli([
-      'db',
-      'query',
+    const querySeeded = await runCli(['project', 'db', 'query',
       '--env',
       'local',
       '--sql',
@@ -133,9 +131,7 @@ VALUES ('ev-wrangler-1', 'page_view', 'v-1', '/', '2026-12-21T00:00:00.000Z');
     expect(querySeededData.source).toBe('wrangler_d1')
     expect(querySeededData.rows).toEqual([{ event_id: 'ev-wrangler-1', event_name: 'page_view' }])
 
-    const queryProbe = await runCli([
-      'db',
-      'query',
+    const queryProbe = await runCli(['project', 'db', 'query',
       '--env',
       'local',
       '--sql',
@@ -148,7 +144,7 @@ VALUES ('ev-wrangler-1', 'page_view', 'v-1', '/', '2026-12-21T00:00:00.000Z');
     expect(JSON.parse(queryProbe.stdout).data.rows).toEqual([{ origin: 'wrangler' }])
 
     // db.backup also resolves the same Wrangler D1 sqlite and reports source='wrangler_d1'
-    const backupRes = await runCli(['db', 'backup', '--env', 'local', '--dir', appDir, '--json'])
+    const backupRes = await runCli(['project', 'db', 'backup', '--env', 'local', '--dir', appDir, '--json'])
     expect(backupRes.exitCode).toBe(EXIT_CODES.OK)
     const backupData = JSON.parse(backupRes.stdout).data as {
       db_path: string
@@ -170,9 +166,7 @@ VALUES ('ev-wrangler-1', 'page_view', 'v-1', '/', '2026-12-21T00:00:00.000Z');
 
     // Explicit --db overrides Wrangler D1 and reports source='explicit'
     const explicitPath = join(appDir, 'custom.sqlite')
-    const explicitSeed = await runCli([
-      'db',
-      'seed',
+    const explicitSeed = await runCli(['project', 'db', 'seed',
       '--env',
       'local',
       '--db',
@@ -187,9 +181,7 @@ VALUES ('ev-wrangler-1', 'page_view', 'v-1', '/', '2026-12-21T00:00:00.000Z');
       source: 'explicit',
     })
 
-    const explicitQuery = await runCli([
-      'db',
-      'query',
+    const explicitQuery = await runCli(['project', 'db', 'query',
       '--env',
       'local',
       '--db',
@@ -219,7 +211,7 @@ VALUES ('ev-local-1', 'page_view', 'v-1', '/', '2026-12-21T00:00:00.000Z');
     )
 
     const expectedLocalPath = join(appDir, '.aisaas', 'local.sqlite')
-    const seedRes = await runCli(['db', 'seed', '--env', 'local', '--dir', appDir, '--json'])
+    const seedRes = await runCli(['project', 'db', 'seed', '--env', 'local', '--dir', appDir, '--json'])
     expect(seedRes.exitCode).toBe(EXIT_CODES.OK)
     expect(JSON.parse(seedRes.stdout).data).toMatchObject({
       executed: true,
@@ -228,9 +220,7 @@ VALUES ('ev-local-1', 'page_view', 'v-1', '/', '2026-12-21T00:00:00.000Z');
     })
     expect(existsSync(expectedLocalPath)).toBe(true)
 
-    const queryRes = await runCli([
-      'db',
-      'query',
+    const queryRes = await runCli(['project', 'db', 'query',
       '--env',
       'local',
       '--sql',
@@ -246,7 +236,7 @@ VALUES ('ev-local-1', 'page_view', 'v-1', '/', '2026-12-21T00:00:00.000Z');
       rows: [{ event_id: 'ev-local-1' }],
     })
 
-    const backupRes = await runCli(['db', 'backup', '--env', 'local', '--dir', appDir, '--json'])
+    const backupRes = await runCli(['project', 'db', 'backup', '--env', 'local', '--dir', appDir, '--json'])
     expect(backupRes.exitCode).toBe(EXIT_CODES.OK)
     expect(JSON.parse(backupRes.stdout).data).toMatchObject({
       db_path: expectedLocalPath,
@@ -304,11 +294,11 @@ VALUES ('ev-local-1', 'page_view', 'v-1', '/', '2026-12-21T00:00:00.000Z');
 
       // Dry-run still succeeds even without wrangler installed
       process.env.PATH = ''
-      const dryRes = await runCli(['env', 'provision', '--env', 'sandbox', '--dry-run', '--dir', appDir, '--json'])
+      const dryRes = await runCli(['project', 'env', 'provision', '--env', 'sandbox', '--dry-run', '--dir', appDir, '--json'])
       expect(dryRes.exitCode).toBe(EXIT_CODES.OK)
 
       // Real env provision fails fast with WRANGLER_NOT_INSTALLED (NOT WRANGLER_D1_LIST_FAILED)
-      const missingRes = await runCli(['env', 'provision', '--env', 'sandbox', '--dir', appDir, '--json'])
+      const missingRes = await runCli(['project', 'env', 'provision', '--env', 'sandbox', '--dir', appDir, '--json'])
       expect(missingRes.exitCode).toBe(EXIT_CODES.CAPABILITY_UNAVAILABLE)
       const missingEnv = JSON.parse(missingRes.stdout) as {
         ok: boolean
@@ -332,7 +322,7 @@ VALUES ('ev-local-1', 'page_view', 'v-1', '/', '2026-12-21T00:00:00.000Z');
       process.env.PATH = prevPath ?? ''
       process.env.AISAAS_WRANGLER_BIN = npxShim
 
-      const shimRes = await runCli(['env', 'provision', '--env', 'sandbox', '--dir', appDir, '--json'])
+      const shimRes = await runCli(['project', 'env', 'provision', '--env', 'sandbox', '--dir', appDir, '--json'])
       expect(shimRes.exitCode).toBe(EXIT_CODES.CAPABILITY_UNAVAILABLE)
       const shimEnv = JSON.parse(shimRes.stdout) as {
         error: { code: string; category: string; retryable: boolean }
@@ -351,7 +341,7 @@ VALUES ('ev-local-1', 'page_view', 'v-1', '/', '2026-12-21T00:00:00.000Z');
       chmodSync(remoteFailShim, 0o755)
       process.env.AISAAS_WRANGLER_BIN = remoteFailShim
 
-      const remoteRes = await runCli(['env', 'provision', '--env', 'sandbox', '--dir', appDir, '--json'])
+      const remoteRes = await runCli(['project', 'env', 'provision', '--env', 'sandbox', '--dir', appDir, '--json'])
       expect(remoteRes.exitCode).toBe(EXIT_CODES.EXECUTION_FAILED)
       const remoteEnv = JSON.parse(remoteRes.stdout) as {
         error: { code: string; category: string; retryable: boolean }

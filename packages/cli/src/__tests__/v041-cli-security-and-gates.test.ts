@@ -4,22 +4,22 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { DEFAULT_SDK_VERSION_POLICY, EXIT_CODES } from '@aisaaskit/core/contracts'
+import { DEFAULT_SDK_VERSION_POLICY, EXIT_CODES } from '@aisaaskit/contracts'
 import { resolveTargetContext, saveAppLinksState } from '../core/app-links.js'
 import { BUILTIN_SERVICES, RESERVED_TOP_LEVEL_TOKENS } from '../core/constants.js'
 import { clearVaultCredentialCache, resolveVaultCredentials } from '../core/credential-vault.js'
 import { resolveConfigDir } from '../core/paths.js'
 import { runCli } from '../index.js'
-import { capabilityReport } from '../services/capabilities.js'
-import { checkPortfolioCollisions, type FetchLike } from '../services/discover.js'
-import { resolveOutreachLedgerPath, writeOutreachLedger } from '../services/email-growth.js'
-import { inspectProjectTelemetryReadiness, probeProjectTelemetry } from '../services/env.js'
+import { capabilityReport } from '../services/project/capabilities/index.js'
+import { checkPortfolioCollisions, type FetchLike } from '../services/discover/index.js'
+import { resolveOutreachLedgerPath, writeOutreachLedger } from '../services/growth/email-growth.js'
+import { inspectProjectTelemetryReadiness, probeProjectTelemetry } from '../services/project/env/index.js'
 import {
   computeContrastRatio,
   evaluateVisualLayoutSnapshot,
   parseCssColorToRgba,
-} from '../services/qa.js'
-import { auditHtmlDocument } from '../services/seo-audit.js'
+} from '../services/project/qa/index.js'
+import { auditHtmlDocument } from '../services/project/seo-audit.js'
 
 const tempDirs: string[] = []
 const savedEnv: Record<string, string | undefined> = {}
@@ -74,7 +74,7 @@ afterEach(() => {
 })
 
 describe('Batch 1: CLI Security, Target Resolution & Verification Gates', () => {
-  describe('1. Harden growth cred exec & Credential Vault cache', () => {
+  describe('1. Harden console cred exec & Credential Vault cache', () => {
     it('isolates Credential Vault memory cache by workspaceId, targetEnv, and sha256(token) prefix', async () => {
       let calls = 0
       const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
@@ -203,14 +203,14 @@ describe('Batch 1: CLI Security, Target Resolution & Verification Gates', () => 
         process.env.BASH_ENV = '/tmp/malicious-bash-env.sh'
 
         // Schema declares effects.local = 'write'
-        const schemaRes = await runCli(['schema', 'growth.cred.exec', '--json'])
+        const schemaRes = await runCli(['schema', 'console.cred.exec', '--json'])
         expect(schemaRes.exitCode).toBe(EXIT_CODES.OK)
         const spec = JSON.parse(schemaRes.stdout).data.command
         expect(spec.effects.local).toBe('write')
 
         // 1. Missing --keys rejected by schema validation, empty --keys rejected by handler
         const noKeys = await runCli([
-          'growth',
+          'console',
           'cred',
           'exec',
           '--cmd',
@@ -222,7 +222,7 @@ describe('Batch 1: CLI Security, Target Resolution & Verification Gates', () => 
         expect(JSON.parse(noKeys.stdout).error.code).toBe('MISSING_REQUIRED_FLAG')
 
         const emptyKeys = await runCli([
-          'growth',
+          'console',
           'cred',
           'exec',
           '--keys',
@@ -237,7 +237,7 @@ describe('Batch 1: CLI Security, Target Resolution & Verification Gates', () => 
 
         // 2. Safe argv execution via `-- <bin> <args...>` strips AISAAS_CONSOLE_TOKEN & dangerous vars and redacts secrets from stdout/stderr
         const okExec = await runCli([
-          'growth',
+          'console',
           'cred',
           'exec',
           '--keys',
@@ -270,7 +270,7 @@ describe('Batch 1: CLI Security, Target Resolution & Verification Gates', () => 
 
         // 3. Non-zero child exit returns EXIT_CODES.EXECUTION_FAILED (1) with redacted output
         const failExec = await runCli([
-          'growth',
+          'console',
           'cred',
           'exec',
           '--keys',
@@ -333,11 +333,27 @@ describe('Batch 1: CLI Security, Target Resolution & Verification Gates', () => 
       ).toThrow(/different project "app-a"/)
     })
 
-    it('includes wiki & mail in BUILTIN_SERVICES, cleans auth.json on logout, forwards --workspace/--context in growth & cluster, and recognizes --theme in create-aisaaskit', async () => {
-      expect(BUILTIN_SERVICES).toContain('wiki')
-      expect(BUILTIN_SERVICES).toContain('mail')
-      expect(RESERVED_TOP_LEVEL_TOKENS.has('wiki')).toBe(true)
-      expect(RESERVED_TOP_LEVEL_TOKENS.has('mail')).toBe(true)
+    it('reserves v0.6.0 first-class domains (discover hosting wiki & growth hosting mail) in BUILTIN_SERVICES, cleans auth.json on logout, forwards --workspace/--context in growth & cluster, and recognizes --theme in create-aisaaskit', async () => {
+      for (const svc of ['discover', 'growth', 'console', 'ops'] as const) {
+        expect(BUILTIN_SERVICES).toContain(svc)
+        expect(RESERVED_TOP_LEVEL_TOKENS.has(svc)).toBe(true)
+      }
+      expect(BUILTIN_SERVICES).not.toContain('platform')
+      expect(RESERVED_TOP_LEVEL_TOKENS.has('platform')).toBe(false)
+
+      const discoverSchema = await runCli(['schema', 'discover', '--json'])
+      expect(discoverSchema.exitCode).toBe(EXIT_CODES.OK)
+      const discoverGroups = (
+        JSON.parse(discoverSchema.stdout).data as { groups: Array<{ group: string }> }
+      ).groups.map((g) => g.group)
+      expect(discoverGroups).toContain('wiki')
+
+      const growthSchema = await runCli(['schema', 'growth', '--json'])
+      expect(growthSchema.exitCode).toBe(EXIT_CODES.OK)
+      const growthGroups = (
+        JSON.parse(growthSchema.stdout).data as { groups: Array<{ group: string }> }
+      ).groups.map((g) => g.group)
+      expect(growthGroups).toContain('mail')
 
       const createBin = readFileSync(
         resolve(import.meta.dirname, '..', '..', '..', 'create-aisaaskit', 'bin.js'),
@@ -385,7 +401,7 @@ describe('Batch 1: CLI Security, Target Resolution & Verification Gates', () => 
         ])
 
         const growthRes = await runCli([
-          'growth',
+          'console',
           'cred',
           'list',
           '--context',
@@ -530,9 +546,9 @@ describe('Batch 1: CLI Security, Target Resolution & Verification Gates', () => 
       )
     })
 
-    it('maps legacy aisaas-* aliases in skill install --only without UNKNOWN_SKILL', async () => {
-      const projDir = makeTempDir('aisaas-skill-alias-')
-      const res = await runCli([
+    it('rejects unknown/retired skill IDs in skill install --only with UNKNOWN_SKILL (zero legacy alias layer)', async () => {
+      const projDir = makeTempDir('aisaas-skill-strict-only-')
+      const badRes = await runCli([
         'skill',
         'install',
         '--agent',
@@ -540,14 +556,29 @@ describe('Batch 1: CLI Security, Target Resolution & Verification Gates', () => 
         '--dir',
         projDir,
         '--only',
-        'aisaas-dev,aisaas-growth-ops',
+        'aisaas-dev,wf-saas-growth-conversion',
         '--dry-run',
         '--json',
       ])
-      expect(res.exitCode).toBe(EXIT_CODES.OK)
-      const parsed = JSON.parse(res.stdout)
-      expect(parsed.data.only).toEqual(['aisaaskit-dev', 'wf-saas-growth-conversion'])
-      expect(parsed.notices.some((n: string) => n.includes('aisaas-dev'))).toBe(true)
+      expect(badRes.exitCode).toBe(EXIT_CODES.INVALID_ARGS)
+      const badParsed = JSON.parse(badRes.stdout)
+      expect(badParsed.error?.code).toBe('UNKNOWN_SKILL')
+
+      const goodRes = await runCli([
+        'skill',
+        'install',
+        '--agent',
+        'codex',
+        '--dir',
+        projDir,
+        '--only',
+        'aisaaskit-dev,aisaaskit-loop-growth',
+        '--dry-run',
+        '--json',
+      ])
+      expect(goodRes.exitCode).toBe(EXIT_CODES.OK)
+      const goodParsed = JSON.parse(goodRes.stdout)
+      expect(goodParsed.data.only).toEqual(['aisaaskit-dev', 'aisaaskit-loop-growth'])
     })
 
     it('parses oklch() and color(srgb ...) and enforces WCAG AA 4.5:1 normal vs 3.0:1 large text contrast', () => {
@@ -653,7 +684,7 @@ describe('Batch 1: CLI Security, Target Resolution & Verification Gates', () => 
 
       try {
         const seoSandbox = await runCli([
-          'qa',
+          'project', 'qa',
           'seo',
           '--url',
           `${origin}/`,
@@ -665,7 +696,7 @@ describe('Batch 1: CLI Security, Target Resolution & Verification Gates', () => 
         expect(JSON.parse(seoSandbox.stdout).data.passed).toBe(true)
 
         parityHits.length = 0
-        await runCli(['qa', 'pricing-parity', '--url', origin, '--pages', '/pricing,/developers', '--json'])
+        await runCli(['project', 'qa', 'pricing-parity', '--url', origin, '--pages', '/pricing,/developers', '--json'])
         expect(parityHits.length).toBe(2)
         expect(parityHits.every((h) => h.qaHeader === '1' && h.url.includes('utm_source=qa'))).toBe(true)
       } finally {
@@ -700,9 +731,7 @@ describe('Batch 1: CLI Security, Target Resolution & Verification Gates', () => 
       )
 
       // env list with explicit --config
-      const envList = await runCli([
-        'env',
-        'list',
+      const envList = await runCli(['project', 'env', 'list',
         '--dir',
         dir,
         '--config',
@@ -713,9 +742,7 @@ describe('Batch 1: CLI Security, Target Resolution & Verification Gates', () => 
       expect(JSON.parse(envList.stdout).data.environments.some((e: { worker_name: string }) => e.worker_name === 'cfg-worker-sandbox')).toBe(true)
 
       // Remote db seed & db backup without --dry-run return CAPABILITY_UNAVAILABLE
-      const remoteSeedNoDry = await runCli([
-        'db',
-        'seed',
+      const remoteSeedNoDry = await runCli(['project', 'db', 'seed',
         '--env',
         'sandbox',
         '--dir',
@@ -727,9 +754,7 @@ describe('Batch 1: CLI Security, Target Resolution & Verification Gates', () => 
       expect(remoteSeedNoDry.exitCode).toBe(EXIT_CODES.CAPABILITY_UNAVAILABLE)
       expect(JSON.parse(remoteSeedNoDry.stdout).error.code).toBe('CAPABILITY_UNAVAILABLE')
 
-      const remoteBackupNoDry = await runCli([
-        'db',
-        'backup',
+      const remoteBackupNoDry = await runCli(['project', 'db', 'backup',
         '--env',
         'sandbox',
         '--dir',
@@ -791,7 +816,7 @@ describe('Batch 1: CLI Security, Target Resolution & Verification Gates', () => 
 
       try {
         const rbRes = await runCli([
-          'deploy',
+          'project', 'deploy',
           'rollback',
           '--env',
           'sandbox',
@@ -879,7 +904,7 @@ describe('Batch 1: CLI Security, Target Resolution & Verification Gates', () => 
   })
 
   describe('6. P1/P2 CLI security & ergonomics hardening (read-only cred exec, redaction, qa seo/walkthrough, env configPath, cluster retryable)', () => {
-    it('blocks growth cred exec in read-only mode, honors AISAAS_CONFIG_DIR, hardens nested/encoded/PEM redaction, and requires keys in schema', async () => {
+    it('blocks console cred exec in read-only mode, honors AISAAS_CONFIG_DIR, hardens nested/encoded/PEM redaction, and requires keys in schema', async () => {
       // AISAAS_CONFIG_DIR precedence over AISAAS_HOME_DIR, XDG_CONFIG_HOME, HOME
       const customCfg = makeTempDir('aisaas-cfg-dir-')
       expect(
@@ -893,8 +918,8 @@ describe('Batch 1: CLI Security, Target Resolution & Verification Gates', () => 
         }),
       ).toBe(resolve(customCfg))
 
-      // Schema requires keys on growth.cred.exec
-      const schemaRes = await runCli(['schema', 'growth.cred.exec', '--json'])
+      // Schema requires keys on console.cred.exec
+      const schemaRes = await runCli(['schema', 'console.cred.exec', '--json'])
       expect(schemaRes.exitCode).toBe(EXIT_CODES.OK)
       const schemaData = JSON.parse(schemaRes.stdout).data.command as {
         inputSchema?: { required?: string[] }
@@ -907,7 +932,7 @@ describe('Batch 1: CLI Security, Target Resolution & Verification Gates', () => 
       process.env.AISAAS_CONSOLE_TOKEN = 'tok_present_in_env'
       process.env.AISAAS_BLOCK_CRED_EXEC = '1'
       const blockedByFlag = await runCli([
-        'growth',
+        'console',
         'cred',
         'exec',
         '--keys',
@@ -922,7 +947,7 @@ describe('Batch 1: CLI Security, Target Resolution & Verification Gates', () => 
       delete process.env.AISAAS_BLOCK_CRED_EXEC
       process.env.AISAAS_EXECUTION_MODE = 'read_only'
       const blockedByMode = await runCli([
-        'growth',
+        'console',
         'cred',
         'exec',
         '--keys',
@@ -938,7 +963,7 @@ describe('Batch 1: CLI Security, Target Resolution & Verification Gates', () => 
       // Nested payload + JSON-escaped + base64url + base64(v+\n) + case-insensitive percent-encoding + PEM slices redaction
       const nestedSecret = 'sec"val/with+special=chars!'
       const pemLine = 'MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC7'
-      const pemKey = `${'-----BEGIN ' + 'PRIVATE KEY-----'}\n${pemLine}\n${'-----END ' + 'PRIVATE KEY-----'}`
+      const pemKey = `-----BEGIN PRIVATE KEY-----\n${pemLine}\n-----END PRIVATE KEY-----`
       const server = createServer((req, res) => {
         if (req.url?.includes('/credentials/resolve')) {
           res.writeHead(200, { 'content-type': 'application/json' })
@@ -971,7 +996,7 @@ describe('Batch 1: CLI Security, Target Resolution & Verification Gates', () => 
         )
         const jsonEsc = JSON.stringify(nestedSecret).slice(1, -1)
         const execRes = await runCli([
-          'growth',
+          'console',
           'cred',
           'exec',
           '--keys',
@@ -1031,13 +1056,13 @@ describe('Batch 1: CLI Security, Target Resolution & Verification Gates', () => 
 
       try {
         // qa seo https://... positional URL treated as live_url mode
-        const seoRes = await runCli(['qa', 'seo', liveOrigin, '--json'], { cwd: emptyCwd })
+        const seoRes = await runCli(['project', 'qa', 'seo', liveOrigin, '--json'], { cwd: emptyCwd })
         const seoParsed = JSON.parse(seoRes.stdout)
         expect(seoParsed.data?.mode).toBe('live_url')
         expect(seoParsed.data?.url).toBe(`${liveOrigin}/`)
 
         // qa walkthrough --url <url> without --dir outside an AISaaS project skips seo-geo-static-guard
-        const wtRes = await runCli(['qa', 'walkthrough', '--url', liveOrigin, '--json'], {
+        const wtRes = await runCli(['project', 'qa', 'walkthrough', '--url', liveOrigin, '--json'], {
           cwd: emptyCwd,
         })
         const wtParsed = JSON.parse(wtRes.stdout)

@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { runCli } from '../index.js'
 import {
   checkDomainAvailability,
@@ -23,8 +23,8 @@ import {
   runGoogleSuggest,
   runPainMining,
   type FetchLike,
-} from '../services/discover.js'
-import { AGENT_SKILL_DIRS, SUPPORTED_SKILL_AGENTS } from '../services/skill.js'
+} from '../services/discover/index.js'
+import { AGENT_SKILL_DIRS, SUPPORTED_SKILL_AGENTS } from '../services/essentials/skill.js'
 
 const tempDirs: string[] = []
 
@@ -73,14 +73,18 @@ describe('expanded coding agent skill targets & aisaaskit-site-discovery skill',
     expect(resolveEnv.data.matched[0].id).toBe('aisaaskit-site-discovery')
   })
 
-  it('registers all 7 pure discover commands in schema', async () => {
+  it('registers all 7 direct discover commands plus 23 discover.wiki.* commands (30 total) in schema', async () => {
     const res = await runCli(['schema', 'discover', '--json'])
     expect(res.exitCode).toBe(0)
     const env = JSON.parse(res.stdout)
-    const cmdIds = env.data.groups.flatMap((g: { commands: Array<{ id: string }> }) =>
+    expect(env.data.level).toBe('service')
+    expect(env.data.service).toBe('discover')
+    const cmdIds: string[] = env.data.groups.flatMap((g: { commands: Array<{ id: string }> }) =>
       g.commands.map((c) => c.id),
     )
-    expect(cmdIds.sort()).toEqual([
+    const directIds = cmdIds.filter((id) => !id.startsWith('discover.wiki.')).sort()
+    const wikiIds = cmdIds.filter((id) => id.startsWith('discover.wiki.')).sort()
+    expect(directIds).toEqual([
       'discover.brief',
       'discover.domain',
       'discover.keywords',
@@ -88,7 +92,9 @@ describe('expanded coding agent skill targets & aisaaskit-site-discovery skill',
       'discover.serp',
       'discover.spy',
       'discover.suggest',
-    ].sort())
+    ])
+    expect(wikiIds).toHaveLength(23)
+    expect(cmdIds).toHaveLength(30)
   })
 })
 
@@ -138,7 +144,10 @@ describe('discover service unit tests (mocked network)', () => {
     }
     const res = await runPainMining('faq schema', { limit: 5, fetchImpl: mockFetch })
     expect(res.total).toBe(2)
-    expect(res.signals[0].source).toBe('github')
+    expect(res.signals[0].source).toBe('hackernews')
+    expect(res.signals[0].signal_kind).toBe('user_pain')
+    expect(res.signals[1].source).toBe('github')
+    expect(res.signals[1].signal_kind).toBe('supply_repo')
     expect(res.source_status.hackernews).toBe('ok (1)')
     expect(res.source_status.github).toBe('ok (1)')
     expect(res.source_status.reddit).toContain('degraded')
@@ -558,9 +567,21 @@ describe('discover live-audit defect fixes (Fixes 1–6)', () => {
     const fakeHome = mkdtempSync(join(tmpdir(), 'aisaas-brief-home-'))
     tempDirs.push(fakeHome)
 
-    await withIsolatedEnv({ HOME: fakeHome }, async () => {
+    await withIsolatedEnv(
+      {
+        HOME: fakeHome,
+        AISAAS_CONTROL_URL: 'https://control.test.example',
+        AISAAS_CONTROL_TOKEN: 'tok_test_brief',
+      },
+      async () => {
       vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
         const u = String(input)
+        if (u.endsWith('/v1/control/projects')) {
+          return new Response(JSON.stringify({ projects: [] }), { status: 200 })
+        }
+        if (u.includes('/v1/control/opportunities/kb/wiki/pages')) {
+          return new Response(JSON.stringify({ pages: [] }), { status: 200 })
+        }
         if (u.includes('suggestqueries.google.com') || u.includes('duckduckgo.com/ac/')) {
           // Return only 2 suggestions (<5) so strong SERP weakness is what drives recommendation
           return new Response(JSON.stringify(['seed', ['niche puzzle solver']]), { status: 200 })
@@ -718,15 +739,15 @@ describe('discover live-audit defect fixes (Fixes 1–6)', () => {
         return new Response(
           JSON.stringify({
             projects: [
-              { project_id: 'adpulse', name: 'AdPulse', domain: 'adpulse.app' },
-              { project_id: 'chaos', name: 'Alchemix', domain: 'alchemix.com' },
+              { project_id: 'anglecue', name: 'AngleCue', domain: 'anglecue.app' },
+              { project_id: 'chaos', name: 'ChaosChemy', domain: 'chaoschemy.com' },
             ],
           }),
           { status: 200 },
         )
       }
       // Simulate /graphs/latest 404 on mock to also exercise /graph fallback cleanly
-      if (u.endsWith('/v1/projects/adpulse/environments/production/graph')) {
+      if (u.endsWith('/v1/projects/anglecue/environments/production/graph')) {
         return new Response(
           JSON.stringify({
             nodes: [
@@ -757,10 +778,14 @@ describe('discover live-audit defect fixes (Fixes 1–6)', () => {
       const exactHit = await checkPortfolioCollisions('tiktok transcript extractor', mockControlFetch)
       expect(exactHit.checked).toBe(true)
       expect(exactHit.existing_count).toBe(2)
-      expect(exactHit.conflicts).toContain('adpulse:/tiktok-transcript-extractor')
+      expect(exactHit.conflicts).toContain('anglecue:/tiktok-transcript-extractor')
 
-      const tokenHit = await checkPortfolioCollisions('youtube transcript', mockControlFetch)
-      expect(tokenHit.conflicts).toContain('adpulse:/tiktok-transcript-extractor')
+      const tokenHit = await checkPortfolioCollisions('tiktok transcript', mockControlFetch)
+      expect(tokenHit.conflicts).toContain('anglecue:/tiktok-transcript-extractor')
+
+      // Single >=9-char token overlap alone ("youtube transcript" vs /tiktok-transcript-extractor) must NOT false-positive as hard conflict
+      const singleLongTokenClean = await checkPortfolioCollisions('youtube transcript', mockControlFetch)
+      expect(singleLongTokenClean.conflicts).toEqual([])
 
       // Generic archetype word "calculator" or "pricing" must NOT collide with /roas-calculator or /pricing
       const cleanCalc = await checkPortfolioCollisions('mortgage calculator', mockControlFetch)
@@ -849,13 +874,13 @@ describe('discover live-audit defect fixes (Fixes 1–6)', () => {
         return new Response('Not Found', { status: 404 })
       }
       return new Response(
-        `<!doctype html><html><head><title>AdPulse: Buyer Questions &amp; &#39;Hooks&#39;</title></head><body><h1>Ship Faster<br>&amp; Grow &#x27;Organic&#x27;</h1></body></html>`,
+        `<!doctype html><html><head><title>AngleCue: Buyer Questions &amp; &#39;Hooks&#39;</title></head><body><h1>Ship Faster<br>&amp; Grow &#x27;Organic&#x27;</h1></body></html>`,
         { status: 200 },
       )
     }
 
     const spy = await runCompetitorSpy('https://comp.example', { fetchImpl: mockFetch })
-    expect(spy.title).toBe("AdPulse: Buyer Questions & 'Hooks'")
+    expect(spy.title).toBe("AngleCue: Buyer Questions & 'Hooks'")
     expect(spy.h1).toBe("Ship Faster & Grow 'Organic'")
     expect(spy.seo_geo?.has_sitemap_in_robots).toBe(true)
     expect(spy.seo_geo?.has_sitemap_xml).toBe(true)
@@ -864,10 +889,10 @@ describe('discover live-audit defect fixes (Fixes 1–6)', () => {
   })
 
   it('Fix 6: generates concise <=18-char brandable domain candidates without free<longseed> monsters', () => {
-    const adpulse = generateCandidateDomainsFromSeed('adpulse transcript')
-    expect(adpulse.length).toBeGreaterThanOrEqual(5)
-    expect(adpulse.some((d) => d.startsWith('free'))).toBe(false)
-    for (const d of adpulse) {
+    const anglecue = generateCandidateDomainsFromSeed('anglecue transcript')
+    expect(anglecue.length).toBeGreaterThanOrEqual(5)
+    expect(anglecue.some((d) => d.startsWith('free'))).toBe(false)
+    for (const d of anglecue) {
       expect(d.split('.')[0].length).toBeLessThanOrEqual(18)
     }
 
@@ -949,10 +974,23 @@ describe('discover live-audit defect fixes (Fixes 1–6)', () => {
 
     const fakeHome = mkdtempSync(join(tmpdir(), 'aisaas-batch-brief-home-'))
     tempDirs.push(fakeHome)
-    await withIsolatedEnv({ HOME: fakeHome }, async () => {
+    await withIsolatedEnv(
+      {
+        HOME: fakeHome,
+        AISAAS_CONTROL_URL: 'https://control.test.example',
+        AISAAS_CONTROL_TOKEN: 'tok_test_batch',
+      },
+      async () => {
       vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
         const u = String(input)
         const body = typeof init?.body === 'string' ? init.body : ''
+
+        if (u.endsWith('/v1/control/projects')) {
+          return new Response(JSON.stringify({ projects: [] }), { status: 200 })
+        }
+        if (u.includes('/v1/control/opportunities/kb/wiki/pages')) {
+          return new Response(JSON.stringify({ pages: [] }), { status: 200 })
+        }
 
         if (u.includes('suggestqueries.google.com') || u.includes('duckduckgo.com/ac/')) {
           const q = (new URL(u).searchParams.get('q') ?? '').toLowerCase()
@@ -1002,10 +1040,10 @@ describe('discover live-audit defect fixes (Fixes 1–6)', () => {
         if (u.includes('lite.duckduckgo.com')) {
           if (body.includes('dmarc')) {
             return new Response(
-              `<a class="result-link" href="https://www.reddit.com/r/sysadmin/1">Reddit DMARC 1</a>
-               <a class="result-link" href="https://www.reddit.com/r/email/2">Reddit DMARC 2</a>
-               <a class="result-link" href="https://medium.com/dmarc-guide">Medium DMARC 3</a>
-               <a class="result-link" href="https://quora.com/dmarc-check">Quora DMARC 4</a>`,
+              `<a class="result-link" href="https://www.reddit.com/r/sysadmin/1">Reddit DMARC Analyzer 1</a>
+               <a class="result-link" href="https://www.reddit.com/r/email/2">Reddit DMARC Analyzer 2</a>
+               <a class="result-link" href="https://medium.com/dmarc-guide">Medium DMARC Analyzer 3</a>
+               <a class="result-link" href="https://quora.com/dmarc-check">Quora DMARC Analyzer 4</a>`,
               { status: 200 },
             )
           }

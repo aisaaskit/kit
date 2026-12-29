@@ -1,236 +1,36 @@
 import type { CommandResult } from './envelope.js'
+import {
+  renderConsoleAiModelsCommand,
+  renderDiscoverCommand,
+  renderGameCommand,
+  renderMlCommand,
+  renderOpsClusterCommand,
+  renderOpsLockCommand,
+  renderOpsLoops,
+  renderOpsPatrolCommand,
+  renderProjectRuntime,
+} from './format-domains.js'
+import {
+  createPalette,
+  displayWidth,
+  formatStatusCell,
+  getActiveFormatMaxWidth,
+  isPlainObject,
+  padEndDisplay,
+  renderTable,
+  resolveTerminalMaxWidth,
+  setActiveFormatMaxWidth,
+  shouldUseColor,
+  stripAnsi,
+  truncateText,
+  wrapTextDisplay,
+  type Palette,
+} from './format-primitives.js'
+import { OFFICIAL_CLI_PLUGINS } from './plugins.js'
 
 export interface FormatHumanOptions {
   color?: boolean
   maxWidth?: number
-}
-
-interface Palette {
-  bold: (s: string) => string
-  dim: (s: string) => string
-  green: (s: string) => string
-  red: (s: string) => string
-  yellow: (s: string) => string
-  cyan: (s: string) => string
-}
-
-function createPalette(enabled: boolean): Palette {
-  if (!enabled) {
-    const id = (s: string) => s
-    return { bold: id, dim: id, green: id, red: id, yellow: id, cyan: id }
-  }
-  return {
-    bold: (s) => `\x1b[1m${s}\x1b[0m`,
-    dim: (s) => `\x1b[2m${s}\x1b[0m`,
-    green: (s) => `\x1b[32m${s}\x1b[0m`,
-    red: (s) => `\x1b[31m${s}\x1b[0m`,
-    yellow: (s) => `\x1b[33m${s}\x1b[0m`,
-    cyan: (s) => `\x1b[36m${s}\x1b[0m`,
-  }
-}
-
-function shouldUseColor(opt?: boolean): boolean {
-  if (typeof opt === 'boolean') return opt
-  if (process.env.NO_COLOR !== undefined) return false
-  if (process.env.FORCE_COLOR === '1') return true
-  return Boolean(process.stdout?.isTTY)
-}
-
-function stripAnsi(str: string): string {
-  return str.replace(/\x1b\[[0-9;]*m/g, '')
-}
-
-function charDisplayWidth(codePoint: number): number {
-  if (
-    (codePoint >= 0x1100 && codePoint <= 0x115f) ||
-    (codePoint >= 0x2e80 && codePoint <= 0xa4cf) ||
-    (codePoint >= 0xac00 && codePoint <= 0xd7a3) ||
-    (codePoint >= 0xf900 && codePoint <= 0xfaff) ||
-    (codePoint >= 0xfe10 && codePoint <= 0xfe6f) ||
-    (codePoint >= 0xff00 && codePoint <= 0xff60) ||
-    (codePoint >= 0xffe0 && codePoint <= 0xffe6) ||
-    (codePoint >= 0x1f300 && codePoint <= 0x1faff)
-  ) {
-    return 2
-  }
-  return 1
-}
-
-function displayWidth(str: string): number {
-  const plain = stripAnsi(str)
-  let width = 0
-  for (const ch of plain) {
-    const cp = ch.codePointAt(0) ?? 0
-    width += charDisplayWidth(cp)
-  }
-  return width
-}
-
-function truncateText(str: string, maxWidth: number): string {
-  if (maxWidth <= 1) return str.slice(0, maxWidth)
-  if (displayWidth(str) <= maxWidth) return str
-  let out = ''
-  let w = 0
-  for (const ch of stripAnsi(str)) {
-    const cw = charDisplayWidth(ch.codePointAt(0) ?? 0)
-    if (w + cw + 1 > maxWidth) break
-    out += ch
-    w += cw
-  }
-  return out + '…'
-}
-
-function padEndDisplay(str: string, targetWidth: number): string {
-  const pad = Math.max(0, targetWidth - displayWidth(str))
-  return str + ' '.repeat(pad)
-}
-
-function wrapTextDisplay(str: string, maxWidth: number): string[] {
-  if (maxWidth <= 8 || displayWidth(str) <= maxWidth) {
-    return [str]
-  }
-  const plain = stripAnsi(str)
-  const tokens = plain.split(/(\s+)/)
-  const lines: string[] = []
-  let current = ''
-  let currentWidth = 0
-
-  const flush = () => {
-    if (current.length > 0) {
-      lines.push(current.trimEnd())
-      current = ''
-      currentWidth = 0
-    }
-  }
-
-  for (const tok of tokens) {
-    if (!tok) continue
-    if (/^\s+$/.test(tok)) {
-      if (currentWidth > 0 && currentWidth + 1 <= maxWidth) {
-        current += ' '
-        currentWidth += 1
-      }
-      continue
-    }
-    const tokWidth = displayWidth(tok)
-    if (currentWidth > 0 && currentWidth + tokWidth <= maxWidth) {
-      current += tok
-      currentWidth += tokWidth
-    } else if (tokWidth <= maxWidth) {
-      flush()
-      current = tok
-      currentWidth = tokWidth
-    } else {
-      // Very long unbroken token (e.g. long path/URL or CJK run): split by display width
-      for (const ch of tok) {
-        const cw = charDisplayWidth(ch.codePointAt(0) ?? 0)
-        if (currentWidth + cw > maxWidth && currentWidth > 0) {
-          flush()
-        }
-        current += ch
-        currentWidth += cw
-      }
-    }
-  }
-  flush()
-  return lines.length > 0 ? lines : [str]
-}
-
-let activeFormatMaxWidth: number | undefined
-
-function resolveTerminalMaxWidth(explicitMaxWidth?: number): number | undefined {
-  const explicit = explicitMaxWidth ?? activeFormatMaxWidth
-  if (typeof explicit === 'number' && explicit > 0) {
-    return explicit
-  }
-  const envCols = Number(process.env.COLUMNS)
-  if (Number.isFinite(envCols) && envCols >= 60) {
-    return Math.trunc(envCols)
-  }
-  if (process.stdout?.isTTY && typeof process.stdout.columns === 'number' && process.stdout.columns >= 60) {
-    return process.stdout.columns
-  }
-  return undefined
-}
-
-function renderTable(
-  headers: string[],
-  rows: string[][],
-  p: Palette,
-  opts?: { maxColWidth?: number; indent?: string; maxWidth?: number },
-): string[] {
-  const maxCol = opts?.maxColWidth ?? 48
-  const indent = opts?.indent ?? ''
-  if (rows.length === 0) {
-    return [`${indent}${p.dim('(none)')}`]
-  }
-  const lastIdx = headers.length - 1
-  // Never truncate the final column (SUMMARY / DESCRIPTION / DETAIL / LOCAL DIR); keep full text!
-  const clippedRows = rows.map((row) =>
-    headers.map((_, idx) =>
-      idx === lastIdx ? (row[idx] ?? '') : truncateText(row[idx] ?? '', maxCol),
-    ),
-  )
-  const widths = headers.map((h, idx) => {
-    let w = displayWidth(h)
-    for (const row of clippedRows) {
-      w = Math.max(w, displayWidth(row[idx]))
-    }
-    return w
-  })
-
-  const headerLine =
-    indent +
-    headers
-      .map((h, i) => p.bold(i === lastIdx ? h : padEndDisplay(h, widths[i])))
-      .join('  ')
-  const termWidth = resolveTerminalMaxWidth(opts?.maxWidth)
-  const prefixWidth =
-    displayWidth(indent) +
-    (lastIdx > 0
-      ? widths.slice(0, lastIdx).reduce((sum, w) => sum + w + 2, 0)
-      : 0)
-  const sepLastWidth = termWidth
-    ? Math.max(displayWidth(headers[lastIdx]), Math.min(widths[lastIdx], Math.max(12, termWidth - prefixWidth)))
-    : Math.min(widths[lastIdx], 64)
-  const sepLine =
-    indent +
-    p.dim(
-      widths
-        .map((w, i) => '─'.repeat(Math.max(2, i === lastIdx ? sepLastWidth : w)))
-        .join('  '),
-    )
-
-  const availLastWidth = termWidth ? Math.max(24, termWidth - prefixWidth) : undefined
-  const bodyLines: string[] = []
-  const hangingPad = ' '.repeat(prefixWidth)
-
-  for (const row of clippedRows) {
-    const prefix =
-      indent +
-      (lastIdx > 0
-        ? row
-            .slice(0, lastIdx)
-            .map((cell, i) => padEndDisplay(cell, widths[i]))
-            .join('  ') + '  '
-        : '')
-    const lastCell = row[lastIdx] ?? ''
-    if (availLastWidth && displayWidth(lastCell) > availLastWidth) {
-      const wrapped = wrapTextDisplay(lastCell, availLastWidth)
-      bodyLines.push(prefix + wrapped[0])
-      for (let k = 1; k < wrapped.length; k++) {
-        bodyLines.push(hangingPad + wrapped[k])
-      }
-    } else {
-      bodyLines.push(prefix + lastCell)
-    }
-  }
-
-  return [headerLine, sepLine, ...bodyLines]
-}
-
-function isPlainObject(v: unknown): v is Record<string, unknown> {
-  return Boolean(v) && typeof v === 'object' && !Array.isArray(v)
 }
 
 function isScalarOrScalarArray(val: unknown): boolean {
@@ -359,65 +159,6 @@ function formatScalar(v: unknown): string {
   return String(v)
 }
 
-function formatStatusCell(val: unknown, p: Palette): string {
-  if (typeof val === 'boolean') return val ? p.green('✓ pass') : p.red('✗ fail')
-  const s = String(val ?? '-')
-  const low = s.toLowerCase()
-  if (
-    [
-      'ok',
-      'pass',
-      'passed',
-      'online',
-      'loaded',
-      'healthy',
-      'completed',
-      'active',
-      'connected',
-      'idle',
-      'true',
-      'up_to_date',
-    ].includes(low)
-  ) {
-    return p.green(s)
-  }
-  if (
-    [
-      'fail',
-      'failed',
-      'error',
-      'offline',
-      'rejected',
-      'blocked',
-      'blocked_min_required',
-      'critical',
-      'false',
-      'unhealthy',
-    ].includes(low)
-  ) {
-    return p.red(s)
-  }
-  if (
-    [
-      'warn',
-      'warning',
-      'warn_recommended',
-      'not_installed',
-      'unreported',
-      'degraded',
-      'pending',
-      'running',
-      'skipped',
-      'stale',
-      'busy',
-      'medium',
-    ].includes(low)
-  ) {
-    return p.yellow(s)
-  }
-  return s
-}
-
 function formatEffects(effects: unknown): string {
   if (!isPlainObject(effects)) return '-'
   const parts: string[] = []
@@ -426,32 +167,224 @@ function formatEffects(effects: unknown): string {
   return parts.length > 0 ? parts.join(', ') : 'read-only'
 }
 
-const FRIENDLY_SERVICE_SUMMARIES: Record<string, string> = {
-  growth: 'Portfolio audit, 8D project diagnosis, breakdowns, funnels, economics, SEO, experiments, distributions, and promotion',
-  ops: 'Operations work orders (tickets), claim leases, handoffs, and durable operational memory',
-  patrol: 'Autonomous patrol daemon, pipeline runs, LoopLogs, agent worker pool/locks, evals, and evolution',
-  game: 'Mini-game portal scaffolding, CN platform policies (WeChat/Douyin/XHS), and packaging',
-  ml: 'Vertical 3-5B dataset curation, rule parity sync, fine-tuning, and 4-tier routing',
+const FIRST_CLASS_DOMAINS = [
+  'discover',
+  'project',
+  'growth',
+  'game',
+  'ml',
+  'console',
+  'ops',
+] as const
+
+const CLI_TOOL_DOMAINS = ['skill', 'plugin', 'mcp'] as const
+
+const ESSENTIALS_LIST =
+  'next, login, logout, whoami, doctor, update, config, version, schema'
+
+const COMPACT_DOMAIN_SUMMARIES: Record<string, string> = {
+  discover: 'Market discovery & LLM Wiki: brief, SERP, spy & wiki',
+  project: 'Lifecycle, db, env, graph, assets, deploy & qa gates',
+  growth: 'Audit, 8D diagnose, funnel, economics, SEO, promo & mail',
+  game: 'HTML5 & CN mini-game release, ads, policy & pack',
+  ml: 'Vertical 3-5B dataset, training, eval & routing',
+  console: 'Control Plane, profiles, workspaces, Vault, policy & ai',
+  ops: 'Cloud ops (tickets, cluster, cron, locks, meta) & patrol',
 }
 
-const CATALOG_GROUPS: ReadonlyArray<{ title: string; services: readonly string[] }> = [
-  { title: 'CONSOLE & ACCESS', services: ['console', 'workspace'] },
-  { title: 'DISCOVERY', services: ['discover'] },
-  { title: 'BUILD & SHIP', services: ['project', 'db', 'env', 'deploy', 'qa'] },
-  { title: 'AI, OPS & GROWTH', services: ['ai', 'ops', 'growth', 'patrol'] },
-  { title: 'AGENT META', services: ['skill', 'mcp', 'plugin', 'schema'] },
+const WIDE_DOMAIN_SUMMARIES: Record<string, string> = {
+  discover: 'Pre-build market discovery & LLM Wiki: brief, SERP, pain mining, spy & wiki',
+  project: 'Project lifecycle, db, env, graph, assets, deploy & QA quality gates',
+  growth: 'Portfolio audit, 8D diagnose, funnels, economics, SEO/GEO, outreach, promo & mail',
+  game: 'HTML5 & CN mini-game release, ad audits, channel policies & packaging',
+  ml: 'Vertical 3-5B dataset curation, rule parity, training, eval & routing',
+  console: 'Control Plane lifecycle, profiles, workspaces, Vault creds, policy & AI routing/eval',
+  ops: 'Cloud ops (tickets, cluster, cron, locks, loops, inbox, memory, meta) & local patrol',
+  skill: 'Multi-agent skill listing, install, resolution, knowhow, sync & publish',
+  plugin: 'Official CLI plugin inspection & installation (ops patrol & custom plugins)',
+  mcp: 'Read-only MCP stdio server & coding-agent client config generator',
+}
+
+const FRIENDLY_SERVICE_SUMMARIES: Record<string, string> = {
+  ...WIDE_DOMAIN_SUMMARIES,
+  ...Object.fromEntries(OFFICIAL_CLI_PLUGINS.map((plugin) => [plugin.service, plugin.summary])),
+}
+
+const PROJECT_SUB_RESOURCES: ReadonlyArray<{ key: string; summary: string }> = [
+  { key: 'db', summary: 'Database schema, SQL generation, backups, queries & migrations' },
+  { key: 'env', summary: 'Environment bindings, isolation checks, provisioning & secrets' },
+  { key: 'graph', summary: 'AppGraph compilation, query, diff & push' },
+  { key: 'assets', summary: 'Visual & media asset optimization' },
+  { key: 'deploy', summary: 'Plan, build-proof, gated push, ship, status, verify & rollback' },
+  { key: 'qa', summary: 'Quality gates: smoke, walkthrough, billing, MCP, pricing-parity & SEO' },
 ]
 
-const VERTICAL_PLUGIN_SERVICES = new Set(['game', 'ml'])
+const CONSOLE_SUB_RESOURCES: ReadonlyArray<{ key: string; summary: string }> = [
+  { key: 'profile', summary: 'Console connection profiles (list, show, add, use, remove)' },
+  { key: 'workspace', summary: 'Workspaces: list, use, create, members, invite & billing' },
+  { key: 'policy', summary: 'SDK & CLI dual-line version policy (show, set, sync)' },
+  { key: 'cred', summary: 'Console Encrypted Vault credentials (list, set, delete, check, exec)' },
+  { key: 'collector', summary: 'External telemetry collectors (list, set, delete)' },
+  { key: 'ai', summary: 'AI gateways, capabilities, per-project model routing, evals & sandbox' },
+]
 
-function resolveFriendlySummary(serviceName: string, rawSummary: string): string {
+const OPS_SUB_RESOURCES: ReadonlyArray<{
+  key: string
+  summary: string
+  optionalPlugin?: string
+}> = [
+  { key: 'ticket', summary: 'Operations work orders (list, create, show, claim, handoff, close)' },
+  { key: 'cluster', summary: 'Cloud Console runner cluster, dispatch, category routing & breakers' },
+  { key: 'cron', summary: 'Scheduled cron jobs (list, pause, resume, run)' },
+  { key: 'memory', summary: 'Durable operational memory (search, add, deprecate)' },
+  { key: 'inbox', summary: 'Inbound email triage' },
+  { key: 'lock', summary: 'Active claim leases & locks' },
+  { key: 'meta', summary: 'Platform self-evolution (M0-M4): friction triage & release gates' },
+  {
+    key: 'patrol',
+    summary: 'Local patrol runner daemon, agent pool, LoopLogs, evals & evolution',
+    optionalPlugin: '@aisaaskit/plugin-patrol',
+  },
+]
+
+const DISCOVER_GROWTH_SUB_RESOURCES: ReadonlyArray<{
+  parent: 'discover' | 'growth'
+  key: string
+  summary: string
+}> = [
+  {
+    parent: 'discover',
+    key: 'wiki',
+    summary: 'Karpathy LLM Wiki knowledge base, radar sources, topics & evals',
+  },
+  {
+    parent: 'growth',
+    key: 'mail',
+    summary: 'Zero-secret Gmail operations backed by Console Encrypted Vault',
+  },
+]
+
+const GAME_ML_SUB_RESOURCES: ReadonlyArray<{
+  parent: 'game' | 'ml'
+  key: string
+  summary: string
+}> = [
+  {
+    parent: 'game',
+    key: 'policy',
+    summary: 'Channel policy pack sync & preflight compliance audit',
+  },
+  {
+    parent: 'game',
+    key: 'ads',
+    summary: 'Ad placement, CLS, and kids-page ad hygiene audit',
+  },
+  {
+    parent: 'ml',
+    key: 'provider',
+    summary: 'Training & inference provider credentials & live status',
+  },
+  {
+    parent: 'ml',
+    key: 'dataset',
+    summary: 'Production trace export, synthesis, curation & PII audit',
+  },
+  {
+    parent: 'ml',
+    key: 'model',
+    summary: 'Rule-spec sync, fine-tuning, eval, quantization & 4-tier routing',
+  },
+]
+
+const RESOURCE_GROUP_SUMMARIES: Record<string, string> = {
+  'discover.wiki': 'Karpathy LLM Wiki knowledge base, radar sources, topics & evals',
+  'discover.wiki.eval': 'Wiki Train/Holdout evaluation harness',
+  'discover.wiki.source': 'Multi-source opportunity radar feeds',
+  'discover.wiki.topic': 'Opportunity topic lifecycle',
+  'project.assets': 'Visual & media asset optimization',
+  'project.db': 'Database schema, SQL generation, backups, queries & migrations',
+  'project.deploy': 'Deployment plan, build-proof, gated push, ship, verify & rollback',
+  'project.env': 'Environment bindings, isolation checks, provisioning & secrets',
+  'project.graph': 'AppGraph compilation & impact analysis',
+  'project.qa': 'Quality gates: smoke, walkthrough, billing, MCP, pricing-parity & SEO',
+  'growth.change': 'Change audit log',
+  'growth.distribution': 'Distribution channel & PR tracking',
+  'growth.email': 'Lifecycle email campaigns & subscribers',
+  'growth.experiment': '14-day growth experiments',
+  'growth.mail': 'Zero-secret Gmail operations backed by Console Encrypted Vault',
+  'growth.openseo': 'OpenSEO rank & AI visibility tracking',
+  'growth.outreach': 'GEO citation outreach pipeline',
+  'growth.promote': 'Directory & MCP registry promotion',
+  'growth.sync': 'Analytics & telemetry sync',
+  'game.ads': 'Game ad hygiene & RPM audit',
+  'game.policy': 'Channel policy check & sync',
+  'ml.dataset': 'Dataset export, synthesis, curation & audit',
+  'ml.model': 'Model spec sync, training, eval, quantization, deploy & routing',
+  'ml.provider': 'GPU / ML provider status',
+  'console.ai': 'AI gateways, capabilities, model routing, evals & sandbox',
+  'console.ai.capabilities': 'AI capability registry',
+  'console.ai.eval': 'Agent evaluation harness',
+  'console.ai.gateways': 'AI gateway registry',
+  'console.ai.models': 'AI model catalog & pricing CRUD',
+  'console.ai.routing': 'Per-project dynamic model routing',
+  'console.ai.sandbox': 'Sandbox verification & costs',
+  'console.collector': 'External telemetry collectors',
+  'console.cred': 'Console Encrypted Vault credentials',
+  'console.policy': 'SDK & CLI dual-line version policy',
+  'console.profile': 'Console connection profiles',
+  'console.workspace': 'Workspaces: list, use, create, members, invite & billing',
+  'ops.cluster': 'Agent cluster, dispatch, routing & circuit breakers',
+  'ops.cluster.breaker': 'Agent cluster circuit breakers',
+  'ops.cluster.category': 'Agent cluster category routing',
+  'ops.cron': 'Scheduled cron jobs',
+  'ops.inbox': 'Inbound email triage',
+  'ops.lock': 'Active claim leases & locks',
+  'ops.memory': 'Durable operational memory',
+  'ops.meta': 'Platform self-evolution (M0-M4): friction triage & release gates',
+  'ops.patrol': 'Autonomous patrol daemon, loops, worker pool, evals & evolution',
+  'ops.patrol.agent': 'Agent worker pool & locks',
+  'ops.patrol.eval': 'Patrol evaluation harness',
+  'ops.patrol.evolve': 'Autonomous evolution proposals & replay',
+  'ops.ticket': 'Operations work orders (tickets)',
+  'skill.knowhow': 'Level 3 skill know-how references',
+}
+
+function resolveFriendlySummary(
+  serviceName: string,
+  rawSummary: string,
+  useWide = false,
+): string {
+  if (!useWide && COMPACT_DOMAIN_SUMMARIES[serviceName]) {
+    return COMPACT_DOMAIN_SUMMARIES[serviceName]
+  }
+  if (useWide && WIDE_DOMAIN_SUMMARIES[serviceName]) {
+    return WIDE_DOMAIN_SUMMARIES[serviceName]
+  }
   if (rawSummary.startsWith('Plugin service "') && FRIENDLY_SERVICE_SUMMARIES[serviceName]) {
     return FRIENDLY_SERVICE_SUMMARIES[serviceName]
   }
   return rawSummary
 }
 
-function renderCatalog(catalog: Record<string, unknown>, p: Palette, header?: { cli_version?: unknown; cli_api?: unknown; usage?: unknown }): string[] {
+function readGroupCounts(serviceEntry: Record<string, unknown> | undefined): Record<string, number> {
+  if (!serviceEntry || !isPlainObject(serviceEntry.group_counts)) return {}
+  const out: Record<string, number> = {}
+  for (const [k, v] of Object.entries(serviceEntry.group_counts)) {
+    if (typeof v === 'number' && Number.isFinite(v)) {
+      out[k] = v
+    }
+  }
+  return out
+}
+
+function renderCatalog(
+  catalog: Record<string, unknown>,
+  p: Palette,
+  header?: { cli_version?: unknown; cli_api?: unknown; usage?: unknown; all?: unknown },
+): string[] {
+  const showAll = header ? Boolean(header.all) : true
+  const termWidth = resolveTerminalMaxWidth()
+  const isWide = typeof termWidth === 'number' && termWidth > 115
   const lines: string[] = []
   const version = String(header?.cli_version ?? catalog.cli_version ?? '')
   const api = String(header?.cli_api ?? catalog.cli_api ?? '')
@@ -466,81 +399,484 @@ function renderCatalog(catalog: Record<string, unknown>, p: Palette, header?: { 
     byName.set(String(s.service ?? ''), s)
   }
 
-  if (byName.has('base')) {
-    const baseEntry = byName.get('base')
-    const baseShortcuts =
-      Array.isArray(baseEntry?.groups) && baseEntry.groups.length > 0
-        ? baseEntry.groups.map(String).join(', ')
-        : 'login, logout, whoami, doctor, config, update, version'
-    lines.push('')
-    lines.push(p.bold('QUICK COMMANDS'))
-    lines.push(`  ${p.cyan(baseShortcuts)}  ${p.dim('(top-level shortcuts)')}`)
+  const buildDomainRow = (domain: string, wideSummary: boolean) => {
+    const loaded = byName.get(domain)
+    const cmdsText = loaded ? String(loaded.command_count ?? 0) : '0'
+    return {
+      domain,
+      cmds: cmdsText,
+      dimCmds: false,
+      summary: resolveFriendlySummary(
+        domain,
+        loaded ? String(loaded.summary ?? '') : '',
+        wideSummary,
+      ),
+    }
   }
 
-  const placed = new Set<string>(['base'])
-  for (const group of CATALOG_GROUPS) {
-    const matched = group.services
-      .map((name) => byName.get(name))
-      .filter((s): s is Record<string, unknown> => Boolean(s))
-    if (matched.length === 0) continue
-    for (const s of matched) placed.add(String(s.service ?? ''))
+  if (!showAll) {
+    const domainRows = FIRST_CLASS_DOMAINS.map((d) => buildDomainRow(d, isWide))
+    const maxDomainWidth = Math.max(
+      displayWidth('DOMAIN'),
+      ...domainRows.map((r) => displayWidth(r.domain)),
+    )
+    const maxCmdsWidth = Math.max(
+      displayWidth('CMDS'),
+      ...domainRows.map((r) => displayWidth(r.cmds)),
+    )
+    const cliToolsLine = CLI_TOOL_DOMAINS.map((tool) => {
+      const loaded = byName.get(tool)
+      const count = loaded?.command_count
+      return count !== undefined ? `${p.cyan(tool)} (${String(count)})` : p.cyan(tool)
+    }).join(', ')
+
     lines.push('')
-    lines.push(p.bold(group.title))
-    const rows = matched.map((s) => {
-      const name = String(s.service ?? '')
-      return [
-        p.cyan(name),
-        String(s.command_count ?? ''),
-        resolveFriendlySummary(name, String(s.summary ?? '')),
-      ]
-    })
-    lines.push(...renderTable(['DOMAIN', 'CMDS', 'SUMMARY'], rows, p, { maxColWidth: 72, indent: '  ' }))
+    lines.push(p.bold('QUICK START'))
+    lines.push(
+      `  Single Project (S0-S5): ${p.cyan('`aisaaskit next`')} ${p.dim('(or `aisaaskit project guide`)')}`,
+    )
+    if (isWide) {
+      lines.push(
+        `  Pipeline: ${p.cyan('discover')} -> ${p.cyan('project')} (${p.cyan('deploy')}/${p.cyan('qa')}) -> ${p.cyan('growth')} | ${p.cyan('console')} & ${p.cyan('ops')} | ${p.cyan('game')}, ${p.cyan('ml')}`,
+      )
+    } else {
+      lines.push(
+        `  Pipeline: ${p.cyan('discover')} -> ${p.cyan('project')} -> ${p.cyan('growth')} | ${p.cyan('console')} & ${p.cyan('ops')} | ${p.cyan('game')}, ${p.cyan('ml')}`,
+      )
+    }
+
+    lines.push('')
+    lines.push(p.bold('DOMAINS'))
+    lines.push(
+      ...renderTable(
+        ['DOMAIN', 'CMDS', 'SUMMARY'],
+        domainRows.map((r) => [
+          p.cyan(r.domain),
+          r.dimCmds ? p.dim(r.cmds) : r.cmds,
+          r.summary,
+        ]),
+        p,
+        {
+          maxColWidth: 72,
+          indent: '  ',
+          minWidths: [maxDomainWidth, maxCmdsWidth],
+        },
+      ),
+    )
+
+    lines.push('')
+    lines.push(p.bold('ESSENTIALS & CLI TOOLS'))
+    lines.push(`  ${p.cyan(ESSENTIALS_LIST)}`)
+    lines.push(`  CLI tools: ${cliToolsLine}`)
+    lines.push(
+      `More: ${p.cyan('`aisaaskit --help --all`')} ${p.dim('(expand sub-resources under all 7 domains)')}`,
+    )
+    lines.push(
+      p.dim('Tip: `aisaaskit <domain> --help` or `schema <domain>`. Add `--json` for JSON.'),
+    )
+    return lines
   }
 
-  const verticals = services.filter((s) => VERTICAL_PLUGIN_SERVICES.has(String(s.service ?? '')))
-  for (const v of verticals) placed.add(String(v.service ?? ''))
-  if (verticals.length > 0) {
-    const summaryInline = verticals
-      .map((v) => `${p.cyan(String(v.service))} ${p.dim(`(${String(v.command_count ?? 0)} cmds)`)}`)
-      .join(', ')
-    lines.push('')
-    lines.push(`${p.bold('VERTICAL PLUGINS')}  ${summaryInline}  ${p.dim('— run `aisaaskit <plugin> --help` to expand')}`)
-  }
-
-  const extras = services.filter((s) => !placed.has(String(s.service ?? '')))
-  if (extras.length > 0) {
-    lines.push('')
-    lines.push(p.bold('OTHER PLUGINS'))
-    const rows = extras.map((s) => {
-      const name = String(s.service ?? '')
-      return [
-        p.cyan(name),
-        String(s.command_count ?? ''),
-        resolveFriendlySummary(name, String(s.summary ?? '')),
-      ]
-    })
-    lines.push(...renderTable(['SERVICE', 'CMDS', 'SUMMARY'], rows, p, { maxColWidth: 72, indent: '  ' }))
+  // Full --all view: 7 first-class domains + sub-resources + CLI tools + optional verticals
+  const pushWrappedIndented = (text: string, indent = '  ', style?: (s: string) => string) => {
+    const maxW = termWidth ? Math.max(32, termWidth - displayWidth(indent)) : undefined
+    const wrapped = maxW ? wrapTextDisplay(text, maxW) : [text]
+    for (const seg of wrapped) {
+      lines.push(`${indent}${style ? style(seg) : seg}`)
+    }
   }
 
   lines.push('')
-  lines.push(p.dim('Tip: Run `aisaaskit <service> --help` or `aisaaskit schema <service>` to explore commands.'))
-  lines.push(p.dim('     Pass `--json` or `--format jsonl` for machine-readable output.'))
+  lines.push(p.bold('QUICK START'))
+  pushWrappedIndented('Single Project (S0-S5): Run `aisaaskit next` (or `aisaaskit project guide`)')
+  pushWrappedIndented(
+    '6-Stage Pipeline: discover -> project init -> project verify -> project deploy push -> project qa walkthrough -> growth diagnose',
+  )
+  pushWrappedIndented(
+    'Platform Evolution (M0-M4): aisaaskit ops meta next -> aisaaskit ops meta gate',
+  )
+
+  lines.push('')
+  lines.push(p.bold('ESSENTIALS'))
+  lines.push(`  ${p.cyan(ESSENTIALS_LIST)}`)
+
+  const coreDomainRows = FIRST_CLASS_DOMAINS.map((d) => buildDomainRow(d, true))
+  const knownServices = new Set<string>([
+    'base',
+    'schema',
+    ...FIRST_CLASS_DOMAINS,
+    ...CLI_TOOL_DOMAINS,
+  ])
+  for (const s of services) {
+    const name = String(s.service ?? '')
+    if (!knownServices.has(name)) {
+      coreDomainRows.push({
+        domain: name,
+        cmds: String(s.command_count ?? 0),
+        dimCmds: false,
+        summary: resolveFriendlySummary(name, String(s.summary ?? ''), true),
+      })
+    }
+  }
+
+  const projectCounts = readGroupCounts(byName.get('project'))
+  const projectSubRows = PROJECT_SUB_RESOURCES.map((sub) => ({
+    label: `project ${sub.key}`,
+    cmds: projectCounts[sub.key] !== undefined ? String(projectCounts[sub.key]) : '-',
+    dimCmds: projectCounts[sub.key] === undefined,
+    summary: sub.summary,
+  }))
+
+  const consoleCounts = readGroupCounts(byName.get('console'))
+  const consoleSubRows = CONSOLE_SUB_RESOURCES.map((sub) => ({
+    label: `console ${sub.key}`,
+    cmds: consoleCounts[sub.key] !== undefined ? String(consoleCounts[sub.key]) : '-',
+    dimCmds: consoleCounts[sub.key] === undefined,
+    summary: sub.summary,
+  }))
+
+  const opsCounts = readGroupCounts(byName.get('ops'))
+  const opsSubRows = OPS_SUB_RESOURCES.map((sub) => {
+    const count = opsCounts[sub.key]
+    const isUninstalledPlugin = Boolean(sub.optionalPlugin) && count === undefined
+    return {
+      label: `ops ${sub.key}`,
+      cmds: count !== undefined ? String(count) : isUninstalledPlugin ? 'plugin' : '-',
+      dimCmds: isUninstalledPlugin || count === undefined,
+      summary: isUninstalledPlugin
+        ? `${sub.summary} (plugin: ${sub.optionalPlugin})`
+        : sub.summary,
+    }
+  })
+
+  const discoverCounts = readGroupCounts(byName.get('discover'))
+  const growthCounts = readGroupCounts(byName.get('growth'))
+  const discoverGrowthSubRows = DISCOVER_GROWTH_SUB_RESOURCES.map((sub) => {
+    const counts = sub.parent === 'discover' ? discoverCounts : growthCounts
+    const count = counts[sub.key]
+    return {
+      label: `${sub.parent} ${sub.key}`,
+      cmds: count !== undefined ? String(count) : '-',
+      dimCmds: count === undefined,
+      summary: sub.summary,
+    }
+  })
+
+  const gameCounts = readGroupCounts(byName.get('game'))
+  const mlCounts = readGroupCounts(byName.get('ml'))
+  const gameMlSubRows = GAME_ML_SUB_RESOURCES.map((sub) => {
+    const counts = sub.parent === 'game' ? gameCounts : mlCounts
+    const count = counts[sub.key]
+    return {
+      label: `${sub.parent} ${sub.key}`,
+      cmds: count !== undefined ? String(count) : '-',
+      dimCmds: count === undefined,
+      summary: sub.summary,
+    }
+  })
+
+  const cliToolRows = CLI_TOOL_DOMAINS.map((tool) => {
+    const loaded = byName.get(tool)
+    return {
+      label: tool,
+      cmds: loaded ? String(loaded.command_count ?? 0) : '-',
+      dimCmds: !loaded,
+      summary: resolveFriendlySummary(
+        tool,
+        loaded ? String(loaded.summary ?? '') : '',
+        true,
+      ),
+    }
+  })
+
+  const allLeftWidths = [
+    ...coreDomainRows.map((r) => displayWidth(r.domain)),
+    ...projectSubRows.map((r) => displayWidth(r.label)),
+    ...consoleSubRows.map((r) => displayWidth(r.label)),
+    ...opsSubRows.map((r) => displayWidth(r.label)),
+    ...discoverGrowthSubRows.map((r) => displayWidth(r.label)),
+    ...gameMlSubRows.map((r) => displayWidth(r.label)),
+    ...cliToolRows.map((r) => displayWidth(r.label)),
+  ]
+  const globalLeftWidth = Math.max(
+    displayWidth('DOMAIN'),
+    displayWidth('SUB-RESOURCE'),
+    displayWidth('TOOL'),
+    ...allLeftWidths,
+  )
+  const globalCmdsWidth = Math.max(
+    displayWidth('CMDS'),
+    ...coreDomainRows.map((r) => displayWidth(r.cmds)),
+    ...projectSubRows.map((r) => displayWidth(r.cmds)),
+    ...consoleSubRows.map((r) => displayWidth(r.cmds)),
+    ...opsSubRows.map((r) => displayWidth(r.cmds)),
+    ...discoverGrowthSubRows.map((r) => displayWidth(r.cmds)),
+    ...gameMlSubRows.map((r) => displayWidth(r.cmds)),
+    ...cliToolRows.map((r) => displayWidth(r.cmds)),
+  )
+
+  lines.push('')
+  lines.push(p.bold('DOMAINS (7 FIRST-CLASS PILLARS)'))
+  lines.push(
+    ...renderTable(
+      ['DOMAIN', 'CMDS', 'SUMMARY'],
+      coreDomainRows.map((r) => [
+        p.cyan(r.domain),
+        r.dimCmds ? p.dim(r.cmds) : r.cmds,
+        r.summary,
+      ]),
+      p,
+      { maxColWidth: 72, indent: '  ', minWidths: [globalLeftWidth, globalCmdsWidth] },
+    ),
+  )
+
+  lines.push('')
+  lines.push(p.bold('PROJECT SUB-RESOURCES'))
+  lines.push(
+    ...renderTable(
+      ['SUB-RESOURCE', 'CMDS', 'SUMMARY'],
+      projectSubRows.map((r) => [
+        p.cyan(r.label),
+        r.dimCmds ? p.dim(r.cmds) : r.cmds,
+        r.summary,
+      ]),
+      p,
+      { maxColWidth: 72, indent: '  ', minWidths: [globalLeftWidth, globalCmdsWidth] },
+    ),
+  )
+  pushWrappedIndented(
+    'Direct commands: init, adopt, add, dev, build, verify, upgrade, list, inspect, link, register, freeze, logs, runtime, guide',
+    '  ',
+    p.dim,
+  )
+
+  lines.push('')
+  lines.push(p.bold('CONSOLE SUB-RESOURCES'))
+  lines.push(
+    ...renderTable(
+      ['SUB-RESOURCE', 'CMDS', 'SUMMARY'],
+      consoleSubRows.map((r) => [
+        p.cyan(r.label),
+        r.dimCmds ? p.dim(r.cmds) : r.cmds,
+        r.summary,
+      ]),
+      p,
+      { maxColWidth: 72, indent: '  ', minWidths: [globalLeftWidth, globalCmdsWidth] },
+    ),
+  )
+  pushWrappedIndented('Direct commands: init, deploy, status', '  ', p.dim)
+
+  lines.push('')
+  lines.push(p.bold('OPS SUB-RESOURCES'))
+  lines.push(
+    ...renderTable(
+      ['SUB-RESOURCE', 'CMDS', 'SUMMARY'],
+      opsSubRows.map((r) => [
+        p.cyan(r.label),
+        r.dimCmds ? p.dim(r.cmds) : r.cmds,
+        r.summary,
+      ]),
+      p,
+      { maxColWidth: 72, indent: '  ', minWidths: [globalLeftWidth, globalCmdsWidth] },
+    ),
+  )
+  pushWrappedIndented('Direct commands: loops (Cloud Console fleet LoopLogs)', '  ', p.dim)
+
+  lines.push('')
+  lines.push(p.bold('DISCOVER & GROWTH SUB-RESOURCES'))
+  lines.push(
+    ...renderTable(
+      ['SUB-RESOURCE', 'CMDS', 'SUMMARY'],
+      discoverGrowthSubRows.map((r) => [
+        p.cyan(r.label),
+        r.dimCmds ? p.dim(r.cmds) : r.cmds,
+        r.summary,
+      ]),
+      p,
+      { maxColWidth: 72, indent: '  ', minWidths: [globalLeftWidth, globalCmdsWidth] },
+    ),
+  )
+
+  lines.push('')
+  lines.push(p.bold('GAME & ML SUB-RESOURCES'))
+  lines.push(
+    ...renderTable(
+      ['SUB-RESOURCE', 'CMDS', 'SUMMARY'],
+      gameMlSubRows.map((r) => [
+        p.cyan(r.label),
+        r.dimCmds ? p.dim(r.cmds) : r.cmds,
+        r.summary,
+      ]),
+      p,
+      { maxColWidth: 72, indent: '  ', minWidths: [globalLeftWidth, globalCmdsWidth] },
+    ),
+  )
+  pushWrappedIndented(
+    'Direct commands (game): add, build, pack, walkthrough, playtest, publish',
+    '  ',
+    p.dim,
+  )
+
+  lines.push('')
+  lines.push(p.bold('CLI TOOLS'))
+  lines.push(
+    ...renderTable(
+      ['TOOL', 'CMDS', 'SUMMARY'],
+      cliToolRows.map((r) => [
+        p.cyan(r.label),
+        r.dimCmds ? p.dim(r.cmds) : r.cmds,
+        r.summary,
+      ]),
+      p,
+      { maxColWidth: 72, indent: '  ', minWidths: [globalLeftWidth, globalCmdsWidth] },
+    ),
+  )
+
+  lines.push('')
+  pushWrappedIndented(
+    'Tip: Run `aisaaskit <domain> [resource] --help` or `aisaaskit schema <domain>`. Pass `--json` for machine output.',
+    '',
+    p.dim,
+  )
+  return lines
+}
+
+const SERVICE_PROGRESSIVE_FOLD_THRESHOLD = 12
+
+function formatResourceGroupSummary(
+  parentPrefix: string,
+  groupName: string,
+  commands: Array<Record<string, unknown>>,
+): string {
+  const prefix = `${parentPrefix} ${groupName} `
+  const leafNames = commands.map((cmd) => {
+    const fullPath = String(cmd.path ?? cmd.id ?? '')
+    return fullPath.startsWith(prefix) ? fullPath.slice(prefix.length) : fullPath
+  })
+  const leafPreview =
+    leafNames.length <= 6
+      ? leafNames.join(', ')
+      : `${leafNames.slice(0, 5).join(', ')}, +${leafNames.length - 5} more`
+  const key = `${parentPrefix.replace(/\s+/g, '.')}.${groupName}`
+  const curated = RESOURCE_GROUP_SUMMARIES[key]
+  return curated ? `${curated} (${leafPreview})` : `Subcommands: ${leafPreview}`
+}
+
+function renderUninstalledPluginHelp(data: Record<string, unknown>, p: Palette): string[] {
+  const termWidth = resolveTerminalMaxWidth() ?? 80
+  const domain = String(data.domain ?? '')
+  const pkg = String(data.package_name ?? '')
+  const summary = String(data.summary ?? '')
+  const installCmd = String(data.install_command ?? '')
+  const npmCmd = String(data.npm_install_command ?? '')
+  const skillId = String(data.skill_id ?? '')
+  const lines: string[] = [
+    `${p.bold(`aisaaskit ${domain}`)} ${p.dim('(plugin · not installed)')}`,
+  ]
+  if (summary) {
+    lines.push(...wrapTextDisplay(summary, termWidth))
+  }
+  lines.push('')
+  lines.push(p.bold('STATUS'))
+  lines.push(
+    ...wrapTextDisplay(
+      `Provided by ${pkg}, which is not installed in this environment.`,
+      Math.max(40, termWidth - 2),
+    ).map((l) => `  ${l}`),
+  )
+  lines.push('')
+  lines.push(p.bold('INSTALL'))
+  if (installCmd) lines.push(`  ${p.cyan(installCmd)}`)
+  if (npmCmd) lines.push(`  ${p.dim(npmCmd)}`)
+  if (skillId) {
+    lines.push('')
+    lines.push(`${p.bold('SKILL')}  ${skillId}`)
+  }
+  lines.push('')
+  lines.push(
+    ...wrapTextDisplay(
+      'Tip: Install `npm install -g aisaaskit` for all 7 domains out of the box.',
+      termWidth,
+    ).map((l) => p.dim(l)),
+  )
   return lines
 }
 
 function renderServiceSchema(data: Record<string, unknown>, p: Palette): string[] {
+  const termWidth = resolveTerminalMaxWidth()
   const service = String(data.service ?? '')
+  const expandAll = data.expand_all === true
   const lines: string[] = [
     `${p.bold(`aisaaskit ${service}`)} ${p.dim(`(${String(data.owner ?? 'builtin')})`)}`,
   ]
-  if (data.summary) lines.push(String(data.summary))
+  if (data.summary) {
+    const summaryStr = String(data.summary)
+    lines.push(...(termWidth ? wrapTextDisplay(summaryStr, termWidth) : [summaryStr]))
+  }
+
+  const groups = Array.isArray(data.groups) ? data.groups.filter(isPlainObject) : []
+  const directCommands: Array<Record<string, unknown>> = []
+  const multiGroups: Array<{ group: string; commands: Array<Record<string, unknown>> }> = []
+  let totalCommands = 0
+
+  for (const g of groups) {
+    const cmds = Array.isArray(g.commands) ? g.commands.filter(isPlainObject) : []
+    if (cmds.length === 0) continue
+    totalCommands += cmds.length
+    const isSubResourceGroup =
+      cmds.length >= 2 ||
+      cmds.some((c) => String(c.path ?? '').trim().split(/\s+/).filter(Boolean).length >= 3)
+    if (isSubResourceGroup) {
+      multiGroups.push({ group: String(g.group ?? ''), commands: cmds })
+    } else {
+      directCommands.push(...cmds)
+    }
+  }
+
+  const shouldFold =
+    !expandAll && totalCommands > SERVICE_PROGRESSIVE_FOLD_THRESHOLD && multiGroups.length > 0
+
+  if (shouldFold) {
+    lines.push('')
+    lines.push(p.bold('RESOURCE GROUPS'))
+    const groupRows = multiGroups.map(({ group, commands }) => [
+      p.cyan(`${service} ${group}`),
+      String(commands.length),
+      formatResourceGroupSummary(service, group, commands),
+    ])
+    lines.push(
+      ...renderTable(['GROUP', 'CMDS', 'SUMMARY'], groupRows, p, {
+        maxColWidth: 56,
+        indent: '  ',
+      }),
+    )
+
+    if (directCommands.length > 0) {
+      lines.push('')
+      lines.push(p.bold('DIRECT COMMANDS'))
+      const directRows = directCommands.map((cmd) => [
+        p.cyan(String(cmd.path ?? cmd.id ?? '')),
+        String(cmd.summary ?? ''),
+      ])
+      lines.push(
+        ...renderTable(['COMMAND', 'SUMMARY'], directRows, p, {
+          maxColWidth: 56,
+          indent: '  ',
+        }),
+      )
+    }
+
+    lines.push('')
+    const tipText = `Tip: Run \`aisaaskit ${service} <group> --help\` to expand a group, or \`aisaaskit ${service} --help --all\` for all commands.`
+    lines.push(...(termWidth ? wrapTextDisplay(tipText, termWidth) : [tipText]).map((l) => p.dim(l)))
+    return lines
+  }
+
   lines.push('')
-  const groups = Array.isArray(data.groups) ? data.groups : []
   const rows: string[][] = []
   for (const g of groups) {
-    if (!isPlainObject(g) || !Array.isArray(g.commands)) continue
-    for (const cmd of g.commands) {
-      if (!isPlainObject(cmd)) continue
+    const cmds = Array.isArray(g.commands) ? g.commands.filter(isPlainObject) : []
+    for (const cmd of cmds) {
       rows.push([
         p.cyan(String(cmd.path ?? cmd.id ?? '')),
         String(cmd.risk ?? ''),
@@ -551,21 +887,95 @@ function renderServiceSchema(data: Record<string, unknown>, p: Palette): string[
   }
   lines.push(...renderTable(['COMMAND', 'RISK', 'EFFECTS', 'SUMMARY'], rows, p, { maxColWidth: 56 }))
   lines.push('')
-  lines.push(p.dim(`Tip: Run \`aisaaskit ${service} <command> --help\` for flags and examples.`))
+  const tipText = `Tip: Run \`aisaaskit ${service} <command> --help\` for flags and examples.`
+  lines.push(...(termWidth ? wrapTextDisplay(tipText, termWidth) : [tipText]).map((l) => p.dim(l)))
   return lines
 }
 
 function renderResourceSchema(data: Record<string, unknown>, p: Palette): string[] {
   const resource = String(data.resource ?? data.service ?? '')
-  const lines: string[] = [p.bold(`aisaaskit ${resource}`), '']
-  const commands = Array.isArray(data.commands) ? data.commands : []
-  const rows = commands.filter(isPlainObject).map((cmd) => [
+  const expandAll = data.expand_all === true
+  const summaryKey = resource.replace(/\s+/g, '.')
+  const lines: string[] = [p.bold(`aisaaskit ${resource}`)]
+  if (RESOURCE_GROUP_SUMMARIES[summaryKey]) {
+    lines.push(RESOURCE_GROUP_SUMMARIES[summaryKey])
+  }
+  const commands = Array.isArray(data.commands) ? data.commands.filter(isPlainObject) : []
+
+  if (!expandAll && commands.length > SERVICE_PROGRESSIVE_FOLD_THRESHOLD) {
+    const resourceTokens = resource.split(/\s+/).filter(Boolean)
+    const subGroupMap = new Map<string, Array<Record<string, unknown>>>()
+    for (const cmd of commands) {
+      const pathTokens = String(cmd.path ?? cmd.id ?? '')
+        .split(/\s+/)
+        .filter(Boolean)
+      const nextToken = pathTokens[resourceTokens.length] ?? pathTokens[pathTokens.length - 1] ?? ''
+      const list = subGroupMap.get(nextToken) ?? []
+      list.push(cmd)
+      subGroupMap.set(nextToken, list)
+    }
+
+    const directCommands: Array<Record<string, unknown>> = []
+    const multiGroups: Array<{ group: string; commands: Array<Record<string, unknown>> }> = []
+    for (const [group, list] of Array.from(subGroupMap.entries()).sort(([a], [b]) =>
+      a.localeCompare(b),
+    )) {
+      if (list.length >= 2) {
+        multiGroups.push({ group, commands: list })
+      } else {
+        directCommands.push(...list)
+      }
+    }
+
+    if (multiGroups.length > 0) {
+      if (directCommands.length > 0) {
+        lines.push('')
+        const directRows = directCommands.map((cmd) => [
+          p.cyan(String(cmd.path ?? cmd.id ?? '')),
+          String(cmd.risk ?? ''),
+          formatEffects(cmd.effects),
+          String(cmd.summary ?? ''),
+        ])
+        lines.push(
+          ...renderTable(['COMMAND', 'RISK', 'EFFECTS', 'SUMMARY'], directRows, p, {
+            maxColWidth: 56,
+          }),
+        )
+      }
+
+      lines.push('')
+      lines.push(p.bold('RESOURCE GROUPS'))
+      const groupRows = multiGroups.map(({ group, commands: groupCmds }) => [
+        p.cyan(`${resource} ${group}`),
+        String(groupCmds.length),
+        formatResourceGroupSummary(resource, group, groupCmds),
+      ])
+      lines.push(
+        ...renderTable(['GROUP', 'CMDS', 'SUMMARY'], groupRows, p, {
+          maxColWidth: 56,
+          indent: '  ',
+        }),
+      )
+      lines.push('')
+      lines.push(
+        p.dim(
+          `Tip: Run \`aisaaskit ${resource} <group> --help\` to expand a group, or \`aisaaskit ${resource} --help --all\` for all commands.`,
+        ),
+      )
+      return lines
+    }
+  }
+
+  lines.push('')
+  const rows = commands.map((cmd) => [
     p.cyan(String(cmd.path ?? cmd.id ?? '')),
     String(cmd.risk ?? ''),
     formatEffects(cmd.effects),
     String(cmd.summary ?? ''),
   ])
   lines.push(...renderTable(['COMMAND', 'RISK', 'EFFECTS', 'SUMMARY'], rows, p, { maxColWidth: 56 }))
+  lines.push('')
+  lines.push(p.dim(`Tip: Run \`aisaaskit ${resource} <command> --help\` for flags and examples.`))
   return lines
 }
 
@@ -612,6 +1022,206 @@ function renderCommandSpec(spec: Record<string, unknown>, p: Palette): string[] 
   return lines
 }
 
+function renderLifecycleNext(data: Record<string, unknown>, p: Palette): string[] {
+  const stageCode = String(data.stage_code ?? '')
+  const stageTitle = String(data.stage_title ?? '')
+  const mode = String(data.mode ?? 'solo_local')
+  const modeBadge =
+    mode === 'console_connected' ? p.green('console_connected') : p.cyan('solo_local')
+  const lines: string[] = [
+    `${p.bold(`AISaaS Next · ${stageCode} ${stageTitle}`)}  [${modeBadge}]`,
+    p.dim(
+      `Stage: ${String(data.stage ?? '')}  Dir: ${String(data.dir ?? '')}${data.project_id ? `  Project: ${String(data.project_id)}` : ''}`,
+    ),
+  ]
+
+  const satisfied = Array.isArray(data.satisfied_gates)
+    ? data.satisfied_gates.filter(isPlainObject)
+    : []
+  if (satisfied.length > 0) {
+    lines.push('', p.bold('SATISFIED GATES'))
+    for (const g of satisfied) {
+      lines.push(`  ${p.green('✓')} ${String(g.label ?? g.id ?? '')}`)
+    }
+  }
+
+  const missing = Array.isArray(data.missing_gates)
+    ? data.missing_gates.filter(isPlainObject)
+    : []
+  if (missing.length > 0) {
+    lines.push('', p.bold('MISSING / PENDING GATES'))
+    for (const g of missing) {
+      const icon = g.blocking === false ? p.yellow('!') : p.red('✗')
+      lines.push(`  ${icon} ${String(g.label ?? g.id ?? '')}`)
+    }
+  }
+
+  const options = Array.isArray(data.next_options)
+    ? data.next_options.filter(isPlainObject)
+    : []
+  if (options.length > 0) {
+    lines.push('', p.bold('RECOMMENDED NEXT STEPS'))
+    options.forEach((opt, idx) => {
+      lines.push(`  ${p.bold(`${idx + 1}.`)} ${String(opt.label ?? opt.id ?? '')} ${p.dim(`[skill: ${String(opt.skill ?? 'aisaaskit-project-lifecycle')}]`)}`)
+      if (opt.when) {
+        lines.push(`     ${p.dim(`When: ${String(opt.when)}`)}`)
+      }
+      if (opt.command) {
+        lines.push(`     ${p.dim('$')} ${p.cyan(String(opt.command))}`)
+      }
+    })
+  }
+
+  lines.push(
+    '',
+    p.dim(
+      `Entry Skill: ${String(data.entry_skill ?? 'aisaaskit-project-lifecycle')} · Pass \`--json\` for machine-readable output.`,
+    ),
+  )
+  return lines
+}
+
+const SKILL_ROLE_SECTION_ORDER: ReadonlyArray<{ key: string; title: string; subtitle: string }> = [
+  { key: 'entry', title: 'ENTRY', subtitle: 'Dual pipeline entry points: single project (S0-S5) & platform evolution (M0-M4)' },
+  { key: 'project_pipeline', title: 'PROJECT PIPELINE', subtitle: 'Core S0-S5 build, QA & growth skills' },
+  { key: 'specialist', title: 'SPECIALIST', subtitle: 'Vertical & deep research extensions' },
+  { key: 'platform_ops', title: 'PLATFORM OPS', subtitle: 'Fleet, intake triage & closed-loop executors' },
+]
+
+function renderSkillList(data: Record<string, unknown>, p: Palette): string[] {
+  const skills = Array.isArray(data.skills) ? data.skills.filter(isPlainObject) : []
+  const lines: string[] = [
+    `${p.bold('AISaaS Skills')} ${p.dim(`(total=${String(data.count ?? skills.length)})`)}`,
+  ]
+  if (data.skills_root) {
+    lines.push(p.dim(`Root: ${String(data.skills_root)}`))
+  }
+
+  const grouped = new Map<string, Array<Record<string, unknown>>>()
+  for (const s of skills) {
+    const group = String(s.role_group ?? 'specialist')
+    const arr = grouped.get(group) ?? []
+    arr.push(s)
+    grouped.set(group, arr)
+  }
+
+  for (const sec of SKILL_ROLE_SECTION_ORDER) {
+    const items = grouped.get(sec.key)
+    if (!items || items.length === 0) continue
+    lines.push('', `${p.bold(sec.title)} ${p.dim(`(${items.length}) — ${sec.subtitle}`)}`)
+    const rows = items.map((s) => [
+      p.cyan(String(s.id ?? '-')),
+      String(s.layer ?? '-'),
+      String(s.stage ?? '-'),
+      formatScalar(s.triggers),
+      formatScalar(s.requires),
+    ])
+    lines.push(
+      ...renderTable(['SKILL', 'LAYER', 'STAGE', 'TRIGGERS', 'REQUIRES'], rows, p, {
+        maxColWidth: 44,
+        indent: '  ',
+      }),
+    )
+  }
+
+  lines.push(
+    '',
+    p.dim(
+      'Tip: Filter by role (`--role entry|project_pipeline|specialist|platform_ops`) or layer (`--layer L0|L1|L2`).',
+    ),
+  )
+  return lines
+}
+
+function renderMetaNext(data: Record<string, unknown>, p: Palette): string[] {
+  const mode = String(data.mode ?? 'local_offline')
+  const modeBadge =
+    mode === 'console_connected'
+      ? p.green('console_connected')
+      : mode === 'console_degraded'
+        ? p.yellow('console_degraded')
+        : mode === 'console_unreachable'
+          ? p.red('console_unreachable')
+          : p.cyan('local_offline')
+  const envStr = String(data.env ?? 'production')
+  const lines: string[] = [
+    `${p.bold('AISaaS Meta Next · M0 Friction Triage')}  [${modeBadge}]`,
+    p.dim(`Env: ${envStr}  Entry Skill: ${String(data.entry_skill ?? 'aisaaskit-platform-evolve')}`),
+  ]
+
+  const signals = isPlainObject(data.signals) ? data.signals : {}
+  const breakers = isPlainObject(signals.breakers) ? signals.breakers : {}
+  const crons = isPlainObject(signals.crons) ? signals.crons : {}
+  const tickets = isPlainObject(signals.tickets) ? signals.tickets : {}
+  const locks = isPlainObject(signals.locks) ? signals.locks : {}
+  const local = isPlainObject(signals.local) ? signals.local : {}
+
+  lines.push(
+    '',
+    p.bold('SIGNAL SNAPSHOT'),
+    `  Remote: breakers=${String(breakers.tripped ?? 0)}/${String(breakers.total ?? 0)} tripped · crons=${String(crons.failed ?? 0)} failed/${String(crons.stale ?? 0)} stale · in_review=${String(tickets.in_review_count ?? 0)} · locks=${String(locks.active ?? 0)}`,
+    `  Local:  skills=${String(local.skills_total ?? 0)} (${String(local.skills_invalid ?? 0)} invalid) · edge_violations=${String(local.edge_compat_violations ?? 0)} · version_mismatches=${String(local.version_mismatches ?? 0)}`,
+  )
+
+  const remoteErrors = Array.isArray(signals.remote_errors) ? signals.remote_errors.map(String) : []
+  if (remoteErrors.length > 0) {
+    lines.push(`  ${p.yellow('Remote degraded:')} ${remoteErrors.join('; ')}`)
+  }
+
+  const proposals = Array.isArray(data.proposals) ? data.proposals.filter(isPlainObject) : []
+  if (proposals.length > 0) {
+    lines.push('', p.bold('TOP PLATFORM EVOLUTION PROPOSALS'))
+    proposals.forEach((prop, idx) => {
+      const prio = String(prop.priority ?? 'P2')
+      const prioStyled = prio === 'P0' ? p.red(prio) : prio === 'P1' ? p.yellow(prio) : p.cyan(prio)
+      lines.push(
+        `  ${p.bold(`${idx + 1}.`)} [${prioStyled}] ${String(prop.title ?? '')} ${p.dim(`(channel=${String(prop.channel ?? '-')}  evidence=${String(prop.evidence_count ?? 0)}  skill=${String(prop.skill ?? '-')})`)}`,
+      )
+      if (prop.symptom) {
+        lines.push(`     ${p.dim(String(prop.symptom))}`)
+      }
+      if (prop.command) {
+        lines.push(`     ${p.dim('$')} ${p.cyan(String(prop.command))}`)
+      }
+    })
+  }
+
+  lines.push('', p.dim('Tip: Run `aisaaskit ops meta gate --full --json` before publishing a platform release.'))
+  return lines
+}
+
+function renderMetaGate(data: Record<string, unknown>, p: Palette): string[] {
+  const healthy = Boolean(data.healthy)
+  const skippedChecks = Array.isArray(data.skipped_checks) ? data.skipped_checks : []
+  const unverifiedPluginRefs = Array.isArray(data.unverified_plugin_refs)
+    ? data.unverified_plugin_refs
+    : []
+  const inconclusive =
+    !healthy && (skippedChecks.length > 0 || unverifiedPluginRefs.length > 0) &&
+    Array.isArray(data.checks) &&
+    data.checks.filter(isPlainObject).every((c) => c.ok === true || c.status === 'skipped')
+  const badge = healthy
+    ? p.green('✓ PASS')
+    : inconclusive
+      ? p.yellow('○ INCONCLUSIVE')
+      : p.red('✗ FAIL')
+  const lines: string[] = [
+    `${p.bold('AISaaS Meta Gate')}  ${badge}`,
+    p.dim(
+      `Repo: ${String(data.repo_root ?? '')}  Version: v${String(data.cli_version ?? '')}  Full: ${data.full === true ? 'yes' : 'no'}`,
+    ),
+    '',
+  ]
+  const checks = Array.isArray(data.checks) ? data.checks.filter(isPlainObject) : []
+  const rows = checks.map((c) => [
+    c.ok ? p.green('✓') : c.status === 'skipped' ? p.yellow('○ SKIP') : p.red('✗'),
+    String(c.name ?? ''),
+    String(c.detail ?? ''),
+  ])
+  lines.push(...renderTable(['', 'GATE', 'DETAIL'], rows, p, { maxColWidth: 72 }))
+  return lines
+}
+
 function renderDoctor(data: Record<string, unknown>, p: Palette): string[] {
   const healthy = Boolean(data.healthy)
   const badge = healthy ? p.green('✓ HEALTHY') : p.yellow('! ISSUES FOUND')
@@ -631,15 +1241,55 @@ function renderDoctor(data: Record<string, unknown>, p: Palette): string[] {
 }
 
 function renderWhoami(data: Record<string, unknown>, p: Palette): string[] {
-  const authBadge = data.authenticated ? p.green('✓ authenticated') : p.red('✗ not authenticated')
+  const sessionStatus = typeof data.session_status === 'string' ? data.session_status : undefined
+  let authBadge: string
+  if (sessionStatus === 'verified') {
+    authBadge = p.green('✓ authenticated (verified)')
+  } else if (sessionStatus === 'expired') {
+    authBadge = p.red('✗ session expired (HTTP 401)')
+  } else if (sessionStatus === 'forbidden') {
+    authBadge = p.red('✗ forbidden (HTTP 403)')
+  } else if (sessionStatus === 'unreachable') {
+    authBadge = p.yellow('! credentials present (console unreachable)')
+  } else if (sessionStatus === 'unverified' || data.authenticated) {
+    authBadge = `${p.green('✓ credentials present')} ${p.dim('(local only; pass --remote to verify)')}`
+  } else {
+    authBadge = p.red('✗ not authenticated')
+  }
+  const identityObj = isPlainObject(data.user)
+    ? (data.user as Record<string, unknown>)
+    : isPlainObject(data.identity)
+      ? (data.identity as Record<string, unknown>)
+      : null
+  const identityLabel = identityObj
+    ? [
+        typeof identityObj.name === 'string' && identityObj.name ? identityObj.name : null,
+        typeof identityObj.email === 'string' && identityObj.email
+          ? `<${identityObj.email}>`
+          : typeof identityObj.id === 'string' && identityObj.id
+            ? identityObj.id
+            : null,
+        typeof identityObj.role === 'string' && identityObj.role ? `(${identityObj.role})` : null,
+      ]
+        .filter(Boolean)
+        .join(' ')
+    : null
+
   const lines: string[] = [
     `${p.bold('AISaaS Identity')}  ${authBadge}`,
     `  Active Env:   ${p.cyan(String(data.active_env ?? '-'))}`,
     `  Console:      ${String(data.dashboard_url ?? '-')}`,
+    ...(data.active_workspace ? [`  Workspace:    ${p.cyan(String(data.active_workspace))}`] : []),
+    ...(data.active_context ? [`  Profile:      ${String(data.active_context)}`] : []),
+    ...(identityLabel ? [`  Identity:     ${identityLabel}`] : []),
+    `  Session:      ${String(sessionStatus ?? (data.authenticated ? 'unverified' : 'unauthenticated'))}`,
     `  Auth Source:  ${String(data.auth_source ?? '-')}`,
     `  Credentials:  ${String(data.credentials_file ?? '-')}`,
     `  Project:      ${data.project_bound ? String(data.worker_name ?? data.project_dir ?? 'bound') : p.dim('not bound')}`,
   ]
+  if (typeof data.reauth_command === 'string' && data.reauth_command.length > 0) {
+    lines.push(`  Re-auth:      ${p.yellow(data.reauth_command)}`)
+  }
   if (isPlainObject(data.profiles)) {
     lines.push('')
     const rows = Object.entries(data.profiles)
@@ -660,38 +1310,183 @@ function renderWhoami(data: Record<string, unknown>, p: Palette): string[] {
 
 function renderPlugins(data: Record<string, unknown>, p: Palette): string[] {
   const plugins = Array.isArray(data.plugins)
-    ? data.plugins
+    ? data.plugins.filter(isPlainObject)
     : [
-        ...(Array.isArray(data.loaded) ? data.loaded : []),
-        ...(Array.isArray(data.rejected) ? data.rejected : []),
+        ...(Array.isArray(data.loaded) ? data.loaded.filter(isPlainObject) : []),
+        ...(Array.isArray(data.rejected) ? data.rejected.filter(isPlainObject) : []),
       ]
   const loaded =
     data.loaded_count !== undefined
       ? Number(data.loaded_count)
       : Array.isArray(data.loaded)
         ? data.loaded.length
-        : plugins.filter((pl) => isPlainObject(pl) && pl.status === 'loaded').length
+        : plugins.filter((pl) => pl.status === 'loaded').length
   const rejected =
     data.rejected_count !== undefined
       ? Number(data.rejected_count)
       : Array.isArray(data.rejected)
         ? data.rejected.length
-        : plugins.filter((pl) => isPlainObject(pl) && pl.status === 'rejected').length
-  const total = data.total !== undefined ? Number(data.total) : plugins.length
-  const badge = rejected === 0 ? p.green(`${loaded}/${total} loaded`) : p.red(`${loaded}/${total} loaded, ${rejected} rejected`)
+        : plugins.filter((pl) => pl.status === 'rejected').length
   const apiSuffix = data.cli_api ? `  ${p.dim(`(cli_api ${String(data.cli_api)})`)}` : ''
+
+  const hasOfficialCatalog =
+    (Array.isArray(data.verticals) && data.verticals.length > 0) ||
+    (Array.isArray(data.platform_plugins) && data.platform_plugins.length > 0)
+
+  if (!hasOfficialCatalog) {
+    const total = data.total !== undefined ? Number(data.total) : plugins.length
+    const badge =
+      rejected === 0
+        ? p.green(`${loaded}/${total} loaded`)
+        : p.red(`${loaded}/${total} loaded, ${rejected} rejected`)
+    const rows = plugins.map((pl) => [
+      p.cyan(String(pl.plugin_id ?? '')),
+      String(pl.service ?? ''),
+      String(pl.version ?? ''),
+      String(pl.command_count ?? 0),
+      formatStatusCell(pl.status, p),
+    ])
+    return [
+      `${p.bold('AISaaS Plugins')}  ${badge}${apiSuffix}`,
+      '',
+      ...renderTable(['PLUGIN', 'SERVICE', 'VERSION', 'CMDS', 'STATUS'], rows, p),
+    ]
+  }
+
+  const verticals = Array.isArray(data.verticals) ? data.verticals.filter(isPlainObject) : []
+  const opsPlugins = Array.isArray(data.platform_plugins)
+    ? data.platform_plugins.filter(isPlainObject)
+    : []
+  const officialCatalog = [
+    ...verticals.map((v) => ({ item: v, kind: 'vertical' })),
+    ...opsPlugins.map((pl) => ({ item: pl, kind: 'ops' })),
+  ]
+
+  const matchedPluginIndices = new Set<number>()
+  const missingInstallTargets: string[] = []
+  const unifiedRows: string[][] = []
+
+  for (const { item, kind } of officialCatalog) {
+    const domain = String(item.domain ?? item.service ?? '')
+    const service = String(item.service ?? domain)
+    const pluginId = String(item.plugin_id ?? '')
+    const pkgName = String(item.package_name ?? pluginId)
+    const matchIdx = plugins.findIndex(
+      (pl, idx) =>
+        !matchedPluginIndices.has(idx) &&
+        (String(pl.service ?? '') === service ||
+          String(pl.service ?? '') === domain ||
+          (pluginId.length > 0 && String(pl.plugin_id ?? '') === pluginId)),
+    )
+    const matched = matchIdx >= 0 ? plugins[matchIdx] : undefined
+    if (matchIdx >= 0) matchedPluginIndices.add(matchIdx)
+
+    const isInstalled = Boolean(item.installed) || matched?.status === 'loaded'
+    const isRejected = matched?.status === 'rejected'
+    if (!isInstalled && !isRejected) {
+      const shortTarget = service.includes('.') ? service.split('.').at(-1)! : domain
+      if (shortTarget) missingInstallTargets.push(shortTarget)
+    }
+
+    const versionCell = matched?.version
+      ? String(matched.version)
+      : item.version
+        ? String(item.version)
+        : '-'
+    const cmdsCell = matched
+      ? String(matched.command_count ?? 0)
+      : isInstalled
+        ? String(item.command_count ?? 0)
+        : '-'
+    const statusCell = isRejected
+      ? formatStatusCell('rejected', p)
+      : isInstalled
+        ? formatStatusCell('loaded', p)
+        : p.yellow('not installed')
+
+    unifiedRows.push([
+      p.cyan(domain),
+      pkgName,
+      kind,
+      versionCell,
+      cmdsCell,
+      statusCell,
+    ])
+  }
+
+  for (let idx = 0; idx < plugins.length; idx++) {
+    if (matchedPluginIndices.has(idx)) continue
+    const pl = plugins[idx]!
+    unifiedRows.push([
+      p.cyan(String(pl.service ?? pl.plugin_id ?? '-')),
+      String(pl.plugin_id ?? '-'),
+      'custom',
+      String(pl.version ?? '-'),
+      String(pl.command_count ?? 0),
+      formatStatusCell(pl.status, p),
+    ])
+  }
+
+  const totalCatalog = unifiedRows.length
+  const badge =
+    rejected > 0
+      ? p.red(`${loaded}/${totalCatalog} loaded, ${rejected} rejected`)
+      : loaded === totalCatalog
+        ? p.green(`${loaded}/${totalCatalog} loaded`)
+        : p.yellow(`${loaded}/${totalCatalog} loaded`)
+
   const lines: string[] = [
     `${p.bold('AISaaS Plugins')}  ${badge}${apiSuffix}`,
     '',
+    ...renderTable(
+      ['DOMAIN', 'PACKAGE', 'KIND', 'VERSION', 'CMDS', 'STATUS'],
+      unifiedRows,
+      p,
+      { maxColWidth: 48 },
+    ),
   ]
-  const rows = plugins.filter(isPlainObject).map((pl) => [
-    p.cyan(String(pl.plugin_id ?? '')),
-    String(pl.service ?? ''),
-    String(pl.version ?? ''),
-    String(pl.command_count ?? 0),
-    formatStatusCell(pl.status, p),
-  ])
-  lines.push(...renderTable(['PLUGIN', 'SERVICE', 'VERSION', 'CMDS', 'STATUS'], rows, p))
+
+  for (const pl of plugins) {
+    if (pl.status === 'rejected' && typeof pl.rejection_reason === 'string' && pl.rejection_reason) {
+      lines.push(`  ${p.red('✗')} ${String(pl.plugin_id ?? 'unknown')}: ${pl.rejection_reason}`)
+    }
+  }
+  if (missingInstallTargets.length > 0) {
+    const targetHint =
+      missingInstallTargets.length === 1
+        ? missingInstallTargets[0]!
+        : `<${missingInstallTargets.join('|')}>`
+    lines.push('')
+    lines.push(
+      `  ${p.dim('Tip:')} Run ${p.cyan(`aisaaskit plugin install ${targetHint}`)} to install.`,
+    )
+  }
+  return lines
+}
+
+function renderPluginInstall(data: Record<string, unknown>, p: Palette): string[] {
+  const dryBadge = data.dry_run === true ? `  ${p.yellow('[DRY-RUN]')}` : ''
+  const stateBadge =
+    data.installed === true
+      ? `  ${p.green('installed')}`
+      : data.dry_run === true
+        ? ''
+        : `  ${p.yellow('planned')}`
+  const lines: string[] = [
+    `${p.bold('AISaaS Plugin Install')}${stateBadge}${dryBadge}`,
+    `  Domain:   ${p.cyan(String(data.domain ?? '-'))} (${String(data.kind ?? 'plugin')})`,
+    ...(data.service && data.service !== data.domain
+      ? [`  Service:  ${String(data.service)}`]
+      : []),
+    `  Package:  ${String(data.package_spec ?? data.package_name ?? '-')}`,
+    `  Command:  ${p.cyan(String(data.command ?? '-'))}`,
+  ]
+  if (data.registry) {
+    lines.push(`  Registry: ${String(data.registry)}`)
+  }
+  if (data.verify_command) {
+    lines.push(`  Verify:   ${p.dim(String(data.verify_command))}`)
+  }
   return lines
 }
 
@@ -871,6 +1666,152 @@ function renderSdkPolicy(
     }
   }
 
+  return lines
+}
+
+function formatDurationMs(val: unknown): string {
+  if (typeof val !== 'number' || !Number.isFinite(val) || val < 0) return '-'
+  if (val < 1000) return `${Math.round(val)}ms`
+  const sec = val / 1000
+  if (sec < 60) return `${sec >= 10 ? sec.toFixed(1) : sec.toFixed(2)}s`
+  const mins = Math.floor(sec / 60)
+  const remSec = Math.round(sec % 60)
+  return remSec > 0 ? `${mins}m ${remSec}s` : `${mins}m`
+}
+
+function formatIsoShort(val: unknown): string {
+  if (typeof val !== 'string' || !val.trim()) return '-'
+  return val.length > 19 ? val.slice(0, 19).replace('T', ' ') : val
+}
+
+function flattenCronCellText(val: unknown, maxLen = 90): string {
+  const flat = String(val ?? '')
+    .replace(/\r?\n|\r/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!flat) return ''
+  if (flat.length <= maxLen) return flat
+  return `${flat.slice(0, Math.max(1, maxLen - 3)).trimEnd()}...`
+}
+
+function renderOpsCronList(data: Record<string, unknown>, p: Palette): string[] {
+  const jobs = Array.isArray(data.jobs) ? data.jobs.filter(isPlainObject) : []
+  const runs = Array.isArray(data.recent_runs) ? data.recent_runs.filter(isPlainObject) : []
+  const enabledCount = Number(data.enabled_jobs ?? jobs.filter((j) => j.enabled === true).length)
+  const pausedCount = Number(data.paused_jobs ?? jobs.filter((j) => j.enabled === false).length)
+  const failingCount = Number(data.failing_jobs ?? 0)
+
+  const lines: string[] = [
+    `${p.bold('AISaaS Cron Jobs')} ${p.dim(`(env=${String(data.env ?? '-')}  source=${String(data.source ?? 'all')}  total=${String(data.total_jobs ?? jobs.length)}  enabled=${enabledCount}  paused=${pausedCount}  failing=${failingCount})`)}`,
+    '',
+  ]
+
+  const jobRows = jobs.map((j) => {
+    const enabled = j.enabled === true
+    const fails = Number(j.consecutive_failures ?? 0)
+    const lastError =
+      typeof j.last_error === 'string' && j.last_error.trim()
+        ? flattenCronCellText(j.last_error, 85)
+        : ''
+    const lastSummary =
+      typeof j.last_summary === 'string' && j.last_summary.trim()
+        ? flattenCronCellText(j.last_summary, 90)
+        : typeof j.description === 'string' && j.description.trim()
+          ? flattenCronCellText(j.description, 90)
+          : '-'
+    const detailCell = lastError ? p.red(`ERR: ${lastError}`) : lastSummary
+    return [
+      p.cyan(String(j.job_name ?? '-')),
+      String(j.source ?? '-'),
+      enabled ? p.green('enabled') : p.yellow('paused'),
+      String(j.schedule_label ?? '-'),
+      formatStatusCell(j.last_status ?? 'never', p),
+      formatDurationMs(j.last_duration_ms),
+      fails > 0 ? p.red(String(fails)) : p.dim('0'),
+      detailCell,
+    ]
+  })
+  lines.push(
+    ...renderTable(
+      ['JOB', 'SOURCE', 'STATE', 'SCHEDULE', 'LAST STATUS', 'DURATION', 'FAILS', 'SUMMARY / ERROR'],
+      jobRows,
+      p,
+      { maxColWidth: 36 },
+    ),
+  )
+
+  const showHistory = data.show_history === true
+  if (showHistory) {
+    lines.push('')
+    lines.push(`${p.bold('Recent Runs')} ${p.dim(`(${runs.length})`)}`)
+    const runRows = runs.map((r) => {
+      const errMsg =
+        typeof r.error_message === 'string' && r.error_message.trim()
+          ? flattenCronCellText(r.error_message, 85)
+          : ''
+      const summary =
+        typeof r.summary === 'string' && r.summary.trim()
+          ? flattenCronCellText(r.summary, 90)
+          : '-'
+      return [
+        p.dim(String(r.run_id ?? '-')),
+        p.cyan(String(r.job_name ?? '-')),
+        String(r.source ?? '-'),
+        String(r.trigger ?? '-'),
+        formatStatusCell(r.status ?? '-', p),
+        formatDurationMs(r.duration_ms),
+        formatIsoShort(r.started_at),
+        errMsg ? p.red(`ERR: ${errMsg}`) : summary,
+      ]
+    })
+    lines.push(
+      ...renderTable(
+        ['RUN ID', 'JOB', 'SOURCE', 'TRIGGER', 'STATUS', 'DURATION', 'STARTED', 'SUMMARY / ERROR'],
+        runRows,
+        p,
+        { maxColWidth: 32 },
+      ),
+    )
+  } else if (runs.length > 0) {
+    lines.push('')
+    lines.push(
+      p.dim(`Recent runs: ${runs.length} available (pass --history or --limit <N> to display).`),
+    )
+  }
+
+  return lines
+}
+
+function renderOpsCronToggle(data: Record<string, unknown>, p: Palette): string[] {
+  const enabled = data.enabled === true
+  const badge = enabled ? p.green('enabled') : p.yellow('paused')
+  const lines: string[] = [
+    `${p.bold('AISaaS Cron Job')}  ${badge}`,
+    `  Job:        ${p.cyan(String(data.job_name ?? '-'))}`,
+    `  Enabled:    ${enabled ? p.green('yes') : p.yellow('no')}`,
+    `  Updated At: ${formatIsoShort(data.updated_at)}`,
+  ]
+  if (data.env) {
+    lines.push(`  Env:        ${String(data.env)}`)
+  }
+  return lines
+}
+
+function renderOpsCronRun(data: Record<string, unknown>, p: Palette): string[] {
+  const status = String(data.status ?? '-')
+  const lines: string[] = [
+    `${p.bold('AISaaS Cron Run')}  ${formatStatusCell(status, p)}`,
+    `  Job:      ${p.cyan(String(data.job_name ?? '-'))}`,
+    `  Run ID:   ${String(data.run_id ?? '-')}`,
+    `  Status:   ${formatStatusCell(status, p)}`,
+    `  Duration: ${formatDurationMs(data.duration_ms)}`,
+  ]
+  if (typeof data.summary === 'string' && data.summary.trim()) {
+    lines.push(`  Summary:  ${data.summary.trim()}`)
+  }
+  if (typeof data.error_message === 'string' && data.error_message.trim()) {
+    lines.push(`  Error:    ${p.red(data.error_message.trim())}`)
+  }
   return lines
 }
 
@@ -1095,13 +2036,93 @@ function renderGenericValue(val: unknown, p: Palette, depth = 0): string[] {
 }
 
 export function formatHuman(result: CommandResult, opts?: FormatHumanOptions): string {
-  const prevMaxWidth = activeFormatMaxWidth
-  activeFormatMaxWidth = opts?.maxWidth
+  const prevMaxWidth = getActiveFormatMaxWidth()
+  setActiveFormatMaxWidth(opts?.maxWidth)
   try {
     return formatHumanInner(result, opts)
   } finally {
-    activeFormatMaxWidth = prevMaxWidth
+    setActiveFormatMaxWidth(prevMaxWidth)
   }
+}
+
+const QA_SEO_URL_HUMAN_TIP =
+  'Tip: Monitor this URL weekly across ChatGPT, Claude & Perplexity → https://aisaaskit.app/pricing'
+
+function appendQaSeoUrlFooterTip(
+  lines: string[],
+  env: CommandResult['envelope'],
+  p: Palette,
+): void {
+  if (
+    env.command_id === 'project.qa.seo' &&
+    isPlainObject(env.data) &&
+    env.data.mode === 'live_url' &&
+    typeof env.data.url === 'string' &&
+    env.data.url.trim().length > 0
+  ) {
+    lines.push('')
+    lines.push(p.dim(QA_SEO_URL_HUMAN_TIP))
+  }
+}
+
+function formatQuotaCount(n: unknown): string {
+  if (typeof n !== 'number' || !Number.isFinite(n)) return '-'
+  return n.toLocaleString('en-US')
+}
+
+function formatQuotaUsedLimit(quota: unknown): string {
+  if (!isPlainObject(quota)) return '-'
+  const used = typeof quota.used === 'number' && Number.isFinite(quota.used) ? quota.used : null
+  const limit = typeof quota.limit === 'number' && Number.isFinite(quota.limit) ? quota.limit : null
+  if (used === null && limit === null) return '-'
+  const usedStr = used !== null ? formatQuotaCount(used) : '-'
+  const limitStr = limit === null || limit < 0 ? 'unlimited' : formatQuotaCount(limit)
+  return `${usedStr} / ${limitStr}`
+}
+
+function renderWorkspaceBilling(data: Record<string, unknown>, p: Palette): string[] {
+  const plan = isPlainObject(data.plan) ? data.plan : {}
+  const quotas = isPlainObject(data.quotas) ? data.quotas : {}
+  const patrolCredits = isPlainObject(data.patrol_credits) ? data.patrol_credits : {}
+
+  const planName = String(plan.name ?? plan.id ?? 'Hobby')
+  const planStatus = String(plan.status ?? 'active')
+  const statusBadge =
+    planStatus === 'active' || planStatus === 'trialing'
+      ? p.green(planStatus)
+      : planStatus === 'past_due' || planStatus === 'canceled' || planStatus === 'cancelled'
+        ? p.yellow(planStatus)
+        : p.dim(planStatus)
+
+  const balance =
+    typeof patrolCredits.balance === 'number' && Number.isFinite(patrolCredits.balance)
+      ? formatQuotaCount(patrolCredits.balance)
+      : '-'
+  const monthlyIncluded =
+    typeof patrolCredits.monthly_included === 'number' &&
+    Number.isFinite(patrolCredits.monthly_included)
+      ? formatQuotaCount(patrolCredits.monthly_included)
+      : null
+  const creditsLine =
+    monthlyIncluded !== null
+      ? `${balance} balance (${monthlyIncluded} / mo included)`
+      : `${balance} balance`
+
+  const billingUrl = String(data.billing_url ?? data.upgrade_url ?? '-')
+  const metaParts: string[] = []
+  if (data.workspace_id) metaParts.push(`workspace=${String(data.workspace_id)}`)
+  if (data.env) metaParts.push(`env=${String(data.env)}`)
+
+  const lines: string[] = [
+    `${p.bold('AISaaS Workspace Billing')}${metaParts.length > 0 ? ` ${p.dim(`(${metaParts.join('  ')})`)}` : ''}`,
+    `  Plan:                 ${p.cyan(planName)}  ${statusBadge}`,
+    `  Apps:                 ${formatQuotaUsedLimit(quotas.apps)}`,
+    `  Seats:                ${formatQuotaUsedLimit(quotas.seats)}`,
+    `  Monthly /e Events:    ${formatQuotaUsedLimit(quotas.monthly_events)}`,
+    `  Patrol & GEO Credits: ${creditsLine}`,
+    `  Billing & Upgrade:    ${p.cyan(billingUrl)}`,
+  ]
+  return lines
 }
 
 function formatHumanInner(result: CommandResult, opts?: FormatHumanOptions): string {
@@ -1119,6 +2140,7 @@ function formatHumanInner(result: CommandResult, opts?: FormatHumanOptions): str
       lines.push('')
       lines.push(...renderQaReport(env.command_id, env.verdict ?? 'failed', env.data, p))
     }
+    appendQaSeoUrlFooterTip(lines, env, p)
     return lines.join('\n')
   }
 
@@ -1130,6 +2152,8 @@ function formatHumanInner(result: CommandResult, opts?: FormatHumanOptions): str
       lines = renderCommandSpec(data.command, p)
     } else if (env.command_id === 'cli.help' && isPlainObject(data.catalog)) {
       lines = renderCatalog(data.catalog, p, data)
+    } else if (data.level === 'plugin_not_installed') {
+      lines = renderUninstalledPluginHelp(data, p)
     } else if (data.level === 'catalog' && Array.isArray(data.services)) {
       lines = renderCatalog(data, p)
     } else if (data.level === 'service' && Array.isArray(data.groups)) {
@@ -1187,7 +2211,7 @@ function formatHumanInner(result: CommandResult, opts?: FormatHumanOptions): str
           maxColWidth: 36,
         }),
       ]
-    } else if (env.command_id === 'workspace.list' && Array.isArray(data.workspaces)) {
+    } else if (env.command_id === 'console.workspace.list' && Array.isArray(data.workspaces)) {
       const workspaces = data.workspaces.filter(isPlainObject)
       const rows = workspaces.map((w) => [
         w.active ? p.green('*') : p.dim('-'),
@@ -1204,7 +2228,7 @@ function formatHumanInner(result: CommandResult, opts?: FormatHumanOptions): str
           maxColWidth: 36,
         }),
       ]
-    } else if (env.command_id === 'workspace.members' && Array.isArray(data.members)) {
+    } else if (env.command_id === 'console.workspace.members' && Array.isArray(data.members)) {
       const members = data.members.filter(isPlainObject)
       const rows = members.map((m) => [
         p.cyan(String(m.user_id ?? '-')),
@@ -1221,6 +2245,8 @@ function formatHumanInner(result: CommandResult, opts?: FormatHumanOptions): str
           maxColWidth: 36,
         }),
       ]
+    } else if (env.command_id === 'console.workspace.billing') {
+      lines = renderWorkspaceBilling(data, p)
     } else if (env.command_id === 'growth.seo.matrix' && Array.isArray(data.sites)) {
       const sites = data.sites.filter(isPlainObject)
       const totals = isPlainObject(data.totals) ? data.totals : {}
@@ -1387,16 +2413,82 @@ function formatHumanInner(result: CommandResult, opts?: FormatHumanOptions): str
       }
       outLines.push('', p.dim(footerParts.join(' | ')))
       lines = outLines
+    } else if (env.command_id === 'ops.cron.list' && Array.isArray(data.jobs)) {
+      lines = renderOpsCronList(data, p)
+    } else if (
+      (env.command_id === 'ops.cron.pause' || env.command_id === 'ops.cron.resume') &&
+      data.dry_run !== true
+    ) {
+      lines = renderOpsCronToggle(data, p)
+    } else if (env.command_id === 'ops.cron.run' && data.dry_run !== true) {
+      lines = renderOpsCronRun(data, p)
+    } else if (env.command_id.startsWith('ops.cluster.')) {
+      const rendered = renderOpsClusterCommand(
+        env.command_id,
+        env.verdict ?? 'not_applicable',
+        data,
+        p,
+      )
+      lines = rendered ?? renderGenericValue(data, p, 0)
+    } else if (env.command_id.startsWith('ops.lock.')) {
+      const rendered = renderOpsLockCommand(
+        env.command_id,
+        env.verdict ?? 'not_applicable',
+        data,
+        p,
+      )
+      lines = rendered ?? renderGenericValue(data, p, 0)
+    } else if (env.command_id === 'ops.loops') {
+      const rendered = renderOpsLoops(data, p)
+      lines = rendered ?? renderGenericValue(data, p, 0)
+    } else if (env.command_id.startsWith('ops.patrol.')) {
+      const rendered = renderOpsPatrolCommand(
+        env.command_id,
+        env.verdict ?? 'not_applicable',
+        data,
+        p,
+      )
+      lines = rendered ?? renderGenericValue(data, p, 0)
+    } else if (env.command_id === 'base.next' || env.command_id === 'project.guide') {
+      lines = renderLifecycleNext(data, p)
+    } else if (env.command_id === 'ops.meta.next') {
+      lines = renderMetaNext(data, p)
+    } else if (env.command_id === 'ops.meta.gate') {
+      lines = renderMetaGate(data, p)
+    } else if (env.command_id === 'skill.list' && Array.isArray(data.skills)) {
+      lines = renderSkillList(data, p)
     } else if (env.command_id === 'base.doctor') {
       lines = renderDoctor(data, p)
     } else if (env.command_id === 'base.whoami') {
       lines = renderWhoami(data, p)
     } else if (env.command_id === 'plugin.list') {
       lines = renderPlugins(data, p)
+    } else if (env.command_id === 'plugin.install') {
+      lines = renderPluginInstall(data, p)
     } else if (env.command_id.startsWith('console.policy.')) {
       lines = renderSdkPolicy(env.command_id, env.verdict ?? 'not_applicable', data, p)
+    } else if (env.command_id.startsWith('console.ai.models.')) {
+      const rendered = renderConsoleAiModelsCommand(
+        env.command_id,
+        env.verdict ?? 'not_applicable',
+        data,
+        p,
+      )
+      lines = rendered ?? renderGenericValue(data, p, 0)
+    } else if (env.command_id === 'project.runtime') {
+      const rendered = renderProjectRuntime(env.verdict ?? 'not_applicable', data, p)
+      lines = rendered ?? renderGenericValue(data, p, 0)
+    } else if (env.command_id.startsWith('game.')) {
+      const rendered = renderGameCommand(env.command_id, env.verdict ?? 'not_applicable', data, p)
+      lines = rendered ?? renderGenericValue(data, p, 0)
+    } else if (env.command_id.startsWith('ml.')) {
+      const rendered = renderMlCommand(env.command_id, env.verdict ?? 'not_applicable', data, p)
+      lines = rendered ?? renderGenericValue(data, p, 0)
+    } else if (env.command_id.startsWith('discover.')) {
+      const rendered = renderDiscoverCommand(env.command_id, env.verdict ?? 'not_applicable', data, p)
+      lines = rendered ?? renderGenericValue(data, p, 0)
     } else if (
-      env.command_id.startsWith('qa.') &&
+      env.command_id.startsWith('project.qa.') &&
       (Array.isArray(data.checks) || Array.isArray(data.journeys) || isPlainObject(data.browser_evidence))
     ) {
       lines = renderQaReport(env.command_id, env.verdict ?? 'not_applicable', data, p)
@@ -1418,6 +2510,8 @@ function formatHumanInner(result: CommandResult, opts?: FormatHumanOptions): str
       lines.push(`${p.yellow('Notice:')} ${notice}`)
     }
   }
+
+  appendQaSeoUrlFooterTip(lines, env, p)
 
   return lines.join('\n')
 }

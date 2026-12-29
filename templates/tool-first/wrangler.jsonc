@@ -35,6 +35,9 @@
   "env": {
     "sandbox": {
       "name": "{{APP_SLUG}}-sandbox",
+      "triggers": {
+        "crons": ["0 * * * *"]
+      },
       "d1_databases": [
         {
           "binding": "DB", "migrations_dir": "database/migrations",
@@ -55,11 +58,14 @@
         "ENVIRONMENT": "sandbox",
         "ROBOTS_NOINDEX": "true",
         "PADDLE_ENV": "sandbox",
-        "AISAAS_DASHBOARD_URL": "https://console-sandbox.aisaaskit.app"
+        "AISAAS_DASHBOARD_URL": "https://console.aisaaskit.app"
       }
     },
     "production": {
       "name": "{{APP_SLUG}}-production",
+      "triggers": {
+        "crons": ["0 * * * *"]
+      },
       "d1_databases": [
         {
           "binding": "DB", "migrations_dir": "database/migrations",
@@ -79,7 +85,7 @@
       "vars": {
         "ENVIRONMENT": "production",
         "ROBOTS_NOINDEX": "false",
-        "PADDLE_ENV": "live",
+        "PADDLE_ENV": "production",
         "AISAAS_DASHBOARD_URL": "https://console.aisaaskit.app"
       }
     }

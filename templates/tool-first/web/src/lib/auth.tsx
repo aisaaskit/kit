@@ -20,6 +20,9 @@ export interface PlanInfo {
   mode?: string
   interval?: string
   amount_cents?: number
+  credits?: number
+  repeatable?: boolean
+  grants_pro?: boolean
 }
 
 export interface AccountInfo {
@@ -30,12 +33,14 @@ export interface AccountInfo {
   avatar_url?: string | null
   pro?: boolean
   active_plan?: string | null
+  auth_provider?: string | null
 }
 
 export interface AuthStatusPayload {
   authenticated?: boolean
   signedIn?: boolean
   environment?: string
+  auth_provider?: string | null
   google_oauth_configured?: boolean
   google?: boolean
   paddle?: boolean

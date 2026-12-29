@@ -37,7 +37,6 @@ import {
 } from '../email.js'
 import { EntitlementEngine, defineEntitlements } from '../entitlements.js'
 import { createFetchActionHandler } from '../http.js'
-import { createMcpServer } from '../mcp-server.js'
 import { classifyTraffic, handleCollectEvents, type TrackingConfig } from '../tracking.js'
 import { QuotaLedger, SqlQuotaLedgerStore } from '../usage.js'
 
@@ -1047,7 +1046,318 @@ describe('Batch 3 & Wave-2 B2A Paid MCP Hardening (2026-12-25)', () => {
         authenticated: true,
         pro: true,
         active_plan: 'pro_monthly',
+        auth_provider: 'qa_session',
+        account: {
+          auth_provider: 'qa_session',
+        },
       })
+    } finally {
+      db.close()
+    }
+  })
+
+  it('5b. exposes accurate auth_provider across /api/auth/status, /api/account/me, email verify, qa-session, and legacy sessions', async () => {
+    const { db, DB } = createFreshCommerceSqlite()
+    try {
+      const app = new MiniApp()
+      const localOrigin = 'http://localhost:8787'
+      let capturedChallenge: { email: string; code: string; magicLinkUrl: string } | null = null
+      registerCommerce(app, {
+        plans: [
+          {
+            id: 'pro_monthly',
+            label: 'Pro Monthly',
+            mode: 'subscription',
+            interval: 'month',
+            amountCents: 1900,
+          },
+        ],
+        emailAuth: {
+          appName: 'AuthProviderApp',
+          sendChallenge: async ({ email, code, magicLinkUrl }) => {
+            capturedChallenge = { email, code, magicLinkUrl }
+          },
+        },
+      })
+
+      const envWithGoogle = {
+        DB,
+        ENVIRONMENT: 'sandbox',
+        GOOGLE_CLIENT_ID: 'gid_sbx',
+        GOOGLE_CLIENT_SECRET: 'gsec_sbx',
+        AISAAS_QA_AUTH_SECRET: 'qa_secret_provider_test',
+      }
+      const envNoGoogle = {
+        DB,
+        ENVIRONMENT: 'sandbox',
+        AISAAS_QA_AUTH_SECRET: 'qa_secret_provider_test',
+      }
+
+      // Guest -> auth_provider: null
+      const guestStatus = await (
+        await app.request(`${localOrigin}/api/auth/status`, {}, envNoGoogle)
+      ).json()
+      expect(guestStatus).toMatchObject({
+        authenticated: false,
+        auth_provider: null,
+      })
+
+      // QA session with default email and google_oauth_configured: false
+      const qaDefault = await app.request(
+        `${localOrigin}/api/auth/qa-session`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: 'Bearer qa_secret_provider_test',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ pro: true, plan: 'pro_monthly' }),
+        },
+        envNoGoogle,
+      )
+      expect(qaDefault.status).toBe(200)
+      expect(await qaDefault.json()).toMatchObject({
+        ok: true,
+        auth_provider: 'qa_session',
+        account: { auth_provider: 'qa_session' },
+      })
+      const qaDefaultCookie = extractCookies(qaDefault)
+      expect(
+        await (
+          await app.request(
+            `${localOrigin}/api/auth/status`,
+            { headers: { cookie: qaDefaultCookie } },
+            envNoGoogle,
+          )
+        ).json(),
+      ).toMatchObject({
+        authenticated: true,
+        google_oauth_configured: false,
+        auth_provider: 'qa_session',
+        account: { auth_provider: 'qa_session' },
+      })
+      expect(
+        await (
+          await app.request(
+            `${localOrigin}/api/account/me`,
+            { headers: { cookie: qaDefaultCookie } },
+            envNoGoogle,
+          )
+        ).json(),
+      ).toMatchObject({
+        auth_provider: 'qa_session',
+        account: { auth_provider: 'qa_session' },
+      })
+
+      // QA session with custom account_id & ordinary email even when Google OAuth IS configured
+      const qaCustom = await app.request(
+        `${localOrigin}/api/auth/qa-session`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: 'Bearer qa_secret_provider_test',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            account_id: 'custom_sbx_acct_1',
+            email: 'tester@example.com',
+            pro: false,
+          }),
+        },
+        envWithGoogle,
+      )
+      expect(qaCustom.status).toBe(200)
+      const qaCustomCookie = extractCookies(qaCustom)
+      expect(
+        await (
+          await app.request(
+            `${localOrigin}/api/account/me`,
+            { headers: { cookie: qaCustomCookie } },
+            envWithGoogle,
+          )
+        ).json(),
+      ).toMatchObject({
+        auth_provider: 'qa_session',
+        account: { id: 'custom_sbx_acct_1', auth_provider: 'qa_session' },
+      })
+
+      // Logout clears auth_session_meta entry
+      const logoutRes = await app.request(
+        `${localOrigin}/api/auth/logout`,
+        {
+          method: 'POST',
+          headers: { origin: localOrigin, cookie: qaCustomCookie },
+        },
+        envWithGoogle,
+      )
+      expect(logoutRes.status).toBe(200)
+      const customToken = qaCustomCookie.match(/(?:^|;\s*)mp=([^;]+)/)?.[1] ?? ''
+      const customHash = createHash('sha256').update(customToken).digest('hex')
+      expect(
+        db.prepare('SELECT session_id FROM auth_session_meta WHERE session_id=?').get(customHash),
+      ).toBeUndefined()
+
+      // Email OTP session -> auth_provider: 'email'
+      await app.request(
+        `${localOrigin}/api/auth/email/start`,
+        {
+          method: 'POST',
+          headers: { origin: localOrigin, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: 'reader@example.com' }),
+        },
+        envWithGoogle,
+      )
+      const verifyOtp = await app.request(
+        `${localOrigin}/api/auth/email/verify`,
+        {
+          method: 'POST',
+          headers: { origin: localOrigin, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: 'reader@example.com', code: capturedChallenge!.code }),
+        },
+        envWithGoogle,
+      )
+      expect(verifyOtp.status).toBe(200)
+      expect(await verifyOtp.json()).toMatchObject({
+        ok: true,
+        auth_provider: 'email',
+        account: { auth_provider: 'email' },
+      })
+      const emailCookie = extractCookies(verifyOtp)
+      expect(
+        await (
+          await app.request(
+            `${localOrigin}/api/auth/status`,
+            { headers: { cookie: emailCookie } },
+            envWithGoogle,
+          )
+        ).json(),
+      ).toMatchObject({
+        auth_provider: 'email',
+        account: { auth_provider: 'email' },
+      })
+      expect(
+        await (
+          await app.request(
+            `${localOrigin}/api/account/me`,
+            { headers: { cookie: emailCookie } },
+            envWithGoogle,
+          )
+        ).json(),
+      ).toMatchObject({
+        auth_provider: 'email',
+        account: { auth_provider: 'email' },
+      })
+
+      // Google OAuth session -> auth_provider: 'google' (HTTPS in sandbox env)
+      const sbxOrigin = 'https://sbx.example.com'
+      const startRes = await app.request(`${sbxOrigin}/api/auth/google?next=/account`, {}, envWithGoogle)
+      expect(startRes.status).toBe(302)
+      const state = new URL(startRes.headers.get('location')!).searchParams.get('state')!
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (url: string) => {
+          if (url === 'https://oauth2.googleapis.com/token') return Response.json({ access_token: 'tok_g' })
+          return Response.json({
+            sub: 'sub_google_provider_test',
+            email_verified: true,
+            email: 'oauth@example.com',
+            name: 'OAuth User',
+          })
+        }),
+      )
+      const cbRes = await app.request(
+        `${sbxOrigin}/api/auth/google/callback?code=c_g&state=${state}`,
+        { headers: { cookie: extractCookies(startRes) } },
+        envWithGoogle,
+      )
+      expect(cbRes.status).toBe(302)
+      const googleCookie = extractCookies(cbRes)
+      expect(
+        await (
+          await app.request(
+            `${sbxOrigin}/api/auth/status`,
+            { headers: { cookie: googleCookie } },
+            envWithGoogle,
+          )
+        ).json(),
+      ).toMatchObject({
+        auth_provider: 'google',
+        account: { auth_provider: 'google' },
+      })
+      expect(
+        await (
+          await app.request(
+            `${sbxOrigin}/api/account/me`,
+            { headers: { cookie: googleCookie } },
+            envWithGoogle,
+          )
+        ).json(),
+      ).toMatchObject({
+        auth_provider: 'google',
+        account: { auth_provider: 'google' },
+      })
+
+      // Legacy fallback without auth_session_meta rows
+      const now = Date.now()
+      const seedLegacy = (acctId: string, token: string, email: string | null) => {
+        db.prepare('INSERT OR IGNORE INTO accounts(id, pro) VALUES(?, 0)').run(acctId)
+        db.prepare('INSERT INTO sessions(id, account, expires) VALUES(?, ?, ?)').run(
+          createHash('sha256').update(token).digest('hex'),
+          acctId,
+          now + 60_000,
+        )
+        if (email) {
+          db.prepare(
+            'INSERT OR REPLACE INTO account_profiles(account, email, display_name, company_name, avatar_url, created_at, updated_at) VALUES(?, ?, ?, NULL, NULL, ?, ?)',
+          ).run(acctId, email, 'Legacy', now, now)
+        }
+      }
+
+      const legacyQaId = createHash('sha256').update('qa:legacy@example.com').digest('hex')
+      seedLegacy(legacyQaId, 'legacy_qa_tok', 'legacy@example.com')
+      expect(
+        await (
+          await app.request(
+            `${localOrigin}/api/account/me`,
+            { headers: { cookie: 'mp=legacy_qa_tok' } },
+            envNoGoogle,
+          )
+        ).json(),
+      ).toMatchObject({ auth_provider: 'qa_session' })
+
+      const legacyEmailId = createHash('sha256').update('email:ml@example.com').digest('hex')
+      seedLegacy(legacyEmailId, 'legacy_email_tok', 'ml@example.com')
+      expect(
+        await (
+          await app.request(
+            `${localOrigin}/api/account/me`,
+            { headers: { cookie: 'mp=legacy_email_tok' } },
+            envWithGoogle,
+          )
+        ).json(),
+      ).toMatchObject({ auth_provider: 'email' })
+
+      seedLegacy('qa_wt_deadbeef', 'legacy_wt_tok', null)
+      expect(
+        await (
+          await app.request(
+            `${localOrigin}/api/auth/status`,
+            { headers: { cookie: 'mp=legacy_wt_tok' } },
+            envNoGoogle,
+          )
+        ).json(),
+      ).toMatchObject({ auth_provider: 'qa_session' })
+
+      seedLegacy('opaque_local_acct', 'legacy_local_tok', null)
+      expect(
+        await (
+          await app.request(
+            `${localOrigin}/api/auth/status`,
+            { headers: { cookie: 'mp=legacy_local_tok' } },
+            envNoGoogle,
+          )
+        ).json(),
+      ).toMatchObject({ auth_provider: 'local' })
     } finally {
       db.close()
     }
@@ -1214,9 +1524,9 @@ describe('Batch 3 & Wave-2 B2A Paid MCP Hardening (2026-12-25)', () => {
       // A. CAN-SPAM postalAddress footer in HTML & text
       const tpl = buildLifecycleEmailTemplate({
         kind: 'welcome',
-        appName: 'AdPulse',
-        baseUrl: 'https://adpulse.com',
-        unsubscribeUrl: 'https://adpulse.com/api/email/unsubscribe?token=t1',
+        appName: 'AngleCue',
+        baseUrl: 'https://anglecue.com',
+        unsubscribeUrl: 'https://anglecue.com/api/email/unsubscribe?token=t1',
         postalAddress: '2261 Market Street #4000, San Francisco, CA 94114',
       })
       expect(tpl.html).toContain('2261 Market Street #4000, San Francisco, CA 94114')
@@ -1234,14 +1544,14 @@ describe('Batch 3 & Wave-2 B2A Paid MCP Hardening (2026-12-25)', () => {
       let issuedConfirmToken = ''
       const capture = createEmailCaptureHandler({
         db: createCloudflareD1Adapter(d1),
-        appName: 'AdPulse',
+        appName: 'AngleCue',
         onReactivationConfirmationRequested: ({ confirmationToken }) => {
           issuedConfirmToken = confirmationToken
         },
       })
 
       const unauthAttempt = await capture.handleSubscribe(
-        new Request('https://adpulse.com/api/email/subscribe', {
+        new Request('https://anglecue.com/api/email/subscribe', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ email: 'bounced@example.com' }),
@@ -1255,7 +1565,7 @@ describe('Batch 3 & Wave-2 B2A Paid MCP Hardening (2026-12-25)', () => {
 
       // Supplying the issued confirmation token reactivates cleanly
       const confirmedAttempt = await capture.handleSubscribe(
-        new Request('https://adpulse.com/api/email/subscribe', {
+        new Request('https://anglecue.com/api/email/subscribe', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ email: 'bounced@example.com', confirm_token: issuedConfirmToken }),
@@ -1272,7 +1582,7 @@ describe('Batch 3 & Wave-2 B2A Paid MCP Hardening (2026-12-25)', () => {
       const flakySender = createEmailSender({
         provider: 'webhook',
         webhookUrl: 'https://hooks.example.com/send',
-        from: 'AdPulse <hello@adpulse.com>',
+        from: 'AngleCue <hello@anglecue.com>',
         fetchImpl: async () => {
           sendCallCount += 1
           if (sendCallCount < 3) {
@@ -1287,8 +1597,8 @@ describe('Batch 3 & Wave-2 B2A Paid MCP Hardening (2026-12-25)', () => {
         sender: flakySender,
         step: 'day0_welcome',
         kind: 'welcome',
-        appName: 'AdPulse',
-        baseUrl: 'https://adpulse.com',
+        appName: 'AngleCue',
+        baseUrl: 'https://anglecue.com',
         postalAddress: '2261 Market Street #4000, San Francisco, CA 94114',
         maxAttempts: 3,
         retryBaseDelayMs: 50,
@@ -1306,126 +1616,5 @@ describe('Batch 3 & Wave-2 B2A Paid MCP Hardening (2026-12-25)', () => {
     } finally {
       sqlite.close()
     }
-  })
-
-  it('8. enforces B2A Paid MCP Server credits middleware (reserve -> execute -> commit/release, HTTP 402 PAYMENT_REQUIRED + topUpUrl + x402 metadata)', async () => {
-    const ledger = createCreditsLedger()
-    await ledger.init()
-    await ledger.grant({
-      grantId: 'topup:agent_1',
-      accountId: 'acct_agent_1',
-      amount: 10,
-      source: 'topup',
-    })
-
-    let shouldThrow = false
-    const mcpHandler = createMcpServer({
-      name: 'b2a-audit-mcp',
-      version: '1.0.0',
-      billing: {
-        ledger,
-        topUpUrl: 'https://shopguard.com/billing/topup',
-        x402: {
-          network: 'base',
-          asset: 'USDC',
-          payTo: '0x1234567890abcdef1234567890abcdef12345678',
-          pricePerCreditUsd: 0.02,
-        },
-        resolveAccount: async (req) => {
-          const auth = req.headers.get('authorization') ?? ''
-          if (auth === 'Bearer sk_live_agent_1') {
-            return { accountId: 'acct_agent_1', plan: 'pro' }
-          }
-          return null
-        },
-      },
-      tools: [
-        {
-          name: 'free_ping',
-          description: 'Zero-cost health tool',
-          inputSchema: { type: 'object', properties: {} },
-          execute: async () => ({ pong: true }),
-        },
-        {
-          name: 'deep_compliance_scan',
-          description: 'Paid compliance scan costing 6 credits (or dynamic batch cost)',
-          creditsCost: (args: { pages?: number }) => 6 * Math.max(1, Number(args.pages ?? 1)),
-          inputSchema: { type: 'object', properties: { pages: { type: 'number' } } },
-          execute: async (args) => {
-            if (shouldThrow) {
-              throw new Error('Upstream crawler crashed')
-            }
-            return { scannedPages: args.pages ?? 1, compliant: true }
-          },
-        },
-      ],
-    })
-
-    const callMcp = (toolName: string, args: Record<string, unknown>, authHeader?: string) =>
-      mcpHandler(
-        new Request('https://shopguard.com/api/mcp', {
-          method: 'POST',
-          headers: {
-            'content-type': 'application/json',
-            ...(authHeader ? { authorization: authHeader } : {}),
-          },
-          body: JSON.stringify({
-            jsonrpc: '2.0',
-            id: 'req_1',
-            method: 'tools/call',
-            params: { name: toolName, arguments: args },
-          }),
-        }),
-      )
-
-    // 1. Free tool works anonymously without touching credits
-    const freeRes = await callMcp('free_ping', {})
-    expect(freeRes.status).toBe(200)
-
-    // 2. Paid tool without Bearer token -> HTTP 402 PAYMENT_REQUIRED + X-Payment-Required + topUpUrl + x402
-    const unauthPaid = await callMcp('deep_compliance_scan', { pages: 1 })
-    expect(unauthPaid.status).toBe(402)
-    expect(unauthPaid.headers.get('x-payment-required')).toBeTruthy()
-    const unauthJson = (await unauthPaid.json()) as any
-    expect(unauthJson.error.data).toMatchObject({
-      code: 'PAYMENT_REQUIRED',
-      reason: 'auth_required',
-      required_credits: 6,
-      topUpUrl: 'https://shopguard.com/billing/topup',
-      x402: {
-        network: 'base',
-        asset: 'USDC',
-        pricePerCreditUsd: 0.02,
-        amountUsd: 0.12,
-      },
-    })
-
-    // 3. Paid tool when tool throws -> atomically RELEASES reserved 6 credits (balance stays 10!)
-    shouldThrow = true
-    const failedPaid = await callMcp('deep_compliance_scan', { pages: 1 }, 'Bearer sk_live_agent_1')
-    expect(failedPaid.status).toBe(200)
-    expect(((await failedPaid.json()) as any).result.isError).toBe(true)
-    expect((await ledger.getBalance('acct_agent_1')).available).toBe(10)
-    expect((await ledger.getBalance('acct_agent_1')).reserved).toBe(0)
-
-    // 4. Paid tool succeeds -> reserves & commits 6 credits (balance 10 -> 4) and sets X-Credits-Charged / X-Credits-Balance
-    shouldThrow = false
-    const okPaid = await callMcp('deep_compliance_scan', { pages: 1 }, 'Bearer sk_live_agent_1')
-    expect(okPaid.status).toBe(200)
-    expect(okPaid.headers.get('x-credits-charged')).toBe('6')
-    expect(okPaid.headers.get('x-credits-balance')).toBe('4')
-    expect((await ledger.getBalance('acct_agent_1')).available).toBe(4)
-
-    // 5. Next call requiring 6 credits when only 4 remain -> HTTP 402 PAYMENT_REQUIRED (reason: insufficient_credits, available_credits: 4)
-    const depletedPaid = await callMcp('deep_compliance_scan', { pages: 1 }, 'Bearer sk_live_agent_1')
-    expect(depletedPaid.status).toBe(402)
-    const depletedJson = (await depletedPaid.json()) as any
-    expect(depletedJson.error.data).toMatchObject({
-      code: 'PAYMENT_REQUIRED',
-      reason: 'insufficient_credits',
-      required_credits: 6,
-      available_credits: 4,
-      topUpUrl: 'https://shopguard.com/billing/topup',
-    })
   })
 })

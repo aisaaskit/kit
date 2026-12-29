@@ -3,10 +3,10 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { clearVaultCredentialCache } from '../core/credential-vault.js'
 import { runCli } from '../index.js'
-import { probeSerpWithCache, type FetchLike } from '../services/discover.js'
+import { probeSerpWithCache, type FetchLike } from '../services/discover/index.js'
 
 const tempDirs: string[] = []
 
@@ -107,7 +107,7 @@ describe('TK-82ee8eb5ffcb: OpenSEO MCP get_serp_results, cache backfill, and bat
               id: 1,
               result: {
                 structuredContent: {
-                  projects: [{ id: 'proj-tk82-1', domain: 'rankcraft.com' }],
+                  projects: [{ id: 'proj-tk82-1', domain: 'listvaro.com' }],
                 },
               },
             })}\n\n`,

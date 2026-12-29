@@ -4,10 +4,10 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { resolveTemplatesDir } from '../core/constants.js'
 import { runCli } from '../index.js'
-import { auditProjectSeoGeo } from '../services/seo-audit.js'
+import { auditProjectSeoGeo } from '../services/project/seo-audit.js'
 
 const kitDistDir = resolve(resolveTemplatesDir(), '..', 'packages', 'kit', 'dist')
 
@@ -310,7 +310,7 @@ describe('v0.2.9 TK-ef52feed0c5f: tool-first Paddle multi-plan pricing & subscri
     const app = new MiniHonoApp()
     commerce.registerCommerce(app)
     const { db, DB } = createTemplateDb()
-    const origin = 'https://feedpulse.example.com'
+    const origin = 'https://feedfinch.example.com'
 
     try {
       const cookie = seedSignedInUser(db, 'acct_alice', 0)
@@ -490,7 +490,7 @@ describe('v0.2.9 TK-ef52feed0c5f: tool-first Paddle multi-plan pricing & subscri
     const app = new MiniHonoApp()
     commerce.registerCommerce(app)
     const { db, DB } = createTemplateDb()
-    const origin = 'https://feedpulse.example.com'
+    const origin = 'https://feedfinch.example.com'
     const forwardedFacts: Array<Record<string, unknown>> = []
 
     const env = {
@@ -792,10 +792,10 @@ describe('v0.2.9 TK-ef52feed0c5f: tool-first Paddle multi-plan pricing & subscri
 
   it('maintains zero inline scripts / strict CSP compliance and passes app verify --strict + SEO/GEO audit on freshly scaffolded tool-first with billing', async () => {
     const root = makeTempDir('aisaas-v029-billing-')
-    const appDir = join(root, 'feedpulse')
+    const appDir = join(root, 'feedfinch')
 
     const initRes = await runCli(
-      ['project', 'init', 'FeedPulse', '--template', 'tool-first', '--dir', appDir, '--json'],
+      ['project', 'init', 'FeedFinch', '--template', 'tool-first', '--dir', appDir, '--json'],
       { cwd: root },
     )
     expect(initRes.exitCode).toBe(EXIT_CODES.OK)
@@ -862,7 +862,7 @@ describe('v0.2.10 P1 Paddle billing & incremental migration fixes', () => {
     const app = new MiniHonoApp()
     commerce.registerCommerce(app)
     const { db, DB } = createTemplateDb()
-    const origin = 'https://feedpulse.example.com'
+    const origin = 'https://feedfinch.example.com'
 
     const env = {
       DB,
@@ -1017,7 +1017,7 @@ describe('v0.2.10 P1 Paddle billing & incremental migration fixes', () => {
     const app = new MiniHonoApp()
     commerce.registerCommerce(app)
     const { db, DB } = createTemplateDb()
-    const origin = 'https://feedpulse.example.com'
+    const origin = 'https://feedfinch.example.com'
 
     const env = {
       DB,
@@ -1144,7 +1144,7 @@ describe('v0.2.10 P1 Paddle billing & incremental migration fixes', () => {
     const app = new MiniHonoApp()
     commerce.registerCommerce(app)
     const { db, DB } = createTemplateDb()
-    const origin = 'https://feedpulse.example.com'
+    const origin = 'https://feedfinch.example.com'
 
     const env = {
       DB,
@@ -1454,7 +1454,7 @@ describe('v0.2.10 P1 Paddle billing & incremental migration fixes', () => {
       })
       const secret = 'whsec_runtime_ddl'
       const res = await app.request(
-        'https://feedpulse.example.com/api/billing/webhook',
+        'https://feedfinch.example.com/api/billing/webhook',
         {
           method: 'POST',
           headers: {
@@ -1497,7 +1497,7 @@ describe('v0.2.10 P1 Paddle billing & incremental migration fixes', () => {
     const app = new MiniHonoApp()
     commerce.registerCommerce(app)
     const { db, DB } = createTemplateDb()
-    const origin = 'https://feedpulse.example.com'
+    const origin = 'https://feedfinch.example.com'
 
     const env = {
       DB,
@@ -1647,7 +1647,7 @@ describe('v0.2.11 P1 Paddle webhook edge-case fixes', () => {
     const app = new MiniHonoApp()
     commerce.registerCommerce(app)
     const { db, DB } = createTemplateDb()
-    const origin = 'https://feedpulse.example.com'
+    const origin = 'https://feedfinch.example.com'
 
     const env = {
       DB,
@@ -1897,7 +1897,7 @@ describe('v0.2.11 P1 Paddle webhook edge-case fixes', () => {
     const app = new MiniHonoApp()
     commerce.registerCommerce(app)
     const { db, DB } = createTemplateDb()
-    const origin = 'https://feedpulse.example.com'
+    const origin = 'https://feedfinch.example.com'
 
     const env = {
       DB,
@@ -2152,7 +2152,7 @@ describe('v0.2.13 TK-342daec3dc25 & TK-5b8fd7871f84: undefined .first() normaliz
       },
     }
 
-    const origin = 'https://returnflow.example.com'
+    const origin = 'https://ecommercereturn.example.com'
     const env = {
       DB: undefinedFirstDB,
       ENVIRONMENT: 'production',
@@ -2274,7 +2274,7 @@ describe('v0.2.13 TK-342daec3dc25 & TK-5b8fd7871f84: undefined .first() normaliz
     const app = new MiniHonoApp()
     commerce.registerCommerce(app)
     const { db, DB } = createTemplateDb()
-    const origin = 'https://returnflow.example.com'
+    const origin = 'https://ecommercereturn.example.com'
 
     const customLabelEnv = {
       DB,

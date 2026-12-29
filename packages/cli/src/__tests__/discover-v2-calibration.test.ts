@@ -7,7 +7,7 @@ import {
   computeSerpWeaknessScore,
   type FetchLike,
   type SerpResultItem,
-} from '../services/discover.js'
+} from '../services/discover/index.js'
 
 describe('discover v2 calibration: SERP competition, OpenSEO economics, pain vs supply, collision guard', () => {
   it('classifies giant authorities (Wikipedia/Microsoft/Cloudflare) as authority_giant and stops red-ocean SERPs from scoring 100', () => {
@@ -87,10 +87,10 @@ describe('discover v2 calibration: SERP competition, OpenSEO economics, pain vs 
           return new Response(
             JSON.stringify({
               projects: [
-                { project_id: 'wac', name: 'Winter Arc Contract', domain: 'habitpledge.com' },
-                { project_id: 'cc', name: 'Challenge Contract', domain: 'goalpledge.com' },
-                { project_id: 'chaos', name: 'Alchemix', domain: 'alchemix.com' },
-                { project_id: 'nts', name: 'Name Tracing Sheets', domain: 'worksheetlab.com' },
+                { project_id: 'wac', name: 'Winter Arc Contract', domain: 'winterarccontract.com' },
+                { project_id: 'cc', name: 'Challenge Contract', domain: 'challengecontract.com' },
+                { project_id: 'chaos', name: 'Chaoschemy', domain: 'chaoschemy.com' },
+                { project_id: 'nts', name: 'Name Tracing Sheets', domain: 'nametracingsheets.com' },
               ],
             }),
             { status: 200 },

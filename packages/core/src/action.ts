@@ -129,6 +129,11 @@ export interface ActionDefinition<
   ): Promise<ActionExecutionResult<z.infer<TOutputSchema>>>
 }
 
+const parsedInputExecutors = new WeakMap<
+  object,
+  (baseCtx: ActionContextBase, parsedInput: unknown) => Promise<ActionExecutionResult<unknown>>
+>()
+
 const HTTP_ROUTE_PATTERN = /^(GET|POST|PUT|PATCH|DELETE)\s+(\/[^\s]*)$/
 
 export function isActionTerminalResult<T>(value: unknown): value is ActionTerminalResult<T> {
@@ -234,7 +239,49 @@ export function defineAction<
     return res.data
   }
 
-  return Object.freeze({
+  const assertAuthorized = (baseCtx: ActionContextBase): void => {
+    if (
+      (spec.auth === 'required' || spec.auth === 'admin') &&
+      (!baseCtx.user || baseCtx.actor?.kind === 'anonymous')
+    ) {
+      throw new AisaasError('UNAUTHORIZED', `Action "${spec.name}" requires authentication`)
+    }
+    if (spec.auth === 'admin' && baseCtx.user?.role !== 'admin') {
+      throw new AisaasError('FORBIDDEN', `Action "${spec.name}" requires admin privileges`)
+    }
+  }
+
+  // Runs the handler on input that has already been produced by `parseInput` exactly once.
+  const runHandler = async (
+    baseCtx: ActionContextBase,
+    parsedInput: z.infer<TInputSchema>,
+  ): Promise<ActionExecutionResult<z.infer<TOutputSchema>>> => {
+    const helpers = createTerminalHelpers<z.infer<TOutputSchema>>()
+    const fullCtx: ActionContext<z.infer<TOutputSchema>> = {
+      ...baseCtx,
+      ...helpers,
+    }
+
+    const rawResult = await spec.handler(fullCtx, parsedInput)
+    if (isActionTerminalResult<z.infer<TOutputSchema>>(rawResult)) {
+      const validated = parseOutput(rawResult.data)
+      return {
+        ok: true,
+        terminal: rawResult.terminal,
+        data: validated,
+        ...(rawResult.reason !== undefined ? { reason: rawResult.reason } : {}),
+      }
+    }
+
+    const validated = parseOutput(rawResult)
+    return {
+      ok: true,
+      terminal: 'done',
+      data: validated,
+    }
+  }
+
+  const definition: ActionDefinition<TInputSchema, TOutputSchema> = Object.freeze({
     name: spec.name,
     summary: spec.summary,
     input: spec.input,
@@ -256,41 +303,41 @@ export function defineAction<
       baseCtx: ActionContextBase,
       rawInput: unknown,
     ): Promise<ActionExecutionResult<z.infer<TOutputSchema>>> {
-      // Enforce auth guard
-      if (
-        (spec.auth === 'required' || spec.auth === 'admin') &&
-        (!baseCtx.user || baseCtx.actor?.kind === 'anonymous')
-      ) {
-        throw new AisaasError('UNAUTHORIZED', `Action "${spec.name}" requires authentication`)
-      }
-      if (spec.auth === 'admin' && baseCtx.user?.role !== 'admin') {
-        throw new AisaasError('FORBIDDEN', `Action "${spec.name}" requires admin privileges`)
-      }
-
-      const parsedInput = parseInput(rawInput)
-      const helpers = createTerminalHelpers<z.infer<TOutputSchema>>()
-      const fullCtx: ActionContext<z.infer<TOutputSchema>> = {
-        ...baseCtx,
-        ...helpers,
-      }
-
-      const rawResult = await spec.handler(fullCtx, parsedInput)
-      if (isActionTerminalResult<z.infer<TOutputSchema>>(rawResult)) {
-        const validated = parseOutput(rawResult.data)
-        return {
-          ok: true,
-          terminal: rawResult.terminal,
-          data: validated,
-          ...(rawResult.reason !== undefined ? { reason: rawResult.reason } : {}),
-        }
-      }
-
-      const validated = parseOutput(rawResult)
-      return {
-        ok: true,
-        terminal: 'done',
-        data: validated,
-      }
+      assertAuthorized(baseCtx)
+      return runHandler(baseCtx, parseInput(rawInput))
     },
   })
+
+  parsedInputExecutors.set(definition, async (baseCtx, parsedInput) => {
+    assertAuthorized(baseCtx)
+    return runHandler(baseCtx, parsedInput as z.infer<TInputSchema>)
+  })
+  return definition
+}
+
+/**
+ * @internal Server adapter path (Kit HTTP/Hono/Next, generated templates).
+ *
+ * Runs an action whose input the server has ALREADY parsed with `action.parseInput` /
+ * `action.input`, so Zod transforms run exactly once. Auth guard, handler and output
+ * validation still apply. This is a server-side function call only: request data can never
+ * select it, so clients cannot claim their payload is "already validated".
+ * Public `action.execute(ctx, rawInput)` keeps parsing raw input as before.
+ */
+export async function executeActionWithParsedInput<
+  TInputSchema extends z.ZodTypeAny,
+  TOutputSchema extends z.ZodTypeAny,
+>(
+  action: ActionDefinition<TInputSchema, TOutputSchema>,
+  baseCtx: ActionContextBase,
+  parsedInput: z.infer<TInputSchema>,
+): Promise<ActionExecutionResult<z.infer<TOutputSchema>>> {
+  const run = parsedInputExecutors.get(action)
+  if (!run) {
+    throw new AisaasError(
+      'INTERNAL_ERROR',
+      `Action "${action.name}" was not created by defineAction; cannot execute parsed input`,
+    )
+  }
+  return run(baseCtx, parsedInput) as Promise<ActionExecutionResult<z.infer<TOutputSchema>>>
 }

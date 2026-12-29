@@ -1,3 +1,15 @@
+import type {
+  AdSnippetConfig,
+  GeneratedAdSnippet,
+} from '@aisaaskit/game-sdk/ads'
+import type {
+  GameBridge,
+  GameBridgeOptions,
+  LifecycleHandlers,
+  PortalIframeHost,
+  PortalIframeHostOptions,
+} from '@aisaaskit/game-sdk/bridge'
+import type { AdProvider } from '@aisaaskit/game-sdk/types'
 import {
   buildBreadcrumbListJsonLd,
   buildFaqPageJsonLd,
@@ -13,7 +25,15 @@ export {
   buildFaqPageJsonLd,
   buildHowToJsonLd,
   buildWebApplicationJsonLd,
+  type AdProvider,
+  type AdSnippetConfig,
   type FaqItem,
+  type GameBridge,
+  type GameBridgeOptions,
+  type GeneratedAdSnippet,
+  type LifecycleHandlers,
+  type PortalIframeHost,
+  type PortalIframeHostOptions,
 }
 
 export type TargetEnv = 'local' | 'sandbox' | 'production'
@@ -58,6 +78,8 @@ export interface PortalGameEntry {
   solverSlug?: string
   solverTitle?: string
   solverSummary?: string
+  iframeUrl?: string
+  iframeAllowedOrigins?: string[]
   playNext: string[]
   channels: string[]
   faqs: FaqItem[]
@@ -80,7 +102,14 @@ export function clampTitle(rawTitle: string, brandSuffix = ''): string {
   return `${rawTitle.slice(0, 57).trimEnd()}...`
 }
 
-export function resolveTargetEnv(): TargetEnv {
+export function resolveTargetEnv(explicitEnv?: string): TargetEnv {
+  if (typeof explicitEnv === 'string') {
+    const normalized = explicitEnv.trim().toLowerCase()
+    if (normalized === 'local' || normalized === 'sandbox' || normalized === 'production') {
+      return normalized
+    }
+    return 'local'
+  }
   const procEnv = typeof process !== 'undefined' ? process.env : undefined
   const metaEnv =
     typeof import.meta !== 'undefined'
@@ -101,7 +130,56 @@ export function resolveTargetEnv(): TargetEnv {
   if (rawEnv === 'local' || rawEnv === 'sandbox' || rawEnv === 'production') {
     return rawEnv
   }
-  return 'production'
+  return 'local'
+}
+
+export async function resolvePortalAdSnippet(
+  catalog: Pick<PortalCatalog, 'ad_provider'>,
+  game?: Pick<PortalGameEntry, 'kids'>,
+  options: {
+    publisherId?: string
+    slotId?: string
+    gpcEnabled?: boolean
+    isQaTraffic?: boolean
+  } = {},
+): Promise<GeneratedAdSnippet> {
+  const [{ generateAdSnippet }, { AdProviderSchema }] = await Promise.all([
+    import('@aisaaskit/game-sdk/ads'),
+    import('@aisaaskit/game-sdk/types'),
+  ])
+  const parsedProvider = AdProviderSchema.safeParse(catalog.ad_provider)
+  const adProvider: AdProvider = parsedProvider.success ? parsedProvider.data : 'none'
+  return generateAdSnippet({
+    adProvider,
+    publisherId: options.publisherId,
+    slotId: options.slotId,
+    isKidsOrSchoolPage: Boolean(game?.kids),
+    gpcEnabled: options.gpcEnabled,
+    isQaTraffic: options.isQaTraffic,
+  })
+}
+
+export async function connectPortalIframeHost(
+  options: PortalIframeHostOptions,
+): Promise<PortalIframeHost> {
+  const { createPortalIframeHost } = await import('@aisaaskit/game-sdk/bridge')
+  return createPortalIframeHost(options)
+}
+
+export async function createPortalLifecycleBridge(
+  handlers: LifecycleHandlers,
+  options?: GameBridgeOptions,
+): Promise<{ bridge: GameBridge; unbind: () => void }> {
+  const { GameBridge } = await import('@aisaaskit/game-sdk/bridge')
+  const bridge = new GameBridge(options)
+  const detach = bridge.bindLifecycle(handlers)
+  return {
+    bridge,
+    unbind: () => {
+      detach()
+      bridge.dispose()
+    },
+  }
 }
 
 export function normalizePortalRobots(

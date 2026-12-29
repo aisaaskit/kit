@@ -1,7 +1,8 @@
-import { EXIT_CODES, type ExitCode } from '@aisaaskit/core/contracts'
+import { EXIT_CODES, type ExitCode } from '@aisaaskit/contracts'
 import {
   getArrayFlag,
   getBooleanFlag,
+  normalizeFlags,
   resolveOutputFormat,
   parseArgv,
 } from './core/argv.js'
@@ -12,8 +13,13 @@ import {
   okResult,
   type CommandResult,
 } from './core/envelope.js'
+import { briefEnvelope } from './core/brief.js'
 import { formatHuman } from './core/format.js'
-import { loadPluginsIntoRegistry } from './core/plugins.js'
+import {
+  loadPluginsIntoRegistry,
+  resolveSubNamespacePlugin,
+} from './core/plugins.js'
+import type { SelfUpdateSpawnFn } from './core/self-update.js'
 import { recordCliExecutionTelemetry } from './core/telemetry.js'
 import {
   CommandRegistry,
@@ -21,35 +27,45 @@ import {
   type PluginStatusEntry,
   type RegisteredCommand,
 } from './core/registry.js'
-import { registerAgentEvalService } from './services/agent-eval.js'
-import { registerAgentRoutingService } from './services/agent-routing.js'
-import { registerAppService } from './services/app.js'
-import { registerBaseService } from './services/base.js'
-import { registerClusterCommands } from './services/cluster.js'
-import { registerContextService } from './services/context.js'
-import { registerControlService } from './services/control.js'
-import { registerDbService } from './services/db.js'
-import { registerDeployService } from './services/deploy.js'
-import { registerDiscoverService } from './services/discover.js'
-import { registerEnvService } from './services/env.js'
-import { registerEmailGrowthCommands } from './services/email-growth.js'
-import { registerGrowthService } from './services/growth.js'
-import { registerKeywordExpandCommands } from './services/keyword-expand.js'
-import { registerOpenSeoRunCommands } from './services/openseo-run.js'
-import { registerInboxService } from './services/inbox.js'
-import { registerMailService } from './services/mail.js'
-import { registerMcpService } from './services/mcp.js'
-import { registerPromoteService } from './services/promote.js'
-import { registerProjectAssetsCommands } from './services/project-assets.js'
-import { registerQaService } from './services/qa.js'
-import { registerQaBillingCommands } from './services/qa-billing.js'
-import { registerOpsLogsCommands } from './services/ops-logs.js'
-import { registerSandboxVerifyService } from './services/sandbox-verify.js'
-import { registerSkillService } from './services/skill.js'
-import { registerTicketService } from './services/ticket.js'
-import { registerSdkPolicyCommands } from './services/version-policy.js'
-import { registerWikiService } from './services/wiki.js'
-import { registerWorkspaceService } from './services/workspace.js'
+import { registerAgentEvalService } from './services/console/ai/eval.js'
+import { registerAgentRoutingService } from './services/console/ai/routing.js'
+import { registerProjectService } from './services/project/index.js'
+import { registerBaseService } from './services/essentials/base.js'
+import { registerBaseNextCommand } from './services/essentials/next.js'
+import { registerClusterCommands } from './services/ops/cluster.js'
+import { registerContextService } from './services/console/context.js'
+import { registerControlService } from './services/console/console.js'
+import { registerDbService } from './services/project/db.js'
+import { registerDeployService } from './services/project/deploy/index.js'
+import { registerDiscoverService } from './services/discover/index.js'
+import { registerEnvService } from './services/project/env/index.js'
+import { registerEmailGrowthCommands } from './services/growth/email-growth.js'
+import { registerConsoleVaultAndCollectorCommands } from './services/console/console-vault.js'
+import { registerGameService } from './services/game/index.js'
+import { registerGrowthService } from './services/growth/index.js'
+import { registerKeywordExpandCommands } from './services/growth/keyword-expand.js'
+import { registerLifecycleNextCommands } from './services/project/lifecycle-next.js'
+import { registerOpenSeoInitCommands } from './services/growth/openseo-init.js'
+import { registerOpenSeoRunCommands } from './services/growth/openseo-run.js'
+import { registerInboxService } from './services/ops/inbox.js'
+import { registerMailService } from './services/growth/mail.js'
+import { registerMcpService } from './services/essentials/mcp/server.js'
+import { registerMetaService } from './services/ops/meta.js'
+import { registerMlService } from './services/ml/index.js'
+import { registerPluginService } from './services/essentials/plugin.js'
+import { registerPromoteService } from './services/growth/promote.js'
+import { registerProjectAssetsCommands } from './services/project/assets.js'
+import { registerQaService } from './services/project/qa/index.js'
+import { registerQaBillingCommands } from './services/project/qa-billing.js'
+import { registerOpsCronCommands } from './services/ops/cron.js'
+import { registerOpsLockCommands } from './services/ops/lock.js'
+import { registerProjectRuntimeCommand } from './services/project/runtime.js'
+import { registerSandboxVerifyService } from './services/console/ai/sandbox-verify.js'
+import { registerSkillService } from './services/essentials/skill.js'
+import { registerTicketService } from './services/ops/ticket.js'
+import { registerSdkPolicyCommands } from './services/console/policy.js'
+import { registerWikiService } from './services/discover/wiki.js'
+import { registerWorkspaceService } from './services/console/workspace.js'
 
 export interface CliRuntime {
   registry: CommandRegistry
@@ -59,18 +75,25 @@ export interface CliRuntime {
 export function createCliRuntime(opts?: {
   cwd?: string
   pluginDirs?: string[]
+  pluginInstallSpawnFn?: SelfUpdateSpawnFn
 }): CliRuntime {
   const cwd = opts?.cwd ?? process.cwd()
   const registry = new CommandRegistry()
 
   registerBaseService(registry)
+  registerBaseNextCommand(registry)
+  registerPluginService(registry, {
+    pluginInstallSpawnFn: opts?.pluginInstallSpawnFn,
+  })
   registerControlService(registry)
   registerContextService(registry)
   registerSdkPolicyCommands(registry)
+  registerConsoleVaultAndCollectorCommands(registry)
   registerWorkspaceService(registry)
   registerDiscoverService(registry)
   registerWikiService(registry)
-  registerAppService(registry)
+  registerProjectService(registry)
+  registerLifecycleNextCommands(registry)
   registerProjectAssetsCommands(registry)
   registerDbService(registry)
   registerEnvService(registry)
@@ -82,15 +105,21 @@ export function createCliRuntime(opts?: {
   registerQaBillingCommands(registry)
   registerTicketService(registry)
   registerClusterCommands(registry)
-  registerOpsLogsCommands(registry)
+  registerOpsCronCommands(registry)
+  registerOpsLockCommands(registry)
+  registerProjectRuntimeCommand(registry)
   registerInboxService(registry)
   registerGrowthService(registry)
   registerKeywordExpandCommands(registry)
+  registerOpenSeoInitCommands(registry)
   registerOpenSeoRunCommands(registry)
   registerEmailGrowthCommands(registry)
   registerPromoteService(registry)
   registerMailService(registry)
+  registerGameService(registry)
+  registerMlService(registry)
   registerSkillService(registry)
+  registerMetaService(registry)
   registerMcpService(registry)
 
   const pluginStatuses = loadPluginsIntoRegistry(registry, cwd, opts?.pluginDirs ?? [])
@@ -102,6 +131,11 @@ export interface RunCliOptions {
   pluginDirs?: string[]
   onStderr?: (line: string) => void
   disableTelemetry?: boolean
+  entryFilePath?: string
+  selfUpdateSpawnFn?: SelfUpdateSpawnFn
+  pluginInstallSpawnFn?: SelfUpdateSpawnFn
+  policyFetchImpl?: typeof fetch
+  policyRefreshTimeoutMs?: number
 }
 
 export interface RunCliOutput {
@@ -133,10 +167,13 @@ export async function runCli(
   let registry: CommandRegistry | undefined
   let result: CommandResult
   let telemetryFlags = parsed.flags
+  let activeCtx: CommandContext | undefined
   try {
+    normalizeFlags(parsed.flags)
     const runtime = createCliRuntime({
       cwd,
       pluginDirs: extraPluginDirs,
+      pluginInstallSpawnFn: opts?.pluginInstallSpawnFn,
     })
     registry = runtime.registry
     const pluginStatuses = runtime.pluginStatuses
@@ -173,6 +210,7 @@ export async function runCli(
           cli_api: CLI_API_VERSION,
           usage: 'aisaaskit <domain> [resource] <command> [--project <id>] [--env <env>]',
           hint: 'Run `aisaaskit schema --json` for progressive command contract discovery.',
+          all: getBooleanFlag(parsed.flags, 'all'),
           catalog: registry.getSchemaCatalog(),
         })
       }
@@ -214,24 +252,61 @@ export async function runCli(
         const attempted = parsed.positionals.join(' ')
         try {
           const schemaData = registry.getSchemaForQuery(attempted)
-          result = okResult('cli.help', schemaData)
+          const helpPayload = getBooleanFlag(parsed.flags, 'all')
+            ? { ...schemaData, expand_all: true }
+            : schemaData
+          result = okResult('cli.help', helpPayload)
         } catch {
-          const suggestions = suggestClosestCommands(registry, parsed.positionals)
-          const hint =
-            suggestions.length > 0
-              ? `Did you mean: ${suggestions.map((s) => `\`aisaaskit ${s}\``).join(', ')}? Run \`aisaaskit --help\` or \`aisaaskit schema\` to list available domains and commands.`
-              : 'Run `aisaaskit --help` or `aisaaskit schema` to list available domains and commands.'
-          throw new CliExecutionError({
-            code: 'UNKNOWN_COMMAND',
-            category: 'args',
-            reason: `Unknown command "${attempted}".`,
-            exitCode: EXIT_CODES.INVALID_ARGS,
-            hint,
-            data: {
-              attempted,
-              suggestions,
-            },
-          })
+          const subPlugin = resolveSubNamespacePlugin(parsed.positionals)
+          if (subPlugin && !registry.getServiceOwner(subPlugin.service)) {
+            const installCommand = subPlugin.install_command
+            const npmInstallCommand = `npm install -g ${subPlugin.package_name}`
+            const subPluginPayload = {
+              domain: subPlugin.domain,
+              service: subPlugin.service,
+              kind: subPlugin.kind,
+              summary: subPlugin.summary,
+              package_name: subPlugin.package_name,
+              plugin_id: subPlugin.plugin_id,
+              skill_id: subPlugin.skill_id,
+              sdk_packages: [...subPlugin.sdk_packages],
+              installed: false,
+              install_command: installCommand,
+              npm_install_command: npmInstallCommand,
+            }
+            if (getBooleanFlag(parsed.flags, 'help')) {
+              result = okResult('cli.help', {
+                level: 'plugin_not_installed',
+                ...subPluginPayload,
+              })
+            } else {
+              throw new CliExecutionError({
+                code: 'OPS_PLUGIN_NOT_INSTALLED',
+                category: 'plugin',
+                reason: `"${subPlugin.domain}" is an optional AISaaS ops plugin provided by ${subPlugin.package_name}, which is not installed in this environment.`,
+                exitCode: EXIT_CODES.CAPABILITY_UNAVAILABLE,
+                hint: `Run \`${installCommand}\` (or \`${npmInstallCommand}\`), then retry.`,
+                data: subPluginPayload,
+              })
+            }
+          } else {
+            const suggestions = suggestClosestCommands(registry, parsed.positionals)
+            const hint =
+              suggestions.length > 0
+                ? `Did you mean: ${suggestions.map((s) => `\`aisaaskit ${s}\``).join(', ')}? Run \`aisaaskit --help\` or \`aisaaskit schema\` to list available domains and commands.`
+                : 'Run `aisaaskit --help` or `aisaaskit schema` to list available domains and commands.'
+            throw new CliExecutionError({
+              code: 'UNKNOWN_COMMAND',
+              category: 'args',
+              reason: `Unknown command "${attempted}".`,
+              exitCode: EXIT_CODES.INVALID_ARGS,
+              hint,
+              data: {
+                attempted,
+                suggestions,
+              },
+            })
+          }
         }
       } else {
         const effectiveFlags = { ...parsed.flags }
@@ -264,7 +339,13 @@ export async function runCli(
           registry,
           pluginStatuses,
           stderrFn,
+          argv,
+          opts?.entryFilePath,
+          opts?.selfUpdateSpawnFn,
+          opts?.policyFetchImpl,
+          opts?.policyRefreshTimeoutMs,
         )
+        activeCtx = ctx
         result = await registry.execute(command, ctx)
         if (aliasNotice) {
           const existingNotices = Array.isArray(result.envelope.notices)
@@ -299,6 +380,17 @@ export async function runCli(
         }),
       )
     }
+    if (activeCtx && result.envelope.target === undefined) {
+      const flagProject =
+        typeof telemetryFlags.project === 'string' ? telemetryFlags.project : undefined
+      const flagEnv =
+        typeof telemetryFlags.env === 'string' ? telemetryFlags.env : undefined
+      result.envelope.target = {
+        project_id: activeCtx.project ?? flagProject ?? null,
+        dir: activeCtx.projectDir ?? null,
+        env: activeCtx.env ?? flagEnv ?? null,
+      }
+    }
   }
 
   if (opts?.disableTelemetry !== true) {
@@ -311,8 +403,13 @@ export async function runCli(
   }
 
   let stdout = ''
-  if (format === 'json') {
-    stdout = JSON.stringify(result.envelope) + '\n'
+  if (result.suppressStdout) {
+    stdout = ''
+  } else if (format === 'json') {
+    stdout =
+      JSON.stringify(
+        getBooleanFlag(parsed.flags, 'brief') ? briefEnvelope(result.envelope) : result.envelope,
+      ) + '\n'
   } else if (format === 'jsonl') {
     if (result.jsonlItems && result.jsonlItems.length > 0) {
       stdout = result.jsonlItems.map((item) => JSON.stringify(item)).join('\n') + '\n'
@@ -344,34 +441,36 @@ const RETIRED_V1_COMMAND_HINTS: Record<string, string> = {
     'Retired. Use `aisaaskit growth seo --project <id> --env <env> --json`.',
   'growth seo indexnow':
     'Retired. Use `aisaaskit growth indexnow --project <id> --urls <url1,url2> --env <env> --json`.',
-  'obs loops': 'Retired. Use `aisaaskit patrol loops --summary --json`.',
+  'obs loops': 'Retired. Use `aisaaskit ops patrol loops --summary --json`.',
+  'ops logs':
+    'Moved. Use `aisaaskit project runtime --dir <path> --env <env> --json` for single-project Workers/D1/tail runtime diagnostics, or `aisaaskit ops loops --env <env> --json` for fleet LoopLogs.',
   'obs logs':
-    'Retired. Use `aisaaskit project logs --project <id> --env <env> --json` or `aisaaskit patrol loops --summary --json`.',
+    'Retired. Use `aisaaskit project logs --project <id> --env <env> --json` or `aisaaskit ops patrol loops --summary --json`.',
   'obs errors':
-    'Retired. Use `aisaaskit project logs --project <id> --env <env> --json` or `aisaaskit patrol loops --summary --json`.',
+    'Retired. Use `aisaaskit project logs --project <id> --env <env> --json` or `aisaaskit ops patrol loops --summary --json`.',
   'obs costs':
     'Retired. Use `aisaaskit growth economics --project <id> --env <env> --json`.',
-  'app init': 'Renamed in v0.3. Use `aisaaskit project init <name> --json`.',
-  'app adopt': 'Renamed in v0.3. Use `aisaaskit project adopt --dir <path> --json`.',
-  'app add': 'Renamed in v0.3. Use `aisaaskit project add <capability> --json`.',
-  'app build': 'Renamed in v0.3. Use `aisaaskit project build --json`.',
-  'app dev': 'Renamed in v0.3. Use `aisaaskit project dev`.',
-  'app upgrade': 'Renamed in v0.3. Use `aisaaskit project upgrade --dry-run --json`.',
-  'app list': 'Renamed in v0.3. Use `aisaaskit project list --json`.',
-  'app link': 'Renamed in v0.3. Use `aisaaskit project link <id> --json`.',
-  'app graph': 'Renamed in v0.3. Use `aisaaskit project graph export|query|diff|push --json`.',
-  'ticket list': 'Renamed in v0.3. Use `aisaaskit ops ticket list --env <env> --json`.',
-  'ticket create': 'Renamed in v0.3. Use `aisaaskit ops ticket create --project <id> --title <title> --env <env> --json`.',
-  'ticket show': 'Renamed in v0.3. Use `aisaaskit ops ticket show <id> --env <env> --json`.',
-  'ticket get': 'Renamed in v0.3. Use `aisaaskit ops ticket show <id> --env <env> --json` (alias: `ops ticket get <id>`).',
-  'ticket claim': 'Renamed in v0.3. Use `aisaaskit ops ticket claim <id> --env <env> --json`.',
-  'ticket handoff': 'Renamed in v0.3. Use `aisaaskit ops ticket handoff <id> --env <env> --json`.',
-  'ticket comment': 'Renamed in v0.3. Use `aisaaskit ops ticket comment <id> --body <text> --env <env> --json`.',
-  'ticket close': 'Renamed in v0.3. Use `aisaaskit ops ticket close <id> --env <env> --json`.',
-  'ticket reopen': 'Renamed in v0.3. Use `aisaaskit ops ticket reopen <id> --env <env> --json`.',
-  'sdk policy': 'Renamed in v0.3. Use `aisaaskit console policy show|set|sync --env production --json`.',
-  'context list': 'Renamed in v0.3. Use `aisaaskit console profile list --json`.',
-  'context use': 'Renamed in v0.3. Use `aisaaskit console profile use <name> --json`.',
+  'app init': 'Renamed. Use `aisaaskit project init <name> --json`.',
+  'app adopt': 'Renamed. Use `aisaaskit project adopt --dir <path> --json`.',
+  'app add': 'Renamed. Use `aisaaskit project add <capability> --json`.',
+  'app build': 'Renamed. Use `aisaaskit project build --json`.',
+  'app dev': 'Renamed. Use `aisaaskit project dev`.',
+  'app upgrade': 'Renamed. Use `aisaaskit project upgrade --dry-run --json`.',
+  'app list': 'Renamed. Use `aisaaskit project list --json`.',
+  'app link': 'Renamed. Use `aisaaskit project link <id> --json`.',
+  'app graph': 'Renamed. Use `aisaaskit project graph export|query|diff|push --json`.',
+  'ticket list': 'Renamed. Use `aisaaskit ops ticket list --env <env> --json`.',
+  'ticket create': 'Renamed. Use `aisaaskit ops ticket create --project <id> --title <title> --env <env> --json`.',
+  'ticket show': 'Renamed. Use `aisaaskit ops ticket show <id> --env <env> --json`.',
+  'ticket get': 'Renamed. Use `aisaaskit ops ticket show <id> --env <env> --json` (alias: `ops ticket get <id>`).',
+  'ticket claim': 'Renamed. Use `aisaaskit ops ticket claim <id> --env <env> --json`.',
+  'ticket handoff': 'Renamed. Use `aisaaskit ops ticket handoff <id> --env <env> --json`.',
+  'ticket comment': 'Renamed. Use `aisaaskit ops ticket comment <id> --body <text> --env <env> --json`.',
+  'ticket close': 'Renamed. Use `aisaaskit ops ticket close <id> --env <env> --json`.',
+  'ticket reopen': 'Renamed. Use `aisaaskit ops ticket reopen <id> --env <env> --json`.',
+  'sdk policy': 'Renamed. Use `aisaaskit console policy show|set|sync --env production --json`.',
+  'context list': 'Renamed. Use `aisaaskit console profile list --json`.',
+  'context use': 'Renamed. Use `aisaaskit console profile use <name> --json`.',
 }
 
 function findRetiredV1Command(
@@ -399,31 +498,43 @@ export const SAFE_COMMAND_ALIASES: readonly SafeCommandAlias[] = [
   { from: ['project', 'show'], to: ['project', 'inspect'], positionalToFlag: 'project' },
   { from: ['project', 'info'], to: ['project', 'inspect'], positionalToFlag: 'project' },
   { from: ['project', 'ls'], to: ['project', 'list'] },
-  { from: ['workspace', 'ls'], to: ['workspace', 'list'] },
+  { from: ['project', 'env', 'ls'], to: ['project', 'env', 'list'] },
+  { from: ['console', 'workspace', 'ls'], to: ['console', 'workspace', 'list'] },
   { from: ['console', 'profile', 'ls'], to: ['console', 'profile', 'list'] },
   { from: ['ops', 'ticket', 'ls'], to: ['ops', 'ticket', 'list'] },
   { from: ['ops', 'ticket', 'get'], to: ['ops', 'ticket', 'show'] },
+  { from: ['ops', 'cron', 'ls'], to: ['ops', 'cron', 'list'] },
+  { from: ['ops', 'lock', 'ls'], to: ['ops', 'lock', 'list'] },
+  { from: ['ops', 'lock', 'unlock'], to: ['ops', 'lock', 'release'] },
+  { from: ['ops', 'locks'], to: ['ops', 'lock', 'list'] },
+  {
+    from: ['ops', 'cluster', 'breakers'],
+    to: ['ops', 'cluster', 'breaker', 'list'],
+  },
+  {
+    from: ['ops', 'cluster', 'breaker', 'ls'],
+    to: ['ops', 'cluster', 'breaker', 'list'],
+  },
+  {
+    from: ['ops', 'cluster', 'breaker-reset'],
+    to: ['ops', 'cluster', 'breaker', 'reset'],
+  },
   { from: ['skill', 'ls'], to: ['skill', 'list'] },
-  { from: ['env', 'ls'], to: ['env', 'list'] },
   { from: ['plugin', 'ls'], to: ['plugin', 'list'] },
   {
-    from: ['app', 'verify'],
-    to: ['project', 'verify'],
-    notice:
-      'Alias notice: `aisaaskit app verify` routes to `aisaaskit project verify`. Prefer `aisaaskit project verify` in new scripts.',
+    from: ['platform', 'wiki'],
+    to: ['discover', 'wiki'],
+    notice: 'Alias `platform wiki` forwarded to `discover wiki`.',
   },
   {
-    from: ['qa', 'seo-audit'],
-    to: ['qa', 'seo'],
-    notice:
-      'Alias notice: `aisaaskit qa seo-audit` routes to `aisaaskit qa seo`. Prefer `aisaaskit qa seo` in new scripts.',
+    from: ['wiki'],
+    to: ['discover', 'wiki'],
+    notice: 'Alias `wiki` forwarded to `discover wiki`.',
   },
   {
-    from: ['qa', 'sdk-audit'],
-    to: ['doctor'],
-    defaultFlags: { scope: 'contract' },
-    notice:
-      'Alias notice: `aisaaskit qa sdk-audit` routes to `aisaaskit doctor --scope contract`. Prefer `aisaaskit doctor --scope contract` in new scripts.',
+    from: ['mail'],
+    to: ['growth', 'mail'],
+    notice: 'Alias `mail` forwarded to `growth mail`.',
   },
 ]
 
@@ -574,14 +685,31 @@ function findSafeAliasCommand(
       }
     }
     if (!matches) continue
+    const tail = positionals.slice(alias.from.length)
     const target = registry.getByPath(alias.to)
     if (target) {
       return {
         command: target,
-        restPositionals: positionals.slice(alias.from.length),
+        restPositionals: tail,
         positionalToFlag: alias.positionalToFlag,
         defaultFlags: alias.defaultFlags,
         notice: alias.notice,
+      }
+    }
+    if (tail.length > 0) {
+      const matched = registry.matchCommand([...alias.to, ...tail])
+      if (
+        matched.command &&
+        matched.command.spec.path.length >= alias.to.length &&
+        alias.to.every((seg, idx) => matched.command!.spec.path[idx] === seg)
+      ) {
+        return {
+          command: matched.command,
+          restPositionals: matched.restPositionals,
+          positionalToFlag: alias.positionalToFlag,
+          defaultFlags: alias.defaultFlags,
+          notice: alias.notice,
+        }
       }
     }
   }
@@ -628,6 +756,11 @@ function makeCtx(
   registry: CommandRegistry,
   pluginStatuses: PluginStatusEntry[],
   stderr: (line: string) => void,
+  rawArgv?: readonly string[],
+  entryFilePath?: string,
+  selfUpdateSpawnFn?: SelfUpdateSpawnFn,
+  policyFetchImpl?: typeof fetch,
+  policyRefreshTimeoutMs?: number,
 ): CommandContext {
   return {
     cwd,
@@ -637,25 +770,47 @@ function makeCtx(
     dryRun: getBooleanFlag(flags, 'dry-run'),
     yes: getBooleanFlag(flags, 'yes'),
     nonInteractive: getBooleanFlag(flags, 'non-interactive'),
+    cliVersion: CLI_VERSION,
     registry,
     pluginStatuses,
     stderr,
+    ...(rawArgv ? { rawArgv } : {}),
+    ...(entryFilePath ? { entryFilePath } : {}),
+    ...(selfUpdateSpawnFn ? { selfUpdateSpawnFn } : {}),
+    ...(policyFetchImpl ? { policyFetchImpl } : {}),
+    ...(policyRefreshTimeoutMs !== undefined ? { policyRefreshTimeoutMs } : {}),
   }
 }
 
 export { CommandRegistry } from './core/registry.js'
 export { formatHuman } from './core/format.js'
 export { CliExecutionError } from './core/envelope.js'
+export {
+  OFFICIAL_CLI_PLUGINS,
+  resolveOfficialPlugin,
+  resolveSubNamespacePlugin,
+  resolvePlatformSubPlugin,
+  type OfficialCliPluginMeta,
+  type OfficialPluginKind,
+} from './core/plugins.js'
+export {
+  installOfficialPlugin,
+  type PluginInstallResult,
+  type PluginInstallSpawnFn,
+} from './services/essentials/plugin.js'
 export { resolveConfigDir, resolveConfigFile, resolveHomeDir } from './core/paths.js'
 export { writeFileAtomicSecure } from './core/atomic-fs.js'
 export {
   ConsoleHttpError,
   consoleFetchJson,
+  formatPlanOrCreditGateError,
+  resolveConsoleBillingUrl,
   resolveConsoleConnection,
   resolveOptionalConsoleCredentials,
   type ConsoleConnection,
   type ConsoleFetchOptions,
   type ConsoleTargetEnv,
+  type PlanOrCreditGateErrorOptions,
   type ResolveConsoleConnectionOptions,
 } from './core/console-client.js'
 export {
@@ -677,7 +832,14 @@ export {
   type ContextEntry,
   type MaskedContextProfile,
 } from './core/context-store.js'
-export { WORKSPACE_INVITE_ROLES, type WorkspaceInviteRole } from './services/workspace.js'
+export {
+  WORKSPACE_INVITE_ROLES,
+  formatCommercialPlanLabel,
+  normalizeWorkspaceBillingPayload,
+  type WorkspaceBillingSummary,
+  type WorkspaceInviteRole,
+  type WorkspaceQuotaUsage,
+} from './services/console/workspace.js'
 export {
   CONTROL_PLANE_ADAPTERS,
   patchControlWranglerJsonc,
@@ -686,8 +848,8 @@ export {
   type ControlPlaneDeployPlan,
   type ControlPlaneDeployResult,
   type ControlPlaneStatusReport,
-} from './services/control.js'
-export { compileAppGraph, diffAppGraphs, queryAppGraph } from './services/graph.js'
+} from './services/console/console.js'
+export { compileAppGraph, diffAppGraphs, queryAppGraph } from './services/project/graph.js'
 export {
   AI_CRAWLER_AGENTS,
   auditProjectSeoGeo,
@@ -702,7 +864,7 @@ export {
   type HtmlSeoGeo2026Signals,
   type LlmsTxtAuditResult,
   type RobotsAiCrawlerPolicyResult,
-} from './services/seo-audit.js'
+} from './services/project/seo-audit.js'
 export {
   buildSeoMatrixSiteRow,
   detectIndexNowKeyInDirs,
@@ -720,13 +882,14 @@ export {
   type LiveSeoProbeResult,
   type SeoMatrixProjectMeta,
   type SeoMatrixSiteRow,
-} from './services/seo-growth-ops.js'
-export { runEnvCheck } from './services/env.js'
+} from './services/growth/seo-growth-ops.js'
+export { runEnvCheck } from './services/project/env/index.js'
 export {
   runPlaywrightWalkthrough,
   sampleDynamicAuditPages,
   parseViewport,
   computeContrastRatio,
+  compositeBackgroundLayers,
   evaluateEmptyHeroSubmitProbe,
   evaluateVisualLayoutSnapshot,
   evaluateZeroJsSnapshot,
@@ -751,19 +914,26 @@ export {
   type YamlJourneyStepResult,
   type YamlJourneyExecutionResult,
   type MachineEndpointCheckResult,
-} from './services/qa.js'
+} from './services/project/qa/index.js'
 export {
+  auditJourneySchemaAlignment,
   auditTrackingEventParity,
+  type JourneySchemaAlignmentReport,
+  type JourneySchemaMismatch,
   type TrackingEventParityFinding,
   type TrackingEventParityReport,
-} from './services/app.js'
+} from './services/project/index.js'
+export {
+  resolveFallbackChromiumPath,
+  resolveFallbackChromiumPath as resolveChromiumExecutable,
+} from './services/project/business-journey.js'
 export {
   addExtensionCapability,
   verifyExtensionArchiveRoot,
   type AddExtensionCapabilityOptions,
   type AddExtensionCapabilityResult,
   type ExtensionArchiveVerificationResult,
-} from './services/capabilities.js'
+} from './services/project/capabilities/index.js'
 export {
   MCP_PROTOCOL_VERSION,
   MCP_READONLY_TOOLS,
@@ -771,7 +941,7 @@ export {
   buildMcpClientConfig,
   handleMcpRpcMessage,
   runMcpStdioServer,
-} from './services/mcp.js'
+} from './services/essentials/mcp/server.js'
 export {
   CURATED_PROMOTE_DIRECTORY,
   analyzePromotionGap,
@@ -781,7 +951,33 @@ export {
   resolvePromoteAppContext,
   runPromoteRadar,
   scoreAndDraftRadarOpportunity,
-} from './services/promote.js'
+  type PromoteAppContext,
+} from './services/growth/promote.js'
+export {
+  OFFICIAL_MCP_REGISTRY_URL,
+  MCP_REGISTRY_SERVER_SCHEMA_2025_12_11,
+  MCP_REGISTRY_DESCRIPTION_MAX_CHARS,
+  DEFAULT_MCP_REGISTRY_CREDENTIAL_KEY,
+  PROMOTE_MCP_REGISTRY_SPEC,
+  normalizeDomainFromUrl,
+  domainToReverseDns,
+  trimMcpRegistryDescription,
+  buildMcpRegistryServerJson,
+  validateMcpRegistryServerJson,
+  parseEd25519PrivateKey,
+  deriveEd25519PublicKeyBase64,
+  signMcpRegistryTimestamp,
+  checkMcpRegistryAuthEndpoint,
+  authenticateMcpRegistryHttp,
+  publishToMcpRegistry,
+  verifyMcpRegistryLiveEntry,
+  runPromoteMcpRegistry,
+  type McpRegistryServerJson,
+  type McpRegistryValidationResult,
+  type McpRegistryAuthEndpointCheck,
+  type McpRegistryLiveEntry,
+  type PromoteMcpRegistryResult,
+} from './services/growth/mcp-registry.js'
 export {
   classifyInboundEmail,
   triageInboundEmails,
@@ -789,7 +985,7 @@ export {
   type InboundEmailInput,
   type InboxBucket,
   type InboxTriageReport,
-} from './services/inbox.js'
+} from './services/ops/inbox.js'
 export {
   MAIL_USER_AGENT,
   resolveGmailToken,
@@ -800,12 +996,12 @@ export {
   gmailSendMessage,
   gmailModifyMessage,
   gmailGetThread,
-} from './services/mail.js'
+} from './services/growth/mail.js'
 export {
   extractOutreachTargetsFromSeoPayload,
   generateOutreachEmail,
   renderLifecycleEmailTemplate,
-} from './services/email-growth.js'
+} from './services/growth/email-growth.js'
 export {
   buildExpansionTicketFingerprint,
   buildExpansionQueries,
@@ -837,7 +1033,7 @@ export {
   type SitemapEntry,
   type TrackResult,
   type VolumeCheckResult,
-} from './services/keyword-expand.js'
+} from './services/growth/keyword-expand.js'
 export {
   executeOpenSeoRun,
   GROWTH_OPENSEO_RUN_SPEC,
@@ -851,4 +1047,37 @@ export {
   type OpenSeoRunInput,
   type OpenSeoRunMode,
   type OpenSeoRunResult,
-} from './services/openseo-run.js'
+} from './services/growth/openseo-run.js'
+export {
+  evaluateProjectLifecycle,
+  NEXT_SPEC,
+  PROJECT_GUIDE_SPEC,
+  registerLifecycleNextCommands,
+  type LifecycleDetectedFacts,
+  type LifecycleGateItem,
+  type LifecycleNextOption,
+  type LifecycleNextReport,
+  type LifecycleRunMode,
+  type LifecycleStageCode,
+  type LifecycleStageId,
+} from './services/project/lifecycle-next.js'
+export {
+  auditCfWorkersEdgeCompatibility,
+  auditDualLineVersionConsistency,
+  auditPackageArchitectureBoundaries,
+  auditPlatformSkillsHygiene,
+  META_GATE_SPEC,
+  META_NEXT_SPEC,
+  registerMetaService,
+  runMetaGate,
+  runMetaNext,
+  type DualLineVersionAuditResult,
+  type EdgeCompatViolation,
+  type MetaGateCheck,
+  type MetaGateReport,
+  type MetaNextReport,
+  type MetaNextSignals,
+  type PackageArchitectureBoundaryAuditResult,
+  type PlatformEvolutionChannel,
+  type PlatformEvolutionProposal,
+} from './services/ops/meta.js'

@@ -12,9 +12,9 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
-import { CliEnvelopeSchema, EXIT_CODES } from '@aisaaskit/core/contracts'
+import { CliEnvelopeSchema, EXIT_CODES } from '@aisaaskit/contracts'
 import { runCli } from '../index.js'
-import { isFailedSessionRecord } from '../services/agent-eval.js'
+import { isFailedSessionRecord } from '../services/console/ai/eval.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const CLI_DIR = resolve(__dirname, '..', '..')
@@ -57,6 +57,7 @@ function linkWorkspaceKit(appDir: string): void {
   mkdirSync(scopeDir, { recursive: true })
   symlinkSync(resolve(REPO_ROOT, 'packages', 'core'), join(scopeDir, 'core'), 'dir')
   symlinkSync(resolve(REPO_ROOT, 'packages', 'kit'), join(scopeDir, 'kit'), 'dir')
+  symlinkSync(resolve(REPO_ROOT, 'packages', 'agent'), join(scopeDir, 'agent'), 'dir')
 
   for (const dep of ['hono', 'zod']) {
     const candidates = [
@@ -200,7 +201,7 @@ describe('v0.3.22 _platform ticket regression fixes', () => {
         ]),
       )
       expect(readFileSync(agentPath, 'utf8')).not.toContain('CUSTOM_DOMAIN_AGENT_LOGIC')
-      expect(readFileSync(agentPath, 'utf8')).toContain("'@aisaaskit/kit/sandbox'")
+      expect(readFileSync(agentPath, 'utf8')).toContain("'@aisaaskit/agent/sandbox'")
     })
   })
 
@@ -546,7 +547,7 @@ console.log(JSON.stringify({
       )
 
       const res = await runCli([
-        'ai',
+        'console', 'ai',
         'eval',
         'harvest',
         '--project',

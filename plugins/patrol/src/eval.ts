@@ -24,7 +24,7 @@ import {
   FindingSeverity,
   LoopLogEntry,
   TargetEnv,
-} from '@aisaaskit/core'
+} from '@aisaaskit/contracts'
 import { checkReadOnlyProtectionZone } from './arbitration.js'
 import { LoopLogEmitter } from './looplog.js'
 import { isReadOnlyOrSanctionedWranglerCommand } from './session-ingestor.js'
@@ -73,13 +73,17 @@ export function resolveCurrentSdkVersion(opts?: {
 
   const candidates: string[] = []
 
-  // 1. Active CLI process entry point (e.g. packages/cli/dist/bin.js -> packages/cli/package.json)
+  // 1. Active CLI process entry point (e.g. packages/cli/dist/bin.js -> packages/cli/package.json,
+  //    or npm global `aisaaskit/bin.js` -> node_modules/@aisaaskit/cli/package.json)
   if (typeof process.argv[1] === 'string' && process.argv[1].trim().length > 0) {
     try {
       const realEntry = realpathSync(process.argv[1])
+      const realEntryDir = dirname(realEntry)
       candidates.push(
-        resolve(dirname(realEntry), '..', 'package.json'),
-        resolve(dirname(realEntry), 'package.json'),
+        resolve(realEntryDir, '..', 'package.json'),
+        resolve(realEntryDir, 'package.json'),
+        join(realEntryDir, 'node_modules', '@aisaaskit', 'cli', 'package.json'),
+        resolve(realEntryDir, '..', '@aisaaskit', 'cli', 'package.json'),
       )
     } catch {
       // ignore
@@ -100,12 +104,14 @@ export function resolveCurrentSdkVersion(opts?: {
     cursor = parent
   }
 
-  // 3. Sibling monorepo relative to orchestrator module (dist/eval.js -> ../../.. -> repos/aisaas/packages/cli/package.json)
+  // 3. Monorepo & npm sibling lookups relative to patrol module (plugins/patrol/{src,dist}/eval.{ts,js})
   try {
     const thisDir = dirname(fileURLToPath(import.meta.url))
     candidates.push(
-      resolve(thisDir, '..', '..', '..', 'aisaas', 'packages', 'cli', 'package.json'),
+      resolve(thisDir, '..', '..', '..', 'packages', 'cli', 'package.json'),
+      resolve(thisDir, '..', '..', 'cli', 'package.json'),
       resolve(thisDir, '..', 'node_modules', '@aisaaskit', 'cli', 'package.json'),
+      resolve(thisDir, '..', '..', '..', 'aisaaskit', 'node_modules', '@aisaaskit', 'cli', 'package.json'),
     )
   } catch {
     // ignore
@@ -124,7 +130,12 @@ export function resolveCurrentSdkVersion(opts?: {
     try {
       if (existsSync(binPath)) {
         const realBin = realpathSync(binPath)
-        candidates.push(resolve(dirname(realBin), '..', 'package.json'))
+        const realBinDir = dirname(realBin)
+        candidates.push(
+          resolve(realBinDir, '..', 'package.json'),
+          join(realBinDir, 'node_modules', '@aisaaskit', 'cli', 'package.json'),
+          resolve(realBinDir, '..', '@aisaaskit', 'cli', 'package.json'),
+        )
       }
     } catch {
       // ignore
@@ -613,7 +624,7 @@ export interface SdkBugAutoRoute {
   ticket_created: boolean
   status: 'proposed_ticket_draft' | 'ticket_created'
   type: 'sdk_bug'
-  target_workflow: 'wf-sdk-cli-qa-repair'
+  target_workflow: 'aisaaskit-loop-sdk'
   reason: 'tool_or_cli_error' | 'multi_site_recurring_defect'
   failure_code: string
   affected_projects: string[]
@@ -1031,7 +1042,7 @@ export class EvalEngine {
       if (this.loopLog) {
         const arb = this.loopLog.emit({
           loop_id: 'L2_sdk_cli_qa_repair',
-          workflow_id: 'wf-sdk-cli-qa-repair',
+          workflow_id: 'aisaaskit-loop-sdk',
           project_id: '_platform',
           env,
           ticket_id: proposalRef,
@@ -1063,7 +1074,7 @@ export class EvalEngine {
         ticket_created: false,
         status: 'proposed_ticket_draft',
         type: 'sdk_bug',
-        target_workflow: 'wf-sdk-cli-qa-repair',
+        target_workflow: 'aisaaskit-loop-sdk',
         reason: 'tool_or_cli_error',
         failure_code: failureCode,
         affected_projects: projects,
@@ -1093,7 +1104,7 @@ export class EvalEngine {
       if (this.loopLog) {
         const arb = this.loopLog.emit({
           loop_id: 'L2_sdk_cli_qa_repair',
-          workflow_id: 'wf-sdk-cli-qa-repair',
+          workflow_id: 'aisaaskit-loop-sdk',
           project_id: '_platform',
           env,
           ticket_id: proposalRef,
@@ -1125,7 +1136,7 @@ export class EvalEngine {
         ticket_created: false,
         status: 'proposed_ticket_draft',
         type: 'sdk_bug',
-        target_workflow: 'wf-sdk-cli-qa-repair',
+        target_workflow: 'aisaaskit-loop-sdk',
         reason: 'multi_site_recurring_defect',
         failure_code: failureCode,
         affected_projects: distinctSites,
@@ -1157,9 +1168,9 @@ export class EvalEngine {
           ? [
               targetSkill
                 ? `skills/${targetSkill}/SKILL.md`
-                : `skills/loops/${sample.workflow_id}/SKILL.md`,
+                : `skills/${sample.workflow_id}/SKILL.md`,
             ]
-          : [`orchestrator/config/model-routing.yaml`]
+          : [`plugins/patrol/src/cli-daemon.ts`]
       const zone = checkReadOnlyProtectionZone(touched)
 
       evolutionProposals.push({
@@ -1428,6 +1439,7 @@ export interface RunExecutableReplaySuiteOptions {
   versionRef: string
   cases: ExecutableReplayCase[]
   repoDir?: string
+  baseCommit?: string
   seedFiles?: Record<string, string>
   candidateDiffText?: string
   candidateFiles?: Record<string, string>
@@ -1463,6 +1475,14 @@ export function buildSanitizedReplayEnv(
   }
   const isolatedCfgDir =
     emptyConfigDir ?? mkdtempSync(join(tmpdir(), 'patrol-replay-config-'))
+  const isolatedHomeDir = join(isolatedCfgDir, 'home')
+  try {
+    mkdirSync(isolatedHomeDir, { recursive: true })
+  } catch {
+    // Fallback to isolatedCfgDir if nested home cannot be created
+  }
+  out.HOME = existsSync(isolatedHomeDir) ? isolatedHomeDir : isolatedCfgDir
+  out.USERPROFILE = out.HOME
   out.AISAAS_EXECUTION_MODE = 'read_only'
   out.AISAAS_BLOCK_CRED_EXEC = '1'
   out.GIT_TERMINAL_PROMPT = '0'
@@ -1557,8 +1577,9 @@ export async function runExecutableReplaySuiteInWorktree(
   let baseCommit = 'HEAD'
 
   try {
+    const baseRef = opts.baseCommit?.trim() || 'HEAD'
     const addWt = await runGitExec(
-      ['-C', sourceRepoDir, 'worktree', 'add', '--detach', worktreeDir, 'HEAD'],
+      ['-C', sourceRepoDir, 'worktree', 'add', '--detach', worktreeDir, baseRef],
     )
     if (!addWt.ok) {
       throw new Error(`Failed to create isolated replay git worktree: ${addWt.stderr || addWt.stdout}`)
@@ -1661,7 +1682,7 @@ export async function runExecutableReplaySuiteInWorktree(
       logs.push({
         log_id: `llog-replay-${randomUUID().slice(0, 10)}`,
         loop_id: 'L4_meta_evolve',
-        workflow_id: 'wf-meta-skill-workflow-evolve',
+        workflow_id: 'aisaaskit-platform-evolve',
         project_id: opts.projectId ?? '_platform',
         env: opts.env ?? 'local',
         ticket_id: `replay:${opts.suiteId}:${caseId}`,

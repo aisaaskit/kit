@@ -13,9 +13,9 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { CliEnvelopeSchema, EXIT_CODES, GraphDiffSchema } from '@aisaaskit/core/contracts'
+import { CliEnvelopeSchema, EXIT_CODES, GraphDiffSchema } from '@aisaaskit/contracts'
 import { runCli } from '../index.js'
-import { summarizeLogFailures } from '../services/app.js'
+import { summarizeLogFailures } from '../services/project/index.js'
 
 const tempDirs: string[] = []
 

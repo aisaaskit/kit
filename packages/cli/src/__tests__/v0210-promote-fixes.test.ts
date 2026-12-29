@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { runCli } from '../index.js'
 import {
   analyzePromotionGap,
@@ -17,7 +17,7 @@ import {
   searchRedditRadarThreads,
   smartTrimCopy,
   stripSurroundingQuotes,
-} from '../services/promote.js'
+} from '../services/growth/promote.js'
 
 const tempDirs: string[] = []
 
@@ -318,8 +318,8 @@ describe('v0.2.10 promote CLI fixes', () => {
   describe('TK-d15ab8686ec5: promote.radar multi-query source_status aggregation', () => {
     it('accumulates counts across queries instead of overwriting with last query 0s and flags degraded sources', async () => {
       const app = resolvePromoteAppContext({
-        appId: 'feedpulse',
-        explicitUrl: 'https://feedpulse.app',
+        appId: 'feedfinch',
+        explicitUrl: 'https://feedfinch.app',
         explicitSiteType: 'tool',
       })
       const nowMs = Date.parse('2026-12-22T00:00:00.000Z')
@@ -418,8 +418,8 @@ describe('v0.2.10 promote CLI fixes', () => {
 
     it('reports partial status when a source succeeds on query 1 and fails on query 2', async () => {
       const app = resolvePromoteAppContext({
-        appId: 'feedpulse',
-        explicitUrl: 'https://feedpulse.app',
+        appId: 'feedfinch',
+        explicitUrl: 'https://feedfinch.app',
         explicitSiteType: 'tool',
       })
 
@@ -488,8 +488,8 @@ describe('v0.2.10 promote CLI fixes', () => {
   describe('TK-46d3f343f17b: promote.gap normalized catalog matching & transparent accounting', () => {
     it('explains custom non-catalog submissions transparently without contradicting catalog coverage', async () => {
       const app = resolvePromoteAppContext({
-        appId: 'feedpulse',
-        explicitUrl: 'https://feedpulse.app',
+        appId: 'feedfinch',
+        explicitUrl: 'https://feedfinch.app',
         explicitSiteType: 'tool',
       })
 
@@ -499,7 +499,7 @@ describe('v0.2.10 promote CLI fixes', () => {
           {
             channel: 'reddit',
             target_name: 'r/shopify',
-            submitted_url: 'https://feedpulse.app/?utm_source=reddit&utm_medium=community',
+            submitted_url: 'https://feedfinch.app/?utm_source=reddit&utm_medium=community',
             status: 'submitted',
           },
         ],
@@ -521,8 +521,8 @@ describe('v0.2.10 promote CLI fixes', () => {
 
     it('matches catalog targets across normalized slugs, aliases, URL hosts, and utm_source', async () => {
       const app = resolvePromoteAppContext({
-        appId: 'feedpulse',
-        explicitUrl: 'https://feedpulse.app',
+        appId: 'feedfinch',
+        explicitUrl: 'https://feedfinch.app',
         explicitSiteType: 'tool',
       })
 
@@ -547,12 +547,12 @@ describe('v0.2.10 promote CLI fixes', () => {
           {
             channel: 'directory',
             target_name: 'Custom Directory Entry',
-            submitted_url: 'https://feedpulse.app/?utm_source=saashub&utm_medium=directory',
+            submitted_url: 'https://feedfinch.app/?utm_source=saashub&utm_medium=directory',
             status: 'submitted',
           },
           {
             channel: 'github_pr',
-            title: 'Add FeedPulse to awesome-ecommerce',
+            title: 'Add FeedFinch to awesome-ecommerce',
             url: 'https://github.com/org/awesome-ecommerce/pull/42',
             status: 'submitted',
           },
@@ -597,7 +597,7 @@ describe('v0.2.10 promote CLI fixes', () => {
     it('matches game_portal catalog hosts across developer subdomains', async () => {
       const app = resolvePromoteAppContext({
         appId: 'chaos',
-        explicitUrl: 'https://alchemix.com',
+        explicitUrl: 'https://chaoschemy.com',
         explicitSiteType: 'game_portal',
       })
 
@@ -607,7 +607,7 @@ describe('v0.2.10 promote CLI fixes', () => {
           {
             channel: 'store',
             target_name: 'CrazyGames Listing',
-            listing_url: 'https://www.crazygames.com/game/alchemix',
+            listing_url: 'https://www.crazygames.com/game/chaoschemy',
             status: 'live',
           },
           {
@@ -628,18 +628,18 @@ describe('v0.2.10 promote CLI fixes', () => {
   describe('TK-64482d9a6a89: promote.kit smart copy extraction & boundary trimming', () => {
     it('trims at sentence or word boundary without mid-word fragments like "It sep" or dangling connectors', () => {
       const twoSentences =
-        'FeedPulse validates Google Shopping product feeds fast. It separates critical policy errors from minor warnings.'
+        'FeedFinch validates Google Shopping product feeds fast. It separates critical policy errors from minor warnings.'
       const trimmed60 = smartTrimCopy(twoSentences, 60)
-      expect(trimmed60).toBe('FeedPulse validates Google Shopping product feeds fast.')
+      expect(trimmed60).toBe('FeedFinch validates Google Shopping product feeds fast.')
       expect(trimmed60.length).toBeLessThanOrEqual(60)
       expect(trimmed60).not.toContain('It sep')
 
       // Domain dot `.app` must NOT be mistaken for a sentence boundary
       const domainProse =
-        'FeedPulse.app validates Google Shopping XML and CSV product feeds locally with zero upload and instant rules.'
+        'FeedFinch.app validates Google Shopping XML and CSV product feeds locally with zero upload and instant rules.'
       const domainTrimmed = smartTrimCopy(domainProse, 60)
       expect(domainTrimmed.length).toBeLessThanOrEqual(60)
-      expect(domainTrimmed).not.toBe('FeedPulse.')
+      expect(domainTrimmed).not.toBe('FeedFinch.')
       // Must end on a complete word from the original text and never end on a dangling connector
       const words = new Set(domainProse.replace(/[.,]/g, '').split(/\s+/))
       const lastWord = domainTrimmed.replace(/[.,!?]+$/, '').split(/\s+/).pop()!
@@ -659,19 +659,19 @@ describe('v0.2.10 promote CLI fixes', () => {
       writeFileSync(
         join(dirCfg, 'aisaas.config.ts'),
         `export const aisaasConfig = {
-  projectId: 'feedpulse',
-  name: 'FeedPulse',
-  domains: { production: 'https://feedpulse.app' },
+  projectId: 'feedfinch',
+  name: 'FeedFinch',
+  domains: { production: 'https://feedfinch.app' },
   seo: {
     tagline: 'Validate Google Shopping feeds locally in seconds',
-    description: 'FeedPulse validates Google Shopping XML and CSV feeds in your browser to catch Merchant Center errors before upload.',
+    description: 'FeedFinch validates Google Shopping XML and CSV feeds in your browser to catch Merchant Center errors before upload.',
   },
 } as const`,
         'utf8',
       )
       writeFileSync(
         join(dirCfg, 'README.md'),
-        '# FeedPulse\n\nFeedPulse.app is a proposed internal prototype spec. It separates draft milestones from shipping phases.\n',
+        '# FeedFinch\n\nFeedFinch.app is a proposed internal prototype spec. It separates draft milestones from shipping phases.\n',
         'utf8',
       )
 
@@ -713,7 +713,7 @@ description: "Audit Shopify stores for Google Merchant Center misrepresentation 
       writeFileSync(
         join(dirLanding, 'web', 'src', 'data', 'landing.ts'),
         `export const LANDING_META = {
-  title: 'FeedPulse — Product Feed Validator',
+  title: 'FeedFinch — Product Feed Validator',
   description:
     'Validate Google Shopping product feeds locally with zero signup and instant rule diagnostics.',
   canonicalPath: '/',
@@ -727,11 +727,11 @@ export const RELATED_LINKS = [
       )
       writeFileSync(
         join(dirLanding, 'README.md'),
-        '# FeedPulse\n\nFeedPulse.app is a proposed design document. It separates phases cleanly.\n',
+        '# FeedFinch\n\nFeedFinch.app is a proposed design document. It separates phases cleanly.\n',
         'utf8',
       )
 
-      const appLanding = resolvePromoteAppContext({ projectDir: dirLanding, appId: 'feedpulse' })
+      const appLanding = resolvePromoteAppContext({ projectDir: dirLanding, appId: 'feedfinch' })
       expect(appLanding.summary).toBe(
         'Validate Google Shopping product feeds locally with zero signup and instant rule diagnostics.',
       )
@@ -743,16 +743,16 @@ export const RELATED_LINKS = [
       const dirReadme = makeTempDir('aisaas-kit-readme-')
       writeFileSync(
         join(dirReadme, 'README.md'),
-        `# FeedPulse
+        `# FeedFinch
 
 [![CI](https://img.shields.io/badge/ci-passing-green)](https://example.com)
 
-FeedPulse validates [Google Shopping](https://merchants.google.com) product feeds right in your browser. It separates critical policy errors from minor optimization warnings so merchants fix disapprovals before uploading.
+FeedFinch validates [Google Shopping](https://merchants.google.com) product feeds right in your browser. It separates critical policy errors from minor optimization warnings so merchants fix disapprovals before uploading.
 `,
         'utf8',
       )
 
-      const app = resolvePromoteAppContext({ projectDir: dirReadme, appId: 'feedpulse' })
+      const app = resolvePromoteAppContext({ projectDir: dirReadme, appId: 'feedfinch' })
       const kit = generatePromotionKit(app)
       const dirCard = kit.assets.directory_card as {
         short_tagline_60: string
@@ -766,7 +766,7 @@ FeedPulse validates [Google Shopping](https://merchants.google.com) product feed
       expect(dirCard.short_tagline_60).not.toMatch(/\bIt sep$/i)
       expect(dirCard.tagline_160.length).toBeLessThanOrEqual(160)
       expect(dirCard.tagline_160).toBe(
-        'FeedPulse validates Google Shopping product feeds right in your browser.',
+        'FeedFinch validates Google Shopping product feeds right in your browser.',
       )
 
       // Sections cleanly separated with \n\n and proper sentence punctuation (never double periods)
@@ -1081,8 +1081,8 @@ Use Node 24 and pnpm 10. Run the commands below in the generated project.
   describe('TK-1c5c21d0d489: promote.radar excludes zero-relevance candidates from opportunities and reply drafts', () => {
     it('moves relevance_score===0 off-domain posts like "CCTV and AI business usecases validation" into filtered_zero_relevance with no reply draft', async () => {
       const app = resolvePromoteAppContext({
-        appId: 'feedpulse',
-        explicitUrl: 'https://feedpulse.app',
+        appId: 'feedfinch',
+        explicitUrl: 'https://feedfinch.app',
         explicitSiteType: 'tool',
       })
       const nowMs = Date.parse('2026-12-22T00:00:00.000Z')
@@ -1429,7 +1429,7 @@ Use Node 24 and pnpm 10. Run the commands below in the generated project.
       })
       const nowMs = Date.parse('2026-12-22T00:00:00.000Z')
       const expectedUa = getPromoteRadarUserAgent()
-      expect(expectedUa).toMatch(/^aisaas-cli\/\d+\.\d+\.\d+ \(promote-radar\)$/)
+      expect(expectedUa).toMatch(/^aisaaskit-cli\/\d+\.\d+\.\d+ \(promote-radar\)$/)
 
       // Case 1: www.reddit.com fails with 429 -> old.reddit.com retry succeeds cleanly
       const seenHeaders: Array<{ url: string; ua: string | null }> = []
@@ -1510,7 +1510,7 @@ Use Node 24 and pnpm 10. Run the commands below in the generated project.
       })
       expect(directDoubleFail.ok).toBe(false)
       if (!directDoubleFail.ok) {
-        expect(directDoubleFail.attempts).toEqual(['www.reddit.com', 'old.reddit.com'])
+        expect(directDoubleFail.attempts).toEqual(['www.reddit.com', 'old.reddit.com', 'api.pullpush.io'])
         expect(directDoubleFail.error).toContain('timeout_or_rate_limited')
         expect(directDoubleFail.error).toContain('REDDIT_ACCESS_TOKEN')
         expect(directDoubleFail.error).toContain('--sources github,hn')

@@ -1,5 +1,6 @@
 import { Hono } from 'hono'
 import type { ServiceBindingFetcher } from '@aisaaskit/kit/analytics'
+import { createUtf8StaticTextMiddleware } from '@aisaaskit/kit/seo'
 import { createCollectHandler } from '@aisaaskit/kit/tracking'
 import gamesCatalog from '../content/games.json'
 import { tracking } from '../shared/tracking.js'
@@ -248,6 +249,26 @@ export function enrichPortalHtml(
       /<link\s+rel="canonical"\s+href="[^"]*"\s*\/?>/i,
       `<link rel="canonical" href="${safeCanonical}" />`,
     )
+    .replace(
+      /<meta\s+property="og:title"\s+content="[^"]*"\s*\/?>/i,
+      `<meta property="og:title" content="${safeTitle}" />`,
+    )
+    .replace(
+      /<meta\s+property="og:description"\s+content="[^"]*"\s*\/?>/i,
+      `<meta property="og:description" content="${safeDesc}" />`,
+    )
+    .replace(
+      /<meta\s+property="og:url"\s+content="[^"]*"\s*\/?>/i,
+      `<meta property="og:url" content="${safeCanonical}" />`,
+    )
+    .replace(
+      /<meta\s+name="twitter:title"\s+content="[^"]*"\s*\/?>/i,
+      `<meta name="twitter:title" content="${safeTitle}" />`,
+    )
+    .replace(
+      /<meta\s+name="twitter:description"\s+content="[^"]*"\s*\/?>/i,
+      `<meta name="twitter:description" content="${safeDesc}" />`,
+    )
 
   if (next.includes('<!--AISAAS_ROBOTS-->')) {
     next = next.replace('<!--AISAAS_ROBOTS-->', robotsTag)
@@ -290,6 +311,8 @@ app.use('*', async (c, next) => {
     c.header('Content-Security-Policy', DEFAULT_HTML_CSP)
   }
 })
+
+app.use('*', createUtf8StaticTextMiddleware())
 
 app.get('/favicon.ico', (c) => c.redirect('/favicon.svg', 301))
 

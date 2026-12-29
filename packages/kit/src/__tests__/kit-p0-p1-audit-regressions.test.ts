@@ -4,16 +4,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
 import { defineAction } from '@aisaaskit/core'
 import {
-  RESERVED_AGENT_META_KEYS,
-  createAgent,
-  createAgentHandlers,
-  createMemoryAgentSessionStore,
-} from '../agent.js'
-import { createAgentSkillRegistry } from '../agent-skills.js'
-import {
   createDynamicAiRouter,
   createOpenAiCompatibleGatewayTransport,
-  type ChatGatewayTurnOutput,
 } from '../ai.js'
 import { createActionClient } from '../client.js'
 import {
@@ -36,9 +28,6 @@ import { assertSafeUrl, safeFetch } from '../edge.js'
 import { createEmailSender } from '../email.js'
 import { createFlagClient } from '../flags.js'
 import { createFetchActionHandler } from '../http.js'
-import { createMcpHttpClient } from '../mcp-client.js'
-import { createMcpServerHandler } from '../mcp-server.js'
-import { createHttpSandboxAdapter } from '../sandbox.js'
 import { createCloudflareCdnClient, createS3CompatibleStorage } from '../storage.js'
 
 afterEach(() => {
@@ -192,88 +181,7 @@ function signStripe(rawBody: string, secret: string, tsSec = Math.floor(Date.now
 }
 
 describe('Kit P0/P1/P2 audit regressions (TK-11311cac0eae)', () => {
-  describe('1. [P0] Paid MCP X-Request-Id cross-tenant 0-credit bypass & reserveAtomic hardening', () => {
-    it('blocks cross-tenant X-Request-Id reuse and same-tenant replay free-ride on paid MCP tools', async () => {
-      const ledger = new CreditsLedger(new InMemoryCreditsLedgerStore())
-      await ledger.grant({
-        grantId: 'g_victim',
-        accountId: 'victim_acct',
-        source: 'topup',
-        amount: 10,
-      })
-      // Attacker has 0 credits!
-      const seenOpIds: string[] = []
-      const handler = createMcpServerHandler({
-        serverName: 'billing-test-mcp',
-        serverVersion: '1.0.0',
-        billing: {
-          ledger,
-          topUpUrl: 'https://app.example.com/pricing',
-          resolveAccount: async (req) => {
-            const token = req.headers.get('authorization')?.replace(/^Bearer\s+/i, '').trim()
-            if (token === 'tok_victim') return { accountId: 'victim_acct', plan: 'pro' }
-            if (token === 'tok_attacker') return { accountId: 'attacker_acct', plan: 'free' }
-            return null
-          },
-        },
-        tools: [
-          {
-            name: 'expensive_scan',
-            description: 'Paid tool costing 5 credits',
-            schema: z.object({ target: z.string() }),
-            creditsCost: 5,
-            async execute(input, ctx) {
-              if (ctx.billing?.operationId) seenOpIds.push(ctx.billing.operationId)
-              return { ok: true, target: input.target }
-            },
-          },
-        ],
-      })
-
-      const callTool = (token: string, requestId: string) =>
-        handler(
-          new Request('https://mcp.example.com/mcp', {
-            method: 'POST',
-            headers: {
-              'content-type': 'application/json',
-              authorization: `Bearer ${token}`,
-              'x-request-id': requestId,
-            },
-            body: JSON.stringify({
-              jsonrpc: '2.0',
-              id: 1,
-              method: 'tools/call',
-              params: { name: 'expensive_scan', arguments: { target: 'example.com' } },
-            }),
-          }),
-        )
-
-      // 1. Victim executes tool with X-Request-Id: shared-req-1 -> pays 5 credits
-      const r1 = await callTool('tok_victim', 'shared-req-1')
-      expect(r1.status).toBe(200)
-      expect(r1.headers.get('X-Credits-Charged')).toBe('5')
-      expect((await ledger.getBalance('victim_acct')).available).toBe(5)
-
-      // 2. Attacker with 0 credits replays the SAME X-Request-Id: shared-req-1 -> MUST get 402 Payment Required!
-      const rAttacker = await callTool('tok_attacker', 'shared-req-1')
-      expect(rAttacker.status).toBe(402)
-
-      // 3. Victim replays the SAME X-Request-Id: shared-req-1 -> MUST be charged another 5 credits (no free-ride replay)!
-      const r2 = await callTool('tok_victim', 'shared-req-1')
-      expect(r2.status).toBe(200)
-      expect(r2.headers.get('X-Credits-Charged')).toBe('5')
-      expect((await ledger.getBalance('victim_acct')).available).toBe(0)
-
-      // 4. Victim replays a 3rd time with 0 credits left -> MUST get 402!
-      const r3 = await callTool('tok_victim', 'shared-req-1')
-      expect(r3.status).toBe(402)
-
-      // Distinct server-generated, account-scoped operationIds were used on every call
-      expect(seenOpIds).toHaveLength(2)
-      expect(seenOpIds[0]).not.toBe(seenOpIds[1])
-      expect(seenOpIds[0]).toMatch(/^mcp:victim_acct:expensive_scan:/)
-    })
-
+  describe('1. [P0] CreditsLedger reserveAtomic hardening', () => {
     it.each(['memory', 'd1'] as const)(
       'reserveAtomic (%s) rejects cross-tenant collision, finalized replay, and amount/feature mismatch',
       async (storeKind) => {
@@ -351,7 +259,7 @@ describe('Kit P0/P1/P2 audit regressions (TK-11311cac0eae)', () => {
   })
 
   describe('2. [P1] Workerd detached globalThis.fetch Illegal invocation guard', () => {
-    it('invokes globalThis.fetch with receiver === globalThis across ai, email, sandbox, storage, client, flags, agent-skills, and mcp-client', async () => {
+    it('invokes globalThis.fetch with receiver === globalThis across ai, email, storage, client, and flags', async () => {
       let strictCalls = 0
       const strictWorkerdFetch = function (
         this: unknown,
@@ -474,11 +382,7 @@ describe('Kit P0/P1/P2 audit regressions (TK-11311cac0eae)', () => {
       const sent = await sender.send({ to: 'user@example.com', subject: 'hi', text: 'hello' })
       expect(sent.ok).toBe(true)
 
-      // 4. sandbox.ts: createHttpSandboxAdapter
-      const sbx = createHttpSandboxAdapter({ baseUrl: 'https://runner.example.com' })
-      await sbx.exec('echo hi')
-
-      // 5. storage.ts: createS3CompatibleStorage + createCloudflareCdnClient
+      // 4. storage.ts: createS3CompatibleStorage + createCloudflareCdnClient
       const s3 = createS3CompatibleStorage({
         endpoint: 'https://s3.example.com',
         bucket: 'my-bucket',
@@ -518,17 +422,7 @@ describe('Kit P0/P1/P2 audit regressions (TK-11311cac0eae)', () => {
       })
       await flags.evaluate({ actorKey: 'anon:1' })
 
-      // 8. agent-skills.ts: createAgentSkillRegistry
-      const skills = createAgentSkillRegistry({
-        sources: [{ kind: 'remote', url: 'https://cdn.example.com/skills/demo.md' }],
-      })
-      await skills.listSkills()
-
-      // 9. mcp-client.ts: createMcpHttpClient
-      const mcpClient = createMcpHttpClient({ name: 'test-mcp', url: 'https://mcp.example.com/mcp-rpc' })
-      await mcpClient.initialize()
-
-      expect(strictCalls).toBeGreaterThanOrEqual(10)
+      expect(strictCalls).toBeGreaterThanOrEqual(7)
     })
   })
 
@@ -758,41 +652,6 @@ describe('Kit P0/P1/P2 audit regressions (TK-11311cac0eae)', () => {
         chargeback: false,
       })
       expect((await ledger.getBalance('acct_intro')).available).toBe(100)
-    })
-  })
-
-  describe('4. [P1] agent.ts RESERVED_AGENT_META_KEYS blocks meta.isQa, is_qa, and toolExecutionRecords', () => {
-    it('rejects client-supplied meta.isQa, meta.is_qa, and meta.toolExecutionRecords with 400', async () => {
-      expect(RESERVED_AGENT_META_KEYS).toContain('isQa')
-      expect(RESERVED_AGENT_META_KEYS).toContain('is_qa')
-      expect(RESERVED_AGENT_META_KEYS).toContain('toolExecutionRecords')
-
-      const agent = createAgent({
-        name: 'meta-guard-agent',
-        model: 'test-model',
-        sessionStore: createMemoryAgentSessionStore(),
-        router: {
-          async complete(): Promise<ChatGatewayTurnOutput> {
-            return { content: 'ok', finishReason: 'stop', usage: { inputTokens: 1, outputTokens: 1 } }
-          },
-        } as any,
-      })
-      const handlers = createAgentHandlers({ agent })
-
-      for (const badMeta of [
-        { isQa: true },
-        { is_qa: true },
-        { toolExecutionRecords: { tc_1: { status: 'succeeded' } } },
-      ]) {
-        const res = await handlers.handleChat(
-          new Request('https://app.example.com/api/agent/chat', {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ message: 'hi', meta: badMeta }),
-          }),
-        )
-        expect(res.status).toBe(400)
-      }
     })
   })
 

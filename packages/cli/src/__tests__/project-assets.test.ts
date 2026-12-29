@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import sharp from 'sharp'
 import { afterEach, describe, expect, it } from 'vitest'
-import { CliEnvelopeSchema, EXIT_CODES } from '@aisaaskit/core/contracts'
+import { CliEnvelopeSchema, EXIT_CODES } from '@aisaaskit/contracts'
 import { runCli } from '../index.js'
 
 const tempDirs: string[] = []
@@ -83,9 +83,11 @@ describe('project assets optimize (built-in sharp)', () => {
     expect(iconMeta.width).toBe(512)
     expect(iconMeta.height).toBe(512)
 
-    // Verify 1200x630 OG PNG and sibling WebP
-    const ogPng = join(projectDir, 'public', 'og.png')
-    const ogWebp = join(projectDir, 'public', 'og.webp')
+    // Verify 1200x630 OG PNG and sibling WebP default to public/og-image.{png,webp}
+    const ogPng = join(projectDir, 'public', 'og-image.png')
+    const ogWebp = join(projectDir, 'public', 'og-image.webp')
+    expect(data.og.output).toBe('public/og-image.png')
+    expect(data.og.webp_output).toBe('public/og-image.webp')
     expect(existsSync(ogPng)).toBe(true)
     expect(existsSync(ogWebp)).toBe(true)
     const ogPngMeta = await sharp(ogPng).metadata()
@@ -185,7 +187,7 @@ describe('project assets optimize (built-in sharp)', () => {
     expect(data.summary.favicon_count).toBe(3)
 
     expect(existsSync(join(imagesDir, 'og-preview.webp'))).toBe(false)
-    expect(existsSync(join(projectDir, 'public', 'og.png'))).toBe(false)
+    expect(existsSync(join(projectDir, 'public', 'og-image.png'))).toBe(false)
     expect(existsSync(join(projectDir, 'public', 'favicon-32x32.png'))).toBe(false)
   })
 
@@ -211,8 +213,8 @@ describe('project assets optimize (built-in sharp)', () => {
     expect(data.summary.webp_count).toBe(0)
     expect(data.summary.og_generated).toBe(true)
     expect(data.summary.favicon_count).toBe(0)
-    expect(existsSync(join(projectDir, 'public', 'og.png'))).toBe(true)
-    expect(existsSync(join(projectDir, 'public', 'og.webp'))).toBe(false)
+    expect(existsSync(join(projectDir, 'public', 'og-image.png'))).toBe(true)
+    expect(existsSync(join(projectDir, 'public', 'og-image.webp'))).toBe(false)
     expect(existsSync(join(projectDir, 'public', 'favicon-32x32.png'))).toBe(false)
   })
 

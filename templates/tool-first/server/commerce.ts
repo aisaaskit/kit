@@ -11,6 +11,7 @@ import {
 import type { EnvBindings } from './index'
 import { KIT_CHECKOUT_CSP } from './kit.js'
 import { enabled, event } from './workspace'
+import { PRICING_PLANS, type CanonicalBillingPlan } from '../shared/pricing'
 
 type Bindings = { Bindings: EnvBindings }
 type CommerceEnvBindings = EnvBindings & {
@@ -18,7 +19,7 @@ type CommerceEnvBindings = EnvBindings & {
   PADDLE_LIFETIME_PLAN_LABEL?: string
 }
 
-export type CanonicalBillingPlan = 'pro_monthly' | 'lifetime'
+export type { CanonicalBillingPlan }
 export type BillingPlanAvailability = Omit<
   KitBillingPlanAvailability,
   'id' | 'interval'
@@ -36,21 +37,21 @@ export { parseSanitizedPaddleError, sanitizeNextPath, type SanitizedPaddleError 
  */
 export const COMMERCE_PLANS: readonly PlanDefinition[] = [
   {
-    id: 'pro_monthly',
-    label: 'Pro Monthly',
+    id: PRICING_PLANS.pro_monthly.id,
+    label: PRICING_PLANS.pro_monthly.label,
     labelEnvKey: 'PADDLE_MONTHLY_PLAN_LABEL',
-    mode: 'subscription',
-    interval: 'month',
-    amountCents: 1900,
+    mode: PRICING_PLANS.pro_monthly.mode,
+    interval: PRICING_PLANS.pro_monthly.interval,
+    amountCents: PRICING_PLANS.pro_monthly.amountCents,
     priceEnvKeys: ['PADDLE_MONTHLY_PRICE_ID', 'PADDLE_PRICE_ID'],
     aliases: ['pro', 'monthly'],
   },
   {
-    id: 'lifetime',
-    label: 'Lifetime Pass',
+    id: PRICING_PLANS.lifetime.id,
+    label: PRICING_PLANS.lifetime.label,
     labelEnvKey: 'PADDLE_LIFETIME_PLAN_LABEL',
-    mode: 'one_time',
-    amountCents: 4900,
+    mode: PRICING_PLANS.lifetime.mode,
+    amountCents: PRICING_PLANS.lifetime.amountCents,
     // Lifetime / one-time plan NEVER falls back to monthly PADDLE_PRICE_ID
     priceEnvKeys: ['PADDLE_LIFETIME_PRICE_ID'],
     aliases: ['pass', 'pro_pack', 'one_time'],
@@ -89,12 +90,8 @@ export function normalizeBillingPlan(
 export function resolvePlanPriceId(
   env: EnvBindings | undefined,
   rawPlan?: string | null,
-): { plan: CanonicalBillingPlan; priceId: string | null; envVar: string } | null {
-  return commerce.resolvePlanPriceId(env, rawPlan) as {
-    plan: CanonicalBillingPlan
-    priceId: string | null
-    envVar: string
-  } | null
+): { plan: string; priceId: string | null; envVar: string } | null {
+  return commerce.resolvePlanPriceId(env, rawPlan)
 }
 
 export function getAvailablePlans(

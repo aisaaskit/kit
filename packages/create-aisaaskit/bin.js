@@ -1,15 +1,21 @@
 #!/usr/bin/env node
 import { createInterface } from 'node:readline/promises'
 import { stdin, stdout, stderr } from 'node:process'
+import { resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { runCli } from '@aisaaskit/cli'
 
-const VALUE_FLAGS = new Set([
+export const VALUE_FLAGS = new Set([
   '--name',
   '--template',
   '--theme',
   '--dir',
   '--domain',
+  '--sandbox-domain',
   '--with',
+  '--billing',
+  '--auth',
+  '--db',
   '--format',
   '--env',
   '--console-env',
@@ -22,7 +28,7 @@ const VALUE_FLAGS = new Set([
   '--plugins-dir',
 ])
 
-function hasPositionalName(args) {
+export function hasPositionalName(args) {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]
     if (arg === '--') return i + 1 < args.length
@@ -115,7 +121,13 @@ async function main() {
   process.exitCode = out.exitCode
 }
 
-main().catch((err) => {
-  stderr.write(`create-aisaaskit failed: ${(err && err.message) || String(err)}\n`)
-  process.exitCode = 1
-})
+const isDirectExecution =
+  typeof process.argv[1] === 'string' &&
+  resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+
+if (isDirectExecution) {
+  main().catch((err) => {
+    stderr.write(`create-aisaaskit failed: ${(err && err.message) || String(err)}\n`)
+    process.exitCode = 1
+  })
+}

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it } from 'vitest'
-import { LoopLogEntry, LoopLogEntrySchema } from '@aisaaskit/core'
+import { LoopLogEntry, LoopLogEntrySchema } from '@aisaaskit/contracts'
 import {
   classifyCommandFriction,
   formatLoopLogSummaryHuman,
@@ -18,7 +18,7 @@ import {
 } from '../src/session-ingestor.js'
 import { DashboardHttpClient } from '../src/dashboard-http-client.js'
 import { runDaemonTick } from '../src/cli-daemon.js'
-import { execute as executePatrol } from '../plugins/patrol/entry.mjs'
+import { execute as executePatrol } from '../entry.mjs'
 
 const tempDirs: string[] = []
 
@@ -148,7 +148,7 @@ describe('session-ingestor: Agent Session-to-L4 Friction & Workaround Ingestor',
     mkdirSync(stateDir, { recursive: true })
     mkdirSync(agyConvDir, { recursive: true })
     mkdirSync(join(agyBrainDir, 'conv-desktop-1', '.system_generated', 'logs'), { recursive: true })
-    mkdirSync(join(claudeProjDir, '-Users-alice-repos-copyscope'), { recursive: true })
+    mkdirSync(join(claudeProjDir, '-Users-alice-repos-draftlens'), { recursive: true })
 
     // 1. Create synthetic AGY SQLite DB with wrangler + playwright workarounds + fake Bearer secret
     const dbPath = join(agyConvDir, 'agy-sess-001.db')
@@ -246,13 +246,13 @@ describe('session-ingestor: Agent Session-to-L4 Friction & Workaround Ingestor',
     )
 
     // 3. Create synthetic Claude Code JSONL transcript (wrangler workaround + failing aisaas command)
-    const claudeJsonlPath = join(claudeProjDir, '-Users-alice-repos-copyscope', 'claude-sess-01.jsonl')
+    const claudeJsonlPath = join(claudeProjDir, '-Users-alice-repos-draftlens', 'claude-sess-01.jsonl')
     writeFileSync(
       claudeJsonlPath,
       [
         JSON.stringify({
           sessionId: 'claude-sess-01',
-          cwd: '/Users/alice/repos/copyscope',
+          cwd: '/Users/alice/repos/draftlens',
           timestamp: '2026-12-21T11:00:00Z',
           message: {
             role: 'assistant',
@@ -278,7 +278,7 @@ describe('session-ingestor: Agent Session-to-L4 Friction & Workaround Ingestor',
         }),
         JSON.stringify({
           sessionId: 'claude-sess-01',
-          cwd: '/Users/alice/repos/copyscope',
+          cwd: '/Users/alice/repos/draftlens',
           timestamp: '2026-12-21T11:00:12Z',
           message: {
             role: 'user',
@@ -330,7 +330,7 @@ describe('session-ingestor: Agent Session-to-L4 Friction & Workaround Ingestor',
 
     // Verify project_id inference
     const claudeEntries = first.entries.filter((e) => e.model_profile_id === 'claude_jsonl')
-    expect(claudeEntries.every((e) => e.project_id === 'copyscope')).toBe(true)
+    expect(claudeEntries.every((e) => e.project_id === 'draftlens')).toBe(true)
     const agyFailEntry = first.entries.find(
       (e) => e.model_profile_id === 'agy_jsonl' && e.failure_code === FRICTION_CODES.COMMAND_FAILURE_PATTERN,
     )
@@ -495,7 +495,7 @@ describe('session-ingestor: Agent Session-to-L4 Friction & Workaround Ingestor',
 
     const mock = await startMockLoopLogsServer('plugin-tok')
     try {
-      const result = await executePatrol('patrol.loops', {
+      const result = await executePatrol('ops.patrol.loops', {
         flags: {
           'ingest-sessions': true,
           sync: true,
@@ -700,7 +700,7 @@ describe('session-ingestor: Agent Session-to-L4 Friction & Workaround Ingestor',
       classifyCommandFriction('for s in a b; do aisaas discover "$s"; done', 0),
     ).toEqual([FRICTION_CODES.CLI_WORKAROUND_BATCH_SCRIPT])
     expect(
-      classifyCommandFriction('cat sites.txt | xargs -I{} aisaas qa walkthrough --app {}', 0),
+      classifyCommandFriction('cat sites.txt | xargs -I{} aisaaskit project qa walkthrough --app {}', 0),
     ).toEqual([FRICTION_CODES.CLI_WORKAROUND_BATCH_SCRIPT])
     expect(classifyCommandFriction('cd /repo && pnpm test', 1)).toEqual([
       FRICTION_CODES.COMMAND_FAILURE_PATTERN,
@@ -747,14 +747,14 @@ describe('session-ingestor: Agent Session-to-L4 Friction & Workaround Ingestor',
     )
 
     const initialLines = [
-      // session_meta establishes session_id + cwd -> project_id = feedpulse
+      // session_meta establishes session_id + cwd -> project_id = feedfinch
       JSON.stringify({
         timestamp: '2026-12-21T15:39:16.273Z',
         type: 'session_meta',
         payload: {
           session_id: 'codex-sess-01',
           id: 'codex-sess-01',
-          cwd: '/Users/alice/repos/feedpulse',
+          cwd: '/Users/alice/repos/feedfinch',
         },
       }),
       // custom_tool_call:exec with JS wrapper defining store() helper + benign .wrangler path reads (MUST produce 0 friction!)
@@ -791,7 +791,7 @@ describe('session-ingestor: Agent Session-to-L4 Friction & Workaround Ingestor',
           call_id: 'call_wrangler_1',
           name: 'exec',
           input:
-            'text(await tools.exec_command({cmd:`env -u CLOUDFLARE_API_TOKEN npx wrangler d1 create feedpulse_db -H "Authorization: Bearer codex_secret_tok_987"`,workdir:`/Users/alice/repos/feedpulse`}))',
+            'text(await tools.exec_command({cmd:`env -u CLOUDFLARE_API_TOKEN npx wrangler d1 create feedfinch_db -H "Authorization: Bearer codex_secret_tok_987"`,workdir:`/Users/alice/repos/feedfinch`}))',
         },
       }),
       JSON.stringify({
@@ -828,7 +828,7 @@ describe('session-ingestor: Agent Session-to-L4 Friction & Workaround Ingestor',
           name: 'shell_command',
           arguments: JSON.stringify({
             command: 'aisaas deploy --env sandbox --token sk-codexleak1234567890',
-            workdir: '/Users/alice/repos/feedpulse',
+            workdir: '/Users/alice/repos/feedfinch',
           }),
         },
       }),
@@ -899,7 +899,7 @@ describe('session-ingestor: Agent Session-to-L4 Friction & Workaround Ingestor',
       expect(() => LoopLogEntrySchema.parse(entry)).not.toThrow()
       expect(entry.model_profile_id).toBe('codex_jsonl')
       expect(entry.ticket_id).toBe('session:codex_jsonl:codex-sess-01')
-      expect(entry.project_id).toBe('feedpulse')
+      expect(entry.project_id).toBe('feedfinch')
       expect(entry.artifact_refs).toContain('source:codex_jsonl')
     }
 
@@ -971,7 +971,7 @@ describe('session-ingestor: Agent Session-to-L4 Friction & Workaround Ingestor',
     ])
     // Preserved session_meta sessionId & cwd across incremental cursor resume
     expect(third.entries.every((e) => e.ticket_id === 'session:codex_jsonl:codex-sess-01')).toBe(true)
-    expect(third.entries.every((e) => e.project_id === 'feedpulse')).toBe(true)
+    expect(third.entries.every((e) => e.project_id === 'feedfinch')).toBe(true)
   })
 
   it('produces compact L4 friction cluster digest via patrol.loops --summary (local read, --ingest-sessions, --sync, and --verbose)', async () => {
@@ -1046,7 +1046,7 @@ describe('session-ingestor: Agent Session-to-L4 Friction & Workaround Ingestor',
     )
 
     // 1. patrol.loops --ingest-sessions --summary (omits raw logs by default!)
-    const ingestDigest = await executePatrol('patrol.loops', {
+    const ingestDigest = await executePatrol('ops.patrol.loops', {
       flags: {
         'ingest-sessions': true,
         summary: true,
@@ -1084,7 +1084,7 @@ describe('session-ingestor: Agent Session-to-L4 Friction & Workaround Ingestor',
     expect(JSON.stringify(ingestDigest.summary)).not.toContain('secret_tok_digest_999')
 
     // 2. Standalone local read with --summary (omits raw logs)
-    const localDigest = await executePatrol('patrol.loops', {
+    const localDigest = await executePatrol('ops.patrol.loops', {
       flags: {
         file: join(stateDir, 'loop-logs.jsonl'),
         summary: true,
@@ -1096,7 +1096,7 @@ describe('session-ingestor: Agent Session-to-L4 Friction & Workaround Ingestor',
     expect(localDigest.summary.top_patterns[0]?.count).toBe(3)
 
     // 3. Standalone local read with --summary --verbose (includes BOTH summary and logs)
-    const localVerbose = await executePatrol('patrol.loops', {
+    const localVerbose = await executePatrol('ops.patrol.loops', {
       flags: {
         file: join(stateDir, 'loop-logs.jsonl'),
         summary: true,
@@ -1110,7 +1110,7 @@ describe('session-ingestor: Agent Session-to-L4 Friction & Workaround Ingestor',
     // 4. --sync --summary returns summary alongside sync counts
     const mock = await startMockLoopLogsServer('digest-sync-tok')
     try {
-      const syncDigest = await executePatrol('patrol.loops', {
+      const syncDigest = await executePatrol('ops.patrol.loops', {
         flags: {
           file: join(stateDir, 'loop-logs.jsonl'),
           sync: true,
@@ -1145,11 +1145,11 @@ describe('session-ingestor: Agent Session-to-L4 Friction & Workaround Ingestor',
   it('separates NONE successes from real failures in summarizeLoopLogs so top_patterns only contains failures (TK-1247e245b7ec)', () => {
     const logs: Array<Partial<LoopLogEntry> & Record<string, unknown>> = []
 
-    // 47 successful NONE records (like feedpulse sandbox app.register / growth.funnel / qa.walkthrough)
+    // 47 successful NONE records (like feedfinch sandbox app.register / growth.funnel / qa.walkthrough)
     for (let i = 0; i < 30; i++) {
       logs.push({
         loop_id: 'L1_saas_qa_repair',
-        project_id: 'feedpulse',
+        project_id: 'feedfinch',
         model_profile_id: 'codex_jsonl',
         command: 'app.register',
         outcome: 'succeeded',
@@ -1159,7 +1159,7 @@ describe('session-ingestor: Agent Session-to-L4 Friction & Workaround Ingestor',
     for (let i = 0; i < 17; i++) {
       logs.push({
         loop_id: 'L1_saas_qa_repair',
-        project_id: 'feedpulse',
+        project_id: 'feedfinch',
         model_profile_id: 'agy_sqlite',
         command: 'growth.funnel',
         outcome: 'passed',
@@ -1171,25 +1171,25 @@ describe('session-ingestor: Agent Session-to-L4 Friction & Workaround Ingestor',
     logs.push(
       {
         loop_id: 'L2_sdk_cli_qa_repair',
-        project_id: 'feedpulse',
+        project_id: 'feedfinch',
         model_profile_id: 'codex_jsonl',
-        command: 'npx wrangler d1 execute feedpulse_db --remote',
+        command: 'npx wrangler d1 execute feedfinch_db --remote',
         outcome: 'failed',
         failure_code: FRICTION_CODES.CLI_WORKAROUND_WRANGLER,
       },
       {
         loop_id: 'L2_sdk_cli_qa_repair',
-        project_id: 'feedpulse',
+        project_id: 'feedfinch',
         model_profile_id: 'codex_jsonl',
-        command: 'npx wrangler d1 execute feedpulse_db --remote',
+        command: 'npx wrangler d1 execute feedfinch_db --remote',
         outcome: 'failed',
         failure_code: FRICTION_CODES.CLI_WORKAROUND_WRANGLER,
       },
       {
         loop_id: 'L2_sdk_cli_qa_repair',
-        project_id: 'feedpulse',
+        project_id: 'feedfinch',
         model_profile_id: 'agy_jsonl',
-        command: 'aisaas deploy --app feedpulse --env sandbox',
+        command: 'aisaas deploy --app feedfinch --env sandbox',
         outcome: 'failed',
         failure_code: FRICTION_CODES.COMMAND_FAILURE_PATTERN,
       },
@@ -1253,7 +1253,7 @@ describe('session-ingestor: Agent Session-to-L4 Friction & Workaround Ingestor',
       log_id: 'llog-sf-shared-001',
       loop_id: 'L2_sdk_cli_qa_repair',
       workflow_id: 'session:friction_ingestor',
-      project_id: 'feedpulse',
+      project_id: 'feedfinch',
       env: 'production',
       ticket_id: 'session:codex_jsonl:sess-1',
       run_id: 'sess-1',
@@ -1263,7 +1263,7 @@ describe('session-ingestor: Agent Session-to-L4 Friction & Workaround Ingestor',
       graph_node_ids: [],
       agent_id: 'session-friction-ingestor',
       model_profile_id: 'codex_jsonl',
-      command: 'npx wrangler d1 create feedpulse_db --token sk-secret1234567890abcd',
+      command: 'npx wrangler d1 create feedfinch_db --token sk-secret1234567890abcd',
       duration_ms: 0,
       tokens_in: 0,
       tokens_out: 0,
@@ -1286,11 +1286,11 @@ describe('session-ingestor: Agent Session-to-L4 Friction & Workaround Ingestor',
           log_id: 'log-cli-ok-1',
           loop_id: 'L1_saas_qa_repair',
           workflow_id: 'cli:qa',
-          project_id: 'feedpulse',
+          project_id: 'feedfinch',
           env: 'local',
           agent_id: 'cli-local',
           model_profile_id: 'deterministic-cli',
-          command: 'qa.smoke',
+          command: 'project.qa.smoke',
           outcome: 'completed',
           verdict: 'passed',
           failure_code: null,
@@ -1300,7 +1300,7 @@ describe('session-ingestor: Agent Session-to-L4 Friction & Workaround Ingestor',
           log_id: 'log-cli-ok-2',
           loop_id: 'L3_saas_growth_conversion',
           workflow_id: 'cli:growth',
-          project_id: 'copyscope',
+          project_id: 'draftlens',
           env: 'local',
           agent_id: 'cli-local',
           model_profile_id: 'deterministic-cli',
@@ -1314,11 +1314,11 @@ describe('session-ingestor: Agent Session-to-L4 Friction & Workaround Ingestor',
           log_id: 'log-cli-fail-1',
           loop_id: 'L1_saas_qa_repair',
           workflow_id: 'cli:qa',
-          project_id: 'feedpulse',
+          project_id: 'feedfinch',
           env: 'local',
           agent_id: 'cli-local',
           model_profile_id: 'deterministic-cli',
-          command: 'qa.walkthrough',
+          command: 'project.qa.walkthrough',
           outcome: 'failed',
           verdict: 'failed',
           failure_category: 'tool_or_cli_error',
@@ -1355,7 +1355,7 @@ describe('session-ingestor: Agent Session-to-L4 Friction & Workaround Ingestor',
           log_id: 'llog-sf-wrangler-002',
           loop_id: 'L2_sdk_cli_qa_repair',
           workflow_id: 'session:friction_ingestor',
-          project_id: 'feedpulse',
+          project_id: 'feedfinch',
           env: 'production',
           agent_id: 'session-friction-ingestor',
           model_profile_id: 'claude_jsonl',
@@ -1371,11 +1371,11 @@ describe('session-ingestor: Agent Session-to-L4 Friction & Workaround Ingestor',
           log_id: 'llog-sf-wrangler-003',
           loop_id: 'L2_sdk_cli_qa_repair',
           workflow_id: 'session:friction_ingestor',
-          project_id: 'copyscope',
+          project_id: 'draftlens',
           env: 'production',
           agent_id: 'session-friction-ingestor',
           model_profile_id: 'codex_jsonl',
-          command: 'npx wrangler d1 execute copyscope_db --remote',
+          command: 'npx wrangler d1 execute draftlens_db --remote',
           outcome: 'failed',
           verdict: 'failed',
           failure_category: 'tool_or_cli_error',
@@ -1403,7 +1403,7 @@ describe('session-ingestor: Agent Session-to-L4 Friction & Workaround Ingestor',
           log_id: 'llog-sf-batch-001',
           loop_id: 'L2_sdk_cli_qa_repair',
           workflow_id: 'session:friction_ingestor',
-          project_id: 'feedpulse',
+          project_id: 'feedfinch',
           env: 'production',
           agent_id: 'session-friction-ingestor',
           model_profile_id: 'agy_jsonl',
@@ -1420,11 +1420,11 @@ describe('session-ingestor: Agent Session-to-L4 Friction & Workaround Ingestor',
           log_id: 'llog-daemon-walk-1',
           loop_id: 'L1_saas_qa_repair',
           workflow_id: 'wf-app-walkthrough-triage',
-          project_id: 'feedpulse',
+          project_id: 'feedfinch',
           env: 'sandbox',
           agent_id: 'agent-inspector-patrol-daemon',
           model_profile_id: 'deterministic-qa-v1',
-          command: 'aisaas qa smoke --url https://feedpulse.example.test',
+          command: 'aisaas qa smoke --url https://feedfinch.example.test',
           outcome: 'completed',
           verdict: 'passed',
           failure_code: null,
@@ -1435,7 +1435,7 @@ describe('session-ingestor: Agent Session-to-L4 Friction & Workaround Ingestor',
     )
 
     // 1. Default (--source all): 4 CLI (3 passed, 1 failed) + 6 unique friction (deduped sharedFrictionLog) = 10 total
-    const allRes = await executePatrol('patrol.loops', {
+    const allRes = await executePatrol('ops.patrol.loops', {
       flags: {
         file: cliFile,
         'friction-file': frictionFile,
@@ -1475,9 +1475,9 @@ describe('session-ingestor: Agent Session-to-L4 Friction & Workaround Ingestor',
       agy_sqlite: 1,
     })
     expect(allRes.summary.friction_summary.by_project).toEqual({
-      feedpulse: 3,
+      feedfinch: 3,
       _platform: 2,
-      copyscope: 1,
+      draftlens: 1,
     })
 
     // Friction records appear in overall failure visibility (by_failure_code & top_patterns)
@@ -1491,7 +1491,7 @@ describe('session-ingestor: Agent Session-to-L4 Friction & Workaround Ingestor',
     expect(allRes.summary.top_patterns.every((p: { pattern_key: string }) => !p.pattern_key.startsWith('NONE::'))).toBe(true)
 
     // 2. --source cli: excludes all friction records (even those inside cliFile!)
-    const cliOnly = await executePatrol('patrol.loops', {
+    const cliOnly = await executePatrol('ops.patrol.loops', {
       flags: {
         file: cliFile,
         'friction-file': frictionFile,
@@ -1516,7 +1516,7 @@ describe('session-ingestor: Agent Session-to-L4 Friction & Workaround Ingestor',
     })
 
     // 3. --source friction: returns ONLY the 6 deduplicated friction entries
-    const frictionOnly = await executePatrol('patrol.loops', {
+    const frictionOnly = await executePatrol('ops.patrol.loops', {
       flags: {
         file: cliFile,
         'friction-file': frictionFile,
@@ -1539,11 +1539,11 @@ describe('session-ingestor: Agent Session-to-L4 Friction & Workaround Ingestor',
     expect(frictionOnly.summary.friction_summary.total).toBe(6)
 
     // 4. Filter by --project and --loop works across merged dual sources
-    const filteredProject = await executePatrol('patrol.loops', {
+    const filteredProject = await executePatrol('ops.patrol.loops', {
       flags: {
         file: cliFile,
         'friction-file': frictionFile,
-        project: 'feedpulse',
+        project: 'feedfinch',
         loop: 'L2_sdk_cli_qa_repair',
         summary: true,
       },
@@ -1554,7 +1554,7 @@ describe('session-ingestor: Agent Session-to-L4 Friction & Workaround Ingestor',
 
     // 5. Invalid --source throws descriptive error
     await expect(
-      executePatrol('patrol.loops', {
+      executePatrol('ops.patrol.loops', {
         flags: { file: cliFile, source: 'invalid_src' },
       }),
     ).rejects.toThrow(/Invalid --source/)
@@ -1590,7 +1590,7 @@ describe('session-ingestor: Agent Session-to-L4 Friction & Workaround Ingestor',
           env: 'local',
           agent_id: 'cli-local',
           model_profile_id: 'deterministic-cli',
-          command: 'qa.smoke',
+          command: 'project.qa.smoke',
           outcome: 'completed',
           verdict: 'passed',
           failure_code: null,
@@ -1603,7 +1603,7 @@ describe('session-ingestor: Agent Session-to-L4 Friction & Workaround Ingestor',
           env: 'local',
           agent_id: 'cli-local',
           model_profile_id: 'deterministic-cli',
-          command: 'qa.walkthrough',
+          command: 'project.qa.walkthrough',
           outcome: 'failed',
           verdict: 'failed',
           failure_code: 'WALKTHROUGH_FAILED',
@@ -1613,7 +1613,7 @@ describe('session-ingestor: Agent Session-to-L4 Friction & Workaround Ingestor',
     )
 
     // 1. Missing friction file -> degrades cleanly with friction_total: 0, friction_file_found: false
-    const degraded = await executePatrol('patrol.loops', {
+    const degraded = await executePatrol('ops.patrol.loops', {
       flags: {
         file: cliFile,
         'friction-file': missingFriction,
@@ -1658,7 +1658,7 @@ describe('session-ingestor: Agent Session-to-L4 Friction & Workaround Ingestor',
     const prevEnvPath = process.env.AISAAS_FRICTION_LOG_PATH
     try {
       process.env.AISAAS_FRICTION_LOG_PATH = envFriction
-      const viaEnv = await executePatrol('patrol.loops', {
+      const viaEnv = await executePatrol('ops.patrol.loops', {
         flags: {
           file: cliFile,
           summary: true,
@@ -1701,5 +1701,99 @@ describe('session-ingestor: Agent Session-to-L4 Friction & Workaround Ingestor',
     })
     expect(deduped.entries).toHaveLength(1)
     expect(deduped.originMap.get(deduped.entries[0]!)).toBe('friction')
+  })
+
+  it('[P0-8] does not scan host ~/.claude or ~/.gemini directories unless explicitly opted in via ingestHostSessions=true or AISAAS_PATROL_INGEST_SESSIONS=1, and supports AISAAS_PATROL_EXCLUDED_REPOS', async () => {
+    const root = makeTempDir('aisaas-host-optin-')
+    const fakeHome = join(root, 'fake-home')
+    const stateDirDefault = join(root, 'state-default')
+    const stateDirOptIn = join(root, 'state-optin')
+    const stateDirEnv = join(root, 'state-env')
+    const claudeProj = join(fakeHome, '.claude', 'projects', '-Users-alice-repos-custom-platform-repo')
+    mkdirSync(claudeProj, { recursive: true })
+    mkdirSync(stateDirDefault, { recursive: true })
+    mkdirSync(stateDirOptIn, { recursive: true })
+    mkdirSync(stateDirEnv, { recursive: true })
+
+    writeFileSync(
+      join(claudeProj, 'sess-1.jsonl'),
+      [
+        JSON.stringify({
+          type: 'assistant',
+          timestamp: '2026-12-27T10:00:00.000Z',
+          cwd: '/Users/alice/repos/custom-platform-repo',
+          message: {
+            content: [
+              {
+                type: 'tool_use',
+                id: 'tu-1',
+                name: 'Bash',
+                input: { command: 'npx wrangler d1 create optin_test_db' },
+              },
+            ],
+          },
+        }),
+        JSON.stringify({
+          type: 'user',
+          timestamp: '2026-12-27T10:00:02.000Z',
+          message: {
+            content: [
+              {
+                type: 'tool_result',
+                tool_use_id: 'tu-1',
+                content: 'Command exited with code 0',
+                is_error: false,
+              },
+            ],
+          },
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+
+    const prevHome = process.env.AISAAS_HOME_DIR
+    const prevIngest = process.env.AISAAS_PATROL_INGEST_SESSIONS
+    const prevExcluded = process.env.AISAAS_PATROL_EXCLUDED_REPOS
+    try {
+      process.env.AISAAS_HOME_DIR = fakeHome
+      delete process.env.AISAAS_PATROL_INGEST_SESSIONS
+      delete process.env.AISAAS_PATROL_EXCLUDED_REPOS
+
+      // 1. Default call with NO explicit dirs and NO opt-in flag -> MUST NOT scan host ~/.claude
+      const defaultRes = await ingestAndSyncSessionFriction({
+        stateDir: stateDirDefault,
+        sync: false,
+      })
+      expect(defaultRes.sessions_scanned).toBe(0)
+      expect(defaultRes.ingested_count).toBe(0)
+
+      // 2. Opt-in via ingestHostSessions: true -> scans <home>/.claude
+      const optInRes = await ingestAndSyncSessionFriction({
+        stateDir: stateDirOptIn,
+        ingestHostSessions: true,
+        sync: false,
+      })
+      expect(optInRes.sessions_scanned).toBe(1)
+      expect(optInRes.ingested_count).toBe(1)
+      expect(optInRes.logs[0]?.project_id).toBe('custom-platform-repo')
+
+      // 3. Opt-in via AISAAS_PATROL_INGEST_SESSIONS=1 + configurable AISAAS_PATROL_EXCLUDED_REPOS -> maps excluded repo to _platform
+      process.env.AISAAS_PATROL_INGEST_SESSIONS = '1'
+      process.env.AISAAS_PATROL_EXCLUDED_REPOS = 'custom-platform-repo'
+      const envRes = await ingestAndSyncSessionFriction({
+        stateDir: stateDirEnv,
+        sync: false,
+      })
+      expect(envRes.sessions_scanned).toBe(1)
+      expect(envRes.ingested_count).toBe(1)
+      expect(envRes.logs[0]?.project_id).toBe('_platform')
+    } finally {
+      if (prevHome === undefined) delete process.env.AISAAS_HOME_DIR
+      else process.env.AISAAS_HOME_DIR = prevHome
+      if (prevIngest === undefined) delete process.env.AISAAS_PATROL_INGEST_SESSIONS
+      else process.env.AISAAS_PATROL_INGEST_SESSIONS = prevIngest
+      if (prevExcluded === undefined) delete process.env.AISAAS_PATROL_EXCLUDED_REPOS
+      else process.env.AISAAS_PATROL_EXCLUDED_REPOS = prevExcluded
+    }
   })
 })

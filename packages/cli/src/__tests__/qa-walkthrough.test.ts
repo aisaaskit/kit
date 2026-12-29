@@ -4,15 +4,18 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { resolveTemplatesDir } from '../core/constants.js'
 import { runCli, runPlaywrightWalkthrough } from '../index.js'
 import {
+  isExplicitThinPlayRoute,
+  mergeVisualWarnings,
   resolveAppPagesForBrowserAudit,
   resolvePlaywrightLaunchOptions,
   resolvePublicAppGraphPages,
   resolveSmokeTargetUrl,
-} from '../services/qa.js'
+  robotsPolicy,
+} from '../services/project/qa/index.js'
 
 const tempDirs: string[] = []
 function makeTempDir(prefix: string): string {
@@ -69,7 +72,7 @@ describe('Template favicon hygiene & core version bump', () => {
       const pkg = JSON.parse(readFileSync(join(tplDir, 'package.json'), 'utf8')) as {
         dependencies: Record<string, string>
       }
-      expect(pkg.dependencies['@aisaaskit/core']).toMatch(/^\^0\.3\.\d+$/)
+      expect(pkg.dependencies['@aisaaskit/core']).toMatch(/^\^0\.7\.\d+$/)
     }
 
     const toolHtml = readFileSync(resolve(templatesDir, 'tool-first', 'index.html'), 'utf8')
@@ -120,7 +123,7 @@ describe('qa smoke: favicon check, --paths, --all-pages, and --serve', () => {
     try {
       // 1. HTML has <link rel="icon"> -> passes even if /favicon.ico is 404
       mode = 'html_link'
-      const linkRes = await runCli(['qa', 'smoke', '--url', baseUrl, '--json'])
+      const linkRes = await runCli(['project', 'qa', 'smoke', '--url', baseUrl, '--json'])
       expect(linkRes.exitCode).toBe(EXIT_CODES.OK)
       const linkData = JSON.parse(linkRes.stdout).data as {
         passed: boolean
@@ -131,7 +134,7 @@ describe('qa smoke: favicon check, --paths, --all-pages, and --serve', () => {
 
       // 2. HTML lacks <link rel="icon">, but /favicon.ico redirects/serves < 400 -> passes
       mode = 'ico_ok'
-      const icoRes = await runCli(['qa', 'smoke', '--url', baseUrl, '--json'])
+      const icoRes = await runCli(['project', 'qa', 'smoke', '--url', baseUrl, '--json'])
       expect(icoRes.exitCode).toBe(EXIT_CODES.OK)
       const icoData = JSON.parse(icoRes.stdout).data as {
         passed: boolean
@@ -142,7 +145,7 @@ describe('qa smoke: favicon check, --paths, --all-pages, and --serve', () => {
 
       // 3. Neither <link rel="icon"> nor /favicon.ico -> fails smoke.favicon
       mode = 'missing'
-      const missingRes = await runCli(['qa', 'smoke', '--url', baseUrl, '--json'])
+      const missingRes = await runCli(['project', 'qa', 'smoke', '--url', baseUrl, '--json'])
       expect(missingRes.exitCode).toBe(EXIT_CODES.GATE_FAILED)
       const missingData = JSON.parse(missingRes.stdout).data as {
         passed: boolean
@@ -199,7 +202,7 @@ describe('qa smoke: favicon check, --paths, --all-pages, and --serve', () => {
     try {
       // 1. --all-pages checks /, /checklist, /pricing and does NOT hit /admin, /account, /billing, /login
       const allRes = await runCli([
-        'qa',
+        'project', 'qa',
         'smoke',
         '--dir',
         projectDir,
@@ -228,7 +231,7 @@ describe('qa smoke: favicon check, --paths, --all-pages, and --serve', () => {
       // 2. --paths reports failing page cleanly with GATE_FAILED
       failChecklist = true
       const pathsRes = await runCli([
-        'qa',
+        'project', 'qa',
         'smoke',
         '--url',
         baseUrl,
@@ -314,7 +317,7 @@ if (args[0] === 'dev') {
       process.env.AISAAS_WRANGLER_BIN = fakeWrangler
       process.env.CLOUDFLARE_API_TOKEN = 'must-be-deleted'
 
-      const res = await runCli(['qa', 'smoke', '--dir', projectDir, '--serve', '--json'])
+      const res = await runCli(['project', 'qa', 'smoke', '--dir', projectDir, '--serve', '--json'])
       expect(res.exitCode).toBe(EXIT_CODES.OK)
       const data = JSON.parse(res.stdout).data as {
         passed: boolean
@@ -597,7 +600,7 @@ module.exports = {
     try {
       process.env.AISAAS_PLAYWRIGHT_PATH = mockPwPath
       const res = await runCli([
-        'qa',
+        'project', 'qa',
         'walkthrough',
         '--dir',
         projectDir,
@@ -628,7 +631,7 @@ module.exports = {
 
       // Verify schema descriptions contain no stale "(resolved via workspace)"
       for (const sub of ['smoke', 'walkthrough', 'seo'] as const) {
-        const schemaRes = await runCli(['schema', 'qa', sub, '--json'])
+        const schemaRes = await runCli(['schema', 'project qa', sub, '--json'])
         expect(schemaRes.exitCode).toBe(EXIT_CODES.OK)
         expect(schemaRes.stdout).not.toContain('(resolved via workspace)')
       }
@@ -857,7 +860,7 @@ module.exports = {
     try {
       process.env.AISAAS_PLAYWRIGHT_PATH = mockPwPath
       const res = await runCli([
-        'qa',
+        'project', 'qa',
         'walkthrough',
         '--dir',
         projectDir,
@@ -1050,12 +1053,14 @@ module.exports = {
     )
 
     const prevHome = process.env.AISAAS_HOME_DIR
+    const prevNoTelemetry = process.env.AISAAS_NO_TELEMETRY
     try {
       process.env.AISAAS_HOME_DIR = fakeHome
+      delete process.env.AISAAS_NO_TELEMETRY
 
       // 1. Run from OUTSIDE the project directory with --project + --env sandbox + --all-pages (no --url!)
       const smokeRes = await runCli(
-        ['qa', 'smoke', '--project', 'smart-smoke-app', '--env', 'sandbox', '--all-pages', '--json'],
+        ['project', 'qa', 'smoke', '--project', 'smart-smoke-app', '--env', 'sandbox', '--all-pages', '--json'],
         { cwd: outsideDir },
       )
       expect(smokeRes.exitCode).toBe(EXIT_CODES.OK)
@@ -1079,14 +1084,14 @@ module.exports = {
         .trim()
         .split('\n')
         .map((line) => JSON.parse(line) as { project_id: string; command: string; env: string })
-      expect(entries.some((e) => e.command === 'qa.smoke' && e.project_id === 'smart-smoke-app' && e.env === 'sandbox')).toBe(
+      expect(entries.some((e) => e.command === 'project.qa.smoke' && e.project_id === 'smart-smoke-app' && e.env === 'sandbox')).toBe(
         true,
       )
       expect(entries.some((e) => e.project_id === '_platform')).toBe(false)
 
       // 2. When BOTH --url and --project are passed from outsideDir, --all-pages still resolves from the app's AppGraph
       const bothRes = await runCli(
-        ['qa', 'smoke', '--project', 'smart-smoke-app', '--url', baseUrl, '--env', 'sandbox', '--all-pages', '--json'],
+        ['project', 'qa', 'smoke', '--project', 'smart-smoke-app', '--url', baseUrl, '--env', 'sandbox', '--all-pages', '--json'],
         { cwd: outsideDir },
       )
       expect(bothRes.exitCode).toBe(EXIT_CODES.OK)
@@ -1121,6 +1126,8 @@ module.exports = {
     } finally {
       if (prevHome === undefined) delete process.env.AISAAS_HOME_DIR
       else process.env.AISAAS_HOME_DIR = prevHome
+      if (prevNoTelemetry === undefined) delete process.env.AISAAS_NO_TELEMETRY
+      else process.env.AISAAS_NO_TELEMETRY = prevNoTelemetry
       await new Promise<void>((r) => server.close(() => r()))
     }
   })
@@ -1138,7 +1145,7 @@ module.exports = {
 
     // 1. Missing og:image -> clear warning check & notice (non-breaking for existing templates)
     writeFileSync(indexHtmlPath, origHtml.replace(/<meta[^>]*og:image[^>]*>/gi, ''), 'utf8')
-    const missingRes = await runCli(['qa', 'seo', '--dir', projectDir, '--json'])
+    const missingRes = await runCli(['project', 'qa', 'seo', '--dir', projectDir, '--json'])
     expect(missingRes.exitCode).toBe(EXIT_CODES.OK)
     const missingEnv = JSON.parse(missingRes.stdout) as {
       notices: string[]
@@ -1157,7 +1164,7 @@ module.exports = {
       '<meta property="og:image" content="/preview-placeholder.svg" />',
     )
     writeFileSync(indexHtmlPath, withPlaceholder, 'utf8')
-    const placeholderRes = await runCli(['qa', 'seo', '--dir', projectDir, '--json'])
+    const placeholderRes = await runCli(['project', 'qa', 'seo', '--dir', projectDir, '--json'])
     expect(placeholderRes.exitCode).toBe(EXIT_CODES.GATE_FAILED)
     const placeholderChecks = (
       JSON.parse(placeholderRes.stdout).data as {
@@ -1180,7 +1187,7 @@ module.exports = {
       '<meta property="og:image" content="https://example.com/og-social.png" />',
     )
     writeFileSync(indexHtmlPath, withBranded, 'utf8')
-    const brandedRes = await runCli(['qa', 'seo', '--dir', projectDir, '--json'])
+    const brandedRes = await runCli(['project', 'qa', 'seo', '--dir', projectDir, '--json'])
     expect(brandedRes.exitCode).toBe(EXIT_CODES.OK)
     const brandedEnv = JSON.parse(brandedRes.stdout) as {
       notices: string[]
@@ -1259,7 +1266,7 @@ module.exports = {
     try {
       process.env.AISAAS_PLAYWRIGHT_PATH = mockPwPath
       const res = await runCli([
-        'qa',
+        'project', 'qa',
         'walkthrough',
         '--dir',
         projectDir,
@@ -1308,6 +1315,204 @@ module.exports = {
       if (prevPw === undefined) delete process.env.AISAAS_PLAYWRIGHT_PATH
       else process.env.AISAAS_PLAYWRIGHT_PATH = prevPw
       await new Promise<void>((r) => server.close(() => r()))
+    }
+  })
+})
+
+describe('qa walkthrough warning merge (B10)', () => {
+  const pages = ['/', '/about', '/pricing']
+  const checks = pages.flatMap((path) => [
+    {
+      id: 'visual.mobile_tap_targets' as const,
+      viewport: 'mobile' as const,
+      passed: false,
+      status: 'warn' as const,
+      severity: 'warning' as const,
+      message: `Mobile tap target size warning at 390x844 on ${path}`,
+      details: { path },
+    },
+    {
+      id: 'visual.header_nav_density' as const,
+      viewport: 'desktop' as const,
+      passed: true,
+      status: 'warn' as const,
+      severity: 'warning' as const,
+      message: 'Desktop header nav density is within limit.',
+      details: { path },
+    },
+    {
+      id: 'visual.horizontal_overflow' as const,
+      viewport: 'desktop' as const,
+      passed: true,
+      status: 'pass' as const,
+      severity: 'error' as const,
+      message: 'fits',
+      details: { path },
+    },
+  ])
+
+  it('groups repeated failing warnings by rule with page list, excludes passing warn-status checks, and emits one notice per failing rule', () => {
+    const merged = mergeVisualWarnings(checks)
+    expect(merged.summary).toEqual([
+      {
+        id: 'visual.mobile_tap_targets',
+        count: 3,
+        pages,
+        viewports: ['mobile'],
+        message: 'Mobile tap target size warning at 390x844 on /',
+      },
+    ])
+    expect(merged.notices).toHaveLength(1)
+    expect(merged.notices[0]).toContain('[visual.mobile_tap_targets]')
+    expect(merged.notices[0]).toContain('3 page(s): /, /about, /pricing')
+
+    // Zero failing warnings -> summary & notices must both be empty
+    const passingOnly = mergeVisualWarnings(checks.filter((c) => c.passed))
+    expect(passingOnly.summary).toEqual([])
+    expect(passingOnly.notices).toEqual([])
+  })
+
+  it('keeps a single-page warning notice unchanged', () => {
+    const merged = mergeVisualWarnings([checks[0]!])
+    expect(merged.notices).toEqual([`[visual.mobile_tap_targets] ${checks[0]!.message}`])
+  })
+
+  it('never blames passing pages when the same rule passes on one page and fails on another, and merges multi-viewport repeats on one page', () => {
+    const mixed = mergeVisualWarnings([
+      {
+        id: 'visual.mobile_tap_targets',
+        viewport: 'mobile',
+        passed: true,
+        status: 'warn',
+        severity: 'warning',
+        message: 'Mobile tap targets meet minimum size.',
+        details: { path: '/' },
+      },
+      {
+        id: 'visual.mobile_tap_targets',
+        viewport: 'mobile',
+        passed: false,
+        status: 'warn',
+        severity: 'warning',
+        message: 'Mobile tap target size warning on /pricing',
+        details: { path: '/pricing' },
+      },
+      {
+        id: 'visual.header_nav_density',
+        viewport: 'desktop',
+        passed: false,
+        status: 'warn',
+        severity: 'warning',
+        message: 'Header nav density warning on /',
+        details: { path: '/' },
+      },
+      {
+        id: 'visual.header_nav_density',
+        viewport: 'mobile',
+        passed: false,
+        status: 'warn',
+        severity: 'warning',
+        message: 'Header nav density warning on /',
+        details: { path: '/' },
+      },
+    ])
+    expect(mixed.summary).toEqual([
+      {
+        id: 'visual.mobile_tap_targets',
+        count: 1,
+        pages: ['/pricing'],
+        viewports: ['mobile'],
+        message: 'Mobile tap target size warning on /pricing',
+      },
+      {
+        id: 'visual.header_nav_density',
+        count: 2,
+        pages: ['/'],
+        viewports: ['desktop', 'mobile'],
+        message: 'Header nav density warning on /',
+      },
+    ])
+    expect(mixed.notices).toHaveLength(2)
+    expect(mixed.notices[0]).toBe('[visual.mobile_tap_targets] Mobile tap target size warning on /pricing')
+    expect(mixed.notices[0]).not.toContain('page(s): /')
+    expect(mixed.notices[1]).toContain('repeated 2x on / across desktop, mobile')
+  })
+})
+
+describe('qa smoke scoped thin_play production noindex rule (B10)', () => {
+  it('applies thin_play noindex, follow verification strictly to /games/<slug>/play and not indexable routes', async () => {
+    expect(isExplicitThinPlayRoute('/games/water-sort-alchemy/play')).toBe(true)
+    expect(isExplicitThinPlayRoute('/games/water-sort-alchemy/play/')).toBe(true)
+    expect(isExplicitThinPlayRoute('/games/water-sort-alchemy/')).toBe(false)
+    expect(isExplicitThinPlayRoute('/')).toBe(false)
+
+    expect(robotsPolicy('https://arcade.test/games/water-sort-alchemy/play/', 'production')).toEqual({
+      requireNoindex: true,
+      allowNoindex: true,
+      noindexRule: 'thin_play_route',
+    })
+    expect(robotsPolicy('https://arcade.test/games/water-sort-alchemy/', 'production')).toEqual({
+      requireNoindex: false,
+      allowNoindex: false,
+    })
+
+    const filler = Array.from({ length: 75 }, (_, i) => `gameplay${i}`).join(' ')
+    const makeHtml = (robots: string, canonical: string) =>
+      `<!doctype html><html><head><title>Play Alchemy — Arcade</title><link rel="canonical" href="${canonical}" /><link rel="icon" href="/favicon.svg" /><meta name="robots" content="${robots}" /></head><body><h1>Play Alchemy</h1><p>${filler}</p></body></html>`
+
+    const srv = createServer((req, res) => {
+      const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
+      if (pathname === '/favicon.svg') {
+        res.writeHead(200, { 'content-type': 'image/svg+xml' })
+        res.end('<svg></svg>')
+        return
+      }
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      if (pathname === '/games/water-sort-alchemy/play/') {
+        res.end(makeHtml('noindex, follow', 'https://arcade.test/games/water-sort-alchemy/play/'))
+      } else if (pathname === '/games/bad-index/play/') {
+        res.end(makeHtml('index, follow', 'https://arcade.test/games/bad-index/play/'))
+      } else if (pathname === '/games/bad-nofollow/play/') {
+        res.end(makeHtml('noindex, nofollow', 'https://arcade.test/games/bad-nofollow/play/'))
+      } else {
+        res.end(makeHtml('noindex, follow', 'https://arcade.test/games/water-sort-alchemy/'))
+      }
+    })
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r))
+    try {
+      const addr = srv.address()
+      const port = typeof addr === 'object' && addr ? addr.port : 0
+      const smokeNoindex = async (path: string) => {
+        const res = await runCli([
+          'project', 'qa',
+          'smoke',
+          '--url',
+          `http://127.0.0.1:${port}${path}`,
+          '--env',
+          'production',
+          '--json',
+        ])
+        const parsed = JSON.parse(res.stdout)
+        return {
+          exitCode: res.exitCode,
+          check: parsed.data.checks.find((c: { id: string }) => c.id === 'smoke.noindex'),
+        }
+      }
+
+      const okPlay = await smokeNoindex('/games/water-sort-alchemy/play/')
+      expect(okPlay.check.passed).toBe(true)
+      expect(okPlay.check.message).toContain('thin_play')
+
+      const missingNoindexPlay = await smokeNoindex('/games/bad-index/play/')
+      expect(missingNoindexPlay.check.passed).toBe(false)
+
+      const nofollowPlay = await smokeNoindex('/games/bad-nofollow/play/')
+      expect(nofollowPlay.check.passed).toBe(false)
+
+      const guideWithNoindex = await smokeNoindex('/games/water-sort-alchemy/')
+      expect(guideWithNoindex.check.passed).toBe(false)
+    } finally {
+      await new Promise<void>((r) => srv.close(() => r()))
     }
   })
 })

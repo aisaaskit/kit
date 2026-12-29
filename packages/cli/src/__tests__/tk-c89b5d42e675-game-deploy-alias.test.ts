@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, uti
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { runCli } from '../index.js'
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../../..')
@@ -190,7 +190,7 @@ describe('TK-c89b5d42e675: game pack/policy --all & auto-slug, deploy plan stale
     utimesSync(configPath, now, now)
 
     const plan1 = await runCli(
-      ['deploy', 'plan', '--env', 'sandbox', '--dir', appDir, '--json'],
+      ['project', 'deploy', 'plan', '--env', 'sandbox', '--dir', appDir, '--json'],
       { cwd: appDir, disableTelemetry: true },
     )
     expect(plan1.exitCode, plan1.stdout).toBe(EXIT_CODES.OK)
@@ -212,7 +212,7 @@ describe('TK-c89b5d42e675: game pack/policy --all & auto-slug, deploy plan stale
     // Second deploy plan with no newer source files does NOT rewrite .aisaas/graph.json
     const mtimeAfterFirst = statSync(graphPath).mtimeMs
     const plan2 = await runCli(
-      ['deploy', 'plan', '--env', 'sandbox', '--dir', appDir, '--json'],
+      ['project', 'deploy', 'plan', '--env', 'sandbox', '--dir', appDir, '--json'],
       { cwd: appDir, disableTelemetry: true },
     )
     expect(plan2.exitCode, plan2.stdout).toBe(EXIT_CODES.OK)
@@ -225,13 +225,19 @@ describe('TK-c89b5d42e675: game pack/policy --all & auto-slug, deploy plan stale
     expect(statSync(graphPath).mtimeMs).toBe(mtimeAfterFirst)
   })
 
-  it('aliases `app verify` to `project verify` with a polite notice on stdout envelope and stderr', async () => {
-    const res = await runCli(
+  it('rejects removed `app verify` alias under v0.5.0 zero-compatibility with `project verify` suggestion and runs canonical `project verify`', async () => {
+    const retired = await runCli(
       ['app', 'verify', '--dir', join(REPO_ROOT, 'templates', 'tool-first'), '--json'],
       { cwd: REPO_ROOT, disableTelemetry: true },
     )
-    expect(res.result.envelope.command_id).toBe('project.verify')
-    expect(res.result.envelope.notices.join('\n')).toContain('aisaaskit project verify')
-    expect(res.stderr).toContain('aisaaskit project verify')
+    expect(retired.exitCode).toBe(EXIT_CODES.INVALID_ARGS)
+    expect(retired.result.envelope.error?.code).toBe('UNKNOWN_COMMAND')
+    expect(retired.result.envelope.error?.hint).toContain('aisaaskit project verify')
+
+    const canonical = await runCli(
+      ['project', 'verify', '--dir', join(REPO_ROOT, 'templates', 'tool-first'), '--json'],
+      { cwd: REPO_ROOT, disableTelemetry: true },
+    )
+    expect(canonical.result.envelope.command_id).toBe('project.verify')
   })
 })

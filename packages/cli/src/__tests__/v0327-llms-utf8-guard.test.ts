@@ -1,12 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { checkMachineAndVerificationEndpoints } from '../services/qa.js'
+import { checkMachineAndVerificationEndpoints } from '../services/project/qa/index.js'
 
 describe('UTF-8 charset=utf-8 mojibake guard for /llms.txt and static text assets', () => {
   it('fails /llms.txt containing UTF-8 characters when Content-Type omits charset=utf-8', async () => {
     const mockFetch = (async () =>
-      new Response('# RankCraft — Privacy-First Studio · JSON ⇄ CSV\n', {
+      new Response('# Listvaro — Privacy-First Studio · JSON ⇄ CSV\n', {
         status: 200,
         headers: { 'content-type': 'text/plain' },
       })) as unknown as typeof fetch
@@ -19,7 +19,7 @@ describe('UTF-8 charset=utf-8 mojibake guard for /llms.txt and static text asset
 
   it('passes /llms.txt containing UTF-8 characters when Content-Type includes charset=utf-8', async () => {
     const mockFetch = (async () =>
-      new Response('# RankCraft — Privacy-First Studio · JSON ⇄ CSV\n', {
+      new Response('# Listvaro — Privacy-First Studio · JSON ⇄ CSV\n', {
         status: 200,
         headers: { 'content-type': 'text/plain; charset=utf-8' },
       })) as unknown as typeof fetch

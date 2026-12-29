@@ -1249,3 +1249,151 @@ export function validateHreflangReciprocity(
     issues,
   }
 }
+
+export const DEFAULT_UTF8_STATIC_TEXT_PATHS = [
+  '/llms.txt',
+  '/robots.txt',
+  '/sitemap.xml',
+] as const
+
+export interface StaticTextUtf8HeaderRule {
+  path: string
+  contentType: string
+}
+
+export const STATIC_TEXT_UTF8_HEADER_RULES: readonly StaticTextUtf8HeaderRule[] = [
+  { path: '/llms.txt', contentType: 'text/plain; charset=utf-8' },
+  { path: '/robots.txt', contentType: 'text/plain; charset=utf-8' },
+  { path: '/sitemap.xml', contentType: 'application/xml; charset=utf-8' },
+]
+
+const UTF8_TEXT_MEDIA_TYPES = new Set([
+  'text/plain',
+  'text/html',
+  'text/xml',
+  'text/markdown',
+  'text/css',
+  'application/xml',
+  'application/json',
+])
+
+function defaultContentTypeForStaticPath(pathname?: string): string | undefined {
+  if (!pathname) return undefined
+  const lower = pathname.toLowerCase()
+  if (lower.endsWith('.xml')) return 'application/xml; charset=utf-8'
+  if (lower.endsWith('.txt') || lower.endsWith('.md')) return 'text/plain; charset=utf-8'
+  if (lower.endsWith('.json')) return 'application/json; charset=utf-8'
+  return undefined
+}
+
+/**
+ * Ensures text/xml responses carry `; charset=utf-8` so Cloudflare Workers Static Assets
+ * never serve `/llms.txt`, `/robots.txt`, or `/sitemap.xml` without an explicit UTF-8 charset.
+ */
+export function ensureUtf8TextContentType(response: Response, pathname?: string): Response {
+  const existing = response.headers.get('content-type')
+  if (existing) {
+    if (/;\s*charset\s*=/i.test(existing)) {
+      return response
+    }
+    const mediaType = existing.split(';')[0]?.trim().toLowerCase() ?? ''
+    if (!UTF8_TEXT_MEDIA_TYPES.has(mediaType)) {
+      return response
+    }
+    const headers = new Headers(response.headers)
+    headers.set('content-type', `${existing.trim().replace(/;+\s*$/, '')}; charset=utf-8`)
+    return new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    })
+  }
+
+  const fallback = defaultContentTypeForStaticPath(pathname)
+  if (!fallback) return response
+  const headers = new Headers(response.headers)
+  headers.set('content-type', fallback)
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  })
+}
+
+export interface Utf8StaticTextMiddlewareContext {
+  req: { url: string; path?: string }
+  res: Response
+}
+
+export interface Utf8StaticTextMiddlewareOptions {
+  /** Pathnames to enforce `; charset=utf-8` on (defaults to `/llms.txt`, `/robots.txt`, `/sitemap.xml`). */
+  paths?: readonly string[]
+}
+
+/**
+ * Hono/Fetch-compatible middleware that guarantees `; charset=utf-8` on `/llms.txt`,
+ * `/robots.txt`, and `/sitemap.xml` responses (preventing UTF-8 mojibake on Cloudflare Static Assets).
+ */
+export function createUtf8StaticTextMiddleware(
+  options: Utf8StaticTextMiddlewareOptions = {},
+): (c: Utf8StaticTextMiddlewareContext, next: () => Promise<void>) => Promise<void> {
+  const targetPaths = new Set(
+    (options.paths ?? DEFAULT_UTF8_STATIC_TEXT_PATHS).map((p) =>
+      p.startsWith('/') ? p.toLowerCase() : `/${p.toLowerCase()}`,
+    ),
+  )
+
+  return async (c, next) => {
+    await next()
+    if (!c.res) return
+    let pathname = c.req.path
+    if (!pathname) {
+      try {
+        pathname = new URL(c.req.url, 'https://example.invalid').pathname
+      } catch {
+        return
+      }
+    }
+    if (!targetPaths.has(pathname.toLowerCase())) return
+    c.res = ensureUtf8TextContentType(c.res, pathname)
+  }
+}
+
+function escapeRegExpLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function headersFileHasUtf8RuleForPath(content: string, path: string): boolean {
+  const blockRegex = new RegExp(
+    `^${escapeRegExpLiteral(path)}[ \\t]*\\r?\\n((?:[ \\t]+[^\\r\\n]+\\r?\\n?)*)`,
+    'm',
+  )
+  const match = blockRegex.exec(content)
+  if (!match) return false
+  return /content-type\s*:\s*[^;\r\n]+;\s*charset\s*=\s*utf-8/i.test(match[1])
+}
+
+/**
+ * Generates or idempotently augments a Cloudflare Pages/Workers Static Assets `public/_headers`
+ * file so `/llms.txt`, `/robots.txt`, and `/sitemap.xml` always declare `; charset=utf-8`.
+ */
+export function buildStaticTextUtf8HeadersFile(
+  existingContent = '',
+  rules: readonly StaticTextUtf8HeaderRule[] = STATIC_TEXT_UTF8_HEADER_RULES,
+): string {
+  const normalizedExisting = existingContent.replace(/\r\n/g, '\n')
+  const missingBlocks: string[] = []
+  for (const rule of rules) {
+    if (!headersFileHasUtf8RuleForPath(normalizedExisting, rule.path)) {
+      missingBlocks.push(`${rule.path}\n  Content-Type: ${rule.contentType}`)
+    }
+  }
+  if (missingBlocks.length === 0) {
+    return normalizedExisting.endsWith('\n') || normalizedExisting.length === 0
+      ? normalizedExisting
+      : `${normalizedExisting}\n`
+  }
+  const trimmed = normalizedExisting.trimEnd()
+  const prefix = trimmed.length > 0 ? `${trimmed}\n\n` : ''
+  return `${prefix}${missingBlocks.join('\n\n')}\n`
+}

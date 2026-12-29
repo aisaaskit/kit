@@ -4,7 +4,7 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { runCli } from '../index.js'
 import {
   WALKTHROUGH_GOTO_TIMEOUT_MS,
@@ -14,7 +14,7 @@ import {
   parseWalkthroughRoutes,
   runPlaywrightWalkthrough,
   type VisualLayoutDomSnapshot,
-} from '../services/qa.js'
+} from '../services/project/qa/index.js'
 
 const tempDirs: string[] = []
 function makeTempDir(prefix: string): string {
@@ -59,7 +59,7 @@ describe('v0.2.23 qa.walkthrough --routes scoping, speed caps, and visual DOM gu
     })
 
     it('exposes --routes, --route, selected_routes, and visual_layout_checks in qa.walkthrough schema', async () => {
-      const schemaRes = await runCli(['schema', 'qa walkthrough', '--json'])
+      const schemaRes = await runCli(['schema', 'project qa walkthrough', '--json'])
       expect(schemaRes.exitCode).toBe(EXIT_CODES.OK)
       const parsed = JSON.parse(schemaRes.stdout) as {
         data: {
@@ -218,7 +218,7 @@ module.exports = {
       try {
         process.env.AISAAS_PLAYWRIGHT_PATH = mockPwPath
         const res = await runCli([
-          'qa',
+          'project', 'qa',
           'walkthrough',
           '--dir',
           projectDir,
@@ -254,7 +254,7 @@ module.exports = {
 
         // Also test --route alias
         const aliasRes = await runCli([
-          'qa',
+          'project', 'qa',
           'walkthrough',
           '--dir',
           projectDir,

@@ -3,7 +3,7 @@ import {
   runCompetitorSpy,
   runCompetitorSpyBatch,
   type FetchLike,
-} from '../services/discover.js'
+} from '../services/discover/index.js'
 
 describe('discover spy: pricing page follow-up & SaaS monetization signals (TK-70745b65c5af)', () => {
   it('follows same-origin HTML pricing link (skipping .md) to detect billing providers and SaaS tiers', async () => {

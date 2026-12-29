@@ -3,6 +3,20 @@ name: {{APP_NAME}}
 template: tool-first
 capabilities: [analytics, seo, auth, billing]
 primary_goal: "Deliver an instant, login-free first-paint tool experience with clear SEO/GEO citations and first-party funnel tracking."
+# Optional extensible product-value & outcome contract (customize for your real product;
+# template defaults below point to the isolated starter demo flow).
+outcome_contract:
+  status: template_demo
+  target_persona: "Solo builders and content teams verifying draft readiness before publishing"
+  first_value_action: tool_generated
+  deliverable_artifact: "Deterministic readiness score report with actionable heading, link, and length edits"
+  repeat_usage_event: export_copied
+  paid_trigger_source: upgrade_intent
+  paid_outcome_event: payment_confirmed
+  demo_fallback:
+    enabled: true
+    funnel_id: core_tool
+    events: [tool_generated, demo_paid, csv_exported]
 autonomy:
   level: A2
   pull_interval_seconds: 120
@@ -13,8 +27,11 @@ autonomy:
     require_independent_verify: true
     allow_schema_migrations: false
 funnels:
+  # Isolated template demo fallback funnel — replace with product-specific value events
+  # and keep outcome_contract + shared/tracking.ts aligned.
   - id: core_tool
-    name: "Core Tool Activation Funnel"
+    name: "Core Tool Activation Funnel (Demo Fallback)"
+    scope: demo_fallback
     events: [page_engaged, tool_started, tool_generated, signed_in, upgrade_intent, demo_paid, csv_exported]
 guardrails:
   - zero_login_wall_public_entry

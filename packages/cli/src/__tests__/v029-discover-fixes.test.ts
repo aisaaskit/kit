@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { runCli } from '../index.js'
 import {
   assessSerpQuality,
@@ -22,7 +22,7 @@ import {
   tokenizeSeedForPain,
   type FetchLike,
   type SerpResultItem,
-} from '../services/discover.js'
+} from '../services/discover/index.js'
 
 const tempDirs: string[] = []
 
@@ -772,8 +772,8 @@ describe('v0.2.9 discover quality fixes', () => {
       expect(pain.filtered_irrelevant_count).toBe(3)
       expect(pain.total).toBe(2)
       expect(pain.signals.map((s) => s.url)).toEqual([
-        'https://github.com/merchant-ops/gmc-catalog-feed-checker',
         'https://github.com/Shopify/google-channel/issues/901',
+        'https://github.com/merchant-ops/gmc-catalog-feed-checker',
       ])
       expect(pain.signals.some((s) => s.url.includes('Major-project-list'))).toBe(false)
       expect(pain.signals.some((s) => s.url.includes('podcast-app/player'))).toBe(false)

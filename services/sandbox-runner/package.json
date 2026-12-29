@@ -1,0 +1,51 @@
+{
+  "name": "@aisaaskit/sandbox-runner",
+  "version": "0.7.9",
+  "description": "Zero-dependency HTTP and SSE code-execution sandbox runner with Linux bubblewrap (bwrap) namespace isolation for @aisaaskit/agent",
+  "type": "module",
+  "bin": {
+    "aisaaskit-sandbox-runner": "./dist/cli.js",
+    "aisaas-sandbox-runner": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "start": "node ./dist/cli.js",
+    "prepublishOnly": "pnpm run build && node ../../scripts/assert-clean-publish.mjs"
+  },
+  "devDependencies": {
+    "@aisaaskit/agent": "workspace:*",
+    "@aisaaskit/kit": "workspace:*",
+    "@types/node": "^22.12.0",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1"
+  },
+  "files": [
+    "dist",
+    "!dist/**/*.map",
+    "README.md"
+  ],
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "homepage": "https://aisaaskit.app",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aisaaskit/kit.git",
+    "directory": "services/sandbox-runner"
+  },
+  "bugs": {
+    "url": "https://github.com/aisaaskit/kit/issues"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  }
+}

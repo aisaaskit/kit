@@ -1,20 +1,51 @@
+import { useEffect, useState } from 'react'
 import { Card, CardContent, CardHeader, CardTitle } from '../components/ui/card'
 import { useAuth } from '../lib/auth'
 import { cn } from '../lib/cn'
 import { Link, useRouter } from '../lib/router'
 import { tracker } from '../lib/tracker'
 
-function sanitizeNext(raw: string | null): string {
-  if (!raw || !raw.startsWith('/') || raw.startsWith('//')) return '/account'
-  return raw
+export function sanitizeNext(raw: string | null): string {
+  if (!raw || /[\u0000-\u001f\u007f]/.test(raw)) return '/account'
+  const trimmed = raw.trim()
+  if (
+    !trimmed.startsWith('/') ||
+    trimmed.startsWith('//') ||
+    trimmed.includes('\\')
+  ) {
+    return '/account'
+  }
+  const lower = trimmed.toLowerCase()
+  if (
+    lower === '/login' ||
+    lower.startsWith('/login?') ||
+    lower.startsWith('/login/') ||
+    lower.startsWith('/login#')
+  ) {
+    return '/account'
+  }
+  try {
+    const parsed = new URL(trimmed, 'https://a.invalid')
+    if (parsed.origin !== 'https://a.invalid') return '/account'
+    const parsedPath = parsed.pathname.toLowerCase()
+    if (parsedPath === '/login' || parsedPath.startsWith('/login/')) return '/account'
+  } catch {
+    return '/account'
+  }
+  return trimmed
 }
 
 export function LoginPage() {
   const { search } = useRouter()
   const { authenticated, googleConfigured, loading } = useAuth()
+  const [hydrated, setHydrated] = useState(false)
+  useEffect(() => {
+    setHydrated(true)
+  }, [])
   const params = new URLSearchParams(search)
   const nextPath = sanitizeNext(params.get('next'))
   const googleHref = `/api/auth/google?next=${encodeURIComponent(nextPath)}&visitor=${encodeURIComponent(tracker.visitorId)}`
+  const showPreparing = hydrated && loading
 
   return (
     <section className="mt-4 grid grid-cols-1 gap-8 md:grid-cols-12 items-start">
@@ -82,9 +113,10 @@ export function LoginPage() {
             id="google-signin-btn"
             href={!loading && googleConfigured ? googleHref : undefined}
             aria-disabled={loading || !googleConfigured ? 'true' : undefined}
+            aria-busy={showPreparing ? 'true' : undefined}
             tabIndex={loading || !googleConfigured ? -1 : undefined}
             className={cn(
-              'inline-flex w-full items-center justify-center gap-2.5 rounded-lg border border-zinc-200 bg-white px-4 py-2.5 text-sm font-semibold text-zinc-950 no-underline shadow-2xs transition-colors hover:border-zinc-900 hover:bg-zinc-50',
+              'inline-flex min-h-[42px] w-full items-center justify-center gap-2.5 rounded-lg border border-zinc-200 bg-white px-4 py-2.5 text-sm font-semibold text-zinc-950 no-underline shadow-2xs transition-colors hover:border-zinc-900 hover:bg-zinc-50',
               (loading || !googleConfigured) && 'opacity-55 pointer-events-none',
             )}
           >
@@ -106,7 +138,7 @@ export function LoginPage() {
                 d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.98 3.09c.95-2.85 3.6-4.96 6.73-4.96z"
               />
             </svg>
-            <span>Continue with Google</span>
+            <span>{hydrated && loading ? 'Preparing Google Sign-In…' : 'Continue with Google'}</span>
           </a>
 
           <p id="login-status" role="status" aria-live="polite" className="m-0 min-h-5 text-sm text-red-700" />

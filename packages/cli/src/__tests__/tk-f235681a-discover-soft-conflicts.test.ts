@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   checkPortfolioCollisions,
   detectSerpCompetitorSoftConflicts,
-} from '../services/discover.js'
+} from '../services/discover/index.js'
 
 async function withConsoleEnv<T>(fn: () => Promise<T>): Promise<T> {
   const prevUrl = process.env.AISAAS_CONSOLE_URL
@@ -23,37 +23,37 @@ async function withConsoleEnv<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
-const SHOPGUARD_WIKI_MD = `---
-slug: site/shopguard
+const DTCSHIELD_WIKI_MD = `---
+slug: site/dtcshield
 page_type: site
 domain: ecommerce_dtc
 ---
-# ShopGuard (\`shopguard.com\`) 站点档案
+# DTCShield (\`dtcshield.com\`) 站点档案
 
 - **最高 ROI 蓝海词**：\`supplement facts label maker\`（5,400/月，KD 3）、\`supplement facts label template\`（1,000/月，KD 4）、\`supplement facts label generator\`（720/月，KD 16）、\`structure function claims\`（590/月）、\`recipal\` 竞品对比词（60,500/月）。
 - 已落地 \`010-credits-ledger.sql\` 与 \`?embed=1\`。
 `
 
 const NTS_WIKI_MD = `---
-slug: site/worksheetlab
+slug: site/nametracingsheets
 page_type: site
 domain: education
 ---
-# Name Tracing Sheets (\`worksheetlab.com\`) 站点档案
+# Name Tracing Sheets (\`nametracingsheets.com\`) 站点档案
 
 - 核心目标词：\`name tracing worksheet\`、\`cursive name tracing\`、\`preschool name tracing sheets\`。
 `
 
 describe('TK-f235681a: discover brief soft_conflicts (Wiki site/* + fleet tracked keywords & competitors)', () => {
-  it('flags shopguard semantic overlap for "nutrition facts label generator" even when AppGraph routes do not match', async () => {
+  it('flags dtcshield semantic overlap for "nutrition facts label generator" even when AppGraph routes do not match', async () => {
     const mockFetch = async (url: string | URL) => {
       const u = String(url)
       if (u.endsWith('/v1/control/projects')) {
         return new Response(
           JSON.stringify({
             projects: [
-              { project_id: 'shopguard', name: 'ShopGuard', domain: 'shopguard.com' },
-              { project_id: 'nts', name: 'Name Tracing Sheets', domain: 'worksheetlab.com' },
+              { project_id: 'dtcshield', name: 'DTCShield', domain: 'dtcshield.com' },
+              { project_id: 'nts', name: 'Name Tracing Sheets', domain: 'nametracingsheets.com' },
             ],
           }),
           { status: 200 },
@@ -64,14 +64,14 @@ describe('TK-f235681a: discover brief soft_conflicts (Wiki site/* + fleet tracke
           JSON.stringify({
             pages: [
               {
-                slug: 'site/shopguard',
+                slug: 'site/dtcshield',
                 page_type: 'site',
-                title: 'ShopGuard (shopguard.com) 站点档案',
+                title: 'DTCShield (dtcshield.com) 站点档案',
                 summary: '补剂合规扫描器与 Supplement Facts 标签生成器',
-                markdown: SHOPGUARD_WIKI_MD,
+                markdown: DTCSHIELD_WIKI_MD,
               },
               {
-                slug: 'site/worksheetlab',
+                slug: 'site/nametracingsheets',
                 page_type: 'site',
                 title: 'Name Tracing Sheets 站点档案',
                 summary: '零登录幼教描红生成器',
@@ -82,7 +82,7 @@ describe('TK-f235681a: discover brief soft_conflicts (Wiki site/* + fleet tracke
           { status: 200 },
         )
       }
-      if (u.includes('/v1/projects/shopguard/environments/production/seo')) {
+      if (u.includes('/v1/projects/dtcshield/environments/production/seo')) {
         return new Response(
           JSON.stringify({
             top_queries: [
@@ -92,7 +92,7 @@ describe('TK-f235681a: discover brief soft_conflicts (Wiki site/* + fleet tracke
             openseo: {
               geo_intelligence: {
                 competitors: [
-                  { domain: 'shopguard.com', name: 'ShopGuard', own: true },
+                  { domain: 'dtcshield.com', name: 'DTCShield', own: true },
                   { domain: 'recipal.com', name: 'ReciPal', own: false },
                 ],
               },
@@ -122,14 +122,14 @@ describe('TK-f235681a: discover brief soft_conflicts (Wiki site/* + fleet tracke
       expect(res.wiki_sites_checked).toBe(2)
       expect(res.tracked_keywords_checked).toBe(2)
 
-      const wikiHit = res.soft_conflicts.find((c) => c.site === 'shopguard' && c.source === 'wiki_site')
+      const wikiHit = res.soft_conflicts.find((c) => c.site === 'dtcshield' && c.source === 'wiki_site')
       expect(wikiHit).toBeDefined()
       expect(wikiHit?.match_type).toBe('semantic_keyword')
       expect(wikiHit?.matched_terms).toContain('supplement facts label maker')
       expect(wikiHit?.shared_tokens).toEqual(expect.arrayContaining(['facts', 'label']))
       expect(wikiHit?.overlap_score).toBeGreaterThanOrEqual(70)
 
-      const kwHit = res.soft_conflicts.find((c) => c.site === 'shopguard' && c.source === 'tracked_keyword')
+      const kwHit = res.soft_conflicts.find((c) => c.site === 'dtcshield' && c.source === 'tracked_keyword')
       expect(kwHit).toBeDefined()
       expect(kwHit?.matched_terms).toContain('supplement facts label panel')
       expect(kwHit?.shared_tokens).toEqual(expect.arrayContaining(['facts', 'label']))
@@ -149,7 +149,7 @@ describe('TK-f235681a: discover brief soft_conflicts (Wiki site/* + fleet tracke
       if (u.endsWith('/v1/control/projects')) {
         return new Response(
           JSON.stringify({
-            projects: [{ project_id: 'shopguard', name: 'ShopGuard', domain: 'shopguard.com' }],
+            projects: [{ project_id: 'dtcshield', name: 'DTCShield', domain: 'dtcshield.com' }],
           }),
           { status: 200 },
         )
@@ -159,18 +159,18 @@ describe('TK-f235681a: discover brief soft_conflicts (Wiki site/* + fleet tracke
           JSON.stringify({
             pages: [
               {
-                slug: 'site/shopguard',
+                slug: 'site/dtcshield',
                 page_type: 'site',
-                title: 'ShopGuard',
+                title: 'DTCShield',
                 summary: 'Supplement compliance',
-                markdown: SHOPGUARD_WIKI_MD,
+                markdown: DTCSHIELD_WIKI_MD,
               },
             ],
           }),
           { status: 200 },
         )
       }
-      if (u.includes('/v1/projects/shopguard/environments/production/seo')) {
+      if (u.includes('/v1/projects/dtcshield/environments/production/seo')) {
         return new Response(
           JSON.stringify({
             top_queries: [],
@@ -188,12 +188,13 @@ describe('TK-f235681a: discover brief soft_conflicts (Wiki site/* + fleet tracke
 
     await withConsoleEnv(async () => {
       const res = await checkPortfolioCollisions('recipal alternative', mockFetch as typeof fetch)
-      expect(res.soft_conflicts.some((c) => c.site === 'shopguard' && c.match_type === 'competitor_overlap')).toBe(
+      expect(res.soft_conflicts.some((c) => c.site === 'dtcshield' && c.match_type === 'competitor_overlap')).toBe(
         true,
       )
-      expect(res.soft_conflicts.some((c) => c.source === 'wiki_site' && c.matched_terms.includes('recipal'))).toBe(
-        true,
-      )
+      // Single backtick token in Wiki no longer triggers 85-pt competitor_overlap false positives
+      expect(
+        res.soft_conflicts.some((c) => c.source === 'wiki_site' && c.match_type === 'competitor_overlap'),
+      ).toBe(false)
       expect(
         res.soft_conflicts.some((c) => c.source === 'tracked_competitor' && c.matched_terms.includes('recipal.com')),
       ).toBe(true)
@@ -208,12 +209,12 @@ describe('TK-f235681a: discover brief soft_conflicts (Wiki site/* + fleet tracke
         { domain: 'reddit.com', url: 'https://www.reddit.com/r/foodscience' },
       ],
       [
-        { site: 'shopguard', domain: 'recipal.com', name: 'ReciPal' },
-        { site: 'shopguard', domain: 'fda.gov', name: 'FDA' },
+        { site: 'dtcshield', domain: 'recipal.com', name: 'ReciPal' },
+        { site: 'dtcshield', domain: 'fda.gov', name: 'FDA' },
       ],
     )
     expect(hits).toHaveLength(1)
-    expect(hits[0]?.site).toBe('shopguard')
+    expect(hits[0]?.site).toBe('dtcshield')
     expect(hits[0]?.source).toBe('tracked_competitor')
     expect(hits[0]?.matched_terms).toEqual(['recipal.com'])
   })
@@ -224,7 +225,7 @@ describe('TK-f235681a: discover brief soft_conflicts (Wiki site/* + fleet tracke
       if (u.endsWith('/v1/control/projects')) {
         return new Response(
           JSON.stringify({
-            projects: [{ project_id: 'chaos', name: 'Alchemix', domain: 'alchemix.com' }],
+            projects: [{ project_id: 'chaos', name: 'Chaoschemy', domain: 'chaoschemy.com' }],
           }),
           { status: 200 },
         )
@@ -245,6 +246,68 @@ describe('TK-f235681a: discover brief soft_conflicts (Wiki site/* + fleet tracke
       expect(res.checked).toBe(true)
       expect(res.conflicts).toContain('chaos:/water-sort-solver')
       expect(res.soft_conflicts).toEqual([])
+    })
+  })
+
+  it('matches tracked_queries from Console portfolio-snapshot and core_keywords frontmatter from Chinese site/* dossiers', async () => {
+    const mockFetch = async (url: string | URL) => {
+      const u = String(url)
+      if (u.includes('/v1/control/opportunities/portfolio-snapshot')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            projects: [{ project_id: 'dtcshield', name: 'DTCShield', domain: 'dtcshield.com' }],
+            wiki_site_pages: [
+              {
+                slug: 'site/dtcshield',
+                page_type: 'site',
+                title: 'DTCShield (dtcshield.com) 站点档案：FDA / FTC 补剂合规扫描器',
+                summary: '面向独立站与补剂品牌的 FDA/FTC/Meta 合规自查工具。',
+                markdown: [
+                  '---',
+                  'slug: site/dtcshield',
+                  'page_type: site',
+                  'core_keywords:',
+                  '  - shopify compliance checker',
+                  '  - supplement facts label maker',
+                  '  - meta ad compliance scanner',
+                  '---',
+                  '',
+                  '# DTCShield 中文站点档案',
+                ].join('\n'),
+              },
+            ],
+            graphs_by_project: {},
+            seo_by_project: {
+              dtcshield: {
+                tracked_queries: [
+                  { query: 'fda warning letter dietary supplement', clicks: 2, impressions: 40 },
+                ],
+                competitors: [],
+              },
+            },
+            zero_revenue_prod_sites_count: 5,
+          }),
+          { status: 200 },
+        )
+      }
+      return new Response('Not Found', { status: 404 })
+    }
+
+    await withConsoleEnv(async () => {
+      const fmHit = await checkPortfolioCollisions('shopify compliance checker', mockFetch as typeof fetch)
+      expect(
+        fmHit.soft_conflicts.some(
+          (c) => c.site === 'dtcshield' && c.source === 'wiki_site' && c.overlap_score >= 80,
+        ),
+      ).toBe(true)
+
+      const tqHit = await checkPortfolioCollisions('fda dietary supplement warning', mockFetch as typeof fetch)
+      expect(
+        tqHit.soft_conflicts.some(
+          (c) => c.site === 'dtcshield' && c.source === 'tracked_keyword' && c.overlap_score >= 75,
+        ),
+      ).toBe(true)
     })
   })
 })

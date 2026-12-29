@@ -1,0 +1,9 @@
+*
+!tsconfig.base.json
+!services/sandbox-runner/package.json
+!services/sandbox-runner/tsconfig.json
+!services/sandbox-runner/src/**
+services/sandbox-runner/src/__tests__
+**/__tests__/**
+**/*.test.*
+**/*.spec.*

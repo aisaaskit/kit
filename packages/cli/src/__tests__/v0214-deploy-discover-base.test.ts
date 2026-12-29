@@ -4,13 +4,13 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { EXIT_CODES } from '@aisaaskit/core/contracts'
+import { EXIT_CODES } from '@aisaaskit/contracts'
 import { runCli } from '../index.js'
 import {
   DEPLOY_ASSET_PROBE_CONCURRENCY,
   DEPLOY_ASSET_PROBE_MAX_ASSETS,
   extractAllSameOriginStaticAssets,
-} from '../services/deploy.js'
+} from '../services/project/deploy/index.js'
 import {
   PAIN_SIGNAL_MAX_DISPLAY_TITLE_CHARS,
   PAIN_SIGNAL_MAX_RAW_TITLE_CHARS,
@@ -19,7 +19,7 @@ import {
   normalizePainSignalTitle,
   runPainMining,
   type FetchLike,
-} from '../services/discover.js'
+} from '../services/discover/index.js'
 
 const tempDirs: string[] = []
 function makeTempDir(prefix: string): string {
@@ -119,7 +119,7 @@ describe('TK-88aa7cd6aa9a: deploy verify probes ALL unique same-origin static as
     try {
       process.env.AISAAS_VERIFY_MAX_ATTEMPTS = '1'
       const res = await runCli([
-        'deploy',
+        'project', 'deploy',
         'verify',
         '--env',
         'sandbox',
@@ -220,7 +220,7 @@ describe('TK-88aa7cd6aa9a: deploy verify probes ALL unique same-origin static as
     try {
       process.env.AISAAS_VERIFY_MAX_ATTEMPTS = '1'
       const res = await runCli([
-        'deploy',
+        'project', 'deploy',
         'verify',
         '--env',
         'sandbox',

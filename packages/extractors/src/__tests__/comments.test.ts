@@ -197,6 +197,22 @@ describe('comment exporters & spam detector', () => {
 
     expect(isLikelySpamComment({ id: 's1', text: 'WhatsApp me for crypto signals', likes: 0, replies: 0 })).toBe(true)
     expect(isLikelySpamComment({ id: 's2', text: '@a @b @c', likes: 0, replies: 0 })).toBe(true)
+    expect(
+      isLikelySpamComment({
+        id: 's3',
+        text: 'Buy now https://s1.example/a https://s2.example/b https://s3.example/c',
+        likes: 0,
+        replies: 0,
+      }),
+    ).toBe(true)
+    expect(
+      isLikelySpamComment({
+        id: 'ok2',
+        text: 'Compare https://a.example/1 and https://b.example/2',
+        likes: 1,
+        replies: 0,
+      }),
+    ).toBe(false)
     expect(isLikelySpamComment({ id: 'ok', text: 'Where can I buy this?', likes: 1, replies: 0 })).toBe(false)
   })
 })

@@ -1,0 +1,39 @@
+id: aisaaskit-loop-qa
+version: 3.0.1
+layer: L1
+role_group: platform_ops
+stage: Ops (Loop 1)
+kind: workflow
+loop_id: L1_saas_qa_repair
+work_order_type: bug
+default_autonomy: A2
+summary: Closed-Loop 1 (L1_saas_qa_repair) orchestrator for single-site functional walkthrough, defect triage, isolated worktree repair, independent Sandbox verification, and A1-A4 governed release
+triggers:
+  categories: [bug, qa, repair, walkthrough]
+  symptoms: [walkthrough_failed, functional_defect, regression, billing_bug, oauth_failed, paid_but_not_activated]
+requires:
+  skills:
+    - aisaaskit-intake-triage
+    - aisaaskit-platform-evolve
+    - aisaaskit-project-walkthrough
+  commands:
+    - project.graph.diff
+    - project.verify
+    - project.qa.walkthrough
+    - ops.ticket.list
+    - ops.cron.list
+    - ops.cron.pause
+    - ops.cron.resume
+    - ops.cron.run
+    - skill.resolve
+    - project.deploy.plan
+    - project.deploy.push
+    - console.cred.exec
+  permissions: [workspace.write, qa.run, deploy.plan, dashboard.read]
+  permission_map:
+    workspace.read: workspace.write
+  step_permissions:
+    project.deploy.push: [deploy.push]
+    ops.cron.pause: [dashboard.write]
+    ops.cron.resume: [dashboard.write]
+    ops.cron.run: [dashboard.write]

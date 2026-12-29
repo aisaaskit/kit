@@ -1,12 +1,15 @@
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
-import { delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import {
+  compareSemver as compareFullSemver,
   EXIT_CODES,
+  parseSemver as parseFullSemver,
   PluginManifestSchema,
   type CommandSpec,
   type PluginManifest,
-} from '@aisaaskit/core/contracts'
+} from '@aisaaskit/contracts'
+import { getStringFlag } from './argv.js'
 import { CLI_API_VERSION, RESERVED_TOP_LEVEL_TOKENS } from './constants.js'
 import { CliExecutionError, okResult } from './envelope.js'
 import {
@@ -15,6 +18,76 @@ import {
   type PluginStatusEntry,
 } from './registry.js'
 import { parseYaml } from './yaml.js'
+
+export type OfficialPluginKind = 'platform_ops'
+
+export interface OfficialCliPluginMeta {
+  readonly domain: string
+  readonly service: string
+  readonly kind: OfficialPluginKind
+  readonly plugin_id: string
+  readonly package_name: string
+  readonly install_command: string
+  readonly sdk_packages: readonly string[]
+  readonly skill_id: string
+  readonly summary: string
+  readonly short_summary: string
+}
+
+export const OFFICIAL_CLI_PLUGINS: readonly OfficialCliPluginMeta[] = [
+  {
+    domain: 'ops patrol',
+    service: 'ops.patrol',
+    kind: 'platform_ops',
+    plugin_id: 'aisaaskit-plugin-patrol',
+    package_name: '@aisaaskit/plugin-patrol',
+    install_command: 'aisaaskit plugin install patrol',
+    sdk_packages: [],
+    skill_id: 'aisaaskit-platform-evolve',
+    summary:
+      'Autonomous patrol daemon, pipeline runs, LoopLogs, agent worker pool/locks, evals, and evolution',
+    short_summary: 'Autonomous patrol daemon & loops',
+  },
+] as const
+
+export function resolveSubNamespacePlugin(
+  positionals: readonly string[],
+): OfficialCliPluginMeta | undefined {
+  if (positionals.length < 2) return undefined
+  const lowered = positionals.map((t) => t.trim().toLowerCase())
+  return OFFICIAL_CLI_PLUGINS.find((p) => {
+    if (!p.service.includes('.')) return false
+    const segments = p.service.split('.')
+    return (
+      lowered.length >= segments.length &&
+      segments.every((seg, idx) => lowered[idx] === seg)
+    )
+  })
+}
+
+export const resolvePlatformSubPlugin = resolveSubNamespacePlugin
+
+export function resolveOfficialPlugin(
+  nameOrDomain: string | undefined | null,
+): OfficialCliPluginMeta | undefined {
+  if (typeof nameOrDomain !== 'string') return undefined
+  const normalized = nameOrDomain.trim().toLowerCase()
+  if (!normalized) return undefined
+  return OFFICIAL_CLI_PLUGINS.find((p) => {
+    const shortName = p.service.includes('.') ? p.service.split('.').at(-1)! : p.domain
+    return (
+      p.domain.toLowerCase() === normalized ||
+      p.service.toLowerCase() === normalized ||
+      shortName === normalized ||
+      p.package_name.toLowerCase() === normalized ||
+      p.plugin_id.toLowerCase() === normalized ||
+      `plugin-${shortName}` === normalized ||
+      `aisaaskit-plugin-${shortName}` === normalized ||
+      `aisaas-plugin-${shortName}` === normalized ||
+      (shortName === 'patrol' && normalized === 'patrol-loop')
+    )
+  })
+}
 
 const SQLITE_WARNING_FILTER_INSTALLED = Symbol.for(
   '@aisaaskit/cli.sqliteExperimentalWarningFilterInstalled',
@@ -82,6 +155,186 @@ export function buildPluginChildNodeOptions(
   return current
     ? `${current} ${DISABLE_EXPERIMENTAL_WARNING_FLAG}`
     : DISABLE_EXPERIMENTAL_WARNING_FLAG
+}
+
+function readPluginMetaFromDir(
+  pluginDir: string,
+): { pluginId: string | null; version: string | null } {
+  for (const manifestName of ['manifest.yaml', 'manifest.json', 'plugin.json']) {
+    const manifestPath = join(pluginDir, manifestName)
+    if (!existsSync(manifestPath)) continue
+    try {
+      const content = readFileSync(manifestPath, 'utf8')
+      if (manifestName.endsWith('.json')) {
+        const parsed = JSON.parse(content) as { plugin_id?: unknown; version?: unknown }
+        const pluginId =
+          typeof parsed.plugin_id === 'string' && parsed.plugin_id.trim()
+            ? parsed.plugin_id.trim()
+            : null
+        const version =
+          typeof parsed.version === 'string' && parsed.version.trim()
+            ? parsed.version.trim()
+            : null
+        if (pluginId || version) return { pluginId, version }
+      } else {
+        const idMatch = /^\s*plugin_id\s*:\s*['"]?([^'"\r\n#]+)['"]?/m.exec(content)
+        const verMatch = /^\s*version\s*:\s*['"]?([^'"\r\n#]+)['"]?/m.exec(content)
+        const pluginId = idMatch?.[1]?.trim() || null
+        const version = verMatch?.[1]?.trim() || null
+        if (pluginId || version) return { pluginId, version }
+      }
+    } catch {
+      // ignore unreadable/malformed manifest here; plugin loader handles reporting
+    }
+  }
+  return { pluginId: null, version: null }
+}
+
+function isNestedWrapperScopeDir(scopeDir: string): boolean {
+  if (basename(scopeDir) !== '@aisaaskit') return false
+  const innerNodeModules = dirname(scopeDir)
+  if (basename(innerNodeModules) !== 'node_modules') return false
+  const wrapperDir = dirname(innerNodeModules)
+  const outerParent = dirname(wrapperDir)
+  return (
+    basename(outerParent) === 'node_modules' ||
+    (basename(outerParent).startsWith('@') && basename(dirname(outerParent)) === 'node_modules')
+  )
+}
+
+export function collectSiblingScopeDirs(binDir: string): string[] {
+  const dirs: string[] = []
+  const addScope = (dirPath: string) => {
+    const resolved = resolve(dirPath)
+    if (!dirs.includes(resolved)) dirs.push(resolved)
+  }
+
+  const inspectBinDir = (baseBinDir: string) => {
+    // 1. Direct sibling scope dir: <prefix>/lib/node_modules/@aisaaskit (or packages/ in monorepo)
+    const scopeDir = resolve(baseBinDir, '..', '..')
+    addScope(scopeDir)
+
+    // 2. Nested under wrapper package (e.g. <prefix>/lib/node_modules/aisaaskit/node_modules/@aisaaskit/cli/dist):
+    //    also check outer <prefix>/lib/node_modules/@aisaaskit for globally installed @aisaaskit/plugin-* packages.
+    if (basename(scopeDir) === '@aisaaskit') {
+      const innerNodeModules = dirname(scopeDir)
+      if (basename(innerNodeModules) === 'node_modules') {
+        const wrapperDir = dirname(innerNodeModules)
+        const outerParent = dirname(wrapperDir)
+        if (basename(outerParent) === 'node_modules') {
+          addScope(resolve(outerParent, '@aisaaskit'))
+        } else if (
+          basename(outerParent).startsWith('@') &&
+          basename(dirname(outerParent)) === 'node_modules'
+        ) {
+          addScope(resolve(dirname(outerParent), '@aisaaskit'))
+        }
+      }
+    }
+
+    // 3. pnpm virtual store layout (e.g. <root>/node_modules/.pnpm/@aisaaskit+cli@0.4.2/node_modules/@aisaaskit/cli/dist):
+    //    walk ancestors to locate <root>/node_modules/.pnpm and also inspect <root>/node_modules/@aisaaskit
+    //    and <root>/node_modules/.pnpm/node_modules/@aisaaskit.
+    let current = resolve(baseBinDir)
+    while (true) {
+      const parent = dirname(current)
+      if (basename(current) === '.pnpm' && basename(parent) === 'node_modules') {
+        addScope(resolve(parent, '@aisaaskit'))
+        addScope(resolve(current, 'node_modules', '@aisaaskit'))
+      }
+      if (parent === current) break
+      current = parent
+    }
+  }
+
+  const resolvedBinDir = resolve(binDir)
+  inspectBinDir(resolvedBinDir)
+  try {
+    const realBinDir = realpathSync(resolvedBinDir)
+    if (realBinDir !== resolvedBinDir) {
+      inspectBinDir(realBinDir)
+    }
+  } catch {
+    // ignore if binDir does not exist on disk
+  }
+
+  return dirs
+}
+
+export function discoverSiblingScopedPlugins(binDir: string): string[] {
+  const scopeDirs = collectSiblingScopeDirs(binDir)
+  const discovered: string[] = []
+  const seenRealPaths = new Set<string>()
+  const byPluginId = new Map<
+    string,
+    { index: number; version: string | null; isNestedWrapper: boolean }
+  >()
+
+  for (const scopeDir of scopeDirs) {
+    const isNestedWrapper = isNestedWrapperScopeDir(scopeDir)
+    try {
+      if (!existsSync(scopeDir) || !statSync(scopeDir).isDirectory()) continue
+      for (const entry of readdirSync(scopeDir).sort()) {
+        if (!entry.startsWith('plugin-')) continue
+        const candidate = resolve(scopeDir, entry)
+        let st
+        try {
+          st = statSync(candidate)
+        } catch {
+          continue
+        }
+        if (!st.isDirectory()) continue
+
+        let realCandidate = candidate
+        try {
+          realCandidate = realpathSync(candidate)
+        } catch {
+          // keep resolved candidate path
+        }
+        if (seenRealPaths.has(realCandidate)) continue
+
+        const { pluginId, version } = readPluginMetaFromDir(candidate)
+        if (pluginId) {
+          const existing = byPluginId.get(pluginId)
+          if (existing !== undefined) {
+            const hasBothSemver =
+              Boolean(version && parseFullSemver(version)) &&
+              Boolean(existing.version && parseFullSemver(existing.version))
+            const cmp = hasBothSemver
+              ? compareFullSemver(version!, existing.version!)
+              : version && !existing.version
+                ? 1
+                : !version && existing.version
+                  ? -1
+                  : 0
+            const shouldPreferCandidate =
+              cmp > 0 || (cmp === 0 && existing.isNestedWrapper && !isNestedWrapper)
+            if (shouldPreferCandidate) {
+              seenRealPaths.add(realCandidate)
+              discovered[existing.index] = candidate
+              byPluginId.set(pluginId, {
+                index: existing.index,
+                version,
+                isNestedWrapper,
+              })
+            }
+            continue
+          }
+        }
+
+        seenRealPaths.add(realCandidate)
+        const idx = discovered.length
+        discovered.push(candidate)
+        if (pluginId) {
+          byPluginId.set(pluginId, { index: idx, version, isNestedWrapper })
+        }
+      }
+    } catch {
+      // ignore unreadable scope directory
+    }
+  }
+
+  return discovered
 }
 
 export interface DiscoveredPlugin {
@@ -385,8 +638,20 @@ function validateAndLoadSinglePlugin(
     )
   }
 
-  // 2. Service ownership & reserved built-in collision check (1 plugin = 1 top-level service)
-  if (RESERVED_TOP_LEVEL_TOKENS.has(manifest.service) || registry.getServiceOwner(manifest.service)) {
+  // 2. Service ownership & reserved built-in collision check (top-level domain or scoped dotted sub-namespace)
+  const serviceSegments = manifest.service.split('.')
+  const isScopedNamespace = serviceSegments.length > 1
+  if (isScopedNamespace) {
+    const conflictOwner = registry.hasSubNamespaceConflict(manifest.service, manifest.plugin_id)
+    if (conflictOwner) {
+      return reject(
+        `Service collision: sub-namespace "${manifest.service}" is already owned by "${conflictOwner}".`,
+      )
+    }
+  } else if (
+    RESERVED_TOP_LEVEL_TOKENS.has(manifest.service) ||
+    registry.getServiceOwner(manifest.service)
+  ) {
     const owner = registry.getServiceOwner(manifest.service) ?? 'builtin'
     return reject(
       `Service collision: top-level service "${manifest.service}" is already owned by "${owner}".`,
@@ -438,8 +703,11 @@ function validateAndLoadSinglePlugin(
       return reject((err as Error).message)
     }
 
-    // Strict namespace check: every command path MUST start with manifest.service
-    if (spec.path[0] !== manifest.service) {
+    // Strict namespace check: every command path MUST start with manifest.service segment(s)
+    const matchesNamespace =
+      spec.path.length >= serviceSegments.length &&
+      serviceSegments.every((seg, idx) => spec.path[idx] === seg)
+    if (!matchesNamespace) {
       return reject(
         `Namespace escape: command "${spec.id}" declares path "${spec.path.join(' ')}" outside owned service "${manifest.service}".`,
       )
@@ -455,10 +723,16 @@ function validateAndLoadSinglePlugin(
     seenPaths.add(pathKey)
   }
 
-  // 6. Check self-cycle in requires
+  // 6. Check self-cycle and missing required host/already-registered commands in requires
   for (const reqId of manifest.requires) {
     if (seenIds.has(reqId)) {
       return reject(`Dependency cycle: plugin "${manifest.plugin_id}" requires its own command "${reqId}".`)
+    }
+  }
+  if (registry && manifest.requires.length > 0) {
+    const missingReqs = manifest.requires.filter((reqId) => !registry.hasCommandId(reqId))
+    if (missingReqs.length > 0) {
+      return reject(`Missing required command(s): ${missingReqs.join(', ')}`)
     }
   }
 
@@ -473,11 +747,13 @@ function validateAndLoadSinglePlugin(
     registry.register(
       spec,
       async (ctx) => {
+        const effectiveEnv = (ctx.env ?? getStringFlag(ctx.flags, 'env') ?? '').trim().toLowerCase()
         if (
           !ctx.dryRun &&
           !ctx.yes &&
           (spec.confirmation === 'required' ||
-            (spec.confirmation === 'production' && ctx.env === 'production'))
+            (spec.confirmation === 'production' &&
+              (effectiveEnv === 'production' || effectiveEnv === 'all')))
         ) {
           throw new CliExecutionError({
             code: 'CONFIRMATION_REQUIRED',
@@ -719,17 +995,23 @@ function validateAndLoadSinglePlugin(
         if (props) {
           for (const [k, def] of Object.entries(props)) {
             const rawVal = pluginFlags[k]
+            if (rawVal === undefined) continue
+            if (def?.type === 'integer' || def?.type === 'number') {
+              const scalar = Array.isArray(rawVal) ? rawVal[rawVal.length - 1] : rawVal
+              if (
+                typeof scalar === 'string' &&
+                scalar.trim() !== '' &&
+                Number.isFinite(Number(scalar))
+              ) {
+                pluginFlags[k] = Number(scalar)
+              }
+              continue
+            }
             if (typeof rawVal !== 'string') continue
             if (def?.type === 'boolean') {
               const low = rawVal.trim().toLowerCase()
               if (low === 'false' || low === '0') pluginFlags[k] = false
               else if (low === 'true' || low === '1') pluginFlags[k] = true
-            } else if (
-              (def?.type === 'integer' || def?.type === 'number') &&
-              rawVal.trim() !== '' &&
-              Number.isFinite(Number(rawVal))
-            ) {
-              pluginFlags[k] = Number(rawVal)
             } else if (def?.type === 'array') {
               const trimmed = rawVal.trim()
               if (trimmed.startsWith('[')) {
