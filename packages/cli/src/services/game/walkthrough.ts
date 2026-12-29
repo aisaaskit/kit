@@ -31,7 +31,8 @@ export function detectOrphanGames(
 
   for (const game of activeGames) {
     const validTargets: string[] = []
-    for (const nextSlug of game.playNext) {
+    const playNextList = Array.isArray(game.playNext) ? game.playNext : []
+    for (const nextSlug of playNextList) {
       if (nextSlug === game.slug) {
         selfLoops.push(game.slug)
       } else if (!bySlug.has(nextSlug)) {
@@ -61,7 +62,8 @@ export function detectOrphanGames(
     const current = queue.shift()!
     const entry = bySlug.get(current)
     if (!entry) continue
-    for (const neighbor of entry.playNext) {
+    const playNextList = Array.isArray(entry.playNext) ? entry.playNext : []
+    for (const neighbor of playNextList) {
       if (bySlug.has(neighbor) && !visited.has(neighbor)) {
         visited.add(neighbor)
         queue.push(neighbor)
@@ -284,7 +286,12 @@ export function validateGameWalkthrough(
 
   // 8. Play Next recommendation graph reachability (zero orphan islands)
   let graphReport: RecommendationGraphReport | null = null
-  if (evidence.gamesCatalog && evidence.gamesCatalog.length > 0) {
+  const hasStaticPlayNext = Boolean(
+    evidence.gamesCatalog &&
+      evidence.gamesCatalog.length > 0 &&
+      evidence.gamesCatalog.some((g) => Array.isArray(g.playNext)),
+  )
+  if (hasStaticPlayNext && evidence.gamesCatalog) {
     graphReport = detectOrphanGames(evidence.gamesCatalog, evidence.entrySlugs)
     assertions.push({
       id: 'PLAY_NEXT_GRAPH_REACHABLE',

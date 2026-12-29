@@ -179,10 +179,11 @@ export interface ChannelComplianceReport {
 }
 
 const SITE_SHELL_OPEN_TAG_RE =
-  /<(header|nav|footer|aside|section|div)\b[^>]*\bdata-site-(?:shell|nav|footer|header)\b[^>]*>/gi
+  /<(header|nav|footer|aside|section|div|p|script|link|a)\b[^>]*\bdata-site-(?:shell|nav|footer|header)\b[^>]*>/gi
+const VOID_HTML_TAGS = new Set(['link', 'meta', 'img', 'br', 'hr', 'input', 'source'])
 
 /**
- * Strips `<header|nav|footer|aside|section|div data-site-shell|nav|footer|header>` blocks
+ * Strips `<header|nav|footer|aside|section|div|p|script|link|a data-site-shell|nav|footer|header>` blocks
  * using depth-counted same-tag matching so nested containers (e.g. `<div><div>...</div></div>`)
  * never truncate early and leak trailing links/markup.
  */
@@ -198,7 +199,7 @@ function stripTaggedSiteShellBlocks(html: string): string {
     const tagName = match[1].toLowerCase()
     const afterOpenIdx = startIdx + openTag.length
 
-    if (/\/>\s*$/.test(openTag)) {
+    if (/\/>\s*$/.test(openTag) || VOID_HTML_TAGS.has(tagName)) {
       out += html.slice(cursor, startIdx)
       cursor = afterOpenIdx
       continue

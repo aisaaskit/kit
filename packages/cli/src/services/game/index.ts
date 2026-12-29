@@ -63,6 +63,7 @@ import {
   evaluatePlaytestReport,
   normalizePlaytestEvidenceFile,
   resolvePlayTargetUrl,
+  samplePngBufferColors,
   samplePrimaryCanvasInPage,
   startEphemeralGameServer,
   type PlaytestEvidence,
@@ -569,17 +570,71 @@ export function detectBlurPauseMuteInSource(source: string): boolean {
 const SOURCE_SCAN_EXTS = new Set(['.tsx', '.jsx', '.ts', '.js', '.astro', '.html'])
 const TRUST_PAGE_SLUGS = ['about', 'privacy', 'terms', 'contact'] as const
 
+interface PortalCatalogInfo {
+  path: string
+  relPath: 'content/games.json' | 'site/games.json'
+  isSiteV2: boolean
+  raw: Record<string, unknown> | null
+}
+
+function resolvePortalCatalogFile(projectDir: string): PortalCatalogInfo {
+  const contentPath = resolve(projectDir, 'content', 'games.json')
+  if (existsSync(contentPath)) {
+    return {
+      path: contentPath,
+      relPath: 'content/games.json',
+      isSiteV2: false,
+      raw: readJsonSafe(contentPath),
+    }
+  }
+  const sitePath = resolve(projectDir, 'site', 'games.json')
+  if (existsSync(sitePath)) {
+    const raw = readJsonSafe(sitePath)
+    return {
+      path: sitePath,
+      relPath: 'site/games.json',
+      isSiteV2: true,
+      raw,
+    }
+  }
+  return {
+    path: contentPath,
+    relPath: 'content/games.json',
+    isSiteV2: false,
+    raw: null,
+  }
+}
+
+function isMultiGamePortalDir(projectDir: string): boolean {
+  if (existsSync(resolve(projectDir, 'dist', 'games'))) return true
+  if (existsSync(resolve(projectDir, 'site', 'games.json'))) return true
+  const catalog = resolvePortalCatalogFile(projectDir).raw
+  const games = Array.isArray(catalog?.games) ? catalog.games : []
+  return games.length > 1
+}
+
+function resolveExistingGameDirs(projectDir: string, slug: string): string[] {
+  if (!slug) return []
+  return [
+    resolve(projectDir, 'games', slug),
+    resolve(projectDir, 'site', 'games', slug, 'play'),
+    resolve(projectDir, 'dist', 'games', slug, 'play'),
+    resolve(projectDir, 'dist', 'games', slug, 'baseline'),
+  ].filter((d) => existsSync(d))
+}
+
 function detectBlurPauseMuteFromDisk(projectDir: string, slug: string): boolean {
-  const gameDir = slug ? resolve(projectDir, 'games', slug) : ''
+  const gameDirs = resolveExistingGameDirs(projectDir, slug)
   const gameExts = new Set(['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.html'])
   const gameSkip = new Set(['node_modules', '.git', '.astro', '.aisaas', '.wrangler', 'build', 'dist'])
 
-  if (gameDir && existsSync(gameDir)) {
+  for (const gameDir of gameDirs) {
     const gameFiles = walkDirFiles(gameDir, gameExts, [], gameSkip)
-    if (gameFiles.length === 0) return false
+    if (gameFiles.length === 0) continue
     const gameCorpus = gameFiles.map((f) => readFileSync(f, 'utf8')).join('\n')
-    return detectBlurPauseMuteInSource(gameCorpus)
+    if (detectBlurPauseMuteInSource(gameCorpus)) return true
   }
+  if (gameDirs.length > 0) return false
 
   // Standalone single-game project without `games/<slug>`
   const standaloneCandidates = ['main.js', 'game.js', 'index.html']
@@ -616,6 +671,7 @@ export function detectTrustPagesFromDisk(projectDir: string): boolean {
   const pagesDirs = [
     resolve(projectDir, 'web', 'src', 'pages'),
     resolve(projectDir, 'src', 'pages'),
+    resolve(projectDir, 'content', 'pages'),
   ]
   const routeFiles = [
     resolve(projectDir, 'server', 'index.ts'),
@@ -630,26 +686,33 @@ export function detectTrustPagesFromDisk(projectDir: string): boolean {
   const routeCorpus = routeFiles.map((f) => stripJsComments(readFileSync(f, 'utf8'))).join('\n')
 
   return TRUST_PAGE_SLUGS.every((slug) => {
-    for (const pagesDir of pagesDirs) {
+    const candidateSlugs = slug === 'contact' ? ['contact', 'support'] : [slug]
+    for (const candidate of candidateSlugs) {
+      for (const pagesDir of pagesDirs) {
+        if (
+          existsSync(resolve(pagesDir, candidate)) ||
+          existsSync(resolve(pagesDir, `${candidate}.astro`)) ||
+          existsSync(resolve(pagesDir, `${candidate}.tsx`)) ||
+          existsSync(resolve(pagesDir, `${candidate}.jsx`)) ||
+          existsSync(resolve(pagesDir, `${candidate}.html`))
+        ) {
+          return true
+        }
+      }
       if (
-        existsSync(resolve(pagesDir, slug)) ||
-        existsSync(resolve(pagesDir, `${slug}.astro`)) ||
-        existsSync(resolve(pagesDir, `${slug}.tsx`)) ||
-        existsSync(resolve(pagesDir, `${slug}.jsx`)) ||
-        existsSync(resolve(pagesDir, `${slug}.html`))
+        existsSync(resolve(projectDir, 'public', candidate, 'index.html')) ||
+        existsSync(resolve(projectDir, 'site', candidate, 'index.html')) ||
+        existsSync(resolve(projectDir, 'site', `${candidate}.html`)) ||
+        existsSync(resolve(projectDir, 'dist', candidate, 'index.html')) ||
+        existsSync(resolve(projectDir, 'dist', `${candidate}.html`))
       ) {
         return true
       }
+      if (routeCorpus.length > 0 && hasTrustPageRouteInCode(routeCorpus, candidate)) {
+        return true
+      }
     }
-    if (
-      existsSync(resolve(projectDir, 'public', slug, 'index.html')) ||
-      existsSync(resolve(projectDir, 'site', slug, 'index.html')) ||
-      existsSync(resolve(projectDir, 'site', `${slug}.html`)) ||
-      existsSync(resolve(projectDir, 'dist', slug, 'index.html'))
-    ) {
-      return true
-    }
-    return routeCorpus.length > 0 && hasTrustPageRouteInCode(routeCorpus, slug)
+    return false
   })
 }
 
@@ -672,7 +735,10 @@ function detectXhsShimFromDisk(
     ...(builtTargetDir ? [resolve(builtTargetDir, 'game.js')] : []),
     resolve(projectDir, 'games', slug, 'build', 'xhs', 'game.js'),
     resolve(projectDir, 'games', slug, 'build', 'xiaohongshu', 'game.js'),
+    resolve(projectDir, 'site', 'games', slug, 'play', 'build', 'xhs', 'game.js'),
+    resolve(projectDir, 'site', 'games', slug, 'play', 'build', 'xiaohongshu', 'game.js'),
     resolve(projectDir, 'games', slug, 'game.js'),
+    resolve(projectDir, 'site', 'games', slug, 'play', 'game.js'),
     resolve(projectDir, 'game.js'),
   ]
   for (const file of candidates) {
@@ -704,8 +770,7 @@ function resolveDedicatedGameFiles(
     if (files.length > 0) return files
   }
 
-  const gameDir = resolve(projectDir, 'games', slug)
-  if (existsSync(gameDir)) {
+  for (const gameDir of resolveExistingGameDirs(projectDir, slug)) {
     const files = walkDirFiles(gameDir, gameCodeExts, [], skipDirs)
     if (files.length > 0) return files
   }
@@ -768,7 +833,7 @@ function detectKidsPageAdsFromDisk(
   const distDir = resolve(projectDir, 'dist')
   const kidsSlugs = new Set(
     games
-      .filter((g) => g.kids === true && typeof g.slug === 'string')
+      .filter((g) => (g.kids === true || g.audience === 'kids') && typeof g.slug === 'string')
       .map((g) => String(g.slug).toLowerCase()),
   )
 
@@ -900,10 +965,22 @@ function resolveBuiltTargetDir(projectDir: string, slug: string, channel?: strin
           ? ['xhs', 'xiaohongshu']
           : ['web', 'web-mobile']
 
+  const multiGame = isMultiGamePortalDir(projectDir)
   const candidates = [
     ...targetSubdirs.map((sub) => resolve(projectDir, 'games', slug, 'build', sub)),
+    ...targetSubdirs.map((sub) => resolve(projectDir, 'site', 'games', slug, 'play', 'build', sub)),
+    ...targetSubdirs.map((sub) => resolve(projectDir, '..', 'chaoschemy-cocos', 'games', slug, 'build', sub)),
     resolve(projectDir, 'games', slug, 'dist'),
-    resolve(projectDir, 'dist'),
+    ...(!isMiniGameChannel(channel ?? '')
+      ? [
+          resolve(projectDir, 'site', 'games', slug, 'play', 'app'),
+          resolve(projectDir, 'site', 'games', slug, 'play'),
+          resolve(projectDir, 'dist', 'games', slug, 'play', 'app'),
+          resolve(projectDir, 'dist', 'games', slug, 'play'),
+          resolve(projectDir, 'dist', 'games', slug, 'baseline'),
+        ]
+      : []),
+    ...(!multiGame ? [resolve(projectDir, 'dist')] : []),
     resolve(projectDir, 'games', slug),
   ]
   return candidates.find((candidate) => existsSync(candidate)) ?? null
@@ -992,7 +1069,7 @@ export function buildComplianceContextFromDisk(
   slug: string,
   channel?: string,
 ): GameComplianceContext {
-  const catalogRaw = readJsonSafe(resolve(projectDir, 'content', 'games.json'))
+  const catalogRaw = resolvePortalCatalogFile(projectDir).raw
   const games = Array.isArray(catalogRaw?.games) ? (catalogRaw.games as Array<Record<string, unknown>>) : []
   const entry = games.find((g) => g.slug === slug)
   const adsTxtExists = findAdsTxtPath(projectDir) !== null
@@ -1219,11 +1296,16 @@ function directoryByteSize(dir: string): number {
   return total
 }
 
-async function loadPlaywrightChromium(): Promise<{
+async function loadPlaywrightChromium(projectDir?: string): Promise<{
   chromium: { launch(opts?: Record<string, unknown>): Promise<any> }
   isCore: boolean
 } | null> {
   const req = createRequire(import.meta.url)
+  const searchPaths = [
+    ...(projectDir ? [projectDir, resolve(projectDir, 'node_modules')] : []),
+    process.cwd(),
+    resolve(process.cwd(), 'node_modules'),
+  ]
   for (const pkg of ['playwright', 'playwright-core'] as const) {
     try {
       const mod = await import(pkg)
@@ -1233,7 +1315,7 @@ async function loadPlaywrightChromium(): Promise<{
       }
     } catch {
       try {
-        const resolved = req.resolve(pkg, { paths: [process.cwd(), resolve(process.cwd(), 'node_modules')] })
+        const resolved = req.resolve(pkg, { paths: searchPaths })
         const mod = await import(resolved)
         const candidate = (mod.chromium ? mod : mod.default) as { chromium?: { launch?: unknown } }
         if (candidate?.chromium && typeof candidate.chromium.launch === 'function') {
@@ -1252,15 +1334,17 @@ async function collectLiveGameWalkthroughEvidence(opts: {
   target: 'web' | 'portal' | 'minigame'
   baseUrl: string
   maxGameReadyMs: number
+  projectDir?: string
   screenshotsDir?: string | null
   gamesCatalog?: GameRegistryEntry[]
 }): Promise<WalkthroughEvidence | { unavailable: string }> {
-  const pw = await loadPlaywrightChromium()
+  const pw = await loadPlaywrightChromium(opts.projectDir)
   if (!pw) {
     return { unavailable: 'Playwright is not installed in the current environment.' }
   }
 
   const playUrl = resolvePlayTargetUrl(opts.baseUrl, opts.slug)
+  const isLocalHost = playUrl.hostname === '127.0.0.1' || playUrl.hostname === 'localhost'
   const screenshots: string[] = []
   if (opts.screenshotsDir) {
     mkdirSync(opts.screenshotsDir, { recursive: true })
@@ -1289,6 +1373,16 @@ async function collectLiveGameWalkthroughEvidence(opts: {
     await page.route('**/*', async (route: any) => {
       const reqUrl = route.request().url()
       if (reqUrl.startsWith(playUrl.origin)) {
+        if (isLocalHost && route.request().method() === 'POST') {
+          try {
+            if (new URL(reqUrl).pathname === '/e') {
+              await route.fulfill({ status: 204, body: '' })
+              return
+            }
+          } catch {
+            // fall through
+          }
+        }
         const headers = { ...route.request().headers(), 'X-AISaaS-QA': '1' }
         await route.continue({ headers })
       } else {
@@ -1330,9 +1424,19 @@ async function collectLiveGameWalkthroughEvidence(opts: {
     let gameReadyFired = false
     try {
       await page.waitForFunction(
-        () =>
-          (window as any).__AISAAS_GAME_STATE__?.ready === true ||
-          document.querySelector('[data-game-ready="true"]') !== null,
+        () => {
+          if (
+            (window as any).__AISAAS_GAME_STATE__?.ready === true ||
+            document.querySelector('[data-game-ready="true"]') !== null
+          ) {
+            return true
+          }
+          if (document.body?.getAttribute('data-game-boot') === 'ready') {
+            const loader = document.getElementById('stage-loader')
+            return !loader || loader.classList.contains('is-ready')
+          }
+          return false
+        },
         { timeout: opts.maxGameReadyMs },
       )
       gameReadyFired = true
@@ -1341,18 +1445,30 @@ async function collectLiveGameWalkthroughEvidence(opts: {
     }
     const gameReadyDurationMs = Date.now() - navStart
 
-    // Check desktop canvas visibility & horizontal overflow
+    // Check desktop canvas/board visibility & horizontal overflow
     const desktopMetrics = await page.evaluate(() => {
-      const canvas = document.querySelector('canvas')
-      const rect = canvas?.getBoundingClientRect()
+      const surface =
+        document.querySelector('canvas') ??
+        document.querySelector('#cocos-frame') ??
+        document.querySelector('[data-game-board], #board, .board, .play-stage, #stage-card')
+      const rect = surface?.getBoundingClientRect()
       const visible = Boolean(
-        rect && rect.width > 0 && rect.height > 0 && rect.top >= 0 && rect.top < window.innerHeight,
+        rect && rect.width > 0 && rect.height > 0 && rect.top < window.innerHeight && rect.bottom > 0,
       )
       const overflow = Math.max(
         0,
         Math.round(document.documentElement.scrollWidth - document.documentElement.clientWidth),
       )
-      return { visible, overflow }
+      const clip =
+        rect && rect.width > 16 && rect.height > 16
+          ? {
+              x: Math.max(0, Math.floor(rect.left)),
+              y: Math.max(0, Math.floor(rect.top)),
+              width: Math.min(Math.floor(rect.width), Math.max(0, window.innerWidth - Math.max(0, Math.floor(rect.left)))),
+              height: Math.min(Math.floor(rect.height), Math.max(0, window.innerHeight - Math.max(0, Math.floor(rect.top)))),
+            }
+          : null
+      return { visible, overflow, clip }
     })
     viewports.push({
       name: 'desktop',
@@ -1363,7 +1479,17 @@ async function collectLiveGameWalkthroughEvidence(opts: {
     })
 
     // Sample canvas pixels to detect blank/solid screen & capture desktop screenshot
-    const canvasSample = await samplePrimaryCanvasInPage(page)
+    let canvasSample = await samplePrimaryCanvasInPage(page)
+    if (
+      !canvasSample.nonBlank &&
+      desktopMetrics.clip &&
+      desktopMetrics.clip.width > 16 &&
+      desktopMetrics.clip.height > 16
+    ) {
+      const clipBuf = await page.screenshot({ clip: desktopMetrics.clip })
+      const pngSample = samplePngBufferColors(clipBuf)
+      if (pngSample.found) canvasSample = pngSample
+    }
     if (opts.screenshotsDir) {
       const shot = join(opts.screenshotsDir, 'desktop-initial.png')
       await page.screenshot({ path: shot })
@@ -1433,6 +1559,16 @@ async function collectLiveGameWalkthroughEvidence(opts: {
     await mobilePage.route('**/*', async (route: any) => {
       const reqUrl = route.request().url()
       if (reqUrl.startsWith(playUrl.origin)) {
+        if (isLocalHost && route.request().method() === 'POST') {
+          try {
+            if (new URL(reqUrl).pathname === '/e') {
+              await route.fulfill({ status: 204, body: '' })
+              return
+            }
+          } catch {
+            // fall through
+          }
+        }
         await route.continue({ headers: { ...route.request().headers(), 'X-AISaaS-QA': '1' } })
       } else {
         await route.continue()
@@ -1440,10 +1576,13 @@ async function collectLiveGameWalkthroughEvidence(opts: {
     })
     await mobilePage.goto(playUrl.toString(), { waitUntil: 'domcontentloaded', timeout: 15000 })
     const mobileMetrics = await mobilePage.evaluate(() => {
-      const canvas = document.querySelector('canvas')
-      const rect = canvas?.getBoundingClientRect()
+      const surface =
+        document.querySelector('canvas') ??
+        document.querySelector('#cocos-frame') ??
+        document.querySelector('[data-game-board], #board, .board, .play-stage, #stage-card')
+      const rect = surface?.getBoundingClientRect()
       const visible = Boolean(
-        rect && rect.width > 0 && rect.height > 0 && rect.top >= 0 && rect.top < window.innerHeight,
+        rect && rect.width > 0 && rect.height > 0 && rect.top < window.innerHeight && rect.bottom > 0,
       )
       const overflow = Math.max(
         0,
@@ -1491,10 +1630,16 @@ async function collectLiveGameWalkthroughEvidence(opts: {
 }
 
 function readActiveCatalogGames(projectDir: string): Array<Record<string, unknown>> {
-  const catalogRaw = readJsonSafe(resolve(projectDir, 'content', 'games.json'))
+  const catalogRaw = resolvePortalCatalogFile(projectDir).raw
   const games = Array.isArray(catalogRaw?.games) ? (catalogRaw.games as Array<Record<string, unknown>>) : []
   return games.filter(
-    (g) => g.archived !== true && typeof g.slug === 'string' && g.slug.trim().length > 0,
+    (g) =>
+      g.archived !== true &&
+      (!g.status || g.status === 'published') &&
+      !g.redirectPath &&
+      g.slug !== 'kids-game-garden' &&
+      typeof g.slug === 'string' &&
+      g.slug.trim().length > 0,
   )
 }
 
@@ -1604,11 +1749,11 @@ export async function execute(
     if (!isValidGameSlug(slug)) {
       return invalidSlugEnvelope(commandId, slug)
     }
-    const catalogPath = resolve(projectDir, 'content', 'games.json')
-    const rawCatalog = readJsonSafe(catalogPath)
-    const existingCatalog = rawCatalog
-      ? (rawCatalog as unknown as GameCatalog)
-      : undefined
+    const catalogInfo = resolvePortalCatalogFile(projectDir)
+    const catalogPath = catalogInfo.path
+    const rawCatalog = catalogInfo.raw
+    const existingCatalog =
+      rawCatalog && !catalogInfo.isSiteV2 ? (rawCatalog as unknown as GameCatalog) : undefined
     const withSolver = flags.withSolver === true || flags['with-solver'] === true
     const res = scaffoldGame({
       slug: String(flags.slug ?? ''),
@@ -1618,6 +1763,113 @@ export async function execute(
       withSolver,
       existingCatalog,
     })
+
+    const dryRun = resolveDryRun(ctx, flags)
+
+    // Tier-1 site/games.json (v2 variants catalog, e.g. Chaoschemy)
+    if (catalogInfo.isSiteV2) {
+      const remappedFiles: Record<string, string> = {}
+      for (const [relPath, content] of Object.entries(res.files)) {
+        if (relPath === `public/covers/${res.slug}.svg`) continue
+        if (relPath.startsWith(`games/${res.slug}/`)) {
+          const suffix = relPath.slice(`games/${res.slug}/`.length)
+          remappedFiles[`site/games/${res.slug}/play/${suffix}`] = content
+        } else {
+          remappedFiles[relPath] = content
+        }
+      }
+
+      const existingGames = Array.isArray(rawCatalog?.games)
+        ? (rawCatalog.games as Array<Record<string, unknown>>)
+        : []
+      const todayUtc = new Date().toISOString().slice(0, 10)
+      const v2DefaultEntry: Record<string, unknown> = {
+        slug: res.slug,
+        title: res.entry.title,
+        searchTitle: `${res.entry.title}: Play Free Online`.slice(0, 47),
+        guideLabel: `${res.entry.title}: rules & strategy guide`,
+        tagline: `Play ${res.entry.title} free in your browser.`,
+        description: `Play ${res.entry.title} online with instant browser controls, zero downloads, and local progress saves.`,
+        genre: ['Puzzle', 'Strategy'],
+        status: 'published',
+        audience: 'general',
+        popularity: 1,
+        releasedAt: todayUtc,
+        dailyEligible: false,
+        sourceVisibility: 'private',
+        sourcePath: `https://github.com/convee/marble-alchemy/tree/main/site/games/${res.slug}/play`,
+        faq: [
+          {
+            question: `How do you play ${res.entry.title} online?`,
+            answer: `Open ${res.entry.title} directly in your browser and use click, tap, or keyboard controls with no download or account required.`,
+          },
+          {
+            question: `Does ${res.entry.title} work on mobile and desktop?`,
+            answer: `Yes. The board adapts to touch and desktop screens and saves your local stats on your current device.`,
+          },
+        ],
+        variants: [
+          {
+            slug: 'default',
+            title: res.entry.title,
+            description: `Play free ${res.entry.title} online in your browser with instant touch and keyboard controls.`,
+            playPath: `/games/${res.slug}/play/`,
+            sourcePath: `https://github.com/convee/marble-alchemy/tree/main/site/games/${res.slug}/play`,
+            image: `/media/covers/${res.slug}-cover-v1.jpg`,
+            analyticsApp: res.slug,
+            category: 'puzzle-strategy',
+            playDuration: '3–5 minutes',
+          },
+        ],
+      }
+
+      const existingIdx = existingGames.findIndex((g) => g.slug === res.slug)
+      const updatedV2Games =
+        existingIdx >= 0
+          ? existingGames.map((g, i) => (i === existingIdx ? { ...v2DefaultEntry, ...g } : g))
+          : [...existingGames, v2DefaultEntry]
+
+      const mergedV2Catalog = {
+        ...(rawCatalog ?? { version: 2 }),
+        games: updatedV2Games,
+      }
+
+      const filesWritten: string[] = []
+      if (!dryRun) {
+        for (const [relPath, content] of Object.entries(remappedFiles)) {
+          const dest = resolve(projectDir, relPath)
+          mkdirSync(dirname(dest), { recursive: true })
+          writeFileSync(dest, content, 'utf8')
+          filesWritten.push(relPath)
+        }
+        mkdirSync(dirname(catalogPath), { recursive: true })
+        writeFileSync(catalogPath, JSON.stringify(mergedV2Catalog, null, 2) + '\n', 'utf8')
+        filesWritten.push(catalogInfo.relPath)
+      }
+
+      return {
+        schema_version: 1,
+        command_id: commandId,
+        ok: true,
+        status: 'completed',
+        verdict: 'passed',
+        data: {
+          slug: res.slug,
+          engine: res.engine,
+          dry_run: dryRun,
+          dir: projectDir,
+          catalogLayout: 'site_v2',
+          filesCreated: Object.keys(remappedFiles),
+          filesWritten,
+          registryUpdated: !dryRun,
+          sitemapUpdated: false,
+          sitemapAddedUrls: [],
+          updatedCatalog: mergedV2Catalog,
+        },
+        error: null,
+        notices: [],
+      }
+    }
 
     // Merge rich portal metadata for existing entries + defaults for the new entry
     const rawGamesBySlug = new Map<string, Record<string, unknown>>()
@@ -1685,7 +1937,6 @@ export async function execute(
       games: mergedGames,
     }
 
-    const dryRun = resolveDryRun(ctx, flags)
     const coverRelPath = `public/covers/${res.slug}.svg`
     const sitemapPath = resolve(projectDir, 'public', 'sitemap.xml')
     let sitemapUpdated = false
@@ -1752,7 +2003,7 @@ export async function execute(
       flags['max-game-ready-ms'] ?? flags.maxGameReadyMs,
       8000,
     )!
-    const catalogRaw = readJsonSafe(resolve(projectDir, 'content', 'games.json'))
+    const catalogRaw = resolvePortalCatalogFile(projectDir).raw
     const gamesCatalog = Array.isArray(catalogRaw?.games)
       ? (catalogRaw.games as unknown as GameRegistryEntry[])
       : undefined
@@ -1886,6 +2137,7 @@ export async function execute(
       target,
       baseUrl,
       maxGameReadyMs,
+      projectDir,
       screenshotsDir,
       gamesCatalog,
     })
@@ -2002,17 +2254,19 @@ export async function execute(
       }
     }
 
-    // Load optional playtest script (explicit --script or games/<slug>/playtest.json)
+    // Load optional playtest script (explicit --script or games/<slug>/playtest.json or site/games/<slug>/play/playtest.json)
     let script: PlaytestScript | null = null
     const rawScriptFlag = typeof flags.script === 'string' ? flags.script.trim() : ''
-    const defaultScriptPath = resolve(projectDir, 'games', slug, 'playtest.json')
+    const defaultScriptCandidates = [
+      resolve(projectDir, 'games', slug, 'playtest.json'),
+      resolve(projectDir, 'site', 'games', slug, 'play', 'playtest.json'),
+    ]
+    const defaultScriptPath = defaultScriptCandidates.find((p) => existsSync(p)) ?? null
     const resolvedScriptPath = rawScriptFlag
       ? existsSync(resolve(cwd, rawScriptFlag))
         ? resolve(cwd, rawScriptFlag)
         : resolve(projectDir, rawScriptFlag)
-      : existsSync(defaultScriptPath)
-        ? defaultScriptPath
-        : null
+      : defaultScriptPath
     if (rawScriptFlag && (!resolvedScriptPath || !existsSync(resolvedScriptPath))) {
       return {
         schema_version: 1,
@@ -2058,8 +2312,12 @@ export async function execute(
       } else {
         const localCandidates = [
           resolve(projectDir, 'games', slug, 'build', 'web'),
+          resolve(projectDir, 'site', 'games', slug, 'play', 'build', 'web'),
           resolve(projectDir, 'games', slug, 'dist'),
           resolve(projectDir, 'games', slug),
+          resolve(projectDir, 'site', 'games', slug, 'play'),
+          resolve(projectDir, 'dist', 'games', slug, 'play'),
+          resolve(projectDir, 'dist', 'games', slug, 'baseline'),
         ].filter((d) => existsSync(resolve(d, 'index.html')))
         if (localCandidates.length === 0) {
           return {
@@ -2085,7 +2343,7 @@ export async function execute(
         maxGameReadyMs,
         script,
         screenshotsDir,
-        playwrightLoader: loadPlaywrightChromium,
+        playwrightLoader: () => loadPlaywrightChromium(projectDir),
       })
 
       if ('unavailable' in evidenceOrErr) {
@@ -2114,7 +2372,7 @@ export async function execute(
   }
 
   if (commandId === 'game.ads.audit' && !flags.pages && !flags.sourceFiles) {
-    const catalogRaw = readJsonSafe(resolve(projectDir, 'content', 'games.json'))
+    const catalogRaw = resolvePortalCatalogFile(projectDir).raw
     const adsTxtPath = findAdsTxtPath(projectDir)
     const adsTxtContent = adsTxtPath ? readFileSync(adsTxtPath, 'utf8') : null
 
@@ -2401,8 +2659,7 @@ export async function execute(
             : undefined
     const baseDir = rawProjectDir ? resolve(cwd, rawProjectDir) : projectDir
     const catalogRaw =
-      readJsonSafe(resolve(baseDir, 'content', 'games.json')) ??
-      readJsonSafe(resolve(projectDir, 'content', 'games.json'))
+      resolvePortalCatalogFile(baseDir).raw ?? resolvePortalCatalogFile(projectDir).raw
     const games = Array.isArray(catalogRaw?.games) ? (catalogRaw.games as Array<Record<string, unknown>>) : []
     const target = String(flags.target ?? 'web') as BuildGameOptions['target']
     const rawChannelAppId =
@@ -2412,9 +2669,7 @@ export async function execute(
     const buildAll = isTruthyFlag(flags.all)
 
     if (buildAll) {
-      const activeGames = games.filter(
-        (g) => g.archived !== true && typeof g.slug === 'string' && g.slug.length > 0,
-      )
+      const activeGames = readActiveCatalogGames(baseDir)
       if (activeGames.length === 0) {
         return {
           schema_version: 1,
@@ -2608,11 +2863,23 @@ export async function execute(
         checkedPaths.push(explicitDir)
         return { sourceDir: existsSync(explicitDir) ? explicitDir : null, checkedPaths }
       }
+      const multiGame = isMultiGamePortalDir(projectDir)
       const candidates = [
         ...buildSubdirs.map((sub) => resolve(projectDir, 'games', targetSlug, 'build', sub)),
+        ...buildSubdirs.map((sub) => resolve(projectDir, 'site', 'games', targetSlug, 'play', 'build', sub)),
+        ...buildSubdirs.map((sub) => resolve(projectDir, '..', 'chaoschemy-cocos', 'games', targetSlug, 'build', sub)),
         resolve(projectDir, 'games', targetSlug, 'dist'),
+        ...(!isMiniGameChannel(channelStr)
+          ? [
+              resolve(projectDir, 'site', 'games', targetSlug, 'play', 'app'),
+              resolve(projectDir, 'site', 'games', targetSlug, 'play'),
+              resolve(projectDir, 'dist', 'games', targetSlug, 'play', 'app'),
+              resolve(projectDir, 'dist', 'games', targetSlug, 'play'),
+              resolve(projectDir, 'dist', 'games', targetSlug, 'baseline'),
+            ]
+          : []),
         resolve(projectDir, 'games', targetSlug),
-        resolve(projectDir, 'dist'),
+        ...(!multiGame ? [resolve(projectDir, 'dist')] : []),
       ]
       checkedPaths.push(...candidates)
       return { sourceDir: candidates.find((candidate) => existsSync(candidate)) ?? null, checkedPaths }
@@ -2798,7 +3065,7 @@ export async function execute(
   }
 
   if (commandId === 'game.publish' && !flags.complianceContext) {
-    const catalogRaw = readJsonSafe(resolve(projectDir, 'content', 'games.json'))
+    const catalogRaw = resolvePortalCatalogFile(projectDir).raw
     const games = Array.isArray(catalogRaw?.games) ? (catalogRaw.games as Array<Record<string, unknown>>) : []
     const slug = String(flags.slug ?? games[0]?.slug ?? 'demo-game')
     if (!isValidGameSlug(slug)) {

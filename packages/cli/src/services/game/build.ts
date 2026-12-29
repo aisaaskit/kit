@@ -10,7 +10,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, relative } from 'node:path'
+import { join, relative, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { EXIT_CODES, type ExitCode } from '@aisaaskit/contracts'
 import {
@@ -478,10 +478,24 @@ export function resolveGameProjectDir(
   engine: GameEngine,
 ): string {
   if (!slug) return projectDir
-  const nestedGameDir = join(projectDir, 'games', slug)
-  if (!existsSync(nestedGameDir)) return projectDir
+  const candidates =
+    engine === 'cocos'
+      ? [
+          join(projectDir, 'games', slug),
+          resolve(projectDir, '..', 'chaoschemy-cocos', 'games', slug),
+          join(projectDir, 'site', 'games', slug, 'play'),
+        ]
+      : [
+          join(projectDir, 'games', slug),
+          join(projectDir, 'site', 'games', slug, 'play'),
+          join(projectDir, 'site', 'games', slug),
+        ]
+  const nestedGameDir = candidates.find((candidate) => existsSync(candidate))
+  if (!nestedGameDir) return projectDir
 
-  const isPortalRoot = existsSync(join(projectDir, 'content', 'games.json'))
+  const isPortalRoot =
+    existsSync(join(projectDir, 'content', 'games.json')) ||
+    existsSync(join(projectDir, 'site', 'games.json'))
   const hasDirectEntry =
     engine === 'cocos'
       ? existsSync(join(projectDir, 'build-configs'))

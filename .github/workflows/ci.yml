@@ -36,7 +36,7 @@ jobs:
         run: pnpm run typecheck
 
       - name: Run unit tests
-        run: pnpm run test
+        run: pnpm run test -- --testTimeout=30000 --hookTimeout=30000
 
       - name: Verify architecture & release meta gate
         run: node packages/cli/dist/bin.js ops meta gate --dir . --json

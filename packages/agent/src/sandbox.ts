@@ -1535,7 +1535,7 @@ function createSandboxFromTransport(transport: SandboxRpcTransport): SandboxAdap
         ...(opts?.network !== undefined ? { network: opts.network } : {}),
       },
       envSecrets,
-      timeoutMs,
+      timeoutMs + 5_000,
     )
 
     if (!res.ok) {

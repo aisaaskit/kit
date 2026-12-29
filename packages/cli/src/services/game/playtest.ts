@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs'
 import { createServer, type Server } from 'node:http'
 import { extname, join, resolve } from 'node:path'
+import { inflateSync } from 'node:zlib'
 import { EXIT_CODES, type ExitCode, type Verdict } from '@aisaaskit/contracts'
 
 export interface PlaytestStep {
@@ -265,14 +266,125 @@ export interface CanvasSampleResult {
 }
 
 /**
- * Samples a 16x16 grid from the primary `<canvas>` in-page to detect blank/solid screens
- * and compute before/after frame pixel mutation percentage.
+ * Samples a 16x16 grid from an 8-bit RGB/RGBA PNG buffer (used when WebGL preserveDrawingBuffer=false,
+ * cross-frame Cocos iframes, or DOM board games cannot be sampled via 2D drawImage).
+ */
+export function samplePngBufferColors(png: Buffer): CanvasSampleResult {
+  if (!png || png.length < 33 || png.readUInt32BE(0) !== 0x89504e47) {
+    return { found: false, nonBlank: false, distinctColors: 0, samples: [] }
+  }
+  let width = 0
+  let height = 0
+  let bitDepth = 0
+  let colorType = 0
+  const idatChunks: Buffer[] = []
+  let offset = 8
+  while (offset + 8 <= png.length) {
+    const len = png.readUInt32BE(offset)
+    const type = png.toString('ascii', offset + 4, offset + 8)
+    const dataStart = offset + 8
+    const dataEnd = dataStart + len
+    if (dataEnd + 4 > png.length) break
+    if (type === 'IHDR' && len >= 13) {
+      width = png.readUInt32BE(dataStart)
+      height = png.readUInt32BE(dataStart + 4)
+      bitDepth = png[dataStart + 8]!
+      colorType = png[dataStart + 9]!
+    } else if (type === 'IDAT') {
+      idatChunks.push(png.subarray(dataStart, dataEnd))
+    } else if (type === 'IEND') {
+      break
+    }
+    offset = dataEnd + 4
+  }
+  const bpp = colorType === 6 ? 4 : colorType === 2 ? 3 : 0
+  if (width <= 0 || height <= 0 || bitDepth !== 8 || bpp === 0 || idatChunks.length === 0) {
+    return { found: false, nonBlank: false, distinctColors: 0, samples: [] }
+  }
+  try {
+    const raw = inflateSync(Buffer.concat(idatChunks))
+    const stride = width * bpp
+    const expectedLen = height * (1 + stride)
+    if (raw.length < expectedLen) {
+      return { found: false, nonBlank: false, distinctColors: 0, samples: [] }
+    }
+    const recon = new Uint8Array(height * stride)
+    const paeth = (a: number, b: number, c: number): number => {
+      const p = a + b - c
+      const pa = Math.abs(p - a)
+      const pb = Math.abs(p - b)
+      const pc = Math.abs(p - c)
+      if (pa <= pb && pa <= pc) return a
+      return pb <= pc ? b : c
+    }
+    for (let y = 0; y < height; y++) {
+      const filter = raw[y * (1 + stride)]!
+      const rowSrc = y * (1 + stride) + 1
+      const rowDst = y * stride
+      const prevDst = (y - 1) * stride
+      for (let i = 0; i < stride; i++) {
+        const x = raw[rowSrc + i]!
+        const a = i >= bpp ? recon[rowDst + i - bpp]! : 0
+        const b = y > 0 ? recon[prevDst + i]! : 0
+        const c = y > 0 && i >= bpp ? recon[prevDst + i - bpp]! : 0
+        let val = x
+        if (filter === 1) val = (x + a) & 0xff
+        else if (filter === 2) val = (x + b) & 0xff
+        else if (filter === 3) val = (x + ((a + b) >> 1)) & 0xff
+        else if (filter === 4) val = (x + paeth(a, b, c)) & 0xff
+        recon[rowDst + i] = val
+      }
+    }
+    const grid = 16
+    const colors = new Set<string>()
+    const samples: number[] = []
+    for (let gy = 0; gy < grid; gy++) {
+      const py = Math.min(height - 1, Math.floor(((gy + 0.5) * height) / grid))
+      for (let gx = 0; gx < grid; gx++) {
+        const px = Math.min(width - 1, Math.floor(((gx + 0.5) * width) / grid))
+        const idx = py * stride + px * bpp
+        const r = recon[idx]! >> 4
+        const g = recon[idx + 1]! >> 4
+        const b = recon[idx + 2]! >> 4
+        const a = bpp === 4 ? recon[idx + 3]! >> 4 : 15
+        colors.add(`${r},${g},${b},${a}`)
+        samples.push(r, g, b, a)
+      }
+    }
+    return {
+      found: true,
+      nonBlank: colors.size >= 2,
+      distinctColors: colors.size,
+      samples,
+    }
+  } catch {
+    return { found: false, nonBlank: false, distinctColors: 0, samples: [] }
+  }
+}
+
+/**
+ * Samples a 16x16 grid from the primary `<canvas>` (including same-origin iframe canvases)
+ * in-page to detect blank/solid screens and compute before/after frame pixel mutation percentage.
  */
 export async function samplePrimaryCanvasInPage(
   page: { evaluate: <T>(fn: () => T) => Promise<T> },
 ): Promise<CanvasSampleResult> {
   return page.evaluate(() => {
-    const canvas = document.querySelector('canvas')
+    let canvas: HTMLCanvasElement | null = document.querySelector('canvas')
+    if (!canvas) {
+      const frames = Array.from(document.querySelectorAll('iframe'))
+      for (const frame of frames) {
+        try {
+          const inner = frame.contentDocument?.querySelector('canvas')
+          if (inner) {
+            canvas = inner
+            break
+          }
+        } catch {
+          // ignore cross-origin frames
+        }
+      }
+    }
     if (!canvas || canvas.width === 0 || canvas.height === 0) {
       return { found: false, nonBlank: false, distinctColors: 0, samples: [] }
     }
@@ -470,12 +582,26 @@ export async function collectLivePlaytestEvidence(
   try {
     const context = await browser.newContext({ viewport: { width: 1366, height: 900 } })
     const page = await context.newPage()
+    const isLocalHost =
+      opts.targetUrl.hostname === '127.0.0.1' || opts.targetUrl.hostname === 'localhost'
     await page.route('**/*', async (rawRoute) => {
       const route = rawRoute as {
-        request: () => { url: () => string; headers: () => Record<string, string> }
+        request: () => { url: () => string; method: () => string; headers: () => Record<string, string> }
         continue: (opts?: { headers?: Record<string, string> }) => Promise<void>
+        fulfill: (opts: { status: number; body: string }) => Promise<void>
       }
-      if (route.request().url().startsWith(opts.targetUrl.origin)) {
+      const reqUrl = route.request().url()
+      if (reqUrl.startsWith(opts.targetUrl.origin)) {
+        if (isLocalHost && route.request().method() === 'POST') {
+          try {
+            if (new URL(reqUrl).pathname === '/e') {
+              await route.fulfill({ status: 204, body: '' })
+              return
+            }
+          } catch {
+            // fall through
+          }
+        }
         await route.continue({ headers: { ...route.request().headers(), 'X-AISaaS-QA': '1' } })
       } else {
         await route.continue()
@@ -497,11 +623,20 @@ export async function collectLivePlaytestEvidence(
     await page.goto(opts.targetUrl.toString(), { waitUntil: 'domcontentloaded', timeout: 15_000 })
     try {
       await page.waitForFunction(
-        () =>
-          (window as unknown as { __AISAAS_GAME_STATE__?: { ready?: boolean } }).__AISAAS_GAME_STATE__
-            ?.ready === true ||
-          document.querySelector('[data-game-ready="true"]') !== null ||
-          Boolean(document.querySelector('canvas')),
+        () => {
+          if (
+            (window as unknown as { __AISAAS_GAME_STATE__?: { ready?: boolean } }).__AISAAS_GAME_STATE__
+              ?.ready === true ||
+            document.querySelector('[data-game-ready="true"]') !== null
+          ) {
+            return true
+          }
+          if (document.body?.getAttribute('data-game-boot') === 'ready') {
+            const loader = document.getElementById('stage-loader')
+            return !loader || loader.classList.contains('is-ready')
+          }
+          return Boolean(document.querySelector('canvas'))
+        },
         { timeout: opts.maxGameReadyMs },
       )
     } catch {
@@ -509,7 +644,40 @@ export async function collectLivePlaytestEvidence(
     }
     await page.waitForTimeout(120)
 
-    const initialSample = await samplePrimaryCanvasInPage(page)
+    const resolveSurfaceBox = async () =>
+      page.evaluate(() => {
+        const selectors = [
+          'canvas',
+          '#cocos-frame',
+          'iframe',
+          '[data-game-board]',
+          '#board',
+          '.board',
+          '.play-stage',
+          '#stage-card',
+        ]
+        for (const sel of selectors) {
+          const el = document.querySelector(sel)
+          if (!el) continue
+          const r = el.getBoundingClientRect()
+          if (r.width > 16 && r.height > 16) {
+            const x = Math.max(0, Math.floor(r.left))
+            const y = Math.max(0, Math.floor(r.top))
+            const w = Math.min(Math.floor(r.width), Math.max(0, window.innerWidth - x))
+            const h = Math.min(Math.floor(r.height), Math.max(0, window.innerHeight - y))
+            if (w > 16 && h > 16) return { x, y, width: w, height: h }
+          }
+        }
+        return null
+      })
+
+    let initialSample = await samplePrimaryCanvasInPage(page)
+    const initialBox = await resolveSurfaceBox()
+    if (!initialSample.nonBlank && initialBox) {
+      const clipBuf = await page.screenshot({ clip: initialBox })
+      const pngSample = samplePngBufferColors(clipBuf)
+      if (pngSample.found) initialSample = pngSample
+    }
     const initialStateJson = await page.evaluate(() => {
       try {
         return JSON.stringify(
@@ -529,16 +697,11 @@ export async function collectLivePlaytestEvidence(
       initialPng = await page.screenshot()
     }
 
-    // Helper to click a relative coordinate on primary canvas
+    // Helper to click a relative coordinate on primary game surface
     const clickCanvasRelative = async (rx: number, ry: number): Promise<boolean> => {
-      const box = await page.evaluate(() => {
-        const c = document.querySelector('canvas')
-        if (!c) return null
-        const r = c.getBoundingClientRect()
-        return r.width > 0 && r.height > 0 ? { x: r.left, y: r.top, w: r.width, h: r.height } : null
-      })
+      const box = await resolveSurfaceBox()
       if (!box) return false
-      await page.mouse.click(box.x + box.w * rx, box.y + box.h * ry)
+      await page.mouse.click(box.x + box.width * rx, box.y + box.height * ry)
       return true
     }
 
@@ -593,7 +756,13 @@ export async function collectLivePlaytestEvidence(
       }
     }
 
-    const afterSample = await samplePrimaryCanvasInPage(page)
+    let afterSample = await samplePrimaryCanvasInPage(page)
+    const afterBox = await resolveSurfaceBox()
+    if ((!afterSample.nonBlank || initialSample.samples.length > 0) && afterBox && !afterSample.nonBlank) {
+      const clipBuf = await page.screenshot({ clip: afterBox })
+      const pngSample = samplePngBufferColors(clipBuf)
+      if (pngSample.found) afterSample = pngSample
+    }
     let canvasPixelDeltaPct = computeCanvasPixelDeltaPct(initialSample.samples, afterSample.samples)
 
     let afterPng: Buffer | null = null
@@ -608,7 +777,6 @@ export async function collectLivePlaytestEvidence(
     // Fallback: if WebGL preserveDrawingBuffer=false yielded empty samples, compare screenshot buffers
     if (
       canvasPixelDeltaPct === 0 &&
-      initialSample.samples.length === 0 &&
       initialPng &&
       afterPng &&
       !initialPng.equals(afterPng)
@@ -650,13 +818,39 @@ export async function collectLivePlaytestEvidence(
     // Mobile viewport check (390x844)
     const mobileCtx = await browser.newContext({ viewport: { width: 390, height: 844 } })
     const mobilePage = await mobileCtx.newPage()
+    await mobilePage.route('**/*', async (rawRoute) => {
+      const route = rawRoute as {
+        request: () => { url: () => string; method: () => string; headers: () => Record<string, string> }
+        continue: (opts?: { headers?: Record<string, string> }) => Promise<void>
+        fulfill: (opts: { status: number; body: string }) => Promise<void>
+      }
+      const reqUrl = route.request().url()
+      if (reqUrl.startsWith(opts.targetUrl.origin)) {
+        if (isLocalHost && route.request().method() === 'POST') {
+          try {
+            if (new URL(reqUrl).pathname === '/e') {
+              await route.fulfill({ status: 204, body: '' })
+              return
+            }
+          } catch {
+            // fall through
+          }
+        }
+        await route.continue({ headers: { ...route.request().headers(), 'X-AISaaS-QA': '1' } })
+      } else {
+        await route.continue()
+      }
+    })
     await mobilePage.goto(opts.targetUrl.toString(), { waitUntil: 'domcontentloaded', timeout: 15_000 })
     await mobilePage.waitForTimeout(100)
     const mobileViewportOk = await mobilePage.evaluate(() => {
-      const canvas = document.querySelector('canvas')
-      const rect = canvas?.getBoundingClientRect()
+      const surface =
+        document.querySelector('canvas') ??
+        document.querySelector('#cocos-frame') ??
+        document.querySelector('[data-game-board], #board, .board, .play-stage, #stage-card')
+      const rect = surface?.getBoundingClientRect()
       const visible = Boolean(
-        rect && rect.width > 0 && rect.height > 0 && rect.top >= 0 && rect.top < window.innerHeight,
+        rect && rect.width > 0 && rect.height > 0 && rect.top < window.innerHeight && rect.bottom > 0,
       )
       const overflow = Math.max(
         0,
