@@ -104,7 +104,8 @@ describe('@aisaaskit/core: defineConfig', () => {
         production: 'https://mymodernapp.com',
       },
       channels: ['web', 'mcp'],
-      capabilities: ['analytics', 'seo', 'auth', 'billing'],
+      capabilities: ['analytics', 'seo', 'auth', 'billing', 'agent'],
+      agent: { mode: 'sandbox', sandbox: true },
       plugins: [],
     })
     expect(modern.projectId).toBe('my-modern-app')
@@ -122,7 +123,8 @@ describe('@aisaaskit/core: defineConfig', () => {
       production: { domain: 'https://mymodernapp.com' },
     })
     expect(modern.channels).toEqual(['web', 'mcp'])
-    expect(modern.capabilities).toEqual(['analytics', 'seo', 'auth', 'billing'])
+    expect(modern.capabilities).toEqual(['analytics', 'seo', 'auth', 'billing', 'agent'])
+    expect(modern.agent).toEqual({ mode: 'sandbox', sandbox: true })
     expect(Object.isFrozen(modern)).toBe(true)
 
     // 2. Classic format -> also exposes modern mirror fields (projectId, template, domains, channels, capabilities)

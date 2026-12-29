@@ -631,6 +631,120 @@ export function assertSafeEphemeralGitConfig(
   return { ok: true }
 }
 
+export interface ResolveGitHubDeliveryTokenInput {
+  client: Pick<DashboardHttpClient, 'mintGitHubInstallationToken' | 'workspaceId'>
+  repo: string
+  workspaceId?: string
+  ticketId: string
+  permissions?: GitHubTokenPermissions
+  env?: NodeJS.ProcessEnv
+  ghAuthTokenFn?: () => Promise<string | null>
+}
+
+export type ResolveGitHubDeliveryTokenResult =
+  | {
+      ok: true
+      token: string
+      source: 'github_app' | 'env_token' | 'gh_cli'
+      installationId: number
+      expiresAt: string
+      permissions: Record<string, string>
+    }
+  | {
+      ok: false
+      errorCode: string
+      error: string
+    }
+
+const GITHUB_FALLBACK_ELIGIBLE_ERRORS = new Set([
+  'github_app_not_configured',
+  'github_repo_not_authorized',
+])
+
+function isFallbackEligibleMintError(minted: { status?: number; error: string }): boolean {
+  const errCode = minted.error.trim().toLowerCase()
+  if (GITHUB_FALLBACK_ELIGIBLE_ERRORS.has(errCode)) return true
+  if (minted.status === 503 && errCode === 'http_503') return true
+  if (minted.status === 403 && errCode === 'forbidden') return true
+  return false
+}
+
+async function readLocalGhAuthToken(env: NodeJS.ProcessEnv): Promise<string | null> {
+  try {
+    const res = await execFileAsync('gh', ['auth', 'token'], {
+      timeout: 5_000,
+      maxBuffer: 64 * 1024,
+      env,
+    })
+    const tok = res.stdout.trim()
+    return tok.length > 0 ? tok : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Resolves a GitHub credential for Scoped Repair PR delivery:
+ * 1. Primary: Console-minted 1-hour GitHub App installation token (`POST /v1/control/github/token`).
+ * 2. Fallback (only on 503 `github_app_not_configured` or 403 `github_repo_not_authorized`):
+ *    `process.env.GITHUB_TOKEN` / `GH_TOKEN`, then local `gh auth token` for BYO external runners.
+ */
+export async function resolveGitHubDeliveryToken(
+  input: ResolveGitHubDeliveryTokenInput,
+): Promise<ResolveGitHubDeliveryTokenResult> {
+  const minted = await input.client.mintGitHubInstallationToken({
+    repo: input.repo,
+    workspace_id: input.workspaceId ?? input.client.workspaceId,
+    ticket_id: input.ticketId,
+    permissions: input.permissions ?? DEFAULT_GITHUB_PATROL_PERMISSIONS,
+  })
+  if (minted.ok) {
+    return {
+      ok: true,
+      token: minted.token,
+      source: 'github_app',
+      installationId: minted.installation_id,
+      expiresAt: minted.expires_at,
+      permissions: minted.permissions,
+    }
+  }
+
+  if (isFallbackEligibleMintError(minted)) {
+    const envVars = input.env ?? process.env
+    const envToken = envVars.GITHUB_TOKEN?.trim() || envVars.GH_TOKEN?.trim() || ''
+    if (envToken) {
+      return {
+        ok: true,
+        token: envToken,
+        source: 'env_token',
+        installationId: 0,
+        expiresAt: '',
+        permissions: {},
+      }
+    }
+
+    const ghToken = input.ghAuthTokenFn
+      ? await input.ghAuthTokenFn().catch(() => null)
+      : await readLocalGhAuthToken(envVars)
+    if (ghToken && ghToken.trim()) {
+      return {
+        ok: true,
+        token: ghToken.trim(),
+        source: 'gh_cli',
+        installationId: 0,
+        expiresAt: '',
+        permissions: {},
+      }
+    }
+  }
+
+  return {
+    ok: false,
+    errorCode: minted.error,
+    error: redactGitHubTokens(minted.message),
+  }
+}
+
 export interface PrepareEphemeralTenantCloneInput {
   client: Pick<DashboardHttpClient, 'mintGitHubInstallationToken' | 'workspaceId'>
   repoUrl: string
@@ -642,6 +756,8 @@ export interface PrepareEphemeralTenantCloneInput {
   cloneUrlOverride?: string
   /** Optional git clone timeout in ms (defaults to 90_000). */
   cloneTimeoutMs?: number
+  processEnv?: NodeJS.ProcessEnv
+  ghAuthTokenFn?: () => Promise<string | null>
   onTrackActivePath?: (resolvedPath: string) => void
   onUntrackActivePath?: (resolvedPath: string) => void
 }
@@ -676,17 +792,20 @@ export async function prepareEphemeralTenantClone(
     }
   }
 
-  const minted = await input.client.mintGitHubInstallationToken({
+  const resolvedAuth = await resolveGitHubDeliveryToken({
+    client: input.client,
     repo: normalized.fullName,
-    workspace_id: input.workspaceId ?? input.client.workspaceId,
-    ticket_id: input.ticketId,
+    workspaceId: input.workspaceId ?? input.client.workspaceId,
+    ticketId: input.ticketId,
     permissions: input.permissions ?? DEFAULT_GITHUB_PATROL_PERMISSIONS,
+    env: input.processEnv,
+    ghAuthTokenFn: input.ghAuthTokenFn,
   })
-  if (!minted.ok) {
+  if (!resolvedAuth.ok) {
     return {
       ok: false,
-      errorCode: minted.error,
-      error: redactGitHubTokens(minted.message),
+      errorCode: resolvedAuth.errorCode,
+      error: redactGitHubTokens(resolvedAuth.error),
     }
   }
 
@@ -714,7 +833,7 @@ function resolveDefaultEphemeralBaseDir(): string {
     const cloneRes = await runGitWithAskPass(
       ['clone', '--single-branch', cloneSourceUrl, cloneDir],
       {
-        token: minted.token,
+        token: resolvedAuth.token,
         timeoutMs: input.cloneTimeoutMs ?? 90_000,
       },
     )
@@ -724,31 +843,31 @@ function resolveDefaultEphemeralBaseDir(): string {
       )
     }
 
-    // Security invariant: confirm .git/config does not contain the installation token
+    // Security invariant: confirm .git/config does not contain the GitHub token
     const gitConfigPath = join(cloneDir, '.git', 'config')
     if (existsSync(gitConfigPath)) {
       const cfgContent = readFileSync(gitConfigPath, 'utf8')
-      if (cfgContent.includes(minted.token)) {
-        throw new Error('SECURITY_VIOLATION: GitHub installation token persisted to .git/config')
+      if (cfgContent.includes(resolvedAuth.token)) {
+        throw new Error('SECURITY_VIOLATION: GitHub token persisted to .git/config')
       }
     }
 
     const branchRes = await runGitWithAskPass(
       ['-C', cloneDir, 'symbolic-ref', '--short', 'HEAD'],
-      { token: minted.token, timeoutMs: 15_000 },
+      { token: resolvedAuth.token, timeoutMs: 15_000 },
     )
     const defaultBranch =
       branchRes.ok && branchRes.stdout && branchRes.stdout !== 'HEAD' ? branchRes.stdout : 'main'
 
     const shaRes = await runGitWithAskPass(
       ['-C', cloneDir, 'rev-parse', '--short', 'HEAD'],
-      { token: minted.token, timeoutMs: 15_000 },
+      { token: resolvedAuth.token, timeoutMs: 15_000 },
     )
     const baseCommit = shaRes.ok && shaRes.stdout ? shaRes.stdout : 'unknown'
 
     const checkoutRes = await runGitWithAskPass(
       ['-C', cloneDir, 'checkout', '-B', fixBranch],
-      { token: minted.token, timeoutMs: 15_000 },
+      { token: resolvedAuth.token, timeoutMs: 15_000 },
     )
     if (!checkoutRes.ok) {
       throw new Error(
@@ -769,12 +888,12 @@ function resolveDefaultEphemeralBaseDir(): string {
         createdSymlinks: [],
         ephemeralClone: true,
         githubRepo: normalized.fullName,
-        installationId: minted.installation_id,
+        installationId: resolvedAuth.installationId,
         deliveryMode: 'pull_request',
         ephemeralRemoteUrl: cloneSourceUrl,
       },
-      expiresAt: minted.expires_at,
-      permissions: minted.permissions,
+      expiresAt: resolvedAuth.expiresAt,
+      permissions: resolvedAuth.permissions,
     }
   } catch (err) {
     input.onUntrackActivePath?.(resolvedCloneDir)
@@ -788,7 +907,9 @@ function resolveDefaultEphemeralBaseDir(): string {
     return {
       ok: false,
       errorCode: 'ephemeral_clone_failed',
-      error: redactGitHubTokens(err instanceof Error ? err.message : String(err), [minted.token]),
+      error: redactGitHubTokens(err instanceof Error ? err.message : String(err), [
+        resolvedAuth.token,
+      ]),
     }
   }
 }
@@ -884,6 +1005,8 @@ export interface DeliverTenantPullRequestInput {
   githubApiBaseUrl?: string
   fetchFn?: typeof fetch
   permissions?: GitHubTokenPermissions
+  processEnv?: NodeJS.ProcessEnv
+  ghAuthTokenFn?: () => Promise<string | null>
   modifiedPaths?: readonly string[]
   autoReleaseAllowlist?: { enabled?: boolean; paths?: readonly string[] } | readonly string[]
   signal?: AbortSignal
@@ -946,13 +1069,16 @@ export async function deliverTenantBranchAsPullRequest(
     }
   }
 
-  const minted = await input.client.mintGitHubInstallationToken({
+  const resolvedAuth = await resolveGitHubDeliveryToken({
+    client: input.client,
     repo: normalized.fullName,
-    workspace_id: input.workspaceId ?? input.client.workspaceId,
-    ticket_id: input.ticketId,
+    workspaceId: input.workspaceId ?? input.client.workspaceId,
+    ticketId: input.ticketId,
     permissions: input.permissions ?? DEFAULT_GITHUB_PATROL_PERMISSIONS,
+    env: input.processEnv,
+    ghAuthTokenFn: input.ghAuthTokenFn,
   })
-  if (!minted.ok) {
+  if (!resolvedAuth.ok) {
     return {
       ok: false,
       pushed: false,
@@ -961,11 +1087,11 @@ export async function deliverTenantBranchAsPullRequest(
       gitRef: `${branchName}@${input.handle.baseCommit}`,
       rebasedOntoNewOrigin: false,
       autoMerged: false,
-      error: `GITHUB_TOKEN_MINT_FAILED (${minted.error}): ${redactGitHubTokens(minted.message)}`,
+      error: `GITHUB_TOKEN_MINT_FAILED (${resolvedAuth.errorCode}): ${redactGitHubTokens(resolvedAuth.error)}`,
     }
   }
 
-  const token = minted.token
+  const token = resolvedAuth.token
   const readHeadShort = async (): Promise<string> => {
     const r = await runGitWithAskPass(['-C', input.handle.worktreePath, 'rev-parse', '--short', 'HEAD'], {
       token,

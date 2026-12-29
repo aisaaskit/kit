@@ -581,7 +581,7 @@ describe('Autonomy A1-A4, Cross-Loop Arbitration, LoopLog, EvalEngine & CLI Plug
     expect(manifest.version).toBe(pkgRaw.version)
     expect(manifest).toEqual({
       plugin_id: 'aisaaskit-plugin-patrol',
-      version: '0.7.9',
+      version: '0.7.10',
       service: 'ops.patrol',
       cli_api: '^2.0.0',
       commands: './commands.json',

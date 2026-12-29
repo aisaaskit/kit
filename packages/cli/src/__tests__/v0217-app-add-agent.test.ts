@@ -104,12 +104,18 @@ describe('v0.2.17 aisaas project add agent [--with-sandbox] & capability.agent v
         'server/index.ts',
         'web/src/components/AgentChat.tsx',
         'web/src/pages/CopilotPage.tsx',
+        'web/src/App.tsx',
+        'web/src/entry-server.tsx',
         '.dev.vars.example',
         'aisaas.config.ts',
         '.aisaas/profile.yaml',
       ]),
     )
     expect(data.next_steps.length).toBeGreaterThan(0)
+    const installStepIdx = data.next_steps.findIndex((s) => s.includes('pnpm install'))
+    const typecheckStepIdx = data.next_steps.findIndex((s) => s.includes('pnpm run typecheck'))
+    expect(installStepIdx).toBeGreaterThanOrEqual(0)
+    expect(typecheckStepIdx).toBeGreaterThan(installStepIdx)
     expect(
       data.next_steps.some(
         (s) =>
@@ -249,12 +255,34 @@ describe('v0.2.17 aisaas project add agent [--with-sandbox] & capability.agent v
     const pkgJson = JSON.parse(readFileSync(join(appDir, 'package.json'), 'utf8')) as {
       dependencies?: Record<string, string>
     }
-    expect(pkgJson.dependencies?.['@aisaaskit/agent']).toBe('^0.7.9')
+    expect(pkgJson.dependencies?.['@aisaaskit/agent']).toBe('^0.7.10')
 
-    // 2. Verify server/index.ts mounts registerAgentRoutes(app)
+    // 2. Verify server/index.ts mounts registerAgentRoutes(app) and wires /copilot SEO/prerender
     const serverIndexSrc = readFileSync(join(appDir, 'server', 'index.ts'), 'utf8')
     expect(serverIndexSrc).toContain('registerAgentRoutes')
     expect(serverIndexSrc).toContain('registerAgentRoutes(app)')
+    expect(serverIndexSrc).toContain("if (cleanPath === '/copilot')")
+    expect(serverIndexSrc).toContain("'/copilot',")
+
+    // 2b. Verify web/src/App.tsx and web/src/entry-server.tsx wire /copilot -> <CopilotPage />
+    const appTsxSrc = readFileSync(join(appDir, 'web', 'src', 'App.tsx'), 'utf8')
+    expect(appTsxSrc).toContain("import { CopilotPage } from './pages/CopilotPage'")
+    expect(appTsxSrc).toContain("case '/copilot':")
+    expect(appTsxSrc).toContain('<CopilotPage />')
+    const entryServerSrc = readFileSync(join(appDir, 'web', 'src', 'entry-server.tsx'), 'utf8')
+    expect(entryServerSrc).toContain("'/copilot',")
+
+    // 2c. Verify tool-first template weeklyPatrol.ts env fallbacks & README Console telemetry docs
+    const weeklyPatrolSrc = readFileSync(join(appDir, 'server', 'jobs', 'weeklyPatrol.ts'), 'utf8')
+    expect(weeklyPatrolSrc).toContain('env.AISAAS_CONSOLE_URL || env.AISAAS_DASHBOARD_URL')
+    expect(weeklyPatrolSrc).toContain(
+      'env.AISAAS_CONTROL_TOKEN || env.AISAAS_DASHBOARD_TOKEN || env.DASHBOARD_API_TOKEN',
+    )
+    const readmeSrc = readFileSync(join(appDir, 'README.md'), 'utf8')
+    expect(readmeSrc).toContain('Connect AISaaS Console Telemetry')
+    expect(readmeSrc).toContain('aisaaskit login')
+    expect(readmeSrc).toContain('wrangler secret put AISAAS_DASHBOARD_TOKEN --env production')
+    expect(readmeSrc).toContain('aisaaskit project deploy ship --env sandbox')
 
     // 3. Verify CSP-safe React AgentChat.tsx + CopilotPage.tsx (zero inline scripts)
     const reactPath = join(appDir, 'web', 'src', 'components', 'AgentChat.tsx')
@@ -448,6 +476,8 @@ describe('v0.2.17 aisaas project add agent [--with-sandbox] & capability.agent v
     const snapshotFiles = [
       'server/agent.ts',
       'server/index.ts',
+      'web/src/App.tsx',
+      'web/src/entry-server.tsx',
       'web/src/components/AgentChat.tsx',
       'web/src/pages/CopilotPage.tsx',
       '.dev.vars.example',

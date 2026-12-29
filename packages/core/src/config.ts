@@ -187,6 +187,14 @@ const RawSiteConfigSchema = z.object({
       defaultModel: z.string().min(1).optional(),
     })
     .optional(),
+  agent: z
+    .object({
+      mode: z.enum(['edge', 'sandbox']).optional(),
+      sandbox: z.boolean().optional(),
+      withSandbox: z.boolean().optional(),
+      sandboxProvider: z.enum(['auto', 'cloudflare', 'e2b', 'http']).optional(),
+    })
+    .optional(),
   seo: z
     .object({
       brandSuffix: z.string().optional(),
@@ -302,6 +310,7 @@ export const SiteConfigSchema = RawSiteConfigSchema.superRefine((raw, ctx) => {
     plugins: [...raw.plugins],
     ...(raw.billing !== undefined ? { billing: raw.billing } : {}),
     ...(raw.ai !== undefined ? { ai: raw.ai } : {}),
+    ...(raw.agent !== undefined ? { agent: raw.agent } : {}),
     ...(raw.seo !== undefined ? { seo: raw.seo } : {}),
     ...(raw.meta !== undefined ? { meta: raw.meta } : {}),
     ...(raw.minimal !== undefined ? { minimal: raw.minimal } : {}),

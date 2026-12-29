@@ -1,5 +1,13 @@
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -213,6 +221,19 @@ describe('P1-01: Contract parity across registry, schema, help, MCP & entrypoint
     )
     expect(createBad.status).toBe(EXIT_CODES.INVALID_ARGS)
     expect(JSON.parse(createBad.stdout).ok).toBe(false)
+
+    // 6. create-aisaaskit invoked via a temp symlink (as npm create / npx .bin does) prints help and exits 0
+    const symlinkDir = makeTempDir('aisaas-create-symlink-')
+    const symlinkBin = join(symlinkDir, 'create-aisaaskit')
+    symlinkSync(CREATE_AISAASKIT_BIN, symlinkBin)
+    const symlinkHelp = spawnSync(process.execPath, [symlinkBin, '--help'], {
+      cwd: workDir,
+      env,
+      encoding: 'utf8',
+    })
+    expect(symlinkHelp.status).toBe(EXIT_CODES.OK)
+    expect(symlinkHelp.stdout.trim().length).toBeGreaterThan(0)
+    expect(symlinkHelp.stdout).toContain('aisaaskit project init')
   })
 })
 

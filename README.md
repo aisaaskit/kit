@@ -1,4 +1,4 @@
-# AISaaS Kit (`v0.7.9`)
+# AISaaS Kit (`v0.7.10`)
 
 Open-source SDK, CLI, templates, and AI agent skills for scaffolding, verifying, deploying, and operating **Edge-first AI SaaS applications** and **HTML5 game portals** on Cloudflare Workers.
 
@@ -39,7 +39,7 @@ npx aisaaskit skill install --global --agent all
 
 ---
 
-## Packages (11 MIT Packages · `v0.7.9`)
+## Packages (11 MIT Packages · `v0.7.10`)
 
 AISaaS Kit follows a strict **4-Tier Architecture** keeping Edge/browser runtime packages completely free of `node:*` builtins and platform CLI coupling:
 

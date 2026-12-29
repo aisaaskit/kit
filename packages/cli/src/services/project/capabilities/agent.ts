@@ -111,6 +111,133 @@ function patchServerEntryWithAgentRoutes(source: string): {
   return { next, changed: next !== source, wired: /\bregisterAgentRoutes\s*\(/.test(next) }
 }
 
+function patchServerEntryWithCopilotRoute(source: string): {
+  next: string
+  changed: boolean
+} {
+  let next = source
+
+  if (
+    /\bfunction\s+resolveRouteSeo\s*\(/.test(next) &&
+    !/cleanPath\s*===\s*['"]\/copilot['"]/.test(next)
+  ) {
+    const copilotSeoBlock = [
+      `  if (cleanPath === '/copilot') {`,
+      `    return {`,
+      `      title: clampTitle(\`AI Copilot — \${appName}\`),`,
+      `      description: \`Interactive AI copilot workspace for \${appName}.\`,`,
+      `      canonicalPath: '/copilot',`,
+      `      noindex: true,`,
+      `      jsonLd: [],`,
+      `    }`,
+      `  }`,
+    ].join('\n')
+    const notFoundReturnRe = /^([ \t]*return\s*\{\s*\n[ \t]*title:\s*clampTitle\(`Page Not Found)/m
+    if (notFoundReturnRe.test(next)) {
+      next = next.replace(notFoundReturnRe, `${copilotSeoBlock}\n$1`)
+    }
+  }
+
+  if (
+    /\bPRERENDERED_STATIC_ROUTES\s*=\s*new\s+Set/.test(next) &&
+    !/PRERENDERED_STATIC_ROUTES\s*=\s*new\s+Set[\s\S]*?['"]\/copilot['"]/.test(next)
+  ) {
+    next = next.replace(
+      /(const\s+PRERENDERED_STATIC_ROUTES\s*=\s*new\s+Set(?:<[^>]+>)?\(\[[\s\S]*?)(^[ \t]*\]\))/m,
+      `$1  '/copilot',\n$2`,
+    )
+  }
+
+  return { next, changed: next !== source }
+}
+
+function patchAppTsxWithCopilotRoute(source: string): {
+  next: string
+  changed: boolean
+  wired: boolean
+} {
+  if (/case\s+['"]\/copilot['"]\s*:/.test(source)) {
+    return { next: source, changed: false, wired: true }
+  }
+
+  const pageSwitchDefaultRe =
+    /^([ \t]*case\s+['"]\/refund-policy['"]\s*:\s*\n[ \t]*return\s+<LegalPage\s+kind="refund-policy"\s*\/>\s*\n)([ \t]*default\s*:\s*\n[ \t]*return\s+<NotFoundPage\s*\/>)/m
+  const genericNotFoundDefaultRe =
+    /^([ \t]*default\s*:\s*\n[ \t]*return\s+<NotFoundPage\s*\/>)/m
+
+  if (!pageSwitchDefaultRe.test(source) && !genericNotFoundDefaultRe.test(source)) {
+    return { next: source, changed: false, wired: false }
+  }
+
+  let next = source
+  if (!/\bCopilotPage\b/.test(next)) {
+    const importLine = `import { CopilotPage } from './pages/CopilotPage'`
+    const pageImports = Array.from(next.matchAll(/^import\s+[^\n]*['"]\.\/pages\/[^'"]+['"]$/gm))
+    const allImports = Array.from(next.matchAll(/^import\s+[^\n]+$/gm))
+    const anchor =
+      pageImports.length > 0
+        ? pageImports[pageImports.length - 1]!
+        : allImports.length > 0
+          ? allImports[allImports.length - 1]!
+          : null
+    if (anchor) {
+      const insertPos = (anchor.index ?? 0) + anchor[0].length
+      next = `${next.slice(0, insertPos)}\n${importLine}${next.slice(insertPos)}`
+    } else {
+      next = `${importLine}\n${next}`
+    }
+  }
+
+  if (pageSwitchDefaultRe.test(next)) {
+    next = next.replace(
+      pageSwitchDefaultRe,
+      `$1    case '/copilot':\n      return <CopilotPage />\n$2`,
+    )
+  } else {
+    next = next.replace(
+      genericNotFoundDefaultRe,
+      `    case '/copilot':\n      return <CopilotPage />\n$1`,
+    )
+  }
+
+  if (
+    /\bfunction\s+resolveDocumentTitle\s*\(/.test(next) &&
+    !/case\s+['"]\/copilot['"]\s*:\s*\n[ \t]*return\s+clampTitle\(`AI Copilot/.test(next)
+  ) {
+    const titleDefaultRe =
+      /^([ \t]*default\s*:\s*\n[ \t]*return\s+clampTitle\(`Page Not Found)/m
+    if (titleDefaultRe.test(next)) {
+      next = next.replace(
+        titleDefaultRe,
+        `    case '/copilot':\n      return clampTitle(\`AI Copilot — \${APP_NAME}\`)\n$1`,
+      )
+    }
+  }
+
+  return {
+    next,
+    changed: next !== source,
+    wired: /case\s+['"]\/copilot['"]\s*:/.test(next),
+  }
+}
+
+function patchEntryServerWithCopilotRoute(source: string): {
+  next: string
+  changed: boolean
+} {
+  if (
+    !/\bPRERENDER_ROUTES\s*=\s*\[/.test(source) ||
+    /PRERENDER_ROUTES\s*=\s*\[[\s\S]*?['"]\/copilot['"]/.test(source)
+  ) {
+    return { next: source, changed: false }
+  }
+  const next = source.replace(
+    /(export\s+const\s+PRERENDER_ROUTES\s*=\s*\[[\s\S]*?)(^[ \t]*\](?:\s+as\s+const)?)/m,
+    `$1  '/copilot',\n$2`,
+  )
+  return { next, changed: next !== source }
+}
+
 function updateAgentConfigSafe(
   content: string,
   withSandbox: boolean,
@@ -375,21 +502,28 @@ export function addAgentCapability(
       : {}),
   })
 
-  // 2. Wire /api/agent/* into server/index.ts if present
+  // 2. Wire /api/agent/* and /copilot route SEO into server/index.ts if present
   const serverIndexRel = 'server/index.ts'
   const serverIndexAbs = resolve(targetDir, serverIndexRel)
   let serverWired = false
   if (existsSync(serverIndexAbs)) {
     const origIndex = readFileSync(serverIndexAbs, 'utf8')
-    const patched = patchServerEntryWithAgentRoutes(origIndex)
-    serverWired = patched.wired
-    if (patched.changed) {
+    const patchedRoutes = patchServerEntryWithAgentRoutes(origIndex)
+    const patchedCopilot = patchServerEntryWithCopilotRoute(patchedRoutes.next)
+    serverWired = patchedRoutes.wired
+    if (patchedRoutes.changed || patchedCopilot.changed) {
       if (!dryRun) {
-        writeFileSync(serverIndexAbs, patched.next, 'utf8')
+        writeFileSync(serverIndexAbs, patchedCopilot.next, 'utf8')
       }
       filesWritten.push(serverIndexRel)
     }
   }
+  nextSteps.push(
+    'Run `pnpm install` to install newly added `@aisaaskit/agent` and `tsx` dependencies.',
+  )
+  nextSteps.push(
+    'Run `pnpm run typecheck` to verify TypeScript types across the agent runtime and routes.',
+  )
   if (!serverWired) {
     nextSteps.push(
       'Mount `registerAgentRoutes(app)` from `./agent.js` in `server/index.ts` to expose `/api/agent/*`.',
@@ -401,6 +535,36 @@ export function addAgentCapability(
   const copilotRelPath = resolveCopilotPageRelPath()
   writeIfMissing(componentRelPath, renderAgentChatTsxSource())
   writeIfMissing(copilotRelPath, renderCopilotPageTsxSource())
+
+  // 3a. Wire /copilot into tool-first web/src/App.tsx (and web/src/entry-server.tsx if present)
+  const appTsxRel = copilotRelPath.startsWith('src/') ? 'src/App.tsx' : 'web/src/App.tsx'
+  const appTsxAbs = resolve(targetDir, appTsxRel)
+  let copilotAppWired = false
+  if (existsSync(appTsxAbs)) {
+    const origAppTsx = readFileSync(appTsxAbs, 'utf8')
+    const patchedApp = patchAppTsxWithCopilotRoute(origAppTsx)
+    copilotAppWired = patchedApp.wired
+    if (patchedApp.changed) {
+      if (!dryRun) {
+        writeFileSync(appTsxAbs, patchedApp.next, 'utf8')
+      }
+      filesWritten.push(appTsxRel)
+    }
+  }
+  const entryServerRel = copilotRelPath.startsWith('src/')
+    ? 'src/entry-server.tsx'
+    : 'web/src/entry-server.tsx'
+  const entryServerAbs = resolve(targetDir, entryServerRel)
+  if (copilotAppWired && existsSync(entryServerAbs)) {
+    const origEntryServer = readFileSync(entryServerAbs, 'utf8')
+    const patchedEntry = patchEntryServerWithCopilotRoute(origEntryServer)
+    if (patchedEntry.changed) {
+      if (!dryRun) {
+        writeFileSync(entryServerAbs, patchedEntry.next, 'utf8')
+      }
+      filesWritten.push(entryServerRel)
+    }
+  }
 
   // 3b. Agent evaluation suite scaffold (positive + approval guardrail + canary anti-lie)
   writeIfMissing('tests/agent.eval.ts', renderAgentEvalSuiteSource(projectId))
@@ -636,7 +800,9 @@ export function addAgentCapability(
     `Configure required env vars ${envVarsRequired.join(', ')} in \`.dev.vars\` or Cloudflare Worker secrets (optional: ${optionalEnvVars.join(', ')}).`,
   )
   nextSteps.push(
-    `Mount \`<CopilotPage />\` from \`${copilotRelPath}\` (or embed \`<AgentChat />\` from \`${componentRelPath}\`) in \`web/src/App.tsx\` and run \`aisaaskit project verify --json\`.`,
+    copilotAppWired
+      ? `Open \`/copilot\` to test the wired \`<CopilotPage />\` (or embed \`<AgentChat />\` from \`${componentRelPath}\`) and run \`aisaaskit project verify --json\`.`
+      : `Mount \`<CopilotPage />\` from \`${copilotRelPath}\` (or embed \`<AgentChat />\` from \`${componentRelPath}\`) in \`web/src/App.tsx\` and run \`aisaaskit project verify --json\`.`,
   )
   nextSteps.push(
     'Run `aisaaskit console ai eval run --json` to execute `tests/agent.eval.ts` (positive + approval guardrail + canary anti-lie checks).',

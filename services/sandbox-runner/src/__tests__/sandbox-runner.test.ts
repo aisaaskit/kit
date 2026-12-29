@@ -1162,8 +1162,8 @@ rl.on('line', (line) => {
       }
     })
 
-    it('syncs SANDBOX_RUNNER_VERSION to 0.7.9, probes bwrap namespace capability, and prefers /bin/bash for ulimit', () => {
-      expect(SANDBOX_RUNNER_VERSION).toBe('0.7.9')
+    it('syncs SANDBOX_RUNNER_VERSION to 0.7.10, probes bwrap namespace capability, and prefers /bin/bash for ulimit', () => {
+      expect(SANDBOX_RUNNER_VERSION).toBe('0.7.10')
 
       const noStandardPaths = () => {
         const err = new Error('ENOENT') as NodeJS.ErrnoException

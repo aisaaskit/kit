@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { createInterface } from 'node:readline/promises'
+import { realpathSync } from 'node:fs'
 import { stdin, stdout, stderr } from 'node:process'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -15,7 +16,6 @@ export const VALUE_FLAGS = new Set([
   '--with',
   '--billing',
   '--auth',
-  '--db',
   '--format',
   '--env',
   '--console-env',
@@ -121,11 +121,18 @@ async function main() {
   process.exitCode = out.exitCode
 }
 
-const isDirectExecution =
-  typeof process.argv[1] === 'string' &&
-  resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+export function isDirectExecution(argv1 = process.argv[1], metaUrl = import.meta.url) {
+  if (typeof argv1 !== 'string' || !argv1) return false
+  const resolvedArgv = resolve(argv1)
+  const resolvedMeta = fileURLToPath(metaUrl)
+  try {
+    return realpathSync(resolvedArgv) === realpathSync(resolvedMeta)
+  } catch {
+    return resolvedArgv === resolvedMeta
+  }
+}
 
-if (isDirectExecution) {
+if (isDirectExecution()) {
   main().catch((err) => {
     stderr.write(`create-aisaaskit failed: ${(err && err.message) || String(err)}\n`)
     process.exitCode = 1

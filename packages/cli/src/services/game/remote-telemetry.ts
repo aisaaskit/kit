@@ -48,17 +48,25 @@ const RENDERED_EVENTS = new Set([
   'ad_rendered',
   'ad_request',
   'ad_slot_request',
+  'h5_ad_break_requested',
+  'h5_ad_request',
+  'ad_break_requested',
 ])
 const LOADED_EVENTS = new Set([
   'ad_slot_loaded',
   'ad_loaded',
   'ad_script_loaded',
+  'h5_ad_sdk_ready',
+  'h5_ad_loaded',
 ])
 const FILLED_EVENTS = new Set([
   'ad_slot_filled',
   'ad_filled',
   'ad_impression',
   'ad_slot_impression',
+  'h5_ad_viewed',
+  'h5_ad_break_filled',
+  'ad_break_viewed',
 ])
 
 function extractSlotTelemetryFromEvents(rows: unknown): AdSlotTelemetry | undefined {

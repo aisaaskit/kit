@@ -5,7 +5,9 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   execute,
+  packGameForChannel,
   samplePngBufferColors,
+  startEphemeralGameServer,
   stripSiteShellAndExternalFonts,
   validateGameWalkthrough,
 } from '../services/game/index.js'
@@ -118,6 +120,7 @@ describe('Tier-1 site/games.json (v2) game portal compatibility', () => {
     expect(savedV2.games).toHaveLength(2)
     expect(savedV2.games[0].slug).toBe('existing-game')
     expect(savedV2.games[1].slug).toBe('mancala')
+    expect(savedV2.games[1].guideLabel).toBe('Mancala: rules and strategy guide')
     expect(savedV2.games[1].variants[0].playPath).toBe('/games/mancala/play/')
 
     // 2. game.build resolves site/games/mancala/play
@@ -217,5 +220,153 @@ describe('Tier-1 site/games.json (v2) game portal compatibility', () => {
     expect(multiSample.found).toBe(true)
     expect(multiSample.nonBlank).toBe(true)
     expect(multiSample.distinctColors).toBe(3)
+  })
+
+  it('supports 2D cocos web-mobile scaffolding, --cover-from responsive assets, multi-root ephemeral server, dynamic next-games graph, and --inject-bridge portal packs', async () => {
+    const dir = makeTempDir('game-tier1-2d-pack-')
+    mkdirSync(join(dir, 'site', 'shared'), { recursive: true })
+    mkdirSync(join(dir, 'dist'), { recursive: true })
+
+    // Dynamic next-games.js UMD stub matching Chaoschemy contract
+    writeFileSync(
+      join(dir, 'site', 'shared', 'next-games.js'),
+      [
+        'module.exports = {',
+        '  entriesFrom(reg) {',
+        '    return (reg.games || []).filter(g => g.status === "published").map(g => ({ id: g.slug, audience: g.audience || "general" }));',
+        '  },',
+        '  recommend(entries, curId) {',
+        '    const others = entries.filter(e => e.id !== curId);',
+        '    return { next: others[0] || null, more: others.slice(1, 3) };',
+        '  }',
+        '};',
+      ].join('\n'),
+    )
+    writeFileSync(join(dir, 'site', 'shared', 'h5-ads.mjs'), 'export function initH5Ads(){ fetch("https://pagead2.googlesyndication.com/ad"); }\n')
+    writeFileSync(join(dir, 'site', 'game-boot.js'), 'window.__BOOT_OK__ = true;\n')
+    writeFileSync(join(dir, 'dist', 'monetization-config.js'), 'window.__MONETIZATION__ = {};\n')
+
+    const rawCoverPath = join(dir, 'raw-cover.png')
+    writeFileSync(rawCoverPath, makeMinimalRgbaPng(64, 40, (x, y) => [x * 3, y * 5, 140, 255]))
+
+    writeFileSync(
+      join(dir, 'site', 'games.json'),
+      JSON.stringify(
+        {
+          version: 2,
+          games: [
+            {
+              slug: 'alpha-2d',
+              title: 'Alpha 2D',
+              status: 'published',
+              audience: 'general',
+              variants: [{ slug: 'default', playPath: '/games/alpha-2d/play/', image: '/media/covers/alpha-2d-cover-v1.jpg' }],
+            },
+          ],
+        },
+        null,
+        2,
+      ),
+    )
+
+    // 1. Cocos 2D scaffolds web-mobile.json + mini-game configs; --cover-from creates JPG + 3 WebP sizes
+    const addCocos = await execute('game.add', {
+      cwd: dir,
+      positionals: ['breaker-2d'],
+      flags: { engine: 'cocos', orientation: 'portrait', 'cover-from': rawCoverPath },
+    })
+    expect(addCocos.ok).toBe(true)
+    expect(existsSync(join(dir, 'site', 'games', 'breaker-2d', 'play', 'build-configs', 'web-mobile.json'))).toBe(true)
+    expect(existsSync(join(dir, 'site', 'media', 'covers', 'breaker-2d-cover-v1.jpg'))).toBe(true)
+    expect(existsSync(join(dir, 'site', 'media', 'covers', 'responsive', 'breaker-2d-cover-v1-320.webp'))).toBe(true)
+    expect(existsSync(join(dir, 'site', 'media', 'covers', 'responsive', 'breaker-2d-cover-v1-960.webp'))).toBe(true)
+
+    // 2. Dynamic next-games.js graph reachability on walkthrough without --url (zero false orphans)
+    const wtStatic = await execute('game.walkthrough', {
+      cwd: dir,
+      positionals: ['breaker-2d'],
+      flags: { target: 'web' },
+    })
+    expect(wtStatic.ok).toBe(true)
+    const wtData = wtStatic.data as { orphanSlugs: string[]; graphReport: { ok: boolean; reachableSlugs: string[] } }
+    expect(wtData.graphReport.ok).toBe(true)
+    expect(wtData.orphanSlugs).toEqual([])
+    expect(wtData.graphReport.reachableSlugs).toEqual(['alpha-2d', 'breaker-2d'])
+
+    // 3. Multi-root ephemeral server overlays site/ + dist/ and returns 204 for POST /e
+    mkdirSync(join(dir, 'site', 'games', 'alpha-2d', 'play'), { recursive: true })
+    writeFileSync(
+      join(dir, 'site', 'games', 'alpha-2d', 'play', 'index.html'),
+      [
+        '<!doctype html><html><head>',
+        '<!-- PWA_HEAD --><link rel="manifest" href="/manifest.webmanifest"><!-- /PWA_HEAD -->',
+        '<script src="/game-boot.js?v=1"></script>',
+        '</head><body>',
+        '<header class="topbar"><a class="brand" href="/">Chaos</a><a href="/games/">Games</a></header>',
+        '<canvas id="c"></canvas>',
+        '<!-- PLAY_ABOUT --><section><a href="/games/alpha-2d/">Guide</a></section><!-- /PLAY_ABOUT -->',
+        '<script src="/analytics.js" defer></script>',
+        '<script type="module" src="./game.mjs"></script>',
+        '</body></html>',
+      ].join('\n'),
+    )
+    writeFileSync(
+      join(dir, 'site', 'games', 'alpha-2d', 'play', 'game.mjs'),
+      [
+        "import { initH5Ads } from '../../../shared/h5-ads.mjs';",
+        'const SHARE_URL = "https://chaoschemy.com/games/alpha-2d/play/?utm_source=share";',
+        'initH5Ads();',
+        'localStorage.setItem("alpha:best", "100");',
+        'console.log("Phaser https://phaser.io https://github.com/cocos/cocos-engine/blob/x https://git.io/JvFET#3", SHARE_URL);',
+      ].join('\n'),
+    )
+
+    const srv = await startEphemeralGameServer(join(dir, 'site'), {
+      fallbackRoots: [join(dir, 'dist')],
+      startPath: '/games/alpha-2d/play/',
+    })
+    try {
+      const origin = new URL(srv.url).origin
+      const playResp = await fetch(srv.url)
+      expect(playResp.status).toBe(200)
+      const bootResp = await fetch(`${origin}/game-boot.js`)
+      expect(bootResp.status).toBe(200)
+      const distFallbackResp = await fetch(`${origin}/monetization-config.js`)
+      expect(distFallbackResp.status).toBe(200)
+      const beaconResp = await fetch(`${origin}/e`, { method: 'POST', body: '{}' })
+      expect(beaconResp.status).toBe(204)
+    } finally {
+      await srv.close()
+    }
+
+    // 4. game.pack bundles ../../../shared/h5-ads.mjs as offline stub, strips untagged host chrome,
+    // keeps default Playgama localStorage check strict, and passes Playgama when --inject-bridge is enabled
+    const cgPack = packGameForChannel({
+      slug: 'alpha-2d',
+      channel: 'crazygames',
+      sourceDir: join(dir, 'site', 'games', 'alpha-2d', 'play'),
+      dryRun: true,
+    })
+    expect(cgPack.ok).toBe(true)
+    expect(cgPack.compliance.violations).toEqual([])
+    expect(String(cgPack.files['shared/h5-ads.mjs'])).not.toContain('googlesyndication')
+    expect(String(cgPack.files['game-boot.js'])).toContain('__BOOT_OK__')
+
+    const pgStrict = packGameForChannel({
+      slug: 'alpha-2d',
+      channel: 'playgama',
+      sourceDir: join(dir, 'site', 'games', 'alpha-2d', 'play'),
+      dryRun: true,
+    })
+    expect(pgStrict.ok).toBe(false)
+    expect(pgStrict.compliance.violations.map((v) => v.code)).toContain('PLAYGAMA_DIRECT_LOCALSTORAGE')
+
+    const pgBridged = await execute('game.pack', {
+      cwd: dir,
+      positionals: ['alpha-2d'],
+      flags: { channel: 'playgama', 'inject-bridge': true, 'dry-run': true },
+    })
+    expect(pgBridged.ok).toBe(true)
+    expect((pgBridged.data as { violations: unknown[] }).violations).toEqual([])
   })
 })

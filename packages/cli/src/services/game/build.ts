@@ -489,8 +489,29 @@ export function resolveGameProjectDir(
           join(projectDir, 'games', slug),
           join(projectDir, 'site', 'games', slug, 'play'),
           join(projectDir, 'site', 'games', slug),
+          join(projectDir, 'dist', 'games', slug, 'play'),
+          join(projectDir, 'dist', 'games', slug, 'baseline'),
         ]
-  const nestedGameDir = candidates.find((candidate) => existsSync(candidate))
+  let nestedGameDir = candidates.find((candidate) => existsSync(candidate))
+  if (!nestedGameDir && engine === 'phaser' && existsSync(projectDir)) {
+    for (const sub of readdirSync(projectDir, { withFileTypes: true })) {
+      if (!sub.isDirectory() || sub.name.startsWith('.') || sub.name === 'node_modules') continue
+      const pkgPath = join(projectDir, sub.name, 'package.json')
+      if (!existsSync(pkgPath)) continue
+      try {
+        const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as {
+          name?: string
+          dependencies?: Record<string, string>
+        }
+        if (pkg.name === slug && pkg.dependencies?.phaser) {
+          nestedGameDir = join(projectDir, sub.name)
+          break
+        }
+      } catch {
+        // ignore invalid subproject package.json
+      }
+    }
+  }
   if (!nestedGameDir) return projectDir
 
   const isPortalRoot =
@@ -734,6 +755,29 @@ export function buildCocosGame(options: BuildGameOptions): BuildGameResult {
 
 export function buildHtml5OrPhaserGame(options: BuildGameOptions): BuildGameResult {
   const effectiveProjectDir = resolveGameProjectDir(options.projectDir, options.slug, options.engine)
+  const pkgJsonPath = join(effectiveProjectDir, 'package.json')
+  if (
+    existsSync(pkgJsonPath) &&
+    !existsSync(join(effectiveProjectDir, 'dist', 'index.html')) &&
+    existsSync(join(effectiveProjectDir, 'src'))
+  ) {
+    try {
+      const pkg = JSON.parse(readFileSync(pkgJsonPath, 'utf8')) as {
+        scripts?: Record<string, string>
+      }
+      if (pkg.scripts?.build) {
+        const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm'
+        spawnSync(npmCmd, ['run', 'build'], {
+          cwd: effectiveProjectDir,
+          encoding: 'utf8',
+          stdio: 'pipe',
+          timeout: 120_000,
+        })
+      }
+    } catch {
+      // Fall back to direct static file copy check below
+    }
+  }
   const srcDir = existsSync(join(effectiveProjectDir, 'dist'))
     ? join(effectiveProjectDir, 'dist')
     : effectiveProjectDir

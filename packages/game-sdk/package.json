@@ -1,6 +1,6 @@
 {
   "name": "@aisaaskit/game-sdk",
-  "version": "0.7.9",
+  "version": "0.7.10",
   "description": "Zero-Node browser and Edge runtime SDK for HTML5 game portals and mini-games — typed iframe PostMessage bridge, kids-safe ad hygiene guards, and deterministic daily challenges",
   "type": "module",
   "sideEffects": false,

@@ -202,7 +202,41 @@ function isNestedWrapperScopeDir(scopeDir: string): boolean {
   )
 }
 
-export function collectSiblingScopeDirs(binDir: string): string[] {
+export interface SiblingPluginDiscoveryOptions {
+  cwd?: string
+  env?: NodeJS.ProcessEnv
+  execPath?: string
+}
+
+function collectNpmGlobalScopeDirs(
+  env: NodeJS.ProcessEnv = process.env,
+  execPath?: string,
+): string[] {
+  const scopes: string[] = []
+  const addScope = (dirPath: string) => {
+    const resolved = resolve(dirPath)
+    if (!scopes.includes(resolved)) scopes.push(resolved)
+  }
+
+  const npmPrefix = (env.NPM_CONFIG_PREFIX || env.npm_config_prefix || '').trim()
+  if (npmPrefix) {
+    addScope(resolve(npmPrefix, 'lib', 'node_modules', '@aisaaskit'))
+    addScope(resolve(npmPrefix, 'node_modules', '@aisaaskit'))
+  }
+
+  if (execPath && execPath.trim()) {
+    const nodePrefix = resolve(dirname(resolve(execPath)), '..')
+    addScope(resolve(nodePrefix, 'lib', 'node_modules', '@aisaaskit'))
+    addScope(resolve(nodePrefix, 'node_modules', '@aisaaskit'))
+  }
+
+  return scopes
+}
+
+export function collectSiblingScopeDirs(
+  binDir: string,
+  opts?: SiblingPluginDiscoveryOptions,
+): string[] {
   const dirs: string[] = []
   const addScope = (dirPath: string) => {
     const resolved = resolve(dirPath)
@@ -258,11 +292,22 @@ export function collectSiblingScopeDirs(binDir: string): string[] {
     // ignore if binDir does not exist on disk
   }
 
+  if (opts?.cwd) {
+    addScope(resolve(opts.cwd, 'node_modules', '@aisaaskit'))
+  }
+
+  for (const globalScope of collectNpmGlobalScopeDirs(opts?.env ?? process.env, opts?.execPath)) {
+    addScope(globalScope)
+  }
+
   return dirs
 }
 
-export function discoverSiblingScopedPlugins(binDir: string): string[] {
-  const scopeDirs = collectSiblingScopeDirs(binDir)
+export function discoverSiblingScopedPlugins(
+  binDir: string,
+  opts?: SiblingPluginDiscoveryOptions,
+): string[] {
+  const scopeDirs = collectSiblingScopeDirs(binDir, opts)
   const discovered: string[] = []
   const seenRealPaths = new Set<string>()
   const byPluginId = new Map<
@@ -525,14 +570,42 @@ export function discoverPluginDirs(cwd: string, extraDirs: string[] = []): Disco
     }
   }
 
+  const scopedPluginRoots: Array<{ dir: string; sourcePrefix?: string }> = [
+    { dir: resolve(cwd, 'node_modules', '@aisaaskit'), sourcePrefix: 'node_modules/@aisaaskit' },
+    ...collectNpmGlobalScopeDirs(process.env).map((dir) => ({ dir })),
+  ]
+  for (const scopeRoot of scopedPluginRoots) {
+    if (!existsSync(scopeRoot.dir) || !safeIsDir(scopeRoot.dir)) continue
+    const candidates: Array<{ dir: string; source: string }> = []
+    for (const entry of safeReadDir(scopeRoot.dir).sort()) {
+      if (!entry.startsWith('plugin-')) continue
+      const sub = resolve(scopeRoot.dir, entry)
+      if (safeIsDir(sub)) {
+        candidates.push({
+          dir: sub,
+          source: scopeRoot.sourcePrefix ? `${scopeRoot.sourcePrefix}/${entry}` : sub,
+        })
+      }
+    }
+    if (candidates.length > 0) {
+      roots.push({ rootDir: scopeRoot.dir, candidates })
+    }
+  }
+
   const seen = new Set<string>()
   const result: DiscoveredPlugin[] = []
   for (const root of roots) {
     const rootItems: DiscoveredPlugin[] = []
     for (const c of root.candidates) {
       for (const manifestPath of findManifestFilesInDir(c.dir)) {
-        if (seen.has(manifestPath)) continue
-        seen.add(manifestPath)
+        let dedupKey = manifestPath
+        try {
+          dedupKey = realpathSync(manifestPath)
+        } catch {
+          // keep resolved path
+        }
+        if (seen.has(dedupKey)) continue
+        seen.add(dedupKey)
         rootItems.push({ dir: c.dir, manifestPath, source: c.source, rootDir: root.rootDir })
       }
     }

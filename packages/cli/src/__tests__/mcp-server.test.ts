@@ -51,6 +51,22 @@ describe('aisaas mcp read-only server & config commands', () => {
     expect(codexRes.exitCode).toBe(EXIT_CODES.OK)
     const codexData = JSON.parse(codexRes.stdout).data as { toml_snippet: string }
     expect(codexData.toml_snippet).toContain('[mcp_servers.aisaaskit]')
+
+    for (const clientName of ['antigravity', 'windsurf'] as const) {
+      const clientRes = await runCli(['mcp', 'config', '--client', clientName, '--json'])
+      expect(clientRes.exitCode).toBe(EXIT_CODES.OK)
+      const clientData = JSON.parse(clientRes.stdout).data as {
+        client: string
+        config_path: string
+        config: { mcpServers: { aisaaskit: { command: string; args: string[] } } }
+      }
+      expect(clientData.client).toBe(clientName)
+      expect(clientData.config_path).toBeTruthy()
+      expect(clientData.config.mcpServers.aisaaskit).toEqual({
+        command: 'aisaaskit',
+        args: ['mcp', 'serve'],
+      })
+    }
   })
 
   it('lists read-only probe tools in `aisaas mcp serve --dry-run --json`', async () => {

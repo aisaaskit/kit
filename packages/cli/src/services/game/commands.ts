@@ -41,6 +41,10 @@ export const GAME_COMMAND_SPECS: readonly CommandSpec[] = [
         "with-solver": {
           "type": "boolean"
         },
+        "cover-from": {
+          "type": "string",
+          "description": "Source image path to crop and encode into portal cover assets (1200x750 JPG + 320/480/960 WebP)"
+        },
         "project": {
           "type": "string",
           "description": "Project ID (alias for --app)"
@@ -248,6 +252,10 @@ export const GAME_COMMAND_SPECS: readonly CommandSpec[] = [
           "type": "string",
           "description": "Output .zip archive path for portal upload (strips .map and .DS_Store)"
         },
+        "inject-bridge": {
+          "type": "boolean",
+          "description": "Inject portable GameBridge storage shim and rewrite direct localStorage calls for strict portal channels (e.g. Playgama)"
+        },
         "project": {
           "type": "string",
           "description": "Project ID (alias for --app)"
@@ -332,6 +340,10 @@ export const GAME_COMMAND_SPECS: readonly CommandSpec[] = [
       "properties": {
         "slug": {
           "type": "string"
+        },
+        "all": {
+          "type": "boolean",
+          "description": "Run walkthrough across all active catalog games"
         },
         "target": {
           "type": "string",
@@ -436,6 +448,10 @@ export const GAME_COMMAND_SPECS: readonly CommandSpec[] = [
         "slug": {
           "type": "string",
           "description": "Game slug (inferred when content/games.json has a single active game)"
+        },
+        "all": {
+          "type": "boolean",
+          "description": "Run interactive playtest across all active catalog games"
         },
         "url": {
           "type": "string",
@@ -650,6 +666,18 @@ export const GAME_COMMAND_SPECS: readonly CommandSpec[] = [
         "project": {
           "type": "string",
           "description": "Project ID (alias for --app)"
+        },
+        "feedback-ticket": {
+          "type": "string",
+          "description": "Optional review rejection ticket ID to record into durable policy rules"
+        },
+        "feedback-reason": {
+          "type": "string",
+          "description": "Optional channel rejection reason to synthesize an automated preflight guard"
+        },
+        "forbidden-pattern": {
+          "type": "string",
+          "description": "Optional regex pattern derived from channel rejection to block future regressions"
         },
         "dir": {
           "type": "string"

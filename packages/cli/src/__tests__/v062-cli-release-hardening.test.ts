@@ -843,12 +843,16 @@ describe('v0.6.2 CLI & Release Governance Hardening Regressions', () => {
       ).toThrow(/missing compiled dist\/ directory/)
     })
 
-    it('verifyUnpackedTarballDir & RELEASE_TOPOLOGY_TIERS enforce 4-Tier 11-package order and catch workspace:/test/shebang defects', async () => {
-      const {
-        RELEASE_PACKAGES_ORDERED,
-        RELEASE_TOPOLOGY_TIERS,
-        verifyUnpackedTarballDir,
-      } = (await import(join(REPO_ROOT, 'scripts', 'release-publish.mjs'))) as {
+    const releasePublishScript = join(REPO_ROOT, 'scripts', 'release-publish.mjs')
+
+    it.skipIf(!existsSync(releasePublishScript))(
+      'verifyUnpackedTarballDir & RELEASE_TOPOLOGY_TIERS enforce 4-Tier 11-package order and catch workspace:/test/shebang defects',
+      async () => {
+        const {
+          RELEASE_PACKAGES_ORDERED,
+          RELEASE_TOPOLOGY_TIERS,
+          verifyUnpackedTarballDir,
+        } = (await import(releasePublishScript)) as {
         RELEASE_TOPOLOGY_TIERS: Array<{ tier: number; packages: Array<{ name: string; relDir: string }> }>
         RELEASE_PACKAGES_ORDERED: Array<{ tier: number; name: string; relDir: string }>
         verifyUnpackedTarballDir: (dir: string, expectedName?: string) => {

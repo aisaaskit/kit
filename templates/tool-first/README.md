@@ -30,3 +30,15 @@ aisaaskit growth sync run --local-events --env sandbox --dry-run
 Replace the placeholder domain, D1 IDs, and R2 buckets with isolated Cloudflare resources. Set provider credentials as Worker secrets:
 - Google OAuth: `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, callback `/api/auth/google/callback`
 - Paddle Billing: `PADDLE_ENV` (`sandbox` or `production`), `PADDLE_API_KEY`, `PADDLE_CLIENT_TOKEN`, `PADDLE_WEBHOOK_SECRET`, `PADDLE_MONTHLY_PRICE_ID` (fallback `PADDLE_PRICE_ID`), optional `PADDLE_LIFETIME_PRICE_ID`
+
+## Connect AISaaS Console Telemetry
+
+Authenticate with AISaaS Console, configure the Worker telemetry token secret, and ship to sandbox to verify telemetry ingestion:
+
+```sh
+aisaaskit login
+wrangler secret put AISAAS_DASHBOARD_TOKEN --env production
+aisaaskit project deploy ship --env sandbox
+```
+
+Set `AISAAS_DASHBOARD_URL` (or `AISAAS_CONSOLE_URL`) in `wrangler.jsonc` vars and configure `AISAAS_DASHBOARD_TOKEN` as a Worker secret in each environment (`sandbox` and `production`).

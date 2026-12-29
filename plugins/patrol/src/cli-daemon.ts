@@ -54,6 +54,7 @@ import {
 } from './dashboard-http-client.js'
 import {
   deliverTenantBranchAsPullRequest,
+  normalizeGitHubRepoSlug,
   prepareEphemeralTenantClone,
   redactGitHubTokens,
   resolveTenantRepoUrl,
@@ -818,6 +819,7 @@ export interface DaemonCliOptions {
   smokeUrl: string
   autonomy: 'A1' | 'A2' | 'A3'
   executor: DaemonExecutor
+  deliveryMode?: 'direct_push' | 'pull_request'
   agentsConfigPath: string
   seedDemoItem: boolean
   json: boolean
@@ -1590,6 +1592,93 @@ function isTransientGitLockError(stderr: string, stdout: string): boolean {
   return /could not lock config file|unable to create .*\.lock['"]?: file exists|another git process seems to be running/i.test(
     combined,
   )
+}
+
+export function isExternalNonDefaultWorkspace(workspaceId?: string | null): boolean {
+  const trimmed = workspaceId?.trim()
+  return Boolean(trimmed && trimmed !== 'ws_default')
+}
+
+export function resolveEffectiveDeliveryMode(opts: {
+  explicitDeliveryMode?: 'direct_push' | 'pull_request'
+  payloadDeliveryMode?: unknown
+  useGitHubApp?: unknown
+  workspaceId?: string | null
+  hasLocalWorkdir: boolean
+}): 'direct_push' | 'pull_request' {
+  if (opts.explicitDeliveryMode === 'pull_request') return 'pull_request'
+  if (opts.payloadDeliveryMode === 'pull_request' || opts.useGitHubApp === true) {
+    return 'pull_request'
+  }
+  if (opts.explicitDeliveryMode === 'direct_push') return 'direct_push'
+  if (!opts.hasLocalWorkdir) return 'pull_request'
+  if (isExternalNonDefaultWorkspace(opts.workspaceId)) return 'pull_request'
+  return 'direct_push'
+}
+
+async function probeOriginGitHubRepoUrl(workdir: string | undefined): Promise<string | null> {
+  if (!workdir || !existsSync(workdir)) return null
+  const res = await runGitCommand(['-C', workdir, 'remote', 'get-url', 'origin'], {
+    timeoutMs: 10_000,
+  })
+  if (!res.ok || !res.stdout) return null
+  return normalizeGitHubRepoSlug(res.stdout) ? res.stdout : null
+}
+
+async function deliverLocalWorktreeBranchOnly(opts: {
+  handle: IsolatedWorktreeHandle
+  allowRemotePush?: boolean
+}): Promise<{ ok: boolean; pushed: boolean; branch: string; headCommit: string; gitRef: string; error?: string }> {
+  const headRes = await runGitCommand(['-C', opts.handle.worktreePath, 'rev-parse', '--short', 'HEAD'])
+  const headCommit = headRes.ok && headRes.stdout ? headRes.stdout : opts.handle.baseCommit
+  const branch = opts.handle.worktreeBranch
+  if (opts.allowRemotePush === false) {
+    return {
+      ok: true,
+      pushed: false,
+      branch,
+      headCommit,
+      gitRef: `${branch}@${headCommit}`,
+    }
+  }
+  const hasOrigin = await runGitCommand(['-C', opts.handle.worktreePath, 'remote', 'get-url', 'origin'])
+  if (!hasOrigin.ok || !hasOrigin.stdout) {
+    return {
+      ok: true,
+      pushed: false,
+      branch,
+      headCommit,
+      gitRef: `${branch}@${headCommit}`,
+    }
+  }
+  const pushRes = await runGitCommand(
+    [
+      '-C',
+      opts.handle.worktreePath,
+      'push',
+      '--force-with-lease',
+      'origin',
+      `HEAD:refs/heads/${branch}`,
+    ],
+    { timeoutMs: 60_000 },
+  )
+  if (!pushRes.ok) {
+    return {
+      ok: false,
+      pushed: false,
+      branch,
+      headCommit,
+      gitRef: `${branch}@${headCommit}`,
+      error: `PR_BRANCH_PUSH_FAILED: ${redactGitHubTokens(pushRes.stderr || pushRes.stdout)}`,
+    }
+  }
+  return {
+    ok: true,
+    pushed: true,
+    branch,
+    headCommit,
+    gitRef: `${branch}@${headCommit}`,
+  }
 }
 
 export async function prepareIsolatedWorktree(opts: {
@@ -5648,6 +5737,8 @@ export interface RunDaemonTickOptions {
   }) => Promise<PostWorktreeMainRepoSyncResult>
   /** Allow Merge Queue to push rebased branch to `origin/<defaultBranch>` (defaults to true when origin remote exists). */
   allowRemotePush?: boolean
+  /** Override code delivery mode (`pull_request` pushes repair branch + opens PR; `direct_push` merges to default branch). */
+  deliveryMode?: 'direct_push' | 'pull_request'
   /** Enforce real git commit + host verification evidence gate even when a custom mock `agyRunner` is supplied. */
   enforceEvidenceGateOnMock?: boolean
   /** Require cross-vendor `model_family_independent` verifier availability before auto-closing scoped_repair as `done`. */
@@ -9792,6 +9883,7 @@ export async function runDaemonTick(opts: RunDaemonTickOptions): Promise<DaemonT
                     remoteReleaseProbe: opts.remoteReleaseProbe,
                     syncMainRepoRunner: opts.syncMainRepoRunner,
                     allowRemotePush: opts.allowRemotePush,
+                    deliveryMode: opts.deliveryMode,
                     enforceEvidenceGateOnMock: opts.enforceEvidenceGateOnMock,
                     requireModelFamilyIndependent: opts.requireModelFamilyIndependent,
                     leaseRenewalIntervalMs: opts.leaseRenewalIntervalMs,
@@ -9839,6 +9931,7 @@ export async function runDaemonTick(opts: RunDaemonTickOptions): Promise<DaemonT
                     remoteReleaseProbe: opts.remoteReleaseProbe,
                     syncMainRepoRunner: opts.syncMainRepoRunner,
                     allowRemotePush: opts.allowRemotePush,
+                    deliveryMode: opts.deliveryMode,
                     enforceEvidenceGateOnMock: opts.enforceEvidenceGateOnMock,
                     requireModelFamilyIndependent: opts.requireModelFamilyIndependent,
                     leaseRenewalIntervalMs: opts.leaseRenewalIntervalMs,
@@ -10542,6 +10635,7 @@ async function processActionItem(ctx: {
     buildTimeoutMs?: number
   }) => Promise<PostWorktreeMainRepoSyncResult>
   allowRemotePush?: boolean
+  deliveryMode?: 'direct_push' | 'pull_request'
   enforceEvidenceGateOnMock?: boolean
   requireModelFamilyIndependent?: boolean
   leaseRenewalIntervalMs?: number
@@ -11406,15 +11500,23 @@ async function processActionItem(ctx: {
               }
             }
             try {
-              const tenantRepoUrl = resolveTenantRepoUrl({
-                payload: effectiveItem.payload,
-                projectSummary: ctx.projectSummary,
+              const effectiveDeliveryMode = resolveEffectiveDeliveryMode({
+                explicitDeliveryMode: ctx.deliveryMode,
+                payloadDeliveryMode: effectiveItem.payload?.delivery_mode,
+                useGitHubApp: effectiveItem.payload?.use_github_app,
+                workspaceId: client.workspaceId,
+                hasLocalWorkdir: Boolean(resolvedWorkdir),
               })
+              const tenantRepoUrl =
+                resolveTenantRepoUrl({
+                  payload: effectiveItem.payload,
+                  projectSummary: ctx.projectSummary,
+                }) ??
+                (effectiveDeliveryMode === 'pull_request' && resolvedWorkdir
+                  ? await probeOriginGitHubRepoUrl(resolvedWorkdir)
+                  : null)
               const preferEphemeralPrClone = Boolean(
-                tenantRepoUrl &&
-                  (!resolvedWorkdir ||
-                    effectiveItem.payload?.delivery_mode === 'pull_request' ||
-                    effectiveItem.payload?.use_github_app === true),
+                tenantRepoUrl && effectiveDeliveryMode === 'pull_request',
               )
               if (invocation.mode === 'scoped_repair') {
                 if (preferEphemeralPrClone && tenantRepoUrl) {
@@ -11440,6 +11542,9 @@ async function processActionItem(ctx: {
                     ticketId,
                     baseDir: ctx.worktreeBaseDir,
                   })
+                  if (isolatedWorktree && effectiveDeliveryMode === 'pull_request') {
+                    isolatedWorktree.deliveryMode = 'pull_request'
+                  }
                 }
                 if (isolatedWorktree) {
                   const wtInv = buildAgyDaemonInvocation({
@@ -11838,6 +11943,45 @@ async function processActionItem(ctx: {
                               }
                             }
                           }
+                        }
+                      }
+                    } else if (isolatedWorktree.deliveryMode === 'pull_request') {
+                      const branchRes = await deliverLocalWorktreeBranchOnly({
+                        handle: isolatedWorktree,
+                        allowRemotePush: ctx.allowRemotePush,
+                      })
+                      if (!branchRes.ok) {
+                        executionFailedOrTimedOut = true
+                        hostVerifyResult = {
+                          ok: false,
+                          exit_code: 1,
+                          command: 'pr_branch_push',
+                          stdout: '',
+                          stderr: branchRes.error ?? 'Failed to push repair branch',
+                        }
+                        agyRes = {
+                          ...agyRes,
+                          resolution: 'needs_review',
+                          open_blockers: [
+                            branchRes.error ?? 'PR_BRANCH_PUSH_FAILED',
+                            ...(agyRes.open_blockers ?? []),
+                          ],
+                        }
+                      } else {
+                        postGitMeta = {
+                          ...postGitMeta,
+                          headCommit: branchRes.headCommit,
+                          branch: branchRes.branch,
+                          gitRef: branchRes.gitRef,
+                        }
+                        agyRes = {
+                          ...agyRes,
+                          resolution: 'needs_review',
+                          verified_facts: [
+                            ...agyRes.verified_facts,
+                            `Prepared repair branch ${branchRes.branch}${branchRes.pushed ? ' on origin' : ' locally'} (awaiting pull request review)`,
+                          ],
+                          evidence_refs: [...agyRes.evidence_refs, `pr_branch:${branchRes.branch}`],
                         }
                       }
                     } else {
@@ -12931,6 +13075,7 @@ async function processStandaloneTicket(ctx: {
     buildTimeoutMs?: number
   }) => Promise<PostWorktreeMainRepoSyncResult>
   allowRemotePush?: boolean
+  deliveryMode?: 'direct_push' | 'pull_request'
   enforceEvidenceGateOnMock?: boolean
   requireModelFamilyIndependent?: boolean
   leaseRenewalIntervalMs?: number
@@ -13846,15 +13991,23 @@ async function processStandaloneTicket(ctx: {
               }
             }
             try {
-              const tenantRepoUrl = resolveTenantRepoUrl({
-                payload: ticket.payload,
-                projectSummary: ctx.projectSummary,
+              const effectiveDeliveryMode = resolveEffectiveDeliveryMode({
+                explicitDeliveryMode: ctx.deliveryMode,
+                payloadDeliveryMode: ticket.payload?.delivery_mode,
+                useGitHubApp: ticket.payload?.use_github_app,
+                workspaceId: client.workspaceId,
+                hasLocalWorkdir: Boolean(resolvedWorkdir),
               })
+              const tenantRepoUrl =
+                resolveTenantRepoUrl({
+                  payload: ticket.payload,
+                  projectSummary: ctx.projectSummary,
+                }) ??
+                (effectiveDeliveryMode === 'pull_request' && resolvedWorkdir
+                  ? await probeOriginGitHubRepoUrl(resolvedWorkdir)
+                  : null)
               const preferEphemeralPrClone = Boolean(
-                tenantRepoUrl &&
-                  (!resolvedWorkdir ||
-                    ticket.payload?.delivery_mode === 'pull_request' ||
-                    ticket.payload?.use_github_app === true),
+                tenantRepoUrl && effectiveDeliveryMode === 'pull_request',
               )
               if (invocation.mode === 'scoped_repair') {
                 if (preferEphemeralPrClone && tenantRepoUrl) {
@@ -13880,6 +14033,9 @@ async function processStandaloneTicket(ctx: {
                     ticketId,
                     baseDir: ctx.worktreeBaseDir,
                   })
+                  if (isolatedWorktree && effectiveDeliveryMode === 'pull_request') {
+                    isolatedWorktree.deliveryMode = 'pull_request'
+                  }
                 }
               }
               if (isolatedWorktree || hasPriorMemory || hasWikiKnowledge) {
@@ -14278,6 +14434,45 @@ async function processStandaloneTicket(ctx: {
                               }
                             }
                           }
+                        }
+                      }
+                    } else if (isolatedWorktree.deliveryMode === 'pull_request') {
+                      const branchRes = await deliverLocalWorktreeBranchOnly({
+                        handle: isolatedWorktree,
+                        allowRemotePush: ctx.allowRemotePush,
+                      })
+                      if (!branchRes.ok) {
+                        executionFailedOrTimedOut = true
+                        hostVerifyResult = {
+                          ok: false,
+                          exit_code: 1,
+                          command: 'pr_branch_push',
+                          stdout: '',
+                          stderr: branchRes.error ?? 'Failed to push repair branch',
+                        }
+                        agyRes = {
+                          ...agyRes,
+                          resolution: 'needs_review',
+                          open_blockers: [
+                            branchRes.error ?? 'PR_BRANCH_PUSH_FAILED',
+                            ...(agyRes.open_blockers ?? []),
+                          ],
+                        }
+                      } else {
+                        postGitMeta = {
+                          ...postGitMeta,
+                          headCommit: branchRes.headCommit,
+                          branch: branchRes.branch,
+                          gitRef: branchRes.gitRef,
+                        }
+                        agyRes = {
+                          ...agyRes,
+                          resolution: 'needs_review',
+                          verified_facts: [
+                            ...agyRes.verified_facts,
+                            `Prepared repair branch ${branchRes.branch}${branchRes.pushed ? ' on origin' : ' locally'} (awaiting pull request review)`,
+                          ],
+                          evidence_refs: [...agyRes.evidence_refs, `pr_branch:${branchRes.branch}`],
                         }
                       }
                     } else {
@@ -15265,6 +15460,11 @@ export function parseDaemonCliArgs(
       : envExecutor === 'agy' || envExecutor === 'claude' || envExecutor === 'codex'
         ? envExecutor
         : 'smoke'
+  const envDeliveryMode = envVars.AISAAS_DELIVERY_MODE?.trim().toLowerCase()
+  let deliveryMode: 'direct_push' | 'pull_request' | undefined =
+    envDeliveryMode === 'pull_request' || envDeliveryMode === 'direct_push'
+      ? envDeliveryMode
+      : undefined
   let agentsConfigPath = envVars.AISAAS_AGENTS_CONFIG?.trim() || DEFAULT_AGENTS_CONFIG_PATH
   let seedDemoItem = false
   let json = false
@@ -15336,6 +15536,15 @@ export function parseDaemonCliArgs(
           ? resolveEffectiveDaemonExecutor({ requestedExecutor: 'auto', envVars }).executor
           : val
       i++
+    } else if (arg === '--delivery-mode') {
+      const val = nextValue(i, arg).trim().toLowerCase()
+      if (val !== 'pull_request' && val !== 'direct_push') {
+        throw new Error(
+          `Invalid --delivery-mode value '${val}'; expected pull_request or direct_push`,
+        )
+      }
+      deliveryMode = val
+      i++
     } else if (arg === '--agents-config') {
       agentsConfigPath = nextValue(i, arg)
       i++
@@ -15400,6 +15609,7 @@ export function parseDaemonCliArgs(
     smokeUrl,
     autonomy,
     executor,
+    ...(deliveryMode ? { deliveryMode } : {}),
     agentsConfigPath,
     seedDemoItem,
     json,
@@ -15437,7 +15647,7 @@ function formatSummaryText(summary: DaemonTickSummary): string {
 export function printHelp(): void {
   process.stdout.write(
     [
-      'Usage: pipeline-daemon [options]',
+      'Usage: aisaaskit-patrol-daemon [options]',
       '',
       'Options:',
       '  --once                 Run one complete autonomous control-loop tick and exit',
@@ -15445,9 +15655,10 @@ export function printHelp(): void {
       `  --smoke-url <url>      Non-destructive QA smoke target (default: ${DEFAULT_SMOKE_URL})`,
       '  --autonomy A1|A2|A3    Autonomy policy level (default: A2; A4 guardrails always enforced)',
       '  --executor smoke|agy|claude|codex Execution backend (default: smoke; env: AISAAS_DAEMON_EXECUTOR)',
+      '  --delivery-mode <mode> Code delivery mode: pull_request|direct_push (default: pull_request for external workspaces)',
       `  --agents-config <path> Agent model/effort YAML config (default: ${DEFAULT_AGENTS_CONFIG_PATH})`,
       '  --seed-demo-item       Seed a sandbox walkthrough Action Center item before polling',
-      '  --app, --project <id>  App / Project ID filter (default: aisaas-demo-sandbox)',
+      '  --app, --project <id>  App / Project ID filter (optional; omit to poll all workspace projects)',
       '  --env <env>            Target environment: local|sandbox|production|all (default: sandbox)',
       '  --runner-id <id>       Explicit runner identifier',
       '  --state-dir <path>     Local SQLite & LoopLog JSONL mirror directory',
@@ -15568,6 +15779,7 @@ export async function runCli(
         smokeUrl: opts.smokeUrl,
         autonomy: opts.autonomy,
         executor: opts.executor,
+        deliveryMode: opts.deliveryMode,
         agentsConfigPath: opts.agentsConfigPath,
         env: opts.env,
         projectId: opts.projectId,
@@ -15632,6 +15844,7 @@ export async function runCli(
         smokeUrl: opts.smokeUrl,
         autonomy: opts.autonomy,
         executor: opts.executor,
+        deliveryMode: opts.deliveryMode,
         agentsConfigPath: opts.agentsConfigPath,
         env: opts.env,
         projectId: opts.projectId,

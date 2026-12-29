@@ -181,18 +181,49 @@ export function scaffoldGame(input: AddGameInput): AddGameResult {
 
   const files: Record<string, string> = {}
   if (engine === 'cocos') {
+    const cocosOrientation =
+      orientation === 'portrait'
+        ? { landscapeLeft: false, landscapeRight: false, portrait: true, upsideDown: false }
+        : orientation === 'landscape'
+          ? { landscapeLeft: true, landscapeRight: true, portrait: false, upsideDown: false }
+          : { landscapeLeft: true, landscapeRight: true, portrait: true, upsideDown: false }
+    files[`games/${input.slug}/package.json`] = `${JSON.stringify(
+      {
+        name: input.slug,
+        version: '1.0.0',
+        private: true,
+        creator: { version: '3.8.5' },
+      },
+      null,
+      2,
+    )}\n`
+    files[`games/${input.slug}/build-configs/web-mobile.json`] = JSON.stringify(
+      {
+        name: input.slug,
+        platform: 'web-mobile',
+        buildPath: 'project://build',
+        outputName: 'web-mobile',
+        packages: { 'web-mobile': { orientation: orientation === 'responsive' ? 'auto' : orientation, ...cocosOrientation } },
+      },
+      null,
+      2,
+    )
     files[`games/${input.slug}/build-configs/wechatgame.json`] = JSON.stringify(
-      { platform: 'wechatgame', packages: { wechatgame: { appid: 'touristappid' } } },
+      { platform: 'wechatgame', packages: { wechatgame: { appid: 'touristappid', orientation: orientation === 'landscape' ? 'landscape' : 'portrait' } } },
       null,
       2,
     )
     files[`games/${input.slug}/build-configs/bytedance.json`] = JSON.stringify(
-      { platform: 'bytedance-mini-game', packages: { 'bytedance-mini-game': { appid: 'testappId' } } },
+      { platform: 'bytedance-mini-game', packages: { 'bytedance-mini-game': { appid: 'testappId', orientation: orientation === 'landscape' ? 'landscape' : 'portrait' } } },
       null,
       2,
     )
   } else {
     const safeTitleHtml = escapeXml(title)
+    const canvasW = orientation === 'portrait' ? 540 : 960
+    const canvasH = orientation === 'portrait' ? 810 : 640
+    const aspectCss = orientation === 'portrait' ? '2/3' : '3/2'
+    const maxWidthCss = orientation === 'portrait' ? '540px' : '960px'
     files[`games/${input.slug}/index.html`] = [
       '<!doctype html>',
       '<html lang="en">',
@@ -203,15 +234,15 @@ export function scaffoldGame(input: AddGameInput): AddGameResult {
       '  <style>',
       '    html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#0f172a;color:#f8fafc;font-family:system-ui,-apple-system,sans-serif;}',
       '    .play-stage{position:relative;width:100%;height:100%;display:flex;align-items:center;justify-content:center;flex-direction:column;}',
-      '    #game-canvas{display:block;max-width:100%;max-height:100%;width:min(100vw,960px);height:auto;aspect-ratio:3/2;border-radius:12px;touch-action:none;cursor:pointer;}',
+      `    #game-canvas{display:block;max-width:100%;max-height:100%;width:min(100vw,${maxWidthCss});height:auto;aspect-ratio:${aspectCss};border-radius:12px;touch-action:none;cursor:pointer;}`,
       '    .pause-overlay{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:rgba(15,23,42,0.72);}',
       '    .pause-overlay[hidden]{display:none;}',
       '    #resume-btn{padding:12px 28px;font-size:16px;font-weight:700;border:0;border-radius:999px;background:#38bdf8;color:#0f172a;cursor:pointer;}',
       '  </style>',
       '</head>',
       '<body>',
-      `  <main class="play-stage" data-game-ready="false" data-game-paused="false" data-audio-muted="false">`,
-      `    <canvas id="game-canvas" width="960" height="640" aria-label="${safeTitleHtml}"></canvas>`,
+      `  <main class="play-stage" data-game-ready="false" data-game-paused="false" data-audio-muted="false" data-engine="${engine}">`,
+      `    <canvas id="game-canvas" width="${canvasW}" height="${canvasH}" aria-label="${safeTitleHtml}"></canvas>`,
       '    <div class="pause-overlay" id="pause-overlay" hidden>',
       '      <button id="resume-btn" type="button" hidden>Resume</button>',
       '    </div>',
@@ -370,7 +401,11 @@ export function scaffoldGame(input: AddGameInput): AddGameResult {
       'state.ready = true',
       'syncStateAttributes()',
       'render()',
-      'requestAnimationFrame(function loop() {',
+      'let lastTs = performance.now()',
+      'requestAnimationFrame(function loop(now) {',
+      '  const dt = Math.min(0.05, Math.max(0, (now - lastTs) / 1000))',
+      '  lastTs = now',
+      '  state.dt = dt',
       '  if (!state.paused) render()',
       '  requestAnimationFrame(loop)',
       '})',

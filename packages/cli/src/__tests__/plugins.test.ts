@@ -610,4 +610,87 @@ entry: ./dist/index.js
     const fromSymlink = discoverSiblingScopedPlugins(join(topScope, 'cli', 'dist'))
     expect(fromSymlink).toEqual([topArcadeLink, hoistedLabDir])
   })
+
+  it('discovers @aisaaskit/plugin-* packages from <cwd>/node_modules/@aisaaskit/ and global NPM_CONFIG_PREFIX / execPath lib/node_modules/@aisaaskit/', async () => {
+    const projectDir = realpathSync(makeTempDir('aisaas-cwd-nm-plugins-'))
+    const npmPrefix = realpathSync(makeTempDir('aisaas-npm-prefix-'))
+    const fakeNodePrefix = realpathSync(makeTempDir('aisaas-node-prefix-'))
+    const isolatedBinDir = join(makeTempDir('aisaas-isolated-cli-'), 'cli', 'dist')
+    mkdirSync(isolatedBinDir, { recursive: true })
+    mkdirSync(join(fakeNodePrefix, 'bin'), { recursive: true })
+
+    const cwdPluginDir = writePlugin(
+      join(projectDir, 'node_modules', '@aisaaskit'),
+      'plugin-localdemo',
+      `plugin_id: acme-plugin-localdemo
+version: 0.7.9
+service: localdemo
+cli_api: "^2.0.0"
+commands: ./commands.json
+entry: ./dist/index.js
+`,
+      [SAMPLE_VALID_SPEC('localdemo.ping', ['localdemo', 'ping'])],
+    )
+
+    const globalPrefixPluginDir = writePlugin(
+      join(npmPrefix, 'lib', 'node_modules', '@aisaaskit'),
+      'plugin-globaldemo',
+      `plugin_id: acme-plugin-globaldemo
+version: 0.7.9
+service: globaldemo
+cli_api: "^2.0.0"
+commands: ./commands.json
+entry: ./dist/index.js
+`,
+      [SAMPLE_VALID_SPEC('globaldemo.ping', ['globaldemo', 'ping'])],
+    )
+
+    const nodeExecPluginDir = writePlugin(
+      join(fakeNodePrefix, 'lib', 'node_modules', '@aisaaskit'),
+      'plugin-noderoot',
+      `plugin_id: acme-plugin-noderoot
+version: 0.7.9
+service: noderoot
+cli_api: "^2.0.0"
+commands: ./commands.json
+entry: ./dist/index.js
+`,
+      [SAMPLE_VALID_SPEC('noderoot.ping', ['noderoot', 'ping'])],
+    )
+
+    // 1. discoverSiblingScopedPlugins with cwd + NPM_CONFIG_PREFIX + execPath finds all three
+    const discovered = discoverSiblingScopedPlugins(isolatedBinDir, {
+      cwd: projectDir,
+      env: { NPM_CONFIG_PREFIX: npmPrefix },
+      execPath: join(fakeNodePrefix, 'bin', 'node'),
+    })
+    expect(discovered).toEqual(
+      expect.arrayContaining([cwdPluginDir, globalPrefixPluginDir, nodeExecPluginDir]),
+    )
+
+    // 2. runCli (via discoverPluginDirs) automatically loads <cwd>/node_modules/@aisaaskit/plugin-* and NPM_CONFIG_PREFIX plugins
+    const prevPrefix = process.env.NPM_CONFIG_PREFIX
+    const prevLowerPrefix = process.env.npm_config_prefix
+    process.env.NPM_CONFIG_PREFIX = npmPrefix
+    delete process.env.npm_config_prefix
+    try {
+      const doctorRes = await runCli(['doctor', '--scope', 'plugins', '--json'], {
+        cwd: projectDir,
+      })
+      expect(doctorRes.exitCode).toBe(EXIT_CODES.OK)
+      const loaded = (
+        JSON.parse(doctorRes.stdout).data as {
+          loaded: Array<{ plugin_id: string; service: string }>
+        }
+      ).loaded
+      expect(loaded.map((p) => p.service)).toEqual(
+        expect.arrayContaining(['localdemo', 'globaldemo']),
+      )
+    } finally {
+      if (prevPrefix === undefined) delete process.env.NPM_CONFIG_PREFIX
+      else process.env.NPM_CONFIG_PREFIX = prevPrefix
+      if (prevLowerPrefix === undefined) delete process.env.npm_config_prefix
+      else process.env.npm_config_prefix = prevLowerPrefix
+    }
+  })
 })

@@ -5,7 +5,7 @@
 | Version | Supported |
 | --- | --- |
 | `0.7.x` | Yes |
-| `< 0.7.0` | Upgrade to `>= 0.7.9` recommended |
+| `< 0.7.0` | Upgrade to `>= 0.7.10` recommended |
 
 ## Reporting a Vulnerability
 

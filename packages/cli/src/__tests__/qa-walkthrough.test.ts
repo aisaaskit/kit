@@ -857,7 +857,11 @@ module.exports = {
     const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
 
     const prevPw = process.env.AISAAS_PLAYWRIGHT_PATH
+    const prevExec = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH
+    const prevChrome = process.env.CHROME_BIN
     try {
+      delete process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH
+      delete process.env.CHROME_BIN
       process.env.AISAAS_PLAYWRIGHT_PATH = mockPwPath
       const res = await runCli([
         'project', 'qa',
@@ -898,6 +902,10 @@ module.exports = {
     } finally {
       if (prevPw === undefined) delete process.env.AISAAS_PLAYWRIGHT_PATH
       else process.env.AISAAS_PLAYWRIGHT_PATH = prevPw
+      if (prevExec === undefined) delete process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH
+      else process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH = prevExec
+      if (prevChrome === undefined) delete process.env.CHROME_BIN
+      else process.env.CHROME_BIN = prevChrome
       await new Promise<void>((r) => server.close(() => r()))
     }
   })

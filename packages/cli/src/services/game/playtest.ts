@@ -5,13 +5,18 @@ import { inflateSync } from 'node:zlib'
 import { EXIT_CODES, type ExitCode, type Verdict } from '@aisaaskit/contracts'
 
 export interface PlaytestStep {
-  action: 'click' | 'press' | 'wait' | 'assertState'
+  action: 'click' | 'drag' | 'press' | 'wait' | 'assertState'
   /** CSS selector to click (optional for `click`; defaults to canvas center/rx,ry) */
   selector?: string
   /** Relative X coordinate on canvas in [0, 1] when clicking canvas */
   rx?: number
   /** Relative Y coordinate on canvas in [0, 1] when clicking canvas */
   ry?: number
+  /** Drag start/end relative coordinates on canvas in [0, 1] for `drag` */
+  fromRx?: number
+  fromRy?: number
+  toRx?: number
+  toRy?: number
   /** Keyboard key name for `press` (e.g. "ArrowRight", "Space") */
   key?: string
   /** Wait duration in milliseconds for `wait` */
@@ -474,32 +479,62 @@ export interface EphemeralServerHandle {
   close: () => Promise<void>
 }
 
-export function startEphemeralGameServer(rootDir: string): Promise<EphemeralServerHandle> {
-  const absRoot = resolve(rootDir)
+export interface EphemeralServerOptions {
+  fallbackRoots?: readonly string[]
+  startPath?: string
+}
+
+export function startEphemeralGameServer(
+  rootDir: string,
+  options: EphemeralServerOptions = {},
+): Promise<EphemeralServerHandle> {
+  const roots = [
+    resolve(rootDir),
+    ...(options.fallbackRoots ?? []).map((r) => resolve(r)),
+  ]
+  const rawStartPath = options.startPath ?? '/index.html'
+  const cleanStartPath = rawStartPath.startsWith('/') ? rawStartPath : `/${rawStartPath}`
   return new Promise((resolvePromise, rejectPromise) => {
     const server: Server = createServer((req, res) => {
       try {
         const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1')
+        if (
+          req.method === 'POST' &&
+          (reqUrl.pathname === '/e' || reqUrl.pathname.startsWith('/api/'))
+        ) {
+          res.writeHead(204)
+          res.end()
+          return
+        }
         let relPath = decodeURIComponent(reqUrl.pathname).replace(/^\/+/, '')
         if (!relPath || relPath.endsWith('/')) relPath += 'index.html'
-        const candidate = resolve(absRoot, relPath)
-        if (!candidate.startsWith(absRoot)) {
-          res.writeHead(403)
-          res.end('Forbidden')
+
+        let matchedFile: string | null = null
+        let forbidden = false
+        for (const absRoot of roots) {
+          const candidate = resolve(absRoot, relPath)
+          if (!candidate.startsWith(absRoot)) {
+            forbidden = true
+            continue
+          }
+          let target = candidate
+          if (existsSync(target) && statSync(target).isDirectory()) {
+            target = join(target, 'index.html')
+          }
+          if (existsSync(target) && statSync(target).isFile()) {
+            matchedFile = target
+            break
+          }
+        }
+
+        if (!matchedFile) {
+          res.writeHead(forbidden ? 403 : 404)
+          res.end(forbidden ? 'Forbidden' : 'Not Found')
           return
         }
-        let target = candidate
-        if (existsSync(target) && statSync(target).isDirectory()) {
-          target = join(target, 'index.html')
-        }
-        if (!existsSync(target) || !statSync(target).isFile()) {
-          res.writeHead(404)
-          res.end('Not Found')
-          return
-        }
-        const mime = MIME_TYPES[extname(target).toLowerCase()] ?? 'application/octet-stream'
+        const mime = MIME_TYPES[extname(matchedFile).toLowerCase()] ?? 'application/octet-stream'
         res.writeHead(200, { 'content-type': mime })
-        res.end(readFileSync(target))
+        res.end(readFileSync(matchedFile))
       } catch {
         res.writeHead(500)
         res.end('Internal Error')
@@ -510,7 +545,7 @@ export function startEphemeralGameServer(rootDir: string): Promise<EphemeralServ
       const addr = server.address()
       const port = typeof addr === 'object' && addr ? addr.port : 0
       resolvePromise({
-        url: `http://127.0.0.1:${port}/index.html`,
+        url: `http://127.0.0.1:${port}${cleanStartPath}`,
         close: () =>
           new Promise<void>((done) => {
             server.close(() => done())
@@ -561,7 +596,12 @@ export async function collectLivePlaytestEvidence(
         waitForTimeout: (ms: number) => Promise<void>
         evaluate: <T, A = undefined>(fn: (arg?: A) => T, arg?: A) => Promise<T>
         click: (sel: string, opts?: Record<string, unknown>) => Promise<void>
-        mouse: { click: (x: number, y: number) => Promise<void> }
+        mouse: {
+          click: (x: number, y: number) => Promise<void>
+          move: (x: number, y: number, opts?: { steps?: number }) => Promise<void>
+          down: () => Promise<void>
+          up: () => Promise<void>
+        }
         keyboard: { press: (key: string) => Promise<void> }
         screenshot: (opts?: Record<string, unknown>) => Promise<Buffer>
       }>
@@ -726,6 +766,19 @@ export async function collectLivePlaytestEvidence(
           await page.click(step.selector, { timeout: 3000 })
           interactionsAttempted += 1
         } else if (await clickCanvasRelative(step.rx ?? 0.5, step.ry ?? 0.5)) {
+          interactionsAttempted += 1
+        }
+      } else if (step.action === 'drag') {
+        const box = await resolveSurfaceBox()
+        if (box) {
+          const sx = box.x + box.width * (step.fromRx ?? step.rx ?? 0.3)
+          const sy = box.y + box.height * (step.fromRy ?? step.ry ?? 0.5)
+          const ex = box.x + box.width * (step.toRx ?? 0.7)
+          const ey = box.y + box.height * (step.toRy ?? 0.5)
+          await page.mouse.move(sx, sy)
+          await page.mouse.down()
+          await page.mouse.move(ex, ey, { steps: 8 })
+          await page.mouse.up()
           interactionsAttempted += 1
         }
       } else if (step.action === 'press' && step.key) {

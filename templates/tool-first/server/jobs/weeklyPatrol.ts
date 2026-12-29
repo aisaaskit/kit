@@ -17,6 +17,9 @@ export interface WeeklyPatrolCronEnv {
   AISAAS_PROJECT_ID?: string
   AISAAS_CONSOLE_URL?: string
   AISAAS_CONTROL_TOKEN?: string
+  AISAAS_DASHBOARD_URL?: string
+  AISAAS_DASHBOARD_TOKEN?: string
+  DASHBOARD_API_TOKEN?: string
   DASHBOARD?: ServiceBindingFetcher
 }
 
@@ -63,8 +66,9 @@ export async function runWeeklyPatrolCron(
       jobName: 'weekly_patrol',
       projectId: env.AISAAS_PROJECT_ID || '{{APP_SLUG}}',
       scheduleLabel: '0 9 * * 1',
-      consoleUrl: env.AISAAS_CONSOLE_URL,
-      controlToken: env.AISAAS_CONTROL_TOKEN,
+      consoleUrl: env.AISAAS_CONSOLE_URL || env.AISAAS_DASHBOARD_URL,
+      controlToken:
+        env.AISAAS_CONTROL_TOKEN || env.AISAAS_DASHBOARD_TOKEN || env.DASHBOARD_API_TOKEN,
       serviceBinding: env.DASHBOARD,
     },
     () =>

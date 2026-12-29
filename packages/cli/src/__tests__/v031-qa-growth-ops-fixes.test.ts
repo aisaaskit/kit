@@ -251,6 +251,9 @@ function loadTemplateTsxModule(
     'react/jsx-dev-runtime': jsxRuntimeMod,
     'react-dom/server': reactDomServerMod,
     'lucide-react': lucideMod,
+    '@aisaaskit/core': {
+      defineConfig: (cfg: unknown) => cfg,
+    },
     ...externalOverrides,
   }
   const cache = new Map<string, Record<string, unknown>>()

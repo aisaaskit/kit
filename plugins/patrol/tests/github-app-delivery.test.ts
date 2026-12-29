@@ -12,8 +12,12 @@ import {
   deliverTenantBranchAsPullRequest,
   formatPullRequestBody,
   normalizeGitHubRepoSlug,
+  parseDaemonCliArgs,
   prepareEphemeralTenantClone,
+  printHelp,
   redactGitHubTokens,
+  resolveEffectiveDeliveryMode,
+  resolveGitHubDeliveryToken,
   runDaemonTick,
   runGitWithAskPass,
   sweepOrphanWorktrees,
@@ -1176,5 +1180,385 @@ describe('Phase 3 Patrol GitHub App ephemeral clone & PR delivery', () => {
     expect(res.skippedActive).toContain(activeDir)
     expect(existsSync(staleDir)).toBe(false)
     expect(existsSync(activeDir)).toBe(true)
+  })
+
+  it('falls back to GITHUB_TOKEN / GH_TOKEN / local gh auth token on 503 github_app_not_configured or 403 github_repo_not_authorized with full redaction', async () => {
+    const { bareDir, baseSha } = createBareRemoteWithMain()
+    const baseWorkDir = makeTempDir('patrol-fallback-root-')
+    const envPat = 'ghp_ExternalStudioFallbackToken_1234567890'
+    const ghCliPat = 'gho_LocalGhCliFallbackToken_9876543210'
+
+    const unconfiguredClient: Pick<DashboardHttpClient, 'mintGitHubInstallationToken' | 'workspaceId'> =
+      {
+        workspaceId: 'ws_external_studio',
+        mintGitHubInstallationToken: async () => ({
+          ok: false,
+          status: 503,
+          error: 'github_app_not_configured',
+          message: 'GitHub App not configured on Console',
+        }),
+      }
+    const unauthorizedRepoClient: Pick<
+      DashboardHttpClient,
+      'mintGitHubInstallationToken' | 'workspaceId'
+    > = {
+      workspaceId: 'ws_external_studio',
+      mintGitHubInstallationToken: async () => ({
+        ok: false,
+        status: 403,
+        error: 'github_repo_not_authorized',
+        message: 'Repo not authorized in GitHub App',
+      }),
+    }
+
+    // 1. 503 -> falls back to GITHUB_TOKEN
+    const fromEnv = await resolveGitHubDeliveryToken({
+      client: unconfiguredClient,
+      repo: 'studio/app',
+      ticketId: 'TK-fb-1',
+      env: { GITHUB_TOKEN: envPat },
+      ghAuthTokenFn: async () => ghCliPat,
+    })
+    expect(fromEnv).toMatchObject({ ok: true, token: envPat, source: 'env_token' })
+
+    // 2. 403 -> falls back to GH_TOKEN, then local `gh auth token` when env vars absent
+    const fromGhTokenEnv = await resolveGitHubDeliveryToken({
+      client: unauthorizedRepoClient,
+      repo: 'studio/app',
+      ticketId: 'TK-fb-2',
+      env: { GH_TOKEN: envPat },
+      ghAuthTokenFn: async () => null,
+    })
+    expect(fromGhTokenEnv).toMatchObject({ ok: true, token: envPat, source: 'env_token' })
+
+    const fromGhCli = await resolveGitHubDeliveryToken({
+      client: unauthorizedRepoClient,
+      repo: 'studio/app',
+      ticketId: 'TK-fb-3',
+      env: {},
+      ghAuthTokenFn: async () => ghCliPat,
+    })
+    expect(fromGhCli).toMatchObject({ ok: true, token: ghCliPat, source: 'gh_cli' })
+
+    // 3. Full clone + PR delivery works end-to-end using fallback token without leaking it to .git/config or PR body
+    const cloneRes = await prepareEphemeralTenantClone({
+      client: unconfiguredClient,
+      repoUrl: 'https://github.com/studio/app.git',
+      ticketId: 'TK-fb-pr-1',
+      baseDir: baseWorkDir,
+      cloneUrlOverride: bareDir,
+      processEnv: { GITHUB_TOKEN: envPat },
+    })
+    expect(cloneRes.ok).toBe(true)
+    if (!cloneRes.ok) return
+
+    const gitConfig = readFileSync(join(cloneRes.handle.worktreePath, '.git', 'config'), 'utf8')
+    expect(gitConfig).not.toContain(envPat)
+
+    writeFileSync(join(cloneRes.handle.worktreePath, 'studio-fix.ts'), 'export const ok = 1\n', 'utf8')
+    git(cloneRes.handle.worktreePath, ['add', 'studio-fix.ts'])
+    git(cloneRes.handle.worktreePath, ['commit', '-m', 'fix: studio fallback PR'])
+
+    let seenAuth = ''
+    let seenBody = ''
+    const prRes = await deliverTenantBranchAsPullRequest({
+      handle: cloneRes.handle,
+      client: unauthorizedRepoClient,
+      ticketId: 'TK-fb-pr-1',
+      ticketTitle: 'Studio BYO runner fix',
+      projectId: 'studio-app',
+      env: 'sandbox',
+      autonomy: 'A2',
+      verdict: 'passed',
+      allGatesGreen: true,
+      summary: `Patched with fallback (never leak ${envPat})`,
+      githubApiBaseUrl: 'https://api.github.test',
+      processEnv: { GITHUB_TOKEN: envPat },
+      fetchFn: (async (_input: string | URL | Request, init?: RequestInit) => {
+        const hdrs = (init?.headers ?? {}) as Record<string, string>
+        seenAuth = hdrs.Authorization ?? ''
+        seenBody = String(init?.body ?? '')
+        return new Response(
+          JSON.stringify({ number: 12, html_url: 'https://github.com/studio/app/pull/12' }),
+          { status: 201, headers: { 'content-type': 'application/json' } },
+        )
+      }) as typeof fetch,
+    })
+
+    expect(prRes.ok).toBe(true)
+    expect(prRes.prNumber).toBe(12)
+    expect(seenAuth).toBe(`Bearer ${envPat}`)
+    expect(seenBody).not.toContain(envPat)
+    expect(seenBody).toContain('[REDACTED_GITHUB_TOKEN]')
+    expect(git(bareDir, ['rev-parse', '--short', 'refs/heads/main'])).toBe(baseSha)
+    expect(git(bareDir, ['rev-parse', '--short', 'refs/heads/aisaas/tk-TK-fb-pr-1'])).not.toBe(
+      baseSha,
+    )
+  })
+
+  it('defaults external non-default workspaces and --delivery-mode pull_request to PR delivery (never direct push to origin/main) and exposes aisaaskit-patrol-daemon CLI help', async () => {
+    // 1. CLI args & delivery mode resolution
+    const parsed = parseDaemonCliArgs(['--once', '--delivery-mode', 'pull_request'])
+    expect(parsed.deliveryMode).toBe('pull_request')
+    expect(() => parseDaemonCliArgs(['--delivery-mode', 'invalid_mode'])).toThrow(
+      /Invalid --delivery-mode/,
+    )
+
+    expect(
+      resolveEffectiveDeliveryMode({
+        workspaceId: 'ws_external_studio',
+        hasLocalWorkdir: true,
+      }),
+    ).toBe('pull_request')
+    expect(
+      resolveEffectiveDeliveryMode({
+        workspaceId: 'ws_default',
+        hasLocalWorkdir: true,
+      }),
+    ).toBe('direct_push')
+    expect(
+      resolveEffectiveDeliveryMode({
+        explicitDeliveryMode: 'pull_request',
+        workspaceId: 'ws_default',
+        hasLocalWorkdir: true,
+      }),
+    ).toBe('pull_request')
+
+    // 2. Standalone --help uses aisaaskit-patrol-daemon without internal pipeline-daemon / aisaas-demo-sandbox strings
+    const helpChunks: string[] = []
+    const origWrite = process.stdout.write.bind(process.stdout)
+    process.stdout.write = ((chunk: string | Uint8Array) => {
+      helpChunks.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'))
+      return true
+    }) as typeof process.stdout.write
+    try {
+      printHelp()
+    } finally {
+      process.stdout.write = origWrite
+    }
+    const helpText = helpChunks.join('')
+    expect(helpText).toContain('Usage: aisaaskit-patrol-daemon [options]')
+    expect(helpText).toContain('--delivery-mode')
+    expect(helpText).not.toContain('pipeline-daemon')
+    expect(helpText).not.toContain('aisaas-demo-sandbox')
+
+    // 3. End-to-end: external workspace WITH a local repo checkout still opens a PR branch instead of pushing origin/main
+    const { bareDir, seedDir, baseSha } = createBareRemoteWithMain()
+    const worktreeBaseDir = makeTempDir('patrol-ext-ws-wt-')
+    const stateDir = makeTempDir('patrol-ext-ws-state-')
+    const appsConfigPath = join(makeTempDir('patrol-ext-ws-cfg-'), 'apps.json')
+    writeFileSync(
+      appsConfigPath,
+      JSON.stringify({ apps: { 'studio-ext-app': { path: seedDir } } }),
+      'utf8',
+    )
+    const fallbackPat = 'ghp_ExternalWorkspacePrToken_ABCDEF123456'
+    const prevGhTok = process.env.GITHUB_TOKEN
+    process.env.GITHUB_TOKEN = fallbackPat
+
+    const ticket = {
+      ticket_id: 'TK-ext-pr-1',
+      type: 'bug',
+      project_id: 'studio-ext-app',
+      env: 'sandbox',
+      title: 'Fix Studio external checkout',
+      description: 'Must deliver as PR even with local repo checkout',
+      status: 'ready',
+      priority: 'P1',
+      symptoms: ['checkout'],
+      thread_seq: 0,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    }
+
+    const prCalls: Array<{ method: string; url: string }> = []
+    const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+      const chunks: Buffer[] = []
+      req.on('data', (c) => chunks.push(c as Buffer))
+      req.on('end', () => {
+        const rawBody = Buffer.concat(chunks).toString('utf8')
+        const body = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : {}
+        const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+        const send = (status: number, payload: unknown) => {
+          res.writeHead(status, { 'content-type': 'application/json' })
+          res.end(JSON.stringify(payload))
+        }
+        if (req.method === 'POST' && url.pathname === '/v1/control/agents/snapshot') {
+          return send(200, { ok: true, updated_instances: 1, updated_quota_groups: 1 })
+        }
+        if (req.method === 'GET' && url.pathname === '/v1/control/action-center') {
+          return send(200, { items: [] })
+        }
+        if (req.method === 'GET' && url.pathname === '/v1/control/projects') {
+          return send(200, {
+            projects: [
+              {
+                project_id: 'studio-ext-app',
+                name: 'Studio Ext App',
+                repo_url: 'https://github.com/studio/ext-app',
+                sandbox_url: 'https://sandbox.studio-ext.dev',
+                autonomy_level: 'A2',
+              },
+            ],
+          })
+        }
+        if (req.method === 'GET' && url.pathname === '/v1/control/tickets') {
+          return send(200, { tickets: [ticket] })
+        }
+        if (req.method === 'POST' && url.pathname === `/v1/control/tickets/${ticket.ticket_id}/claim`) {
+          return send(200, {
+            ok: true,
+            ticket: { ...ticket, status: 'in_progress' },
+            lease: {
+              lock_key: `ticket:${ticket.ticket_id}`,
+              lease_id: 'lease-ext-1',
+              fencing_token: 1,
+              kind: 'ticket_lease',
+              holder_agent_id: 'agy-coder',
+              holder_runner_id: 'runner-ext',
+              acquired_at: new Date().toISOString(),
+              expires_at: new Date(Date.now() + 300_000).toISOString(),
+            },
+          })
+        }
+        if (req.method === 'GET' && url.pathname === `/v1/control/tickets/${ticket.ticket_id}/context`) {
+          return send(200, {
+            ticket: { ...ticket, status: 'in_progress' },
+            latest_handoff: null,
+            threads: [],
+            memories: [],
+          })
+        }
+        if (req.method === 'POST' && url.pathname === '/v1/control/github/token') {
+          return send(503, {
+            ok: false,
+            error: 'github_app_not_configured',
+            message: 'GitHub App not configured',
+          })
+        }
+        if (req.method === 'POST' && url.pathname === '/v1/control/loop-logs/batch') {
+          return send(200, { accepted: ['log-1'], duplicates: [] })
+        }
+        if (req.method === 'POST' && url.pathname === `/v1/control/tickets/${ticket.ticket_id}/handoffs`) {
+          ticket.thread_seq += 1
+          return send(200, { ok: true, handoff: body, thread_seq: ticket.thread_seq })
+        }
+        if (req.method === 'PATCH' && url.pathname === `/v1/control/tickets/${ticket.ticket_id}`) {
+          if (typeof body.status === 'string') ticket.status = body.status
+          return send(200, { ticket })
+        }
+        if (req.method === 'POST' && url.pathname === '/v1/control/runs') {
+          return send(200, { ok: true, run_id: body.run_id, revision: body.revision })
+        }
+        if (req.method === 'POST' && url.pathname === '/v1/control/locks/renew') {
+          return send(200, {
+            ok: true,
+            lease: {
+              lock_key: `ticket:${ticket.ticket_id}`,
+              lease_id: 'lease-ext-1',
+              fencing_token: 1,
+              kind: 'ticket_lease',
+              holder_agent_id: 'agy-coder',
+              holder_runner_id: 'runner-ext',
+              acquired_at: new Date().toISOString(),
+              expires_at: new Date(Date.now() + 300_000).toISOString(),
+            },
+          })
+        }
+        if (req.method === 'POST' && url.pathname === '/v1/control/locks/release') {
+          return send(200, { ok: true, lock_key: body.lock_key, fencing_token: 1 })
+        }
+        if (req.method === 'POST' && url.pathname === '/v1/control/opportunities/kb/wiki/query') {
+          return send(200, { matched_pages: [] })
+        }
+        return send(404, { error: 'not_found' })
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
+    activeServers.push({ close: () => new Promise<void>((resolve) => server.close(() => resolve())) })
+    const { port } = server.address() as { port: number }
+
+    try {
+      const client = new DashboardHttpClient({
+        baseUrl: `http://127.0.0.1:${port}`,
+        token: 'test-ext-bearer',
+        workspaceId: 'ws_external_studio',
+        retryDelaysMs: [],
+      })
+
+      const summary = await runDaemonTick({
+        client,
+        runnerId: 'runner-ext',
+        smokeUrl: 'https://sandbox.studio-ext.dev',
+        autonomy: 'A2',
+        env: 'sandbox',
+        projectId: 'studio-ext-app',
+        executor: 'agy',
+        appsConfigPath,
+        worktreeBaseDir,
+        stateDir,
+        inMemoryStore: true,
+        heartbeatIntervalMs: 0,
+        sessionIngest: { disabled: true },
+        githubApiBaseUrl: 'https://api.github.test',
+        githubCloneUrlOverride: bareDir,
+        githubFetchFn: (async (input: string | URL | Request, init?: RequestInit) => {
+          const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+          const method = init?.method ?? 'GET'
+          prCalls.push({ method, url })
+          if (method === 'POST' && url.endsWith('/repos/studio/ext-app/pulls')) {
+            return new Response(
+              JSON.stringify({ number: 55, html_url: 'https://github.com/studio/ext-app/pull/55' }),
+              { status: 201, headers: { 'content-type': 'application/json' } },
+            )
+          }
+          return new Response('unexpected', { status: 404 })
+        }) as typeof fetch,
+        hostVerifyRunner: async () => ({
+          ok: true,
+          exit_code: 0,
+          command: 'vitest run',
+          stdout: 'passed',
+          stderr: '',
+        }),
+        agyRunner: async (inv) => {
+          writeFileSync(join(inv.cwd!, 'checkout-fix.ts'), 'export const fixed = true\n', 'utf8')
+          git(inv.cwd!, ['add', 'checkout-fix.ts'])
+          git(inv.cwd!, ['commit', '-m', 'fix: studio checkout'])
+          return {
+            ok: true,
+            verdict: 'passed',
+            resolution: 'fixed',
+            duration_ms: 40,
+            model: 'gemini-4-neon-medium',
+            effort: 'medium',
+            mode: 'scoped_repair',
+            command: 'agy --mock',
+            exit_code: 0,
+            tokens_in: 100,
+            tokens_out: 40,
+            cost_usd: 0.01,
+            summary: 'Fixed checkout via PR branch',
+            verified_facts: ['Tests pass'],
+            completed_steps: ['edit checkout-fix.ts', 'git commit'],
+            dead_ends: [],
+            next_actions: [],
+            evidence_refs: ['vitest:pass'],
+          }
+        },
+      })
+
+      expect(summary.ok).toBe(true)
+      expect(prCalls).toHaveLength(1)
+      expect(prCalls[0]?.url).toContain('/repos/studio/ext-app/pulls')
+      // Main branch MUST remain completely untouched while repair branch was pushed!
+      expect(git(bareDir, ['rev-parse', '--short', 'refs/heads/main'])).toBe(baseSha)
+      expect(git(bareDir, ['rev-parse', '--short', 'refs/heads/aisaas/tk-TK-ext-pr-1'])).not.toBe(
+        baseSha,
+      )
+    } finally {
+      if (prevGhTok === undefined) delete process.env.GITHUB_TOKEN
+      else process.env.GITHUB_TOKEN = prevGhTok
+    }
   })
 })

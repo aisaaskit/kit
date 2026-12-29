@@ -796,7 +796,15 @@ export async function runMcpStdioServer(opts: {
   })
 }
 
-const SUPPORTED_MCP_CLIENTS = ['generic', 'claude', 'claude-code', 'cursor', 'codex'] as const
+const SUPPORTED_MCP_CLIENTS = [
+  'generic',
+  'claude',
+  'claude-code',
+  'cursor',
+  'codex',
+  'antigravity',
+  'windsurf',
+] as const
 
 function normalizeMcpClient(raw: string): string {
   const normalized = raw.trim().toLowerCase()
@@ -829,6 +837,18 @@ export function buildMcpClientConfig(client: string): Record<string, unknown> {
         client: 'codex',
         config_path: '~/.codex/config.toml',
         toml_snippet: '[mcp_servers.aisaaskit]\ncommand = "aisaaskit"\nargs = ["mcp", "serve"]\n',
+        config: { mcpServers: { aisaaskit: entry } },
+      }
+    case 'antigravity':
+      return {
+        client: 'antigravity',
+        config_path: '~/.gemini/antigravity/mcp_config.json',
+        config: { mcpServers: { aisaaskit: entry } },
+      }
+    case 'windsurf':
+      return {
+        client: 'windsurf',
+        config_path: '~/.codeium/windsurf/mcp_config.json',
         config: { mcpServers: { aisaaskit: entry } },
       }
     default:
@@ -915,7 +935,8 @@ export function registerMcpService(registry: CommandRegistry): void {
     {
       id: 'mcp.config',
       path: ['mcp', 'config'],
-      summary: 'Generate copy-paste MCP client configuration for Claude Code, Cursor, Codex, or generic MCP hosts',
+      summary:
+        'Generate copy-paste MCP client configuration for Claude Code, Cursor, Codex, Antigravity, Windsurf, or generic MCP hosts',
       risk: 'low',
       effects: {
         local: 'none',
@@ -944,7 +965,7 @@ export function registerMcpService(registry: CommandRegistry): void {
             type: 'string',
             enum: [...SUPPORTED_MCP_CLIENTS],
             description:
-              'Target coding-agent client format: generic, claude (alias: claude-code), cursor, or codex (default: generic)',
+              'Target coding-agent client format: generic, claude (alias: claude-code), cursor, codex, antigravity, or windsurf (default: generic)',
           },
         },
       },
@@ -953,6 +974,8 @@ export function registerMcpService(registry: CommandRegistry): void {
         'aisaaskit mcp config --client claude --json',
         'aisaaskit mcp config --client claude-code --json',
         'aisaaskit mcp config --client cursor --json',
+        'aisaaskit mcp config --client antigravity --json',
+        'aisaaskit mcp config --client windsurf --json',
       ],
     },
     (ctx) => {

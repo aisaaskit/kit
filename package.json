@@ -1,7 +1,7 @@
 {
   "name": "aisaas-monorepo",
   "private": true,
-  "version": "0.7.9",
+  "version": "0.7.10",
   "description": "AISaaS Kit — open-source SDK, CLI, templates, and AI agent skills for building, verifying, and operating Edge-first AI SaaS apps and HTML5 game portals on Cloudflare Workers",
   "type": "module",
   "packageManager": "pnpm@10.34.10",

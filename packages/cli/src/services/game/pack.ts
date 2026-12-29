@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { basename, dirname, join, relative } from 'node:path'
+import { basename, dirname, join, posix, relative, resolve } from 'node:path'
 import { deflateRawSync } from 'node:zlib'
 import { EXIT_CODES, type ExitCode } from '@aisaaskit/contracts'
 import { stripJsCommentsPreservingLines } from '../../core/js-lexer.js'
@@ -241,6 +241,14 @@ function stripTaggedSiteShellBlocks(html: string): string {
  */
 export function stripSiteShellAndExternalFonts(html: string): string {
   let out = stripTaggedSiteShellBlocks(html)
+  // Strip multi-game portal comment-fenced shell blocks (PWA head & SEO play-about footer)
+  out = out.replace(/<!--\s*PWA_HEAD\s*-->[\s\S]*?<!--\s*\/PWA_HEAD\s*-->/gi, '')
+  out = out.replace(/<!--\s*PLAY_ABOUT\s*-->[\s\S]*?<!--\s*\/PLAY_ABOUT\s*-->/gi, '')
+  // Strip untagged portal topbar / site-header blocks
+  out = out.replace(
+    /<header\b[^>]*\bclass=["'][^"']*\b(?:site-header|topbar)\b[^"']*["'][^>]*>[\s\S]*?<\/header>/gi,
+    '',
+  )
   // Strip external Google Fonts links & preconnects
   out = out.replace(
     /<link[^>]+href=["']https?:\/\/fonts\.(?:googleapis|gstatic)\.com[^"']*["'][^>]*>/gi,
@@ -251,9 +259,39 @@ export function stripSiteShellAndExternalFonts(html: string): string {
     /@import\s+url\(["']?https?:\/\/fonts\.googleapis\.com[^)"']*["']?\)\s*;?/gi,
     '',
   )
-  // Strip AdSense & GA4 site scripts
+  // Strip AdSense, GA4 & Cloudflare Web Analytics beacon scripts (external tags + inline beacon injector)
   out = out.replace(
-    /<script[^>]+src=["']https?:\/\/(?:pagead2\.googlesyndication\.com|www\.googletagmanager\.com)[^"']*["'][^>]*><\/script>/gi,
+    /<script[^>]+src=["']https?:\/\/(?:pagead2\.googlesyndication\.com|www\.googletagmanager\.com|static\.cloudflareinsights\.com)[^"']*["'][^>]*><\/script>/gi,
+    '',
+  )
+  out = out.replace(
+    /<script\b[^>]*>(?:(?!<\/script>)[\s\S])*?static\.cloudflareinsights\.com\/beacon\.min\.js(?:(?!<\/script>)[\s\S])*?<\/script>/gi,
+    '',
+  )
+  // Strip root-absolute portal chrome scripts & stylesheets
+  out = out.replace(
+    /<script\b[^>]*\bsrc=["']\/(?:analytics\.js|catalog\.js|auth(?:-config)?\.js|monetization(?:-config)?\.js|shared\/(?:game-switcher|daily|daily-picks|next-games|round-end|chaos-meta|play-bridge|checkout-[^"'?]+|practice-book-client|ga4)\.m?js)(?:\?[^"']*)?["'][^>]*><\/script>/gi,
+    '',
+  )
+  out = out.replace(
+    /<link\b[^>]*\bhref=["']\/(?:manifest\.webmanifest|favicon\.ico|media\/pwa\/[^"'?]+|shared\/(?:game-switcher|play-about|chaos-meta)\.css)(?:\?[^"']*)?["'][^>]*>/gi,
+    '',
+  )
+  // Neutralize brand link, keep reload button in-package, and drop cross-game portal nav anchors/slots
+  out = out.replace(
+    /<a\b[^>]*\bclass=["'][^"']*\bbrand\b[^"']*["'][^>]*>([\s\S]*?)<\/a>/gi,
+    '<span class="brand">$1</span>',
+  )
+  out = out.replace(
+    /<a\b([^>]*)\bhref=["']\/games\/[^"']+\/play\/["']([^>]*\bdata-game-boot-reload\b[^>]*)>/gi,
+    '<a$1href="index.html"$2>',
+  )
+  out = out.replace(
+    /<a\b[^>]*\bhref=["']\/(?:games|tools|account|about|privacy|terms|support)(?:\/|\.html|$)[^"']*["'][^>]*>[\s\S]*?<\/a>/gi,
+    '',
+  )
+  out = out.replace(
+    /<div\b[^>]*\b(?:data-ad-slot|data-re-next|data-re-more)\b[^>]*><\/div>/gi,
     '',
   )
   return out
@@ -280,6 +318,10 @@ const NON_REQUEST_URL_PREFIXES = [
   'https://react.dev/errors',
   'https://reactjs.org/docs/error-decoder',
   'https://fb.me/react',
+  'https://github.com/cocos/cocos-engine/blob/',
+  'https://git.io/JvFET#',
+  'https://phaser.io',
+  'http://phaser.io',
 ] as const
 
 const NETWORK_SINK_BEFORE_RE =
@@ -302,18 +344,31 @@ function isNonRequestUrl(raw: string): boolean {
 }
 
 function isClipboardOrShareTextUrl(source: string, matchIndex: number, matchLength: number): boolean {
-  const before = source.slice(Math.max(0, matchIndex - 200), matchIndex)
-  const after = source.slice(matchIndex + matchLength, Math.min(source.length, matchIndex + matchLength + 120))
-  if (NETWORK_SINK_BEFORE_RE.test(before)) {
+  const before = source.slice(Math.max(0, matchIndex - 1400), matchIndex)
+  const nearBefore = source.slice(Math.max(0, matchIndex - 160), matchIndex)
+  const matched = source.slice(matchIndex, matchIndex + matchLength)
+  const after = source.slice(matchIndex + matchLength, Math.min(source.length, matchIndex + matchLength + 160))
+  if (NETWORK_SINK_BEFORE_RE.test(nearBefore)) {
     return false
   }
-  if (/\bclipboard\s*\.\s*writeText\s*\([^)]*$/i.test(before)) {
+  if (/\bclipboard\s*\.\s*writeText\s*\([^)]*$/i.test(nearBefore)) {
+    return true
+  }
+  if (
+    /\b(?:shareText|formatShareCard|copyShareText|SHARE_URL|shareUrl|buildShare|copyShare|dailyShare)\b/i.test(
+      before,
+    ) ||
+    /(?:Play(?:\s+free)?:\s*)$/i.test(nearBefore) ||
+    /^https?:\/\/[^/]+\/games\/[a-z0-9-]*\/?(?:play\/?)?$/i.test(matched) ||
+    /[?&](?:utm_source=share|challenge=|mode=(?:daily|practice))\b/i.test(matched) ||
+    /\+\s*PLAY_PATH\b/.test(after)
+  ) {
     return true
   }
   if (/^\s*["'`]\s*\]\s*\.\s*join\s*\(\s*(?:["']\\n["']|`(?:\r?\n|\\n)`)\s*\)/.test(after)) {
     return true
   }
-  if (/(?:\\n|\r?\n)\s*$/.test(before) && /["'`][^"'`]*$/.test(before)) {
+  if (/(?:\\n|\r?\n)\s*$/.test(nearBefore) && /["'`][^"'`]*$/.test(nearBefore)) {
     return true
   }
   return false
@@ -574,6 +629,7 @@ export interface PackGameInput {
   outDir?: string
   zipPath?: string
   offlineMode?: boolean
+  injectBridge?: boolean
   budgetLimitBytes?: number
   totalBudgetLimitBytes?: number
   dryRun?: boolean
@@ -607,10 +663,17 @@ export const PACK_IGNORED_DIRS: ReadonlySet<string> = new Set([
 ])
 
 export function shouldStripPortalJunkFile(filePath: string): boolean {
-  const norm = filePath.replace(/\\/g, '/')
+  const norm = filePath.replace(/\\/g, '/').replace(/^\/+/, '')
   const base = basename(norm)
   if (base === '.DS_Store' || base === 'Thumbs.db' || base.startsWith('._')) return true
-  if (base === 'playtest.json') return true
+  if (base === 'playtest.json' || norm === 'games.json') return true
+  if (
+    /^shared\/(?:game-switcher|checkout-context|checkout-intent-client|daily|daily-picks|next-games|chaos-meta|play-bridge|practice-book-client|ga4)\./i.test(
+      norm,
+    )
+  ) {
+    return true
+  }
   if (norm.startsWith('__MACOSX/') || norm.includes('/__MACOSX/')) return true
   if (/\.map$/i.test(base)) return true
   if (/\.zip$/i.test(base)) return true
@@ -792,6 +855,183 @@ function readFilesRecursively(rootDir: string, baseDir: string = rootDir): Recor
   return result
 }
 
+const OFFLINE_H5_ADS_STUB = [
+  'export function initH5Ads() { return { ready: false }; }',
+  'export function showInterstitial(_opts, done) { if (typeof done === "function") done({ shown: false }); return Promise.resolve({ shown: false }); }',
+  'export function requestAdBreak(_opts, done) { if (typeof done === "function") done({ shown: false }); return Promise.resolve({ shown: false }); }',
+  'export function createH5AdsController() { return { init: initH5Ads, break: requestAdBreak, reward: requestAdBreak }; }',
+  'export default { initH5Ads, showInterstitial, requestAdBreak, createH5AdsController };',
+  '',
+].join('\n')
+
+const PORTAL_STORAGE_BRIDGE_SHIM = [
+  '(function () {',
+  '  if (globalThis.__AISAAS_PORTAL_STORAGE__) return;',
+  '  var mem = new Map();',
+  '  function getBridge() {',
+  '    return globalThis.bridge || globalThis.PlaygamaBridge || null;',
+  '  }',
+  '  globalThis.__AISAAS_PORTAL_STORAGE__ = {',
+  '    get length() { return mem.size; },',
+  '    key: function (idx) { return Array.from(mem.keys())[idx] ?? null; },',
+  '    getItem: function (k) {',
+  '      var key = String(k);',
+  '      return mem.has(key) ? mem.get(key) : null;',
+  '    },',
+  '    setItem: function (k, v) {',
+  '      var key = String(k), val = String(v);',
+  '      mem.set(key, val);',
+  '      var b = getBridge();',
+  '      if (b && b.storage && typeof b.storage.set === "function") {',
+  '        try { b.storage.set(key, val); } catch (_e) {}',
+  '      }',
+  '    },',
+  '    removeItem: function (k) {',
+  '      var key = String(k);',
+  '      mem.delete(key);',
+  '      var b = getBridge();',
+  '      if (b && b.storage && typeof b.storage.delete === "function") {',
+  '        try { b.storage.delete(key); } catch (_e) {}',
+  '      }',
+  '    },',
+  '    clear: function () { mem.clear(); }',
+  '  };',
+  '})();',
+  '',
+].join('\n')
+
+function resolvePortalSiteRoot(sourceDir: string | undefined): string | null {
+  if (!sourceDir) return null
+  const abs = resolve(sourceDir)
+  let cur = abs
+  for (let i = 0; i < 5; i++) {
+    const parent = dirname(cur)
+    if (parent === cur) break
+    if (existsSync(join(parent, 'games.json')) && existsSync(join(parent, 'shared'))) {
+      return parent
+    }
+    cur = parent
+  }
+  return null
+}
+
+const KEPT_ROOT_RUNTIME_ASSETS = [
+  'game-boot.js',
+  'game-boot.css',
+  'shared/game-music.js',
+  'shared/round-end.css',
+] as const
+
+function bundlePortalSharedAssets(
+  packedFiles: Record<string, string | Uint8Array>,
+  sourceDir: string | undefined,
+): void {
+  const siteRoot = resolvePortalSiteRoot(sourceDir)
+  if (!siteRoot || !sourceDir) return
+  const absSourceDir = resolve(sourceDir)
+
+  // 1. Copy root-referenced runtime helpers (game-boot, game-music, round-end.css) and make relative
+  const indexHtml = packedFiles['index.html']
+  if (typeof indexHtml === 'string') {
+    let html = indexHtml
+    for (const relAsset of KEPT_ROOT_RUNTIME_ASSETS) {
+      const escaped = relAsset.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      const attrRe = new RegExp(`((?:src|href)=["'])\\/(${escaped}(?:\\?[^"']*)?["'])`, 'gi')
+      if (attrRe.test(html)) {
+        const diskPath = join(siteRoot, relAsset)
+        if (existsSync(diskPath) && !(relAsset in packedFiles)) {
+          packedFiles[relAsset] = readFileSync(diskPath, 'utf8')
+        }
+        html = html.replace(attrRe, '$1$2')
+      }
+    }
+    packedFiles['index.html'] = html
+  }
+
+  // 2. Bundle relative imports into `<siteRoot>/shared/*.mjs` into package-local `shared/*.mjs`
+  const importRe = /(\bimport\s*(?:[\w*{}\s,]+\s*from\s*)?|\bexport\s+[\w*{}\s,]+\s+from\s+|\bimport\s*\(\s*)(['"])(\.\.\/[^'"]+)\2/g
+  const queue = Object.keys(packedFiles).filter((p) => /\.(?:m?js)$/i.test(p))
+  const visited = new Set<string>(queue)
+
+  while (queue.length > 0) {
+    const pkgPath = queue.shift()!
+    const raw = packedFiles[pkgPath]
+    if (typeof raw !== 'string') continue
+    const diskDir = pkgPath.startsWith('shared/')
+      ? join(siteRoot, posix.dirname(pkgPath))
+      : join(absSourceDir, posix.dirname(pkgPath))
+
+    const rewritten = raw.replace(importRe, (full, lead: string, quote: string, spec: string) => {
+      const [specPath, query = ''] = spec.split(/(\?.*)$/)
+      const targetAbs = resolve(diskDir, specPath)
+      const relToSite = relative(siteRoot, targetAbs).replace(/\\/g, '/')
+      if (!relToSite.startsWith('shared/')) {
+        return full
+      }
+      if (!(relToSite in packedFiles)) {
+        if (relToSite === 'shared/h5-ads.mjs') {
+          packedFiles[relToSite] = OFFLINE_H5_ADS_STUB
+        } else if (existsSync(targetAbs)) {
+          packedFiles[relToSite] = stripSourceMapComments(readFileSync(targetAbs, 'utf8'), relToSite)
+        } else {
+          return full
+        }
+      }
+      if (!visited.has(relToSite)) {
+        visited.add(relToSite)
+        queue.push(relToSite)
+      }
+      let nextRel = posix.relative(posix.dirname(pkgPath), relToSite)
+      if (!nextRel.startsWith('.')) nextRel = `./${nextRel}`
+      return `${lead}${quote}${nextRel}${query}${quote}`
+    })
+
+    if (rewritten !== raw) {
+      packedFiles[pkgPath] = rewritten
+    }
+  }
+}
+
+function rewriteDirectLocalStorageRefs(code: string): string {
+  return code
+    .replace(/\b(?:window|globalThis|self)\.localStorage\b/g, 'globalThis.__AISAAS_PORTAL_STORAGE__')
+    .replace(/(?<![.\w$])localStorage(?![\w$:])/g, 'globalThis.__AISAAS_PORTAL_STORAGE__')
+    .replace(/\.localStorage\b/g, '.__portalLocalStorage')
+    .replace(/\blocalStorage(\s*:)/g, '__portalLocalStorage$1')
+    .replace(/(['"])localStorage\1/g, '$1__portalLocalStorage$1')
+}
+
+function injectPortalStorageBridge(packedFiles: Record<string, string | Uint8Array>): void {
+  const shimName = 'aisaas-portal-bridge.js'
+  packedFiles[shimName] = PORTAL_STORAGE_BRIDGE_SHIM
+  for (const [filePath, raw] of Object.entries(packedFiles)) {
+    if (filePath === shimName || typeof raw !== 'string') continue
+    if (/\.(?:m?js|cjs|ts)$/i.test(filePath)) {
+      if (/\blocalStorage\b/.test(raw)) {
+        packedFiles[filePath] = rewriteDirectLocalStorageRefs(raw)
+      }
+    } else if (/\.html?$/i.test(filePath)) {
+      let html = raw.replace(
+        /(<script\b[^>]*>)([\s\S]*?)(<\/script>)/gi,
+        (full, openTag: string, body: string, closeTag: string) => {
+          if (/\btype\s*=\s*["']application\/(?:ld\+)?json["']/i.test(openTag)) return full
+          return openTag + rewriteDirectLocalStorageRefs(body) + closeTag
+        },
+      )
+      const relPrefix = posix.dirname(filePath) === '.' ? '.' : posix.relative(posix.dirname(filePath), '.')
+      const scriptTag = `<script src="${relPrefix}/${shimName}"></script>`
+      if (!html.includes(shimName)) {
+        if (/<head\b[^>]*>/i.test(html)) {
+          html = html.replace(/(<head\b[^>]*>)/i, `$1\n  ${scriptTag}`)
+        } else {
+          html = `${scriptTag}\n${html}`
+        }
+      }
+      packedFiles[filePath] = html
+    }
+  }
+}
+
 export function packGameForChannel(input: PackGameInput): PackGameResult {
   const rules = CHANNEL_PACK_RULES[input.channel]
   const rawFiles: Record<string, string | Uint8Array> = input.files
@@ -810,6 +1050,14 @@ export function packGameForChannel(input: PackGameInput): PackGameResult {
     } else {
       packedFiles[filePath] = content
     }
+  }
+
+  if (rules.stripSiteShell && input.sourceDir) {
+    bundlePortalSharedAssets(packedFiles, input.sourceDir)
+  }
+
+  if (input.injectBridge === true) {
+    injectPortalStorageBridge(packedFiles)
   }
 
   if (rules.requireXhsShim && typeof packedFiles['game.js'] === 'string') {

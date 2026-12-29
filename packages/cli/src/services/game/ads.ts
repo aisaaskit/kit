@@ -76,6 +76,9 @@ const AD_SCRIPT_MARKERS: ReadonlyArray<{ provider: string; pattern: RegExp }> = 
   { provider: 'adsterra', pattern: /highperformanceformat\.com|profitablecpmrate\.com|adsterra/i },
   { provider: 'ezoic', pattern: /ezojs\.com|ezoic/i },
   { provider: 'mediavine', pattern: /scripts\.mediavine\.com/i },
+  { provider: 'gamedistribution', pattern: /html5\.api\.gamedistribution\.com/i },
+  { provider: 'crazygames', pattern: /sdk\.crazygames\.com/i },
+  { provider: 'gamemonetize', pattern: /api\.gamemonetize\.com/i },
 ]
 
 export const ANY_AD_MARKER_PATTERN =

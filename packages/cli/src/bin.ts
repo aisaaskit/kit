@@ -243,10 +243,13 @@ function bootstrapGlobalCliEnv(argv: string[]): CliExecutionError | null {
     }
   }
 
-  // Auto-discover sibling @aisaaskit/plugin-* packages (e.g. npm install -g, including nested aisaaskit wrapper)
-  // and ~/.config/aisaas/plugins
+  // Auto-discover sibling @aisaaskit/plugin-* packages (e.g. npm install -g, nested aisaaskit wrapper,
+  // <cwd>/node_modules/@aisaaskit, NPM_CONFIG_PREFIX / global Node root) and ~/.config/aisaas/plugins
   const here = dirname(fileURLToPath(import.meta.url))
-  const autoPluginDirs = discoverSiblingScopedPlugins(here)
+  const autoPluginDirs = discoverSiblingScopedPlugins(here, {
+    cwd: process.cwd(),
+    execPath: process.execPath,
+  })
   const userPluginsDir = join(configRoot, 'plugins')
   if (existsSync(userPluginsDir)) {
     autoPluginDirs.push(userPluginsDir)

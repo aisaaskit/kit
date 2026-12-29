@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { dirname, extname, join, relative, resolve } from 'node:path'
 import {
@@ -37,6 +38,7 @@ import {
   diffPolicyPack,
   loadBuiltinPolicyPack,
   PolicyPackSchema,
+  recordRejectionFeedback,
   type GameComplianceContext,
   type PolicyPack,
 } from './policy.js'
@@ -256,7 +258,12 @@ export function executeGameCommand(
           notices: [],
         }
       }
-      const res = packGameForChannel(input as unknown as PackGameInput)
+      const injectBridge =
+        isTruthyFlag(raw.injectBridge) || isTruthyFlag(raw['inject-bridge'])
+      const res = packGameForChannel({
+        ...(input as unknown as PackGameInput),
+        ...(injectBridge ? { injectBridge: true } : {}),
+      })
       const fileSummary = summarizePackedFiles(res.files)
       const maxViolations = 50
       const cappedViolations = res.compliance.violations.slice(0, maxViolations)
@@ -1104,6 +1111,17 @@ export function buildComplianceContextFromDisk(
   const hasKidsPageAds = detectKidsPageAdsFromDisk(projectDir, games)
   const qualifications = loadGameQualificationsFromDisk(projectDir, slug, channel, entry)
 
+  const dedicatedGameSource = resolveDedicatedGameFiles(projectDir, slug, builtTargetDir)
+    .map((f) => {
+      try {
+        return readFileSync(f, 'utf8')
+      } catch {
+        return ''
+      }
+    })
+    .filter(Boolean)
+    .join('\n')
+
   return {
     slug,
     monetization: 'free',
@@ -1121,7 +1139,7 @@ export function buildComplianceContextFromDisk(
     hasPlaceholderCopy,
     hasAdsTxt: adsTxtExists,
     hasKidsPageAds,
-    sourceCorpus: entry ? JSON.stringify(entry) : '',
+    sourceCorpus: [entry ? JSON.stringify(entry) : '', dedicatedGameSource].filter(Boolean).join('\n'),
   }
 }
 
@@ -1629,6 +1647,206 @@ async function collectLiveGameWalkthroughEvidence(opts: {
   }
 }
 
+function resolveGitSourceBaseUrl(projectDir: string): string | null {
+  try {
+    const res = spawnSync('git', ['-C', projectDir, 'config', '--get', 'remote.origin.url'], {
+      encoding: 'utf8',
+      stdio: 'pipe',
+      timeout: 3000,
+    })
+    if (res.status !== 0 || !res.stdout) return null
+    const raw = res.stdout.trim()
+    const sshMatch = /^git@github\.com:([^/]+\/[^/.]+?)(?:\.git)?$/i.exec(raw)
+    if (sshMatch) return `https://github.com/${sshMatch[1]}`
+    const httpsMatch = /^(https?:\/\/github\.com\/[^/]+\/[^/.]+?)(?:\.git)?$/i.exec(raw)
+    if (httpsMatch) return httpsMatch[1]
+  } catch {
+    // ignore
+  }
+  return null
+}
+
+async function generateCoverAssetsFromSource(opts: {
+  projectDir: string
+  cwd: string
+  slug: string
+  coverFrom: string
+  isSiteV2: boolean
+}): Promise<string[]> {
+  const srcCandidateCwd = resolve(opts.cwd, opts.coverFrom)
+  const srcCandidateProj = resolve(opts.projectDir, opts.coverFrom)
+  const srcPath = existsSync(srcCandidateCwd)
+    ? srcCandidateCwd
+    : existsSync(srcCandidateProj)
+      ? srcCandidateProj
+      : null
+  if (!srcPath) {
+    throw new Error(`Cover source image not found: ${opts.coverFrom}`)
+  }
+  const sharpMod = await import('sharp')
+  const sharpFn = (sharpMod.default ?? sharpMod) as unknown as (
+    input: string,
+  ) => {
+    resize: (w: number, h: number, opts?: Record<string, unknown>) => {
+      jpeg: (opts?: Record<string, unknown>) => { toFile: (dest: string) => Promise<unknown> }
+      webp: (opts?: Record<string, unknown>) => { toFile: (dest: string) => Promise<unknown> }
+    }
+  }
+
+  const written: string[] = []
+  if (opts.isSiteV2) {
+    const mainRel = `site/media/covers/${opts.slug}-cover-v1.jpg`
+    const mainDest = resolve(opts.projectDir, mainRel)
+    mkdirSync(dirname(mainDest), { recursive: true })
+    await sharpFn(srcPath)
+      .resize(1200, 750, { fit: 'cover', position: 'centre' })
+      .jpeg({ quality: 86, mozjpeg: true })
+      .toFile(mainDest)
+    written.push(mainRel)
+
+    for (const [w, h] of [
+      [320, 200],
+      [480, 300],
+      [960, 600],
+    ] as const) {
+      const respRel = `site/media/covers/responsive/${opts.slug}-cover-v1-${w}.webp`
+      const respDest = resolve(opts.projectDir, respRel)
+      mkdirSync(dirname(respDest), { recursive: true })
+      await sharpFn(srcPath)
+        .resize(w, h, { fit: 'cover', position: 'centre' })
+        .webp({ quality: 82 })
+        .toFile(respDest)
+      written.push(respRel)
+    }
+  } else {
+    const webpRel = `public/covers/${opts.slug}.webp`
+    const webpDest = resolve(opts.projectDir, webpRel)
+    mkdirSync(dirname(webpDest), { recursive: true })
+    await sharpFn(srcPath)
+      .resize(640, 360, { fit: 'cover', position: 'centre' })
+      .webp({ quality: 84 })
+      .toFile(webpDest)
+    written.push(webpRel)
+  }
+  return written
+}
+
+function enrichCatalogWithDynamicNextGames(
+  projectDir: string,
+  catalogRaw: Record<string, unknown> | null,
+  gamesCatalog: GameRegistryEntry[] | undefined,
+): GameRegistryEntry[] | undefined {
+  if (!gamesCatalog || gamesCatalog.length === 0) return gamesCatalog
+  const hasStaticPlayNext = gamesCatalog.some(
+    (g) => Array.isArray(g.playNext) && g.playNext.length > 0,
+  )
+  if (hasStaticPlayNext || !catalogRaw) return gamesCatalog
+
+  const nextGamesScript = resolve(projectDir, 'site', 'shared', 'next-games.js')
+  if (!existsSync(nextGamesScript)) return gamesCatalog
+
+  try {
+    const req = createRequire(import.meta.url)
+    const ng = req(nextGamesScript) as {
+      entriesFrom?: (reg: Record<string, unknown>) => Array<{ id: string; audience: string }>
+      recommend?: (
+        entries: Array<{ id: string; audience: string }>,
+        currentId: string,
+        opts?: { session?: string },
+      ) => { next?: { id: string } | null; more?: Array<{ id: string }> }
+    }
+    if (typeof ng.entriesFrom !== 'function' || typeof ng.recommend !== 'function') {
+      return gamesCatalog
+    }
+    const entries = ng.entriesFrom(catalogRaw).filter((e) => e.audience === 'general')
+    if (entries.length === 0) return gamesCatalog
+
+    const edgesBySlug = new Map<string, string[]>()
+    for (const e of entries) {
+      const targets = new Set<string>()
+      const base = ng.recommend(entries, e.id)
+      if (base.next?.id) targets.add(base.next.id)
+      for (const m of base.more ?? []) {
+        if (m?.id) targets.add(m.id)
+      }
+      for (let s = 0; s < entries.length * 4; s++) {
+        const seeded = ng.recommend(entries, e.id, { session: `seed-${s}` })
+        if (seeded.next?.id) targets.add(seeded.next.id)
+      }
+      edgesBySlug.set(e.id, [...targets])
+    }
+
+    return entries.map((e, idx) => ({
+      slug: e.id,
+      title: e.id,
+      version: '1.0.0',
+      engine: 'html5',
+      orientation: 'responsive',
+      featured: idx === 0,
+      kids: false,
+      archived: false,
+      playNext: edgesBySlug.get(e.id) ?? [],
+      channels: [],
+    }))
+  } catch {
+    return gamesCatalog
+  }
+}
+
+function resolveLocalPortalServerParams(
+  projectDir: string,
+  slug: string,
+  target: 'web' | 'portal' | 'minigame' = 'web',
+): { rootDir: string; fallbackRoots?: string[]; startPath?: string } | null {
+  if (target === 'portal') {
+    const packedDir = [
+      resolve(projectDir, '.aisaas', 'packages', `${slug}-playgama`),
+      resolve(projectDir, '.aisaas', 'packages', slug),
+    ].find((d) => existsSync(resolve(d, 'index.html')))
+    if (packedDir) {
+      return { rootDir: packedDir, startPath: '/index.html' }
+    }
+  }
+
+  const standaloneCandidates = [
+    resolve(projectDir, 'games', slug, 'build', 'web'),
+    resolve(projectDir, 'site', 'games', slug, 'play', 'build', 'web'),
+    resolve(projectDir, 'games', slug, 'dist'),
+    resolve(projectDir, 'games', slug),
+  ].filter((d) => existsSync(resolve(d, 'index.html')))
+  if (standaloneCandidates.length > 0) {
+    return { rootDir: standaloneCandidates[0], startPath: '/index.html' }
+  }
+
+  const siteRoot = resolve(projectDir, 'site')
+  const distRoot = resolve(projectDir, 'dist')
+  if (existsSync(resolve(siteRoot, 'games', slug, 'play', 'index.html'))) {
+    const fallbackRoots = existsSync(distRoot) ? [distRoot] : []
+    return {
+      rootDir: siteRoot,
+      fallbackRoots,
+      startPath: `/games/${slug}/play/`,
+    }
+  }
+  if (existsSync(resolve(distRoot, 'games', slug, 'play', 'index.html'))) {
+    const fallbackRoots = existsSync(siteRoot) ? [siteRoot] : []
+    return {
+      rootDir: distRoot,
+      fallbackRoots,
+      startPath: `/games/${slug}/play/`,
+    }
+  }
+  if (existsSync(resolve(distRoot, 'games', slug, 'baseline', 'index.html'))) {
+    const fallbackRoots = existsSync(siteRoot) ? [siteRoot] : []
+    return {
+      rootDir: distRoot,
+      fallbackRoots,
+      startPath: `/games/${slug}/baseline/`,
+    }
+  }
+  return null
+}
+
 function readActiveCatalogGames(projectDir: string): Array<Record<string, unknown>> {
   const catalogRaw = resolvePortalCatalogFile(projectDir).raw
   const games = Array.isArray(catalogRaw?.games) ? (catalogRaw.games as Array<Record<string, unknown>>) : []
@@ -1783,11 +2001,14 @@ export async function execute(
         ? (rawCatalog.games as Array<Record<string, unknown>>)
         : []
       const todayUtc = new Date().toISOString().slice(0, 10)
+      const repoBaseUrl =
+        resolveGitSourceBaseUrl(projectDir) ?? 'https://github.com/convee/marble-alchemy'
+      const resolvedSourcePath = `${repoBaseUrl}/tree/main/site/games/${res.slug}/play`
       const v2DefaultEntry: Record<string, unknown> = {
         slug: res.slug,
         title: res.entry.title,
         searchTitle: `${res.entry.title}: Play Free Online`.slice(0, 47),
-        guideLabel: `${res.entry.title}: rules & strategy guide`,
+        guideLabel: `${res.entry.title}: rules and strategy guide`,
         tagline: `Play ${res.entry.title} free in your browser.`,
         description: `Play ${res.entry.title} online with instant browser controls, zero downloads, and local progress saves.`,
         genre: ['Puzzle', 'Strategy'],
@@ -1797,7 +2018,7 @@ export async function execute(
         releasedAt: todayUtc,
         dailyEligible: false,
         sourceVisibility: 'private',
-        sourcePath: `https://github.com/convee/marble-alchemy/tree/main/site/games/${res.slug}/play`,
+        sourcePath: resolvedSourcePath,
         faq: [
           {
             question: `How do you play ${res.entry.title} online?`,
@@ -1814,7 +2035,7 @@ export async function execute(
             title: res.entry.title,
             description: `Play free ${res.entry.title} online in your browser with instant touch and keyboard controls.`,
             playPath: `/games/${res.slug}/play/`,
-            sourcePath: `https://github.com/convee/marble-alchemy/tree/main/site/games/${res.slug}/play`,
+            sourcePath: resolvedSourcePath,
             image: `/media/covers/${res.slug}-cover-v1.jpg`,
             analyticsApp: res.slug,
             category: 'puzzle-strategy',
@@ -1845,6 +2066,23 @@ export async function execute(
         mkdirSync(dirname(catalogPath), { recursive: true })
         writeFileSync(catalogPath, JSON.stringify(mergedV2Catalog, null, 2) + '\n', 'utf8')
         filesWritten.push(catalogInfo.relPath)
+
+        const rawCoverFrom =
+          typeof flags['cover-from'] === 'string'
+            ? flags['cover-from'].trim()
+            : typeof flags.coverFrom === 'string'
+              ? flags.coverFrom.trim()
+              : ''
+        if (rawCoverFrom.length > 0) {
+          const coverWritten = await generateCoverAssetsFromSource({
+            projectDir,
+            cwd,
+            slug: res.slug,
+            coverFrom: rawCoverFrom,
+            isSiteV2: true,
+          })
+          filesWritten.push(...coverWritten)
+        }
       }
 
       return {
@@ -1994,6 +2232,47 @@ export async function execute(
   }
 
   if (commandId === 'game.walkthrough' && !Array.isArray(flags.consoleErrors)) {
+    if (isTruthyFlag(flags.all)) {
+      const activeGames = readActiveCatalogGames(projectDir)
+      const results: Array<Record<string, unknown>> = []
+      const failedSlugs: string[] = []
+      for (const entry of activeGames) {
+        const entrySlug = String(entry.slug).trim()
+        const single = await execute(commandId, {
+          ...ctx,
+          positionals: [entrySlug],
+          flags: { ...flags, all: false, slug: entrySlug },
+        })
+        results.push((single.data ?? { slug: entrySlug, ok: single.ok }) as Record<string, unknown>)
+        if (!single.ok || single.verdict === 'failed') failedSlugs.push(entrySlug)
+      }
+      const allOk = failedSlugs.length === 0
+      return {
+        schema_version: 1,
+        command_id: commandId,
+        ok: allOk,
+        status: allOk ? 'completed' : 'failed',
+        verdict: allOk ? 'passed' : 'failed',
+        data: {
+          all: true,
+          total: results.length,
+          passed: results.length - failedSlugs.length,
+          failed: failedSlugs.length,
+          failedSlugs,
+          walkthroughs: results,
+        },
+        error: allOk
+          ? null
+          : {
+              code: 'GAME_WALKTHROUGH_FAILED',
+              category: 'gate',
+              reason: `${failedSlugs.length}/${results.length} walkthrough(s) failed: ${failedSlugs.join(', ')}`,
+              retryable: false,
+              exit_code: EXIT_CODES.GATE_FAILED,
+            },
+        notices: [],
+      }
+    }
     const slug = String(flags.slug ?? '')
     if (!isValidGameSlug(slug)) {
       return invalidSlugEnvelope(commandId, slug)
@@ -2004,9 +2283,10 @@ export async function execute(
       8000,
     )!
     const catalogRaw = resolvePortalCatalogFile(projectDir).raw
-    const gamesCatalog = Array.isArray(catalogRaw?.games)
+      const rawGamesCatalog = Array.isArray(catalogRaw?.games)
       ? (catalogRaw.games as unknown as GameRegistryEntry[])
       : undefined
+    const gamesCatalog = enrichCatalogWithDynamicNextGames(projectDir, catalogRaw, rawGamesCatalog)
     const evidenceFlag = typeof flags.evidence === 'string' ? flags.evidence.trim() : ''
     if (evidenceFlag.length > 0) {
       const candidateFromCwd = resolve(cwd, evidenceFlag)
@@ -2096,10 +2376,16 @@ export async function execute(
       }
     }
 
-    const baseUrl = typeof flags.url === 'string' ? flags.url : undefined
+    const baseUrl = typeof flags.url === 'string' ? flags.url.trim() : undefined
 
     if (!baseUrl) {
-      const graphReport = gamesCatalog ? detectOrphanGames(gamesCatalog) : null
+      const hasStaticOrDynamicPlayNext = Boolean(
+        gamesCatalog &&
+          gamesCatalog.length > 0 &&
+          gamesCatalog.some((g) => Array.isArray(g.playNext)),
+      )
+      const graphReport =
+        hasStaticOrDynamicPlayNext && gamesCatalog ? detectOrphanGames(gamesCatalog) : null
       return {
         schema_version: 1,
         command_id: commandId,
@@ -2117,7 +2403,7 @@ export async function execute(
         },
         error: null,
         notices: [
-          'Pass --url http://127.0.0.1:<port> for live Playwright checks or --evidence <file.json> to evaluate captured evidence.',
+          'Pass --url auto (for local auto-server), --url http://127.0.0.1:<port> for live Playwright checks, or --evidence <file.json> to evaluate captured evidence.',
         ],
       }
     }
@@ -2132,34 +2418,104 @@ export async function execute(
       ? resolve(cwd, rawScreenshotsDir)
       : resolve(projectDir, '.aisaas', 'walkthrough', slug)
 
-    const evidenceOrErr = await collectLiveGameWalkthroughEvidence({
-      slug,
-      target,
-      baseUrl,
-      maxGameReadyMs,
-      projectDir,
-      screenshotsDir,
-      gamesCatalog,
-    })
-    if ('unavailable' in evidenceOrErr) {
-      return {
-        schema_version: 1,
-        command_id: commandId,
-        ok: true,
-        status: 'completed',
-        verdict: 'inconclusive',
-        data: { slug, target, reason: evidenceOrErr.unavailable },
-        error: null,
-        notices: [evidenceOrErr.unavailable],
+    let ephemeralWalkthroughServer: Awaited<ReturnType<typeof startEphemeralGameServer>> | null = null
+    let effectiveBaseUrl = baseUrl
+    try {
+      if (baseUrl === 'auto' || baseUrl === 'local') {
+        const localSrv = resolveLocalPortalServerParams(projectDir, slug, target)
+        if (!localSrv) {
+          return {
+            schema_version: 1,
+            command_id: commandId,
+            ok: true,
+            status: 'completed',
+            verdict: 'inconclusive',
+            data: { slug, target, reason: `No local playable directory found for "${slug}".` },
+            error: null,
+            notices: [`No local playable directory found for "${slug}".`],
+          }
+        }
+        ephemeralWalkthroughServer = await startEphemeralGameServer(localSrv.rootDir, {
+          fallbackRoots: localSrv.fallbackRoots,
+          startPath: localSrv.startPath,
+        })
+        effectiveBaseUrl = ephemeralWalkthroughServer.url
+      }
+
+      const evidenceOrErr = await collectLiveGameWalkthroughEvidence({
+        slug,
+        target,
+        baseUrl: effectiveBaseUrl,
+        maxGameReadyMs,
+        projectDir,
+        screenshotsDir,
+        gamesCatalog,
+      })
+      if ('unavailable' in evidenceOrErr) {
+        return {
+          schema_version: 1,
+          command_id: commandId,
+          ok: true,
+          status: 'completed',
+          verdict: 'inconclusive',
+          data: { slug, target, reason: evidenceOrErr.unavailable },
+          error: null,
+          notices: [evidenceOrErr.unavailable],
+        }
+      }
+      return executeGameCommand(commandId, {
+        ...(evidenceOrErr as unknown as Record<string, unknown>),
+        maxGameReadyMs,
+      })
+    } finally {
+      if (ephemeralWalkthroughServer) {
+        await ephemeralWalkthroughServer.close()
       }
     }
-    return executeGameCommand(commandId, {
-      ...(evidenceOrErr as unknown as Record<string, unknown>),
-      maxGameReadyMs,
-    })
   }
 
   if (commandId === 'game.playtest' && !Array.isArray(flags.consoleErrors)) {
+    if (isTruthyFlag(flags.all)) {
+      const activeGames = readActiveCatalogGames(projectDir)
+      const results: Array<Record<string, unknown>> = []
+      const failedSlugs: string[] = []
+      for (const entry of activeGames) {
+        const entrySlug = String(entry.slug).trim()
+        const single = await execute(commandId, {
+          ...ctx,
+          positionals: [entrySlug],
+          flags: { ...flags, all: false, slug: entrySlug },
+        })
+        results.push((single.data ?? { slug: entrySlug, ok: single.ok }) as Record<string, unknown>)
+        if (!single.ok || single.verdict === 'failed') failedSlugs.push(entrySlug)
+      }
+      const allOk = failedSlugs.length === 0
+      return {
+        schema_version: 1,
+        command_id: commandId,
+        ok: allOk,
+        status: allOk ? 'completed' : 'failed',
+        verdict: allOk ? 'passed' : 'failed',
+        data: {
+          all: true,
+          total: results.length,
+          passed: results.length - failedSlugs.length,
+          failed: failedSlugs.length,
+          failedSlugs,
+          playtests: results,
+        },
+        error: allOk
+          ? null
+          : {
+              code: 'GAME_PLAYTEST_FAILED',
+              category: 'gate',
+              reason: `${failedSlugs.length}/${results.length} playtest(s) failed: ${failedSlugs.join(', ')}`,
+              retryable: false,
+              exit_code: EXIT_CODES.GATE_FAILED,
+            },
+        notices: [],
+      }
+    }
     const resolvedSlug = resolveSingleGameSlugOrError(commandId, projectDir, flags.slug)
     if ('errorEnvelope' in resolvedSlug) {
       return resolvedSlug.errorEnvelope
@@ -2307,19 +2663,11 @@ export async function execute(
     let targetUrl: URL
 
     try {
-      if (explicitUrl) {
+      if (explicitUrl && explicitUrl !== 'auto' && explicitUrl !== 'local') {
         targetUrl = resolvePlayTargetUrl(explicitUrl, slug)
       } else {
-        const localCandidates = [
-          resolve(projectDir, 'games', slug, 'build', 'web'),
-          resolve(projectDir, 'site', 'games', slug, 'play', 'build', 'web'),
-          resolve(projectDir, 'games', slug, 'dist'),
-          resolve(projectDir, 'games', slug),
-          resolve(projectDir, 'site', 'games', slug, 'play'),
-          resolve(projectDir, 'dist', 'games', slug, 'play'),
-          resolve(projectDir, 'dist', 'games', slug, 'baseline'),
-        ].filter((d) => existsSync(resolve(d, 'index.html')))
-        if (localCandidates.length === 0) {
+        const localSrv = resolveLocalPortalServerParams(projectDir, slug, 'web')
+        if (!localSrv) {
           return {
             schema_version: 1,
             command_id: commandId,
@@ -2333,7 +2681,10 @@ export async function execute(
             ],
           }
         }
-        ephemeralServer = await startEphemeralGameServer(localCandidates[0])
+        ephemeralServer = await startEphemeralGameServer(localSrv.rootDir, {
+          fallbackRoots: localSrv.fallbackRoots,
+          startPath: localSrv.startPath,
+        })
         targetUrl = resolvePlayTargetUrl(ephemeralServer.url, slug)
       }
 
@@ -2482,6 +2833,15 @@ export async function execute(
     const notices = [...res.notices]
     if (inferredNotice) notices.unshift(inferredNotice)
     if (remoteTelemetry?.warning) notices.push(remoteTelemetry.warning)
+    if (
+      remoteTelemetry?.source === 'remote_dashboard' &&
+      !remoteTelemetry.slotTelemetry &&
+      adProvider !== 'none'
+    ) {
+      notices.push(
+        'Connected to Control Plane telemetry, but zero ad-slot funnel events were recorded in the selected window; verify client ad event instrumentation or active ad serving.',
+      )
+    }
 
     const enrichedData =
       remoteTelemetry && res.data && typeof res.data === 'object'
@@ -2510,12 +2870,59 @@ export async function execute(
       slug: String(g.slug),
       channels: Array.isArray(g.channels) ? g.channels.map(String) : undefined,
     }))
-    const diff = diffPolicyPack(previousPack, latest, registeredGames)
+
+    const feedbackReason =
+      typeof flags['feedback-reason'] === 'string'
+        ? flags['feedback-reason'].trim()
+        : typeof flags.feedbackReason === 'string'
+          ? flags.feedbackReason.trim()
+          : ''
+    const feedbackTicket =
+      typeof flags['feedback-ticket'] === 'string'
+        ? flags['feedback-ticket'].trim()
+        : typeof flags.feedbackTicket === 'string'
+          ? flags.feedbackTicket.trim()
+          : 'TK-LOCAL-FEEDBACK'
+    const forbiddenPattern =
+      typeof flags['forbidden-pattern'] === 'string'
+        ? flags['forbidden-pattern'].trim()
+        : typeof flags.forbiddenPattern === 'string'
+          ? flags.forbiddenPattern.trim()
+          : undefined
+
+    let targetPack: PolicyPack = existingRaw && PolicyPackSchema.safeParse(existingRaw).success
+      ? previousPack
+      : latest
+    let feedbackRecorded: ReturnType<typeof recordRejectionFeedback> | null = null
+    if (feedbackReason.length > 0) {
+      const resolvedProj =
+        (typeof flags.app === 'string' ? flags.app : '') ||
+        (typeof flags.project === 'string' ? flags.project : '') ||
+        ctx.project ||
+        ctx.app ||
+        'local-project'
+      feedbackRecorded = recordRejectionFeedback(
+        targetPack,
+        {
+          project_id: resolvedProj,
+          ticket_id: feedbackTicket,
+          channel,
+          rejection_reason: feedbackReason,
+          evidence_refs: [],
+        },
+        { ...(forbiddenPattern ? { forbiddenPattern } : {}) },
+      )
+      targetPack = feedbackRecorded.updatedPolicyPack
+    } else {
+      targetPack = latest
+    }
+
+    const diff = diffPolicyPack(previousPack, targetPack, registeredGames)
 
     let snapshotWritten = false
     if (!dryRun) {
       mkdirSync(dirname(snapshotPath), { recursive: true })
-      writeFileSync(snapshotPath, `${JSON.stringify(latest, null, 2)}\n`, 'utf8')
+      writeFileSync(snapshotPath, `${JSON.stringify(targetPack, null, 2)}\n`, 'utf8')
       snapshotWritten = true
     }
 
@@ -2527,9 +2934,12 @@ export async function execute(
       verdict: 'passed',
       data: {
         channel,
-        version: latest.version,
-        pack: latest,
+        version: targetPack.version,
+        pack: targetPack,
         diff,
+        ...(feedbackRecorded
+          ? { newRule: feedbackRecorded.newRule, memoryEntry: feedbackRecorded.memoryEntry }
+          : {}),
         dryRun,
         snapshotPath,
         snapshotWritten,
