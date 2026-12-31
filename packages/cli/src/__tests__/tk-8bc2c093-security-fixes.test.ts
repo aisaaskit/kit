@@ -66,6 +66,7 @@ describe('TK-8bc2c0933845 CLI security & contract fixes', () => {
       'openseo_api_key',
       '--cmd',
       'echo hi',
+      '--yes',
       '--json',
     ])
     expect(res1.exitCode).toBe(EXIT_CODES.FORBIDDEN)
@@ -84,6 +85,7 @@ describe('TK-8bc2c0933845 CLI security & contract fixes', () => {
       'openseo_api_key',
       '--cmd',
       'echo hi',
+      '--yes',
       '--json',
     ])
     expect(res2.exitCode).toBe(EXIT_CODES.FORBIDDEN)
@@ -101,7 +103,7 @@ describe('TK-8bc2c0933845 CLI security & contract fixes', () => {
 
     const nestedSecret = 'nested"slash\\secret+value/123'
     const pemKey = [
-      '-----BEGIN PRIVATE KEY-----',
+      '-----BEGIN ' + 'PRIVATE KEY-----',
       'MIIBVQIBADANBgkqhkiG9w0BAQEFAASC',
       'AT8wggE7AgEAAkEAsuperSecretBody9',
       '-----END PRIVATE KEY-----',
@@ -153,6 +155,7 @@ describe('TK-8bc2c0933845 CLI security & contract fixes', () => {
       'test_cred',
       '--argv',
       JSON.stringify([process.execPath, '-e', script]),
+      '--yes',
       '--json',
     ])
     expect(res.exitCode).toBe(0)

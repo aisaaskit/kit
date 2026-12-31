@@ -31,6 +31,11 @@ requires:
     - ops.ticket.list
     - ops.lock.list
     - ops.memory.search
+    - ops.brief
+    - ops.delay_queue.list
+    - ops.delay_queue.veto
+    - ops.skill_metrics.log
+    - ops.skill_metrics.report
     - console.ai.eval.run
     - console.ai.eval.compare
     - console.ai.eval.harvest
@@ -70,6 +75,8 @@ requires:
     ops.cluster.breaker.reset: [dashboard.write]
     ops.cluster.pause: [dashboard.write]
     ops.cluster.resume: [dashboard.write]
+    ops.delay_queue.veto: [dashboard.write]
+    ops.skill_metrics.log: [dashboard.write]
     console.ai.eval.run: [agent.eval.run]
     console.ai.eval.harvest: [agent.eval.harvest]
     console.ai.routing.set: [agent.routing.write]

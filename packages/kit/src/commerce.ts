@@ -3201,13 +3201,16 @@ export function createCommerce(config: CommerceConfig): Commerce {
     deleteCookie(c, oauthCookie.name, oauthCookie.opts)
     deleteCookie(c, nextSpec.name, nextSpec.opts)
     deleteCookie(c, utmSpec.name, utmSpec.opts)
+    const expectedOAuthState = verifier ? await sha256HexAsync('state:' + verifier) : ''
+    const incomingOAuthState = c.req.query('state') ?? ''
     if (
       !code ||
       !verifier ||
       !env.GOOGLE_CLIENT_SECRET ||
       !env.GOOGLE_CLIENT_ID ||
       (url.protocol !== 'https:' && !localHttp) ||
-      c.req.query('state') !== (await sha256HexAsync('state:' + verifier))
+      !incomingOAuthState ||
+      !timingSafeEqualString(incomingOAuthState, expectedOAuthState)
     ) {
       return c.json({ error: 'Invalid callback' }, 400)
     }
@@ -5251,7 +5254,23 @@ export function createCommerce(config: CommerceConfig): Commerce {
                plan = excluded.plan,
                status = excluded.status,
                current_period_end = COALESCE(excluded.current_period_end, paddle_subscriptions.current_period_end),
-               updated_at = excluded.updated_at`,
+               updated_at = excluded.updated_at
+             WHERE excluded.updated_at > paddle_subscriptions.updated_at
+                OR (
+                  excluded.updated_at = paddle_subscriptions.updated_at
+                  AND NOT (
+                    paddle_subscriptions.status IN ('canceled', 'revoked')
+                    AND excluded.status NOT IN ('canceled', 'revoked')
+                  )
+                  AND NOT (
+                    paddle_subscriptions.status = 'canceled'
+                    AND excluded.status != 'canceled'
+                  )
+                  AND NOT (
+                    paddle_subscriptions.status NOT IN ('active', 'trialing')
+                    AND excluded.status IN ('active', 'trialing')
+                  )
+                )`,
           )
           .bind(
             subscriptionId,
@@ -5465,8 +5484,16 @@ export function createCommerce(config: CommerceConfig): Commerce {
                  customer_id = COALESCE(excluded.customer_id, paddle_subscriptions.customer_id),
                  price_id = COALESCE(excluded.price_id, paddle_subscriptions.price_id),
                  plan = excluded.plan,
-                 status = CASE WHEN paddle_subscriptions.status = 'canceled' THEN paddle_subscriptions.status ELSE 'active' END,
-                 updated_at = excluded.updated_at`,
+                 status = CASE WHEN paddle_subscriptions.status IN ('canceled', 'revoked') THEN paddle_subscriptions.status ELSE 'active' END,
+                 updated_at = excluded.updated_at
+               WHERE paddle_subscriptions.status NOT IN ('canceled', 'revoked')
+                 AND (
+                   excluded.updated_at > paddle_subscriptions.updated_at
+                   OR (
+                     excluded.updated_at = paddle_subscriptions.updated_at
+                     AND paddle_subscriptions.status IN ('active', 'trialing')
+                   )
+                 )`,
             )
             .bind(subscriptionId, accountId, customerId, resolvedPriceId, plan, occurredAt),
         )
@@ -5921,25 +5948,28 @@ export function createCommerce(config: CommerceConfig): Commerce {
     const productObj = asObjRecord(data.product)
     const subscriptionObj = asObjRecord(data.subscription)
 
-    // 1. Subscription lifecycle (`subscription.active` | `subscription.updated` | `subscription.canceled`)
+    // 1. Subscription lifecycle (`subscription.active` | `subscription.updated` | `subscription.canceled` | `subscription.revoked`)
     if (
       eventType === 'subscription.active' ||
       eventType === 'subscription.updated' ||
-      eventType === 'subscription.canceled'
+      eventType === 'subscription.canceled' ||
+      eventType === 'subscription.revoked'
     ) {
       const subscriptionId = nonEmpty(data.id)
       if (!subscriptionId) return c.text('Missing subscription', 400)
       const customerId = nonEmpty(data.customer_id) ?? nonEmpty(customerObj?.id)
       const rawStatus =
-        eventType === 'subscription.canceled'
-          ? 'canceled'
-          : eventType === 'subscription.active'
-            ? 'active'
-            : (nonEmpty(data.status)?.toLowerCase() ?? 'active')
+        eventType === 'subscription.revoked'
+          ? 'revoked'
+          : eventType === 'subscription.canceled'
+            ? 'canceled'
+            : eventType === 'subscription.active'
+              ? 'active'
+              : (nonEmpty(data.status)?.toLowerCase() ?? 'active')
       const normalizedStatus =
         rawStatus === 'cancelled'
           ? 'canceled'
-          : rawStatus === 'incomplete_expired' || rawStatus === 'unpaid'
+          : rawStatus === 'incomplete_expired' || rawStatus === 'unpaid' || rawStatus === 'revoked'
             ? 'revoked'
             : rawStatus
       const currentPeriodEnd = nonEmpty(data.current_period_end)
@@ -6003,7 +6033,23 @@ export function createCommerce(config: CommerceConfig): Commerce {
                plan = excluded.plan,
                status = excluded.status,
                current_period_end = COALESCE(excluded.current_period_end, paddle_subscriptions.current_period_end),
-               updated_at = excluded.updated_at`,
+               updated_at = excluded.updated_at
+             WHERE excluded.updated_at > paddle_subscriptions.updated_at
+                OR (
+                  excluded.updated_at = paddle_subscriptions.updated_at
+                  AND NOT (
+                    paddle_subscriptions.status IN ('canceled', 'revoked')
+                    AND excluded.status NOT IN ('canceled', 'revoked')
+                  )
+                  AND NOT (
+                    paddle_subscriptions.status = 'canceled'
+                    AND excluded.status != 'canceled'
+                  )
+                  AND NOT (
+                    paddle_subscriptions.status NOT IN ('active', 'trialing')
+                    AND excluded.status IN ('active', 'trialing')
+                  )
+                )`,
           )
           .bind(
             subscriptionId,
@@ -6152,8 +6198,16 @@ export function createCommerce(config: CommerceConfig): Commerce {
                  customer_id = COALESCE(excluded.customer_id, paddle_subscriptions.customer_id),
                  price_id = COALESCE(excluded.price_id, paddle_subscriptions.price_id),
                  plan = excluded.plan,
-                 status = CASE WHEN paddle_subscriptions.status = 'canceled' THEN paddle_subscriptions.status ELSE 'active' END,
-                 updated_at = excluded.updated_at`,
+                 status = CASE WHEN paddle_subscriptions.status IN ('canceled', 'revoked') THEN paddle_subscriptions.status ELSE 'active' END,
+                 updated_at = excluded.updated_at
+               WHERE paddle_subscriptions.status NOT IN ('canceled', 'revoked')
+                 AND (
+                   excluded.updated_at > paddle_subscriptions.updated_at
+                   OR (
+                     excluded.updated_at = paddle_subscriptions.updated_at
+                     AND paddle_subscriptions.status IN ('active', 'trialing')
+                   )
+                 )`,
             )
             .bind(subscriptionId, accountId, customerId, resolvedPriceId, plan, occurredAt),
         )
@@ -6504,8 +6558,16 @@ export function createCommerce(config: CommerceConfig): Commerce {
       rawBody,
       creemSig,
       env.CREEM_WEBHOOK_SECRET!,
+      { toleranceSeconds: 300 },
     )
-    if (!sigCheck.ok) return c.text('Invalid signature', 401)
+    if (!sigCheck.ok) {
+      return c.text(
+        sigCheck.reason === 'timestamp_outside_tolerance'
+          ? 'Webhook timestamp outside tolerance'
+          : 'Invalid signature',
+        401,
+      )
+    }
 
     let parsed: Record<string, unknown> | null = null
     try {
@@ -6545,21 +6607,37 @@ export function createCommerce(config: CommerceConfig): Commerce {
     const metadata = Object.keys(mergedMeta).length > 0 ? mergedMeta : null
     const affiliateRef = extractCustomDataString(metadata, ['affiliate_ref', 'via', 'ref'])
     const entityId = nonEmpty(obj.id) ?? nonEmpty(orderObj?.id) ?? eventType
-    const eventId = nonEmpty(parsed?.id) ?? `${eventType}:${entityId}:${occurredAt}`
+    const eventId = nonEmpty(parsed?.id) ?? `creem_sha256:${await sha256HexAsync(rawBody)}`
 
-    // 1. Subscription lifecycle (`subscription.active` | `subscription.canceled`)
-    if (eventType === 'subscription.active' || eventType === 'subscription.canceled') {
+    // 1. Subscription lifecycle (`subscription.active|canceled|expired|past_due|paused|updated|revoked`)
+    if (
+      eventType === 'subscription.active' ||
+      eventType === 'subscription.canceled' ||
+      eventType === 'subscription.expired' ||
+      eventType === 'subscription.past_due' ||
+      eventType === 'subscription.paused' ||
+      eventType === 'subscription.updated' ||
+      eventType === 'subscription.revoked'
+    ) {
       const subscriptionId = nonEmpty(obj.id) ?? nonEmpty(subObj?.id)
       if (!subscriptionId) return c.text('Missing subscription', 400)
       const customerId = nonEmpty(custObj?.id) ?? nonEmpty(obj.customer)
       const rawStatus =
         eventType === 'subscription.canceled'
           ? 'canceled'
-          : (nonEmpty(obj.status)?.toLowerCase() ?? 'active')
+          : eventType === 'subscription.expired' || eventType === 'subscription.revoked'
+            ? 'revoked'
+            : eventType === 'subscription.past_due'
+              ? 'past_due'
+              : eventType === 'subscription.paused'
+                ? 'paused'
+                : eventType === 'subscription.active'
+                  ? 'active'
+                  : (nonEmpty(obj.status)?.toLowerCase() ?? 'active')
       const normalizedStatus =
         rawStatus === 'cancelled'
           ? 'canceled'
-          : rawStatus === 'unpaid' || rawStatus === 'expired'
+          : rawStatus === 'unpaid' || rawStatus === 'expired' || rawStatus === 'revoked'
             ? 'revoked'
             : rawStatus
       const currentPeriodEnd =
@@ -6620,7 +6698,23 @@ export function createCommerce(config: CommerceConfig): Commerce {
                plan = excluded.plan,
                status = excluded.status,
                current_period_end = COALESCE(excluded.current_period_end, paddle_subscriptions.current_period_end),
-               updated_at = excluded.updated_at`,
+               updated_at = excluded.updated_at
+             WHERE excluded.updated_at > paddle_subscriptions.updated_at
+                OR (
+                  excluded.updated_at = paddle_subscriptions.updated_at
+                  AND NOT (
+                    paddle_subscriptions.status IN ('canceled', 'revoked')
+                    AND excluded.status NOT IN ('canceled', 'revoked')
+                  )
+                  AND NOT (
+                    paddle_subscriptions.status = 'canceled'
+                    AND excluded.status != 'canceled'
+                  )
+                  AND NOT (
+                    paddle_subscriptions.status NOT IN ('active', 'trialing')
+                    AND excluded.status IN ('active', 'trialing')
+                  )
+                )`,
           )
           .bind(
             subscriptionId,
@@ -6777,8 +6871,16 @@ export function createCommerce(config: CommerceConfig): Commerce {
                  customer_id = COALESCE(excluded.customer_id, paddle_subscriptions.customer_id),
                  price_id = COALESCE(excluded.price_id, paddle_subscriptions.price_id),
                  plan = excluded.plan,
-                 status = CASE WHEN paddle_subscriptions.status = 'canceled' THEN paddle_subscriptions.status ELSE 'active' END,
-                 updated_at = excluded.updated_at`,
+                 status = CASE WHEN paddle_subscriptions.status IN ('canceled', 'revoked') THEN paddle_subscriptions.status ELSE 'active' END,
+                 updated_at = excluded.updated_at
+               WHERE paddle_subscriptions.status NOT IN ('canceled', 'revoked')
+                 AND (
+                   excluded.updated_at > paddle_subscriptions.updated_at
+                   OR (
+                     excluded.updated_at = paddle_subscriptions.updated_at
+                     AND paddle_subscriptions.status IN ('active', 'trialing')
+                   )
+                 )`,
             )
             .bind(subscriptionId, accountId, customerId, resolvedPriceId, plan, occurredAt),
         )
@@ -7616,10 +7718,10 @@ export function createCommerce(config: CommerceConfig): Commerce {
                ON CONFLICT(subscription_id) DO UPDATE SET
                  customer_id = COALESCE(excluded.customer_id, paddle_subscriptions.customer_id),
                  price_id = COALESCE(excluded.price_id, paddle_subscriptions.price_id),
-                 status = CASE WHEN paddle_subscriptions.status = 'canceled' THEN paddle_subscriptions.status ELSE 'active' END,
+                 status = CASE WHEN paddle_subscriptions.status IN ('canceled', 'revoked') THEN paddle_subscriptions.status ELSE 'active' END,
                  current_period_end = COALESCE(excluded.current_period_end, paddle_subscriptions.current_period_end),
                  updated_at = excluded.updated_at
-               WHERE paddle_subscriptions.status != 'canceled'
+               WHERE paddle_subscriptions.status NOT IN ('canceled', 'revoked')
                  AND (
                    excluded.updated_at > paddle_subscriptions.updated_at
                    OR (

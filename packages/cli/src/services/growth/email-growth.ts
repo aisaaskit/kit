@@ -5,6 +5,7 @@ import {
   controlApiPath,
   EXIT_CODES,
   projectApiPath,
+  RECONCILING_REQUIRED,
   type CommandSpec,
 } from '@aisaaskit/contracts'
 import { getBooleanFlag, getStringFlag } from '../../core/argv.js'
@@ -39,14 +40,18 @@ import {
   extractBareEmailAddress,
   getGlobalAccountDailyCount,
   getGlobalLastGmailAccount,
+  listOutreachEntriesFromConsole,
   readOutreachLedger,
   recordGlobalAccountSend,
   resolveOutreachLedgerPath,
+  syncOutreachEntryToConsole,
   utcDayKey,
   withFileLock,
   writeOutreachLedger,
   type CampaignEmailKind,
   type CampaignSendEntry,
+  type ConsoleOutreachListResult,
+  type ConsoleOutreachSyncResult,
   type LifecycleEmailKind,
   type OutreachAngle,
   type OutreachEntryStatus,
@@ -58,17 +63,38 @@ import { buildTrackedUrl, resolvePromoteAppContext, slugifyCampaign } from './pr
 export {
   classifyThreadMessages,
   extractBareEmailAddress,
+  listOutreachEntriesFromConsole,
   readOutreachLedger,
   resolveOutreachLedgerPath,
+  syncOutreachEntryToConsole,
   withFileLock,
   writeOutreachLedger,
   type CampaignEmailKind,
   type CampaignSendEntry,
+  type ConsoleOutreachListResult,
+  type ConsoleOutreachSyncResult,
   type LifecycleEmailKind,
   type OutreachAngle,
   type OutreachEntryStatus,
   type OutreachLedger,
   type OutreachLedgerEntry,
+}
+
+function isPostDispatchNetworkTimeout(err: unknown): boolean {
+  if (err instanceof CliExecutionError) {
+    if (
+      err.exitCode === EXIT_CODES.TIMEOUT ||
+      err.code === 'GMAIL_TIMEOUT' ||
+      err.code === 'RESEND_TIMEOUT'
+    ) {
+      return true
+    }
+  }
+  if (err instanceof Error) {
+    if (err.name === 'TimeoutError' || err.name === 'AbortError') return true
+    if (/\btimed?\s*out\b/i.test(err.message)) return true
+  }
+  return false
 }
 
 export interface OutreachTarget {
@@ -1352,6 +1378,11 @@ const GROWTH_OUTREACH_STATUS_SPEC: CommandSpec = {
         default: false,
         description: 'Inspect Gmail threads via Console Vault OAuth to update replied / awaiting_reply / due_for_followup',
       },
+      'sync-console': {
+        type: 'boolean',
+        default: false,
+        description: 'Merge remote Console D1 outreach entries when Console credentials are configured',
+      },
       'followup-days': {
         type: 'integer',
         minimum: 1,
@@ -1854,7 +1885,7 @@ export function registerEmailGrowthCommands(registry: CommandRegistry): void {
       }
       const accountKey = `gmail:${senderEmail}`
 
-      const { entry, sent, effectiveSentToday } = await withFileLock(ledgerPath, async () => {
+      const sendOutcome = await withFileLock(ledgerPath, async () => {
         const ledger = readOutreachLedger(ledgerPath)
         const lockedDup = ledger.entries.find(
           (e) =>
@@ -1893,7 +1924,38 @@ export function registerEmailGrowthCommands(registry: CommandRegistry): void {
           })
         }
 
-        const sentMsg = await gmailSendMessage(accessToken, { to, subject, body, cc })
+        let sentMsg
+        try {
+          sentMsg = await gmailSendMessage(accessToken, { to, subject, body, cc })
+        } catch (err) {
+          if (isPostDispatchNetworkTimeout(err)) {
+            const nowIso = new Date().toISOString()
+            const reconcilingEntry: OutreachLedgerEntry = {
+              id: `out_${randomUUID().slice(0, 12)}`,
+              project_id: info.projectId,
+              to,
+              domain,
+              campaign,
+              angle,
+              ...(contact ? { contact } : {}),
+              subject,
+              thread_id: null,
+              message_id: null,
+              status: 'reconciling',
+              sent_at: nowIso,
+              followups: 0,
+            }
+            ledger.entries.push(reconcilingEntry)
+            writeOutreachLedger(ledgerPath, ledger)
+            return {
+              reconciling: true as const,
+              entry: reconcilingEntry,
+              originalError: err instanceof Error ? err.message : String(err),
+            }
+          }
+          throw err
+        }
+
         const nowIso = new Date().toISOString()
 
         const newEntry: OutreachLedgerEntry = {
@@ -1917,21 +1979,64 @@ export function registerEmailGrowthCommands(registry: CommandRegistry): void {
           gmailAccount: senderEmail !== 'default' ? senderEmail : undefined,
         })
         return {
+          reconciling: false as const,
           entry: newEntry,
           sent: sentMsg,
           effectiveSentToday: currentSentToday + 1,
         }
       })
 
-      const distRes = await bestEffortLogDistribution(ctx, env, info.projectId, {
-        kind: 'outreach',
-        channel: 'gmail',
-        title: `${domain || to} (${campaign})`,
-        target_name: domain || to,
-        status: 'submitted',
-        utm_campaign: campaign,
-        notes: `Outreach sent via CLI (${entry.id}) to ${to}; thread=${sent.thread_id}; subject=${subject}`,
-      })
+      if (sendOutcome.reconciling) {
+        const consoleSync = await syncOutreachEntryToConsole(
+          ctx,
+          env,
+          info.projectId,
+          sendOutcome.entry,
+        )
+        const reconcilingResult = errorResult(
+          GROWTH_OUTREACH_SEND_SPEC.id,
+          new CliExecutionError({
+            code: RECONCILING_REQUIRED,
+            category: 'remote',
+            reason: `Outbound email send timed out after request dispatch for (${info.projectId}, ${to}, ${campaign}). Remote delivery state is unknown; recorded as status="reconciling" to prevent blind duplicate resend.`,
+            hint: 'Inspect Gmail Sent folder or Console outreach entries to verify delivery before retrying.',
+            exitCode: EXIT_CODES.TIMEOUT,
+            retryable: false,
+            data: {
+              reconciling: true,
+              sent: null,
+              entry: sendOutcome.entry,
+              ledger_path: ledgerPath,
+              console_outreach_synced: consoleSync.synced,
+            },
+            details: {
+              error_code: RECONCILING_REQUIRED,
+              remote_applied: null,
+              entry_id: sendOutcome.entry.id,
+              original_error: sendOutcome.originalError,
+            },
+          }),
+        )
+        reconcilingResult.envelope.execution = {
+          mode: 'apply',
+          remote_applied: null,
+        }
+        return reconcilingResult
+      }
+
+      const { entry, sent, effectiveSentToday } = sendOutcome
+      const [distRes, consoleSync] = await Promise.all([
+        bestEffortLogDistribution(ctx, env, info.projectId, {
+          kind: 'outreach',
+          channel: 'gmail',
+          title: `${domain || to} (${campaign})`,
+          target_name: domain || to,
+          status: 'submitted',
+          utm_campaign: campaign,
+          notes: `Outreach sent via CLI (${entry.id}) to ${to}; thread=${sent.thread_id}; subject=${subject}`,
+        }),
+        syncOutreachEntryToConsole(ctx, env, info.projectId, entry),
+      ])
 
       return okResult(
         GROWTH_OUTREACH_SEND_SPEC.id,
@@ -1942,6 +2047,7 @@ export function registerEmailGrowthCommands(registry: CommandRegistry): void {
           daily_cap: dailyCap,
           ledger_path: ledgerPath,
           distribution_logged: distRes.ok,
+          console_outreach_synced: consoleSync.synced,
         },
         {
           notices: !distRes.ok
@@ -1963,6 +2069,7 @@ export function registerEmailGrowthCommands(registry: CommandRegistry): void {
         ? undefined
         : (getStringFlag(ctx.flags, 'project') ?? ctx.project ?? '').trim() || undefined
       const syncReplies = getBooleanFlag(ctx.flags, 'sync-replies')
+      const syncConsole = getBooleanFlag(ctx.flags, 'sync-console')
       const followupDays = parsePositiveInt(getStringFlag(ctx.flags, 'followup-days'), 4, 1, 90)
       const ledgerPath = resolveOutreachLedgerPath(ctx)
 
@@ -2057,11 +2164,29 @@ export function registerEmailGrowthCommands(registry: CommandRegistry): void {
           : ledger.entries
       }
 
+      if (syncConsole && projectFilter) {
+        const remote = await listOutreachEntriesFromConsole(ctx, env, projectFilter)
+        if (remote.ok && remote.entries.length > 0) {
+          const existingIds = new Set(matching.map((e) => e.id))
+          for (const remoteEntry of remote.entries) {
+            if (!existingIds.has(remoteEntry.id)) {
+              matching.push(remoteEntry)
+              existingIds.add(remoteEntry.id)
+            }
+          }
+        } else if (!remote.ok && remote.reason) {
+          notices.push(`Console outreach sync skipped (${remote.reason}); using local ledger.`)
+        }
+      }
+
       const computedEntries = matching.map((entry) => {
         const refIso = entry.last_followup_at ?? entry.sent_at
         const ageDays = Number(daysSince(refIso, nowMs).toFixed(2))
         const effectiveStatus: OutreachEntryStatus =
-          entry.status === 'replied' || entry.status === 'bounced' || entry.status === 'auto_reply'
+          entry.status === 'replied' ||
+          entry.status === 'bounced' ||
+          entry.status === 'auto_reply' ||
+          entry.status === 'reconciling'
             ? entry.status
             : ageDays >= followupDays
               ? 'due_for_followup'
@@ -2080,6 +2205,7 @@ export function registerEmailGrowthCommands(registry: CommandRegistry): void {
         due_for_followup: computedEntries.filter((e) => e.status === 'due_for_followup').length,
         bounced: computedEntries.filter((e) => e.status === 'bounced').length,
         auto_reply: computedEntries.filter((e) => e.status === 'auto_reply').length,
+        reconciling: computedEntries.filter((e) => e.status === 'reconciling').length,
       }
 
       const res = okResult(
@@ -2121,7 +2247,7 @@ export function registerEmailGrowthCommands(registry: CommandRegistry): void {
       const nowMs = Date.now()
       const todayKey = utcDayKey(new Date(nowMs))
       const isTerminalStatus = (st: OutreachEntryStatus): boolean =>
-        st === 'replied' || st === 'bounced' || st === 'auto_reply'
+        st === 'replied' || st === 'bounced' || st === 'auto_reply' || st === 'reconciling'
 
       const buildFollowupCopy = (entry: OutreachLedgerEntry) => {
         const subject = /^re:/i.test(entry.subject) ? entry.subject : `Re: ${entry.subject}`
@@ -2300,13 +2426,39 @@ export function registerEmailGrowthCommands(registry: CommandRegistry): void {
             continue
           }
 
-          const sent = await gmailSendMessage(accessToken, {
-            to: entry.to,
-            subject,
-            body,
-            replyTo: entry.message_id ?? undefined,
-            threadId: entry.thread_id ?? undefined,
-          })
+          let sent
+          try {
+            sent = await gmailSendMessage(accessToken, {
+              to: entry.to,
+              subject,
+              body,
+              replyTo: entry.message_id ?? undefined,
+              threadId: entry.thread_id ?? undefined,
+            })
+          } catch (err) {
+            if (isPostDispatchNetworkTimeout(err)) {
+              entry.status = 'reconciling'
+              writeOutreachLedger(ledgerPath, ledger)
+              return {
+                reconcilingEntry: { ...entry },
+                reconcilingError: err instanceof Error ? err.message : String(err),
+                data: {
+                  mode: 'reconciling',
+                  dry_run: ctx.dryRun,
+                  project_id: projectFilter ?? 'all',
+                  followup_days: followupDays,
+                  due_count: candidates.length,
+                  sent_count: sentCount,
+                  skipped_daily_cap: skippedDailyCap,
+                  sent_today: sentToday,
+                  daily_cap: dailyCap,
+                  items,
+                },
+                notices,
+              }
+            }
+            throw err
+          }
           const nowIso = new Date().toISOString()
           entry.followups += 1
           entry.last_followup_at = nowIso
@@ -2339,6 +2491,8 @@ export function registerEmailGrowthCommands(registry: CommandRegistry): void {
         }
 
         return {
+          reconcilingEntry: null as OutreachLedgerEntry | null,
+          reconcilingError: null as string | null,
           data: {
             mode: 'sent',
             dry_run: ctx.dryRun,
@@ -2354,6 +2508,39 @@ export function registerEmailGrowthCommands(registry: CommandRegistry): void {
           notices,
         }
       })
+
+      if (resultPayload.reconcilingEntry) {
+        const recEntry = resultPayload.reconcilingEntry
+        await syncOutreachEntryToConsole(ctx, env, recEntry.project_id, recEntry)
+        const reconcilingRes = errorResult(
+          GROWTH_OUTREACH_FOLLOWUP_SPEC.id,
+          new CliExecutionError({
+            code: RECONCILING_REQUIRED,
+            category: 'remote',
+            reason: `Follow-up email send timed out after request dispatch for ${recEntry.to} (${recEntry.id}). Marked status="reconciling" to prevent blind duplicate resend.`,
+            hint: 'Inspect Gmail Sent folder before retrying follow-ups for this thread.',
+            exitCode: EXIT_CODES.TIMEOUT,
+            retryable: false,
+            data: {
+              ...resultPayload.data,
+              reconciling: true,
+              reconciling_entry: recEntry,
+            },
+            details: {
+              error_code: RECONCILING_REQUIRED,
+              remote_applied: null,
+              entry_id: recEntry.id,
+              original_error: resultPayload.reconcilingError,
+            },
+          }),
+          { notices: resultPayload.notices.length > 0 ? resultPayload.notices : undefined },
+        )
+        reconcilingRes.envelope.execution = {
+          mode: 'apply',
+          remote_applied: null,
+        }
+        return reconcilingRes
+      }
 
       return okResult(GROWTH_OUTREACH_FOLLOWUP_SPEC.id, resultPayload.data, {
         notices: resultPayload.notices.length > 0 ? resultPayload.notices : undefined,
@@ -2778,7 +2965,12 @@ export function registerEmailGrowthCommands(registry: CommandRegistry): void {
         }
 
         const delivered: Array<{ to: string; message_id: string }> = []
-        const failedRecipients: Array<{ to: string; code: string; reason: string }> = []
+        const failedRecipients: Array<{
+          to: string
+          code: string
+          reason: string
+          reconciling?: boolean
+        }> = []
 
         for (const email of toSend) {
           try {
@@ -2823,10 +3015,16 @@ export function registerEmailGrowthCommands(registry: CommandRegistry): void {
             delivered.push({ to: email, message_id: messageId })
             sentToday += 1
           } catch (err) {
+            const timedOutAfterDispatch = isPostDispatchNetworkTimeout(err)
             failedRecipients.push({
               to: email,
-              code: err instanceof CliExecutionError ? err.code : 'EMAIL_SEND_FAILED',
+              code: timedOutAfterDispatch
+                ? RECONCILING_REQUIRED
+                : err instanceof CliExecutionError
+                  ? err.code
+                  : 'EMAIL_SEND_FAILED',
               reason: err instanceof Error ? err.message : String(err),
+              ...(timedOutAfterDispatch ? { reconciling: true } : {}),
             })
           }
         }
@@ -2921,21 +3119,35 @@ export function registerEmailGrowthCommands(registry: CommandRegistry): void {
       }
 
       if (batchOutcome.failedRecipients.length > 0) {
-        return errorResult(
+        const hasReconcilingTimeout = batchOutcome.failedRecipients.some((f) => f.reconciling)
+        const errRes = errorResult(
           GROWTH_EMAIL_CAMPAIGN_SPEC.id,
           new CliExecutionError({
-            code:
-              batchOutcome.delivered.length > 0
+            code: hasReconcilingTimeout
+              ? RECONCILING_REQUIRED
+              : batchOutcome.delivered.length > 0
                 ? 'CAMPAIGN_PARTIAL_FAILURE'
                 : 'CAMPAIGN_SEND_FAILED',
             category: 'remote',
-            reason: `Email campaign "${campaign}" failed for ${batchOutcome.failedRecipients.length} of ${batchOutcome.delivered.length + batchOutcome.failedRecipients.length} recipient(s) (${batchOutcome.delivered.length} delivered).`,
-            exitCode: EXIT_CODES.EXECUTION_FAILED,
-            retryable: true,
+            reason: hasReconcilingTimeout
+              ? `Email campaign "${campaign}" hit a post-dispatch network timeout (${batchOutcome.failedRecipients.filter((f) => f.reconciling).length} recipient(s) require reconciliation before retrying).`
+              : `Email campaign "${campaign}" failed for ${batchOutcome.failedRecipients.length} of ${batchOutcome.delivered.length + batchOutcome.failedRecipients.length} recipient(s) (${batchOutcome.delivered.length} delivered).`,
+            exitCode: hasReconcilingTimeout ? EXIT_CODES.TIMEOUT : EXIT_CODES.EXECUTION_FAILED,
+            retryable: !hasReconcilingTimeout,
             data: responseData,
+            ...(hasReconcilingTimeout
+              ? { details: { error_code: RECONCILING_REQUIRED, remote_applied: null } }
+              : {}),
           }),
           { notices: notices.length > 0 ? notices : undefined },
         )
+        if (hasReconcilingTimeout) {
+          errRes.envelope.execution = {
+            mode: 'apply',
+            remote_applied: null,
+          }
+        }
+        return errRes
       }
 
       return okResult(GROWTH_EMAIL_CAMPAIGN_SPEC.id, responseData, {

@@ -462,8 +462,13 @@ describe('v0.2.24 Workspace CLI, Context workspace binding & Wrangler auth-serve
         )
       })
 
+      // Without --yes -> blocked with CONFIRMATION_REQUIRED (P1-3 high-risk gate)
+      const blockedInvite = await runCli(['console', 'workspace', 'invite', '--env', 'production', 'dev@acme.test', '--json'])
+      expect(blockedInvite.exitCode).toBe(EXIT_CODES.AWAITING_AUTH)
+      expect(JSON.parse(blockedInvite.stdout).error?.code).toBe('CONFIRMATION_REQUIRED')
+
       // Default role = developer
-      const defInvite = await runCli(['console', 'workspace', 'invite', '--env', 'production', 'dev@acme.test', '--json'])
+      const defInvite = await runCli(['console', 'workspace', 'invite', '--env', 'production', '--yes', 'dev@acme.test', '--json'])
       expect(defInvite.exitCode).toBe(EXIT_CODES.OK)
       expect(defInvite.stdout).not.toContain(SECRET_BEARER)
       const defData = JSON.parse(defInvite.stdout).data as {
@@ -486,7 +491,7 @@ describe('v0.2.24 Workspace CLI, Context workspace binding & Wrangler auth-serve
       // Explicit --role, --projects, --envs, --workspace
       const scopedInvite = await runCli([
         'console', 'workspace',
-        'invite', '--env', 'production',
+        'invite', '--env', 'production', '--yes',
         'ops@acme.test',
         '--role',
         'growth_operator',
@@ -504,7 +509,7 @@ describe('v0.2.24 Workspace CLI, Context workspace binding & Wrangler auth-serve
       // Wildcard --projects * --envs *
       const wildcardInvite = await runCli([
         'console', 'workspace',
-        'invite', '--env', 'production',
+        'invite', '--env', 'production', '--yes',
         'lead@acme.test',
         '--role',
         'maintainer',
@@ -559,7 +564,7 @@ describe('v0.2.24 Workspace CLI, Context workspace binding & Wrangler auth-serve
       // Invalid email rejected without network call
       const badEmail = await runCli([
         'console', 'workspace',
-        'invite', '--env', 'production',
+        'invite', '--env', 'production', '--yes',
         'not-an-email',
         '--role',
         'viewer',

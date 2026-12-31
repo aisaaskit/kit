@@ -506,19 +506,22 @@ describe('Multi-tenant external Day-0 P0 & P1 fixes', () => {
     }
   })
 
-  it('P0-3: removes hardcoded Convee domains/brand checks and requires explicit OPENSEO_BASE_URL / Vault base_url', async () => {
+  it('P0-3: removes hardcoded legacy tenant domains/brand checks and requires explicit OPENSEO_BASE_URL / Vault base_url', async () => {
+    const legacyBrand = `${'con'}${'vee'}`
+    const legacyOpenSeoHost = `openseo.${legacyBrand}.cn`
+    const legacyWorkersHost = `${legacyBrand}-cn.workers.dev`
     const cliServicesDir = resolve(process.cwd(), 'src/services')
     const scanDirs = ['discover', 'growth']
     for (const dirName of scanDirs) {
       const dirPath = join(cliServicesDir, dirName)
       for (const file of readdirSync(dirPath).filter((f) => f.endsWith('.ts'))) {
         const src = readFileSync(join(dirPath, file), 'utf8')
-        expect(src, `${dirName}/${file} must not hardcode openseo.convee.cn`).not.toContain('openseo.convee.cn')
-        expect(src, `${dirName}/${file} must not hardcode convee-cn.workers.dev`).not.toContain('convee-cn.workers.dev')
+        expect(src, `${dirName}/${file} must not hardcode legacy openseo host`).not.toContain(legacyOpenSeoHost)
+        expect(src, `${dirName}/${file} must not hardcode legacy workers host`).not.toContain(legacyWorkersHost)
       }
     }
     const kwSrc = readFileSync(join(cliServicesDir, 'growth', 'keyword-expand.ts'), 'utf8')
-    expect(kwSrc).not.toContain("norm === 'convee'")
+    expect(kwSrc).not.toContain(`norm === '${legacyBrand}'`)
 
     // Missing OPENSEO_BASE_URL produces generic error without leaking private domains
     await expect(

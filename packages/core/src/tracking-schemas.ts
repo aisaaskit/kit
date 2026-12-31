@@ -10,6 +10,47 @@ export type TrackingSource = z.infer<typeof TrackingSourceSchema>
 export const TrafficClassSchema = z.enum(['human', 'internal', 'bot'])
 export type TrafficClass = z.infer<typeof TrafficClassSchema>
 
+/**
+ * Dual-flywheel 2a sample/demo view events (zero-input inspection, distinct from 2b own-input preview).
+ */
+export const SAMPLE_VIEW_EVENTS = [
+  'sample_viewed',
+  'demo_viewed',
+  'sample_report_viewed',
+  'example_viewed',
+] as const
+export type SampleViewEvent = (typeof SAMPLE_VIEW_EVENTS)[number]
+
+/**
+ * Dual-flywheel 2b own-input preview / first-value activation events.
+ */
+export const OWN_INPUT_PREVIEW_EVENTS = [
+  'own_input_preview_done',
+  'tool_generated',
+  'first_value',
+  'first_value_completed',
+  'peer_first_value',
+  'deliverable_created',
+] as const
+export type OwnInputPreviewEvent = (typeof OWN_INPUT_PREVIEW_EVENTS)[number]
+
+/**
+ * Passive / outbound email lifecycle events that must not be counted as active D7-D13 product returns.
+ */
+export const NON_RETURN_EMAIL_EVENTS = [
+  'email_sent',
+  'email_delivered',
+  'email_opened',
+  'email_bounced',
+  'email_unsubscribed',
+  'email_subscribed',
+  'email_captured',
+  'drip_email_sent',
+  'lifecycle_email_sent',
+  'weekly_patrol_email_sent',
+] as const
+export type NonReturnEmailEvent = (typeof NON_RETURN_EMAIL_EVENTS)[number]
+
 export const FirstPartyEventSchema = z.object({
   event_id: z.string().min(1),
   project_id: z.string().min(1),
@@ -26,6 +67,12 @@ export const FirstPartyEventSchema = z.object({
   traffic: TrafficClassSchema.default('human'),
   utm_source: z.string().optional(),
   first_touch_utm_source: z.string().optional(),
+  utm_content: z.string().optional(),
+  placement: z.string().optional(),
+  acquisition_type: z.string().optional(),
+  first_touch_content_id: z.string().optional(),
+  ref_share_id: z.string().optional(),
+  cross_domain_vid: z.string().optional(),
   country: z.string().optional(),
   asn: z.number().int().optional(),
   as_org: z.string().optional(),

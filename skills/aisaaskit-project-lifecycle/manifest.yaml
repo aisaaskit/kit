@@ -19,6 +19,12 @@ requires:
     - project.guide
     - project.list
     - discover.brief
+    - discover.lead.list
+    - discover.lead.prune_noise
+    - discover.lead.harvest
+    - discover.smoke_test.status
+    - discover.smoke_test.lifecycle_tick
+    - discover.keyword_lock.check
     - project.init
     - project.adopt
     - project.verify
@@ -33,17 +39,34 @@ requires:
     - growth.promote.gap
     - growth.promote.kit
     - growth.promote.radar
+    - growth.publish.adapters
+    - growth.publish.schedule
+    - growth.publish.list
+    - growth.publish.approve
+    - growth.publish.cancel
+    - growth.publish.run_due
+    - growth.review.weekly
     - growth.outreach.targets
     - growth.diagnose
     - growth.experiment.create
     - growth.economics
     - growth.keyword.expand
     - growth.email.campaign
+    - growth.distribution.wake_leads
   permissions: [workspace.read, workspace.write, qa.run, deploy.plan, network.read, deploy.read, dashboard.read, usage.read]
   optional: [base.login]
   step_permissions:
+    discover.lead.prune_noise: [dashboard.write]
+    discover.lead.harvest: [dashboard.write]
+    discover.smoke_test.status: [dashboard.write]
+    discover.smoke_test.lifecycle_tick: [dashboard.write]
     project.deploy.push: [deploy.push]
     growth.indexnow: [network.write]
     growth.experiment.create: [dashboard.write]
     growth.keyword.expand: [dashboard.write, network.write]
     growth.email.campaign: [mail.send, dashboard.write]
+    growth.publish.schedule: [dashboard.write]
+    growth.publish.approve: [dashboard.write]
+    growth.publish.cancel: [dashboard.write]
+    growth.publish.run_due: [dashboard.write]
+    growth.review.weekly: [dashboard.write]

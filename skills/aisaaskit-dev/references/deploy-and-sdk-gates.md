@@ -42,10 +42,8 @@ Load this reference during `aisaaskit-dev` capability wiring, SDK version upgrad
 - Inspect CLI, SDK, and skill compliance (`recommended` warnings vs `min_required` / `blocked_versions` gates):
   - `aisaaskit doctor --project <id> --json`
   - `aisaaskit doctor --scope skills --json`
-- Sync bundled skills globally and check optional read-only MCP probe config:
+- Sync bundled skills globally:
   - `aisaaskit skill install --global --agent all --json`
-  - `aisaaskit mcp config --client claude --json`
-  - `aisaaskit mcp serve --dry-run --json`
 - Update global CLI or remediate app packages & `aisaas.lock`:
   - `aisaaskit update --dry-run --json`
   - `aisaaskit project upgrade --project <id> --dry-run --json`

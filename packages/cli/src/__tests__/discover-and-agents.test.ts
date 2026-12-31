@@ -87,14 +87,28 @@ describe('expanded coding agent skill targets & aisaaskit-site-discovery skill',
     expect(directIds).toEqual([
       'discover.brief',
       'discover.domain',
+      'discover.keyword_lock.acquire',
+      'discover.keyword_lock.check',
+      'discover.keyword_lock.list',
+      'discover.keyword_lock.release',
       'discover.keywords',
+      'discover.lead.add',
+      'discover.lead.harvest',
+      'discover.lead.list',
+      'discover.lead.prune_noise',
+      'discover.lead.update',
       'discover.pain',
       'discover.serp',
+      'discover.smoke_test.create',
+      'discover.smoke_test.lifecycle_tick',
+      'discover.smoke_test.list',
+      'discover.smoke_test.status',
+      'discover.smoke_test.touch',
       'discover.spy',
       'discover.suggest',
     ])
     expect(wikiIds).toHaveLength(23)
-    expect(cmdIds).toHaveLength(30)
+    expect(cmdIds).toHaveLength(44)
   })
 })
 

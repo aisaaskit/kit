@@ -154,6 +154,11 @@ const BOOLEAN_FLAGS = new Set<string>([
   'all-envs',
   'history',
   'tripped-only',
+  'human-takeover',
+  'notify-feishu',
+  'auto-create-work-orders',
+  'schedule',
+  'capture-before-after',
 ])
 // Note: 'summary' is intentionally NOT in BOOLEAN_FLAGS because it is a string-valued flag
 // in `ops ticket create|handoff|close`, `discover wiki`, and `growth` commands (see STRING_VALUE_FLAGS),
@@ -161,7 +166,13 @@ const BOOLEAN_FLAGS = new Set<string>([
 
 // Boolean flags that also accept legacy space-separated explicit `true`/`false` literals
 // (e.g. `--notify false`, `--enabled true`) without swallowing arbitrary positional args.
-const OPTIONAL_BOOL_VALUE_FLAGS = new Set<string>(['enabled', 'notify', 'force-notify'])
+const OPTIONAL_BOOL_VALUE_FLAGS = new Set<string>([
+  'enabled',
+  'notify',
+  'force-notify',
+  'notify-feishu',
+  'auto-create-work-orders',
+])
 
 // Flags that act as boolean switches in some commands (e.g. `qa smoke --sitemap`)
 // and accept a URL/path value in others (e.g. `growth indexnow --sitemap https://.../sitemap.xml`).

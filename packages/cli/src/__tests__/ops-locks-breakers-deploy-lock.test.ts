@@ -86,7 +86,7 @@ async function startMockConsole(opts?: {
             resource_key: 'deploy:anglecue:production',
             kind: 'deploy',
             project_id: 'anglecue',
-            holder_id: 'cli:netcup:1234',
+            holder_id: 'cli:runner:1234',
             fencing_token: 7,
             is_active: true,
             expires_at: new Date(Date.now() + 600_000).toISOString(),
@@ -103,7 +103,7 @@ async function startMockConsole(opts?: {
         if (opts?.heldDeployKey && key === opts.heldDeployKey) {
           return send(409, {
             error: 'lock_held',
-            holder_id: 'patrol-daemon:netcup-01',
+            holder_id: 'patrol-daemon:runner-01',
             expires_at: '2026-12-26T08:00:00.000Z',
             metadata: { ticket_id: 'TK-999' },
           })
@@ -345,7 +345,7 @@ describe('CLI ops cluster breaker, ops lock list & production deploy cloud lock'
         }),
       ).rejects.toMatchObject({
         code: 'DEPLOY_LOCK_HELD',
-        reason: expect.stringContaining('patrol-daemon:netcup-01'),
+        reason: expect.stringContaining('patrol-daemon:runner-01'),
       })
 
       // 3. Host-managed lock env skips duplicate acquire (prevents self-deadlock)

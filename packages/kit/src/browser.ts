@@ -18,6 +18,11 @@ export interface BrowserTrackerOptions {
   locationHref?: string
   referrer?: string
   storageKeyPrefix?: string
+  /**
+   * When `true` (default), strips cross-domain handoff query params (`ak_vid`, `gf_vid`) from
+   * the browser URL bar via `window.history.replaceState` after capturing `cross_domain_vid`.
+   */
+  stripTrackingParams?: boolean
 }
 
 export interface BrowserTrackMeta {
@@ -53,6 +58,8 @@ export interface BrowserTracker {
   readonly userId: string | null
   readonly sessionId: string
   readonly firstTouchUtmSource: string | undefined
+  readonly firstTouchContentId: string | undefined
+  readonly crossDomainVid: string | undefined
   readonly queueLength: number
   identify(userId: string | null): void
   setContext(ctx: Record<string, unknown>): void
@@ -177,16 +184,21 @@ function persistQaSessionFlag(): void {
   }
 }
 
-interface ParsedUrlContext {
+export interface ParsedUrlContext {
   path: string
   utmSource?: string
   utmMedium?: string
   utmCampaign?: string
+  utmContent?: string
+  utmTerm?: string
+  placement?: string
+  crossDomainVid?: string
+  refShareId?: string
   internalParam: boolean
   qaParam: boolean
 }
 
-function parseLocation(href: string | undefined): ParsedUrlContext {
+export function parseLocation(href: string | undefined): ParsedUrlContext {
   if (!href) {
     return { path: '/', internalParam: false, qaParam: false }
   }
@@ -195,6 +207,21 @@ function parseLocation(href: string | undefined): ParsedUrlContext {
     const utmSource = url.searchParams.get('utm_source')?.trim() || undefined
     const utmMedium = url.searchParams.get('utm_medium')?.trim() || undefined
     const utmCampaign = url.searchParams.get('utm_campaign')?.trim() || undefined
+    const utmContent = url.searchParams.get('utm_content')?.trim() || undefined
+    const utmTerm = url.searchParams.get('utm_term')?.trim() || undefined
+    const placement =
+      url.searchParams.get('ak_pl')?.trim() ||
+      url.searchParams.get('placement')?.trim() ||
+      undefined
+    const crossDomainVid =
+      url.searchParams.get('ak_vid')?.trim() ||
+      url.searchParams.get('gf_vid')?.trim() ||
+      undefined
+    const refShareId =
+      url.searchParams.get('ref_share_id')?.trim() ||
+      url.searchParams.get('ref_share')?.trim() ||
+      url.searchParams.get('share_id')?.trim() ||
+      undefined
     const qaQuery = url.searchParams.get('qa')?.trim().toLowerCase()
     const isQaParam =
       qaQuery === '1' || qaQuery === 'true' || utmSource?.toLowerCase() === 'qa'
@@ -203,11 +230,110 @@ function parseLocation(href: string | undefined): ParsedUrlContext {
       utmSource,
       utmMedium,
       utmCampaign,
+      utmContent,
+      utmTerm,
+      placement,
+      crossDomainVid,
+      refShareId,
       internalParam: url.searchParams.get('internal') === '1' || isQaParam,
       qaParam: isQaParam,
     }
   } catch {
     return { path: '/', internalParam: false, qaParam: false }
+  }
+}
+
+function stripCrossDomainVidParams(rawHref: string | undefined): void {
+  if (!rawHref) return
+  try {
+    const win =
+      typeof globalThis !== 'undefined' && 'window' in globalThis
+        ? (
+            globalThis as {
+              window?: {
+                history?: {
+                  state?: unknown
+                  replaceState?: (data: unknown, unused: string, url?: string | URL | null) => void
+                }
+              }
+            }
+          ).window
+        : undefined
+    if (!win?.history || typeof win.history.replaceState !== 'function') return
+    const url = new URL(rawHref, 'https://example.invalid')
+    if (!url.searchParams.has('ak_vid') && !url.searchParams.has('gf_vid')) return
+    url.searchParams.delete('ak_vid')
+    url.searchParams.delete('gf_vid')
+    const cleaned = `${url.pathname}${url.search}${url.hash}`
+    win.history.replaceState(win.history.state ?? null, '', cleaned)
+  } catch {
+    // ignore SecurityError / restricted iframe / invalid URL
+  }
+}
+
+export interface BuildCrossDomainHrefParams {
+  visitorId?: string | null
+  contentId?: string | null
+  placement?: string | null
+  source?: string | null
+  medium?: string | null
+  campaign?: string | null
+  refShareId?: string | null
+}
+
+/**
+ * Decorates a target URL with cross-domain attribution handoff parameters (`ak_vid`, `utm_content`,
+ * `ak_pl`, `utm_source`, `utm_medium`, `utm_campaign`, `ref_share_id`) at click time so SSR
+ * `<a href>` tags stay clean canonical URLs while cross-domain visitor stitching works seamlessly.
+ */
+export function buildCrossDomainHref(
+  targetUrl: string,
+  params: BuildCrossDomainHrefParams = {},
+): string {
+  if (typeof targetUrl !== 'string') return targetUrl
+  const trimmedTarget = targetUrl.trim()
+  if (!trimmedTarget) return targetUrl
+
+  const isAbsoluteWithScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmedTarget)
+  if (isAbsoluteWithScheme && !/^https?:/i.test(trimmedTarget)) {
+    return targetUrl
+  }
+
+  try {
+    const isRelative = !isAbsoluteWithScheme
+    const parsed = isRelative
+      ? new URL(trimmedTarget, 'https://example.invalid')
+      : new URL(trimmedTarget)
+
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return targetUrl
+    }
+
+    const entries: Array<[string, string | null | undefined]> = [
+      ['ak_vid', params.visitorId],
+      ['utm_content', params.contentId],
+      ['ak_pl', params.placement],
+      ['utm_source', params.source],
+      ['utm_medium', params.medium],
+      ['utm_campaign', params.campaign],
+      ['ref_share_id', params.refShareId],
+    ]
+
+    for (const [key, value] of entries) {
+      if (typeof value === 'string') {
+        const trimmed = value.trim()
+        if (trimmed.length > 0) {
+          parsed.searchParams.set(key, trimmed)
+        }
+      }
+    }
+
+    if (isRelative) {
+      return `${parsed.pathname}${parsed.search}${parsed.hash}`
+    }
+    return parsed.toString()
+  } catch {
+    return targetUrl
   }
 }
 
@@ -323,6 +449,7 @@ export function createBrowserTracker(options: BrowserTrackerOptions): BrowserTra
   const visitorStorageKey = `${keyPrefix}visitor_id`
   const userStorageKey = `${keyPrefix}user_id`
   const firstTouchStorageKey = `${keyPrefix}first_touch_utm_source`
+  const firstTouchContentStorageKey = `${keyPrefix}first_touch_content_id`
 
   let visitorId =
     safeRead(storage, visitorStorageKey) || safeRead(storage, LEGACY_VISITOR_STORAGE_KEY)
@@ -366,7 +493,12 @@ export function createBrowserTracker(options: BrowserTrackerOptions): BrowserTra
     'location' in globalThis &&
     typeof globalThis.location?.href === 'string'
       ? globalThis.location.href
-      : undefined)
+      : typeof globalThis !== 'undefined' &&
+          'window' in globalThis &&
+          typeof (globalThis as { window?: { location?: { href?: string } } }).window?.location
+            ?.href === 'string'
+        ? (globalThis as { window?: { location?: { href?: string } } }).window!.location!.href
+        : undefined)
 
   const getReferrer = (): string | undefined => {
     if (typeof options.referrer === 'string') {
@@ -382,15 +514,25 @@ export function createBrowserTracker(options: BrowserTrackerOptions): BrowserTra
     return undefined
   }
 
-  const initialLoc = parseLocation(getHref())
+  const initialHref = getHref()
+  const initialLoc = parseLocation(initialHref)
   let qaSessionActive = Boolean(options.qa || initialLoc.qaParam || readQaSessionFlag())
   if (options.qa || initialLoc.qaParam) {
     persistQaSessionFlag()
   }
-  let firstTouchUtmSource = safeRead(storage, firstTouchStorageKey) ?? undefined
+  let firstTouchUtmSource = safeRead(storage, firstTouchStorageKey)?.trim() || undefined
   if (!firstTouchUtmSource && initialLoc.utmSource) {
     firstTouchUtmSource = initialLoc.utmSource
     safeWrite(storage, firstTouchStorageKey, firstTouchUtmSource)
+  }
+  let firstTouchContentId = safeRead(storage, firstTouchContentStorageKey)?.trim() || undefined
+  if (!firstTouchContentId && initialLoc.utmContent) {
+    firstTouchContentId = initialLoc.utmContent
+    safeWrite(storage, firstTouchContentStorageKey, firstTouchContentId)
+  }
+  let capturedCrossDomainVid = initialLoc.crossDomainVid
+  if (capturedCrossDomainVid && options.stripTrackingParams !== false) {
+    stripCrossDomainVidParams(initialHref)
   }
 
   const queue: FirstPartyEvent[] = []
@@ -493,6 +635,14 @@ export function createBrowserTracker(options: BrowserTrackerOptions): BrowserTra
       firstTouchUtmSource = loc.utmSource
       safeWrite(storage, firstTouchStorageKey, firstTouchUtmSource)
     }
+    if (!firstTouchContentId && loc.utmContent) {
+      firstTouchContentId = loc.utmContent
+      safeWrite(storage, firstTouchContentStorageKey, firstTouchContentId)
+    }
+    if (loc.crossDomainVid) {
+      capturedCrossDomainVid = loc.crossDomainVid
+    }
+    const effectiveCrossDomainVid = loc.crossDomainVid ?? capturedCrossDomainVid
 
     const deviceClass = options.deviceClass ?? detectDeviceClass()
     const referrer = getReferrer()
@@ -503,6 +653,7 @@ export function createBrowserTracker(options: BrowserTrackerOptions): BrowserTra
       ...(referrer ? { referrer } : {}),
       ...(loc.utmMedium ? { utm_medium: loc.utmMedium } : {}),
       ...(loc.utmCampaign ? { utm_campaign: loc.utmCampaign } : {}),
+      ...(loc.utmTerm ? { utm_term: loc.utmTerm } : {}),
       ...(isQa ? { qa: true } : {}),
       ...context,
       ...props,
@@ -531,6 +682,11 @@ export function createBrowserTracker(options: BrowserTrackerOptions): BrowserTra
       schema_version: '1.0.0',
       ...(loc.utmSource ? { utm_source: loc.utmSource } : {}),
       ...(firstTouchUtmSource ? { first_touch_utm_source: firstTouchUtmSource } : {}),
+      ...(loc.utmContent ? { utm_content: loc.utmContent } : {}),
+      ...(loc.placement ? { placement: loc.placement } : {}),
+      ...(firstTouchContentId ? { first_touch_content_id: firstTouchContentId } : {}),
+      ...(loc.refShareId ? { ref_share_id: loc.refShareId } : {}),
+      ...(effectiveCrossDomainVid ? { cross_domain_vid: effectiveCrossDomainVid } : {}),
       props: resolvedProps,
     }
 
@@ -698,6 +854,12 @@ export function createBrowserTracker(options: BrowserTrackerOptions): BrowserTra
     },
     get firstTouchUtmSource() {
       return firstTouchUtmSource
+    },
+    get firstTouchContentId() {
+      return firstTouchContentId
+    },
+    get crossDomainVid() {
+      return capturedCrossDomainVid
     },
     get queueLength() {
       return queue.length

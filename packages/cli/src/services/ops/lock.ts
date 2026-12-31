@@ -208,7 +208,7 @@ const OPS_LOCK_RELEASE_SPEC: CommandSpec = {
   },
   effects: { local: 'none', remote: 'write' },
   auth: 'required',
-  risk: 'medium',
+  risk: 'high',
   permissions: ['dashboard.write'],
   confirmation: 'none',
   mayIncurCost: false,
@@ -298,6 +298,17 @@ export function registerOpsLockCommands(registry: CommandRegistry): void {
       const holder = getStringFlag(ctx.flags, 'holder')?.trim() || undefined
       const force = getBooleanFlag(ctx.flags, 'force')
       const reason = getStringFlag(ctx.flags, 'reason')?.trim() || undefined
+
+      if (force && !ctx.dryRun && !ctx.yes) {
+        throw new CliExecutionError({
+          code: 'CONFIRMATION_REQUIRED',
+          category: 'auth',
+          reason:
+            'Force-releasing a cloud shared lock (`ops lock release --force`) requires explicit `--yes` confirmation.',
+          exitCode: EXIT_CODES.AWAITING_AUTH,
+          hint: 'Re-run with `--yes` after confirming the previous lock holder is no longer active, or use `--dry-run` to preview.',
+        })
+      }
 
       const payload: Record<string, unknown> = {
         lock_key: lockKey,

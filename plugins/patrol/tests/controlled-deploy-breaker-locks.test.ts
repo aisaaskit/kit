@@ -401,7 +401,7 @@ describe('Controlled hostDeployRunner, Repo Breaker & Cloud Shared Locks', () =>
 
       const runner = createControlledHostDeployRunner({
         client,
-        runnerId: 'netcup-01',
+        runnerId: 'runner-01',
         execCli,
         envVars: { AISAAS_PATROL_POST_DEPLOY_WALKTHROUGH: '0' },
       })
@@ -411,6 +411,7 @@ describe('Controlled hostDeployRunner, Repo Breaker & Cloud Shared Locks', () =>
         env: 'production',
         ticketId: 'TK-deploy-ok',
         headCommit: baseCommit,
+        autonomyLevel: 'A3',
       })
 
       expect(res.ok).toBe(true)
@@ -506,7 +507,7 @@ describe('Controlled hostDeployRunner, Repo Breaker & Cloud Shared Locks', () =>
 
       const runner = createControlledHostDeployRunner({
         client,
-        runnerId: 'netcup-01',
+        runnerId: 'runner-01',
         execCli,
         envVars: {},
       })
@@ -518,6 +519,7 @@ describe('Controlled hostDeployRunner, Repo Breaker & Cloud Shared Locks', () =>
         env: 'production',
         ticketId: 'TK-wt-pass',
         headCommit: baseCommit,
+        autonomyLevel: 'A3',
       })
       expect(passRes.ok).toBe(true)
       expect(passRes.deployed).toBe(true)
@@ -548,6 +550,7 @@ describe('Controlled hostDeployRunner, Repo Breaker & Cloud Shared Locks', () =>
         env: 'production',
         ticketId: 'TK-wt-nobrowser',
         headCommit: baseCommit,
+        autonomyLevel: 'A3',
       })
       expect(noBrowserRes.ok).toBe(true)
       expect(noBrowserRes.deployed).toBe(true)
@@ -564,6 +567,7 @@ describe('Controlled hostDeployRunner, Repo Breaker & Cloud Shared Locks', () =>
         env: 'production',
         ticketId: 'TK-wt-timeout',
         headCommit: baseCommit,
+        autonomyLevel: 'A3',
       })
       expect(timeoutRes.ok).toBe(true)
       expect(timeoutRes.deployed).toBe(true)
@@ -676,9 +680,9 @@ describe('Controlled hostDeployRunner, Repo Breaker & Cloud Shared Locks', () =>
 
       const summary = await runDaemonTick({
         client,
-        runnerId: 'netcup-01',
+        runnerId: 'runner-01',
         smokeUrl: 'https://demo-site.example.com',
-        autonomy: 'A2',
+        autonomy: 'A3',
         env: 'production',
         projectId: 'demo-site',
         executor: 'agy',
@@ -718,7 +722,7 @@ describe('Controlled hostDeployRunner, Repo Breaker & Cloud Shared Locks', () =>
         }),
         hostDeployRunner: createControlledHostDeployRunner({
           client,
-          runnerId: 'netcup-01',
+          runnerId: 'runner-01',
           execCli,
           envVars: {},
         }),
@@ -767,7 +771,7 @@ describe('Controlled hostDeployRunner, Repo Breaker & Cloud Shared Locks', () =>
       let cliCalled = false
       const runner = createControlledHostDeployRunner({
         client,
-        runnerId: 'netcup-01',
+        runnerId: 'runner-01',
         execCli: async () => {
           cliCalled = true
           throw new Error('should not execute cli when lock is held')
@@ -780,6 +784,7 @@ describe('Controlled hostDeployRunner, Repo Breaker & Cloud Shared Locks', () =>
         env: 'production',
         ticketId: 'TK-lock-409',
         headCommit: baseCommit,
+        autonomyLevel: 'A3',
       })
       expect(cliCalled).toBe(false)
       expect(res.ok).toBe(false)
@@ -820,9 +825,9 @@ describe('Controlled hostDeployRunner, Repo Breaker & Cloud Shared Locks', () =>
       })
       const summary = await runDaemonTick({
         client,
-        runnerId: 'netcup-01',
+        runnerId: 'runner-01',
         smokeUrl: 'https://aisaaskit.app',
-        autonomy: 'A2',
+        autonomy: 'A3',
         env: 'production',
         projectId: '_platform',
         executor: 'agy',
@@ -912,7 +917,7 @@ describe('Controlled hostDeployRunner, Repo Breaker & Cloud Shared Locks', () =>
         cloudLock: {
           client: conflictClient,
           projectId: 'demo-site',
-          runnerId: 'netcup-01',
+          runnerId: 'runner-01',
           maxConflictRetries: 1,
           retryDelayMs: 10,
         },
@@ -940,7 +945,7 @@ describe('Controlled hostDeployRunner, Repo Breaker & Cloud Shared Locks', () =>
         cloudLock: {
           client: offlineClient,
           projectId: 'demo-site',
-          runnerId: 'netcup-01',
+          runnerId: 'runner-01',
         },
       })
       expect(res.ok).toBe(true)
@@ -961,7 +966,7 @@ describe('Controlled hostDeployRunner, Repo Breaker & Cloud Shared Locks', () =>
       // 1a. Normal deploy records independent state fields cleanly
       const normalRunner = createControlledHostDeployRunner({
         client,
-        runnerId: 'netcup-01',
+        runnerId: 'runner-01',
         envVars: { AISAAS_PATROL_POST_DEPLOY_WALKTHROUGH: '0' },
         execCli: async ({ args }) => {
           if (args[2] === 'plan') {
@@ -995,6 +1000,7 @@ describe('Controlled hostDeployRunner, Repo Breaker & Cloud Shared Locks', () =>
         env: 'production',
         ticketId: 'TK-p003-normal',
         headCommit: baseCommit,
+        autonomyLevel: 'A3',
       })
       expect(normalRes).toMatchObject({
         ok: true,
@@ -1013,7 +1019,7 @@ describe('Controlled hostDeployRunner, Repo Breaker & Cloud Shared Locks', () =>
       // 1b. Push dry-run/preview MUST NEVER be recorded as passed
       const dryPushRunner = createControlledHostDeployRunner({
         client,
-        runnerId: 'netcup-01',
+        runnerId: 'runner-01',
         envVars: { AISAAS_PATROL_POST_DEPLOY_WALKTHROUGH: '0' },
         execCli: async ({ args }) => {
           if (args[2] === 'plan') {
@@ -1048,6 +1054,7 @@ describe('Controlled hostDeployRunner, Repo Breaker & Cloud Shared Locks', () =>
         env: 'production',
         ticketId: 'TK-p003-dry',
         headCommit: baseCommit,
+        autonomyLevel: 'A3',
       })
       expect(dryPushRes.ok).toBe(false)
       expect(dryPushRes.deployed).toBe(false)
@@ -1056,7 +1063,7 @@ describe('Controlled hostDeployRunner, Repo Breaker & Cloud Shared Locks', () =>
       // 1c. Push exiting 0 with empty/invalid JSON stdout MUST NEVER be recorded as passed
       const emptyPushRunner = createControlledHostDeployRunner({
         client,
-        runnerId: 'netcup-01',
+        runnerId: 'runner-01',
         envVars: { AISAAS_PATROL_POST_DEPLOY_WALKTHROUGH: '0' },
         execCli: async ({ args }) => {
           if (args[2] === 'plan') {
@@ -1077,6 +1084,7 @@ describe('Controlled hostDeployRunner, Repo Breaker & Cloud Shared Locks', () =>
         env: 'production',
         ticketId: 'TK-p003-empty-push',
         headCommit: baseCommit,
+        autonomyLevel: 'A3',
       })
       expect(emptyPushRes.ok).toBe(false)
       expect(emptyPushRes.push_executed).toBe(false)
@@ -1132,7 +1140,7 @@ describe('Controlled hostDeployRunner, Repo Breaker & Cloud Shared Locks', () =>
       for (const tc of wtCases) {
         const wtRunner = createControlledHostDeployRunner({
           client,
-          runnerId: 'netcup-01',
+          runnerId: 'runner-01',
           envVars: {},
           execCli: async ({ args }) => {
             if (args[2] === 'plan') {
@@ -1169,6 +1177,7 @@ describe('Controlled hostDeployRunner, Repo Breaker & Cloud Shared Locks', () =>
           env: 'production',
           ticketId: `TK-wt-${tc.label}`,
           headCommit: baseCommit,
+        autonomyLevel: 'A3',
         })
         expect(res.ok, tc.label).toBe(true)
         expect(res.deployed, tc.label).toBe(true)
@@ -1190,9 +1199,9 @@ describe('Controlled hostDeployRunner, Repo Breaker & Cloud Shared Locks', () =>
       // End-to-end daemon tick with degraded walkthrough -> deploy stays live, breaker NOT tripped, ticket CANNOT auto-close!
       const tickSummary = await runDaemonTick({
         client,
-        runnerId: 'netcup-01',
+        runnerId: 'runner-01',
         smokeUrl: 'https://demo-site.example.com',
-        autonomy: 'A2',
+        autonomy: 'A3',
         env: 'production',
         projectId: 'demo-site',
         executor: 'agy',
@@ -1232,7 +1241,7 @@ describe('Controlled hostDeployRunner, Repo Breaker & Cloud Shared Locks', () =>
         }),
         hostDeployRunner: createControlledHostDeployRunner({
           client,
-          runnerId: 'netcup-01',
+          runnerId: 'runner-01',
           envVars: {},
           execCli: async ({ args }) => {
             if (args[2] === 'plan') {
@@ -1295,7 +1304,7 @@ describe('Controlled hostDeployRunner, Repo Breaker & Cloud Shared Locks', () =>
       }) =>
         createControlledHostDeployRunner({
           client,
-          runnerId: 'netcup-01',
+          runnerId: 'runner-01',
           envVars: {},
           execCli: async ({ args }) => {
             if (args[2] === 'plan') {
@@ -1374,6 +1383,7 @@ describe('Controlled hostDeployRunner, Repo Breaker & Cloud Shared Locks', () =>
         env: 'production',
         ticketId: 'TK-p003-path3',
         headCommit: baseCommit,
+        autonomyLevel: 'A3',
       })
       expect(cleanRbRes).toMatchObject({
         ok: false,
@@ -1398,6 +1408,7 @@ describe('Controlled hostDeployRunner, Repo Breaker & Cloud Shared Locks', () =>
         env: 'production',
         ticketId: 'TK-p003-path4-empty',
         headCommit: baseCommit,
+        autonomyLevel: 'A3',
       })
       expect(emptyRbRes).toMatchObject({
         ok: false,
@@ -1431,6 +1442,7 @@ describe('Controlled hostDeployRunner, Repo Breaker & Cloud Shared Locks', () =>
         env: 'production',
         ticketId: 'TK-p003-path4-fail',
         headCommit: baseCommit,
+        autonomyLevel: 'A3',
       })
       expect(failedRbRes).toMatchObject({
         ok: false,
@@ -1484,6 +1496,7 @@ describe('Controlled hostDeployRunner, Repo Breaker & Cloud Shared Locks', () =>
         env: 'production',
         ticketId: 'TK-p003-path5-mismatch',
         headCommit: baseCommit,
+        autonomyLevel: 'A3',
       })
       expect(mismatchRbRes).toMatchObject({
         ok: false,
@@ -1523,6 +1536,7 @@ describe('Controlled hostDeployRunner, Repo Breaker & Cloud Shared Locks', () =>
         env: 'production',
         ticketId: 'TK-p003-path5-rb-throw',
         headCommit: baseCommit,
+        autonomyLevel: 'A3',
       })
       expect(readbackFailRes).toMatchObject({
         ok: false,
@@ -1568,9 +1582,9 @@ describe('Controlled hostDeployRunner, Repo Breaker & Cloud Shared Locks', () =>
       const client = new DashboardHttpClient({ baseUrl: server6.baseUrl, token: 'test-tok' })
       const summary6 = await runDaemonTick({
         client,
-        runnerId: 'netcup-01',
+        runnerId: 'runner-01',
         smokeUrl: 'https://demo-site.example.com',
-        autonomy: 'A2',
+        autonomy: 'A3',
         env: 'production',
         projectId: 'demo-site',
         executor: 'agy',
@@ -1610,7 +1624,7 @@ describe('Controlled hostDeployRunner, Repo Breaker & Cloud Shared Locks', () =>
         }),
         hostDeployRunner: createControlledHostDeployRunner({
           client,
-          runnerId: 'netcup-01',
+          runnerId: 'runner-01',
           envVars: {},
           execCli: async ({ args }) => {
             if (args[2] === 'plan') {
@@ -1701,7 +1715,7 @@ describe('Controlled hostDeployRunner, Repo Breaker & Cloud Shared Locks', () =>
       // 1. Without AISAAS_DEPLOY_APPROVAL_TOKEN -> must NOT forge patrol-host-deploy:* token in env or CLI args
       const unconfiguredRunner = createControlledHostDeployRunner({
         client,
-        runnerId: 'netcup-01',
+        runnerId: 'runner-01',
         execCli: makeExec(),
         envVars: {
           AISAAS_PATROL_POST_DEPLOY_WALKTHROUGH: '0',
@@ -1714,6 +1728,7 @@ describe('Controlled hostDeployRunner, Repo Breaker & Cloud Shared Locks', () =>
         env: 'production',
         ticketId: 'TK-no-forge',
         headCommit: baseCommit,
+        autonomyLevel: 'A3',
       })
 
       expect(recordedCalls).toHaveLength(2)
@@ -1726,7 +1741,7 @@ describe('Controlled hostDeployRunner, Repo Breaker & Cloud Shared Locks', () =>
       recordedCalls.length = 0
       const explicitRunner = createControlledHostDeployRunner({
         client,
-        runnerId: 'netcup-01',
+        runnerId: 'runner-01',
         execCli: makeExec(),
         envVars: {
           AISAAS_PATROL_POST_DEPLOY_WALKTHROUGH: '0',
@@ -1739,6 +1754,7 @@ describe('Controlled hostDeployRunner, Repo Breaker & Cloud Shared Locks', () =>
         env: 'production',
         ticketId: 'TK-explicit-prod',
         headCommit: baseCommit,
+        autonomyLevel: 'A3',
       })
       expect(recordedCalls[1]?.env.AISAAS_DEPLOY_APPROVAL_TOKEN).toBe(
         'explicit-human-prod-approval-2026',

@@ -189,13 +189,13 @@ export async function handleDeployPush(ctx: CommandContext): Promise<CommandResu
   }
 
   // Production authorization enforcement: `--yes` ONLY skips prompts, NEVER grants auth!
-  // For explicitly authorized A2/A3 non-protected sites executed inside the Patrol Daemon's
-  // controlled Host 2PC runner holding an active Console deploy lock, accept the verified
-  // controlled Host 2PC context when no manual approval token was supplied.
+  // For explicitly authorized A3 non-protected sites executed inside the Patrol Daemon's
+  // controlled Host 2PC runner holding an active Console deploy lock and valid HMAC host signature,
+  // accept the verified controlled Host 2PC context when no manual approval token was supplied.
   const approvalToken =
     getStringFlag(ctx.flags, 'approval-token') ?? process.env.AISAAS_DEPLOY_APPROVAL_TOKEN
   let host2pcApprovalContext: {
-    autonomy: 'A2' | 'A3'
+    autonomy: 'A3'
     projectId: string
     ticketId: string
     leaseId: string

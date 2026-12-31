@@ -421,7 +421,7 @@ describe('DashboardHttpClient & Autonomous Live Daemon', () => {
       expect(snap).toEqual({ ok: true, updated_instances: 1, updated_quota_groups: 1 })
 
       // Verify User-Agent header on real HTTP request
-      expect(DAEMON_USER_AGENT).toBe('aisaaskit-patrol-daemon/0.7.11')
+      expect(DAEMON_USER_AGENT).toBe('aisaaskit-patrol-daemon/0.7.14')
       expect(mock.state.requests[0]?.headers['user-agent']).toBe(DAEMON_USER_AGENT)
 
       // 2. createTicket & getTicketContext
@@ -525,7 +525,7 @@ describe('DashboardHttpClient & Autonomous Live Daemon', () => {
       const summary = await runDaemonTick({
         client,
         runnerId: 'test-runner-1',
-        smokeUrl: 'https://aisaas-demo-sandbox.convee-cn.workers.dev',
+        smokeUrl: 'https://aisaas-demo-sandbox.example-account.workers.dev',
         autonomy: 'A2',
         env: 'sandbox',
         projectId: 'aisaas-demo-sandbox',
@@ -547,7 +547,7 @@ describe('DashboardHttpClient & Autonomous Live Daemon', () => {
 
       // QA runner invoked exactly once with target URL
       expect(qaRunner).toHaveBeenCalledTimes(1)
-      expect(qaRunner).toHaveBeenCalledWith('https://aisaas-demo-sandbox.convee-cn.workers.dev')
+      expect(qaRunner).toHaveBeenCalledWith('https://aisaas-demo-sandbox.example-account.workers.dev')
 
       // All 3 LoopLog phases emitted locally to JSONL mirror & uploaded to Dashboard
       expect(mock.state.loopLogs.map((l) => l.phase)).toEqual(['detect', 'verify', 'learn'])
@@ -597,7 +597,7 @@ describe('DashboardHttpClient & Autonomous Live Daemon', () => {
       const summary = await runDaemonTick({
         client,
         runnerId: 'test-runner-a4',
-        smokeUrl: 'https://aisaas-demo-sandbox.convee-cn.workers.dev',
+        smokeUrl: 'https://aisaas-demo-sandbox.example-account.workers.dev',
         autonomy: 'A3',
         env: 'sandbox',
         projectId: 'aisaas-demo-sandbox',
@@ -645,7 +645,7 @@ describe('DashboardHttpClient & Autonomous Live Daemon', () => {
     const summary = await runDaemonTick({
       client,
       runnerId: 'test-runner-offline',
-      smokeUrl: 'https://aisaas-demo-sandbox.convee-cn.workers.dev',
+      smokeUrl: 'https://aisaas-demo-sandbox.example-account.workers.dev',
       autonomy: 'A2',
       env: 'sandbox',
       projectId: 'aisaas-demo-sandbox',
@@ -673,7 +673,7 @@ describe('DashboardHttpClient & Autonomous Live Daemon', () => {
       const summary = await runDaemonTick({
         client,
         runnerId: 'test-runner-err',
-        smokeUrl: 'https://aisaas-demo-sandbox.convee-cn.workers.dev',
+        smokeUrl: 'https://aisaas-demo-sandbox.example-account.workers.dev',
         autonomy: 'A2',
         env: 'sandbox',
         projectId: 'aisaas-demo-sandbox',
@@ -702,7 +702,7 @@ describe('DashboardHttpClient & Autonomous Live Daemon', () => {
       '--once',
       '--seed-demo-item',
       '--smoke-url',
-      'https://aisaas-demo-sandbox.convee-cn.workers.dev',
+      'https://aisaas-demo-sandbox.example-account.workers.dev',
       '--autonomy',
       'A3',
       '--json',
@@ -771,7 +771,7 @@ describe('DashboardHttpClient & Autonomous Live Daemon', () => {
 
     expect(collected.cli_version).toBe('0.2.3')
     expect(collected.plugins['@aisaaskit/plugin-ml']).toBe('0.1.5')
-    expect(collected.plugins['@aisaaskit/plugin-patrol']).toBe('0.7.11')
+    expect(collected.plugins['@aisaaskit/plugin-patrol']).toBe('0.7.14')
     expect(collected.skills[1]?.agents_synced).toContain('antigravity')
 
     // Standalone install layout: root package.json takes precedence over a stale nested manifest
@@ -965,7 +965,7 @@ describe('DashboardHttpClient & Autonomous Live Daemon', () => {
       status: 'open',
       dispatchable: true,
       approval_status: 'approved',
-      approved_by: 'alice@convee.cn',
+      approved_by: 'alice@example.test',
       approved_at: '2026-12-20T10:00:00.000Z',
       payload: {
         triggered_a4_actions: ['skill_lock_promotion'],
@@ -1091,7 +1091,7 @@ describe('DashboardHttpClient & Autonomous Live Daemon', () => {
       const summary = await runDaemonTick({
         client,
         runnerId: 'runner-transparent',
-        smokeUrl: 'https://aisaas-demo-sandbox.convee-cn.workers.dev',
+        smokeUrl: 'https://aisaas-demo-sandbox.example-account.workers.dev',
         autonomy: 'A2',
         env: 'sandbox',
         projectId: 'aisaas-demo-sandbox',
@@ -1127,7 +1127,7 @@ describe('DashboardHttpClient & Autonomous Live Daemon', () => {
       expect(approvedRuns[1]?.status).toBe('completed')
       expect(approvedRuns[1]?.revision).toBe(2)
       expect(approvedRuns[1]?.verdict).toBe('passed')
-      expect(approvedRuns[1]?.metadata?.approved_by).toBe('alice@convee.cn')
+      expect(approvedRuns[1]?.metadata?.approved_by).toBe('alice@example.test')
       expect(approvedRuns[1]?.tasks?.[0]?.status).toBe('succeeded')
       expect(approvedRuns[1]?.attempts?.[0]?.status).toBe('succeeded')
       expect(approvedRuns[1]?.attempts?.[0]?.fencing_token).toBeGreaterThan(0)
@@ -1145,7 +1145,7 @@ describe('DashboardHttpClient & Autonomous Live Daemon', () => {
       expect(approvedLoopLogs).toHaveLength(3)
       for (const l of approvedLoopLogs) {
         expect(l.artifact_refs).toEqual(
-          expect.arrayContaining(['approval_status:approved', 'approved_by:alice@convee.cn']),
+          expect.arrayContaining(['approval_status:approved', 'approved_by:alice@example.test']),
         )
       }
 

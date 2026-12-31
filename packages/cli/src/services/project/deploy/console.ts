@@ -36,6 +36,7 @@ export async function acquireProductionDeployCloudLock(params: {
   consoleEnv?: 'sandbox' | 'production'
   fetchImpl?: typeof fetch
   envVars?: NodeJS.ProcessEnv
+  hostKeyFilePath?: string
 }): Promise<{
   lock: AcquiredDeployCloudLock | null
   notice?: string
@@ -53,6 +54,7 @@ export async function acquireProductionDeployCloudLock(params: {
   const controlledHost2pc = validateControlledHost2pcProductionContext(envVars, {
     env: params.env,
     projectId: params.projectId,
+    hostKeyFilePath: params.hostKeyFilePath,
   })
   if (isControlledHost2pcRequested && !controlledHost2pc.ok) {
     throw new CliExecutionError({

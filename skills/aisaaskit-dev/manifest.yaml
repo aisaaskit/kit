@@ -62,8 +62,6 @@ requires:
     - ops.loops
     - skill.install
     - discover.wiki.query
-    - mcp.config
-    - mcp.serve
   permissions: [workspace.write, db.read, deploy.plan, network.read, dashboard.read, logs.read, qa.run, env.read, deploy.read]
   optional: [base.login]
   permission_map:

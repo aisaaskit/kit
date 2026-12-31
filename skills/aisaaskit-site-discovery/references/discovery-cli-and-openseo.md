@@ -21,14 +21,57 @@ Inspect key output fields:
 - `serp_weakness_score` & `top_serp_results`: page-1 SERP probe automatically enriched via CLI Console Vault `openseo_api_key`.
 - `top_suggestions`, `top_pain_signals`, & `available_domains`: Google/DDG autocomplete, HN/GitHub/Reddit pain threads, and RDAP+DNS verified `.com`/`.app`/`.io` candidates.
 
-## 2. Step 2: Console Vault OpenSEO Cluster Metrics (CLI First, External MCP Fallback Only)
-Never judge a niche on a single keyword. Expand 15–30 realistic cluster modifiers (`suggest --expand` + competitor headings) and run a single batch lookup via the OAuth-free CLI Console Vault channel:
+## 1.5 Upwork / Freelancer Action-Keyword Radar & Trends Rising/Breakout Reverse-Mining
+Before brainstorming tool names from scratch, mine **already-paid recurring labor** and **early breakout demand**:
+
+### A. Upwork / Freelancer Action-Keyword Radar
+Search paid freelance job posts (Upwork, Freelancer, Fiverr, agency RFPs) by **workflow, cadence, and handover action phrases** rather than software categories—jobs with fixed budgets or ongoing weekly/monthly retainers prove immediate willingness-to-pay:
+| Signal Dimension | Action Keywords to Mine | What It Proves |
+|---|---|---|
+| **Recurring Ops Cadence** | `"every Monday"`, `"every week"`, `"monthly close"`, `"recurring report"`, `"end of month"` | Repeat usage (`>= 12–52x/yr`), eligible for subscription/credits |
+| **Manual Transform / Audit** | `"manual reconciliation"`, `"reconcile CSV"`, `"clean up spreadsheet"`, `"cross-check"`, `"flag discrepancies"` | Deterministic rules/parser wedge with verifiable accuracy |
+| **Self-Serve Handover Pain** | `"change fields myself"`, `"handover"`, `"so my team can run it"`, `"without calling a developer"`, `"editable template"` | Buyer wants a repeatable self-serve tool instead of bespoke consulting |
+| **Deliverable Boundary** | `"export to PDF"`, `"client-ready report"`, `"audit trail"`, `"upload bank/invoice/log file"` | Natural HTTP `402` paywall boundary + shareable artifact loop |
+
+Convert repeating paid job specs (3+ independent recent posts with budget/retainer proof) into candidate seeds and capture concrete buyer posts as S0.5 seed leads (`discover lead add`).
+
+### B. Google Trends Rising / Breakout Reverse-Mining
+Pair action-keyword mining with Google Trends **Rising / Breakout** queries (`discover brief --trends --json` 5-year weekly curve + 30-day rising/breakout terms):
+- Reverse-mine `"Breakout"` and `+200%+` rising operational queries into problem nouns (e.g., new compliance rules, platform export formats, fee/tax schema updates) before high-DR SEO incumbents build dedicated tools.
+- Immediately verify curve durability against Gate 5 (`evergreen` / `rising_new` vs `<6`-week `short_pulse` -> `MERGE_INTO:<hub>`).
+
+## 2. Step 2: Unified US(2840) 4-Keyword Exact KD Benchmark, `delivery_fit` & OpenSEO Cluster
+### A. Unified US(`2840`) 4-Keyword Exact KD Benchmark (Cross-Candidate Ranking)
+To compare candidate niches apples-to-apples before investing in full 15–30 keyword expansion, run a standardized **4-Keyword Exact Benchmark** in **US (`--location 2840 --lang en`)** via CLI Vault OpenSEO:
+1. **1 Core Head Term** (exact category/tool noun),
+2. **2 Workflow/Format Long-Tail Modifiers** (e.g., `<core> csv`, `<core> pdf`, `<core> free`, `<core> checklist`),
+3. **1 Commercial/Comparison Modifier** (e.g., `<core> software`, `<core> alternative`, `<core> automation`).
+
+```bash
+aisaaskit discover keywords --queries '<head>,<modifier-1>,<modifier-2>,<commercial-mod>' --location 2840 --lang en --json
+```
+Rank candidate niches strictly by:
+1. **Average KD** across the 4 benchmark terms (lower wins; flag avg KD `> 40` unless backed by strong non-SEO distribution),
+2. **Lowest Long-Tail KD** (must identify at least one realistic Page-1 beachhead `<= 25`),
+3. **CPC** (commercial intent confirmation; still screen `>= $15` + free giants under `HIGH_CPC_LEADGEN_TRAP`).
+
+### B. `delivery_fit` Screen (`zero_oauth` Preferred)
+Score every candidate on **`delivery_fit`** before approving standalone build:
+| `delivery_fit` Tier | Delivery Pattern | Priority & Rule |
+|---|---|---|
+| **`zero_oauth` (Preferred)** | Direct file upload (CSV/PDF/JSON/XLSX), raw text/code paste, or public URL audit — instant first value with zero OAuth consent | **Default GO preference**: fastest S2 build, lowest friction (`2a -> 2b`), zero third-party API breakage |
+| **`light_webhook_or_key`** | Single user-supplied read-only API key or webhook export after a working `zero_oauth` sample mode | **Conditional GO**: MUST still deliver real `zero_oauth` preview on first screen |
+| **`heavy_oauth_or_scraping`** | Requires multi-tenant OAuth app review (QuickBooks/Xero/Meta/Google Ads write scopes) or fragile authenticated scraping | **Defer / Deprioritize**: reject at S0 unless validated by `>= 5` paid smoke-test commitments and clear moat |
+
+### C. Full 15–30 Keyword Cluster & SERP Probe (CLI First, External MCP Fallback Only)
+Once a candidate wins the 4-keyword benchmark and `delivery_fit` screen, expand 15–30 realistic cluster modifiers (`suggest --expand` + competitor headings) and run a single batch lookup via the OAuth-free CLI Console Vault channel:
 ```bash
 aisaaskit discover keywords --file ./keywords.txt --location 2840 --lang en --json
 aisaaskit discover keywords --queries '<core seed>,<long-tail-1>,<long-tail-2>' --location 2840 --lang en --json
 aisaaskit discover serp --query '<primary keyword>' --json
 ```
-- `discover keywords` supports up to 700 keywords/batch with a 24h local cache and returns Volume, KD, CPC, competition, and Search Intent.
+- `discover keywords` defaults to BYOK OpenSEO (`0 cr`, up to 700 keywords/batch with a 24h local cache) and also supports Console Platform-Managed lookup (`--managed`: `1 cr / batch <= 25 keywords`, previewable at `0 cr` via `aisaaskit discover keywords --queries '<seed>' --managed --dry-run --json`).
+- **Wiki Eval Cost Clarity**: `aisaaskit discover wiki eval run --split all --env production --json` runs deterministic retrieval scoring at `0 cr`; adding `--dispatch-judge` costs `2 cr` (preview with `aisaaskit discover wiki eval run --split all --env production --dispatch-judge --dry-run --json`).
 - **No Unnecessary External MCP**: Do NOT invoke external `openseo` MCP tools by default (they trigger Cloudflare Access OAuth popups and stall headless runners ~3m). Fall back ONLY if CLI explicitly reports `openseo_api_key` unavailable in Console Vault.
 - **Anti-Fabrication**: If both CLI Vault and fallback MCP are unavailable, complete the brief with live `discover brief` / `discover serp` signals and mark quantitative metrics `pending_openseo_auth`.
 
@@ -73,7 +116,52 @@ aisaaskit discover pain --query '<competitor or problem>' --limit 10 --json
 aisaaskit discover domain --names 'a.com,b.app,c.io,d.dev' --available-only --json
 ```
 
-## 5. Step 4–5: Structured Pre-Mortem Brief, Safe Wiki Writeback & Handoff
+## 4.5 Step 4 (S0.5): Seed Leads, Pre-Build Smoke-Test Gate & Dual-Track Keyword Lock
+Before running `aisaaskit project init` for any standalone idea (or while validating an S0.5 wedge), prove real buyer demand with **zero full-app build and zero custom-domain spend**. Inspect full command schemas via `aisaaskit schema "discover lead" --json`, `aisaaskit schema "discover smoke-test" --json`, and `aisaaskit schema "discover keyword-lock" --json`.
+
+### A. Seed Leads Capture & Hygiene (`discover lead`)
+Build a real outreach/validation list from Upwork posts, Reddit/HN/forum pain threads, or post-publish reply harvests:
+```bash
+aisaaskit discover lead list --env production --json
+aisaaskit discover lead add --title "<pain headline>" --source-platform reddit --url "https://reddit.com/r/..." --env production --json
+aisaaskit discover lead update --env production --json
+aisaaskit discover lead harvest --limit-per-project 10 --env production --json
+aisaaskit discover lead prune-noise --dry-run --min-score 40 --env production --json
+```
+- **Hard Quality Filter**:
+  - **Reject `self_promo` threads** (vendor spam, launch promos, affiliate lists — never count supply posts as buyer demand).
+  - **Reject pre-2024 stale posts** (enforce recent pain freshness; archive historical context only).
+- **Decline Feedback Loop -> Wiki `pitfall/*`**: Whenever leads decline, report a free workaround, or reveal a missing must-have integration, record the structured decline status via `discover lead update` AND write the synthesized objection back to Wiki `pitfall/<slug>` via `discover wiki write --file` so future discovery cycles avoid repeating dead ends.
+
+### B. 10-Minute Pre-Build Smoke-Test Gate (`discover smoke-test`)
+Spin up a lightweight 10-minute preheat page hosted on **`aisaaskit.app/early-access/<slug>`** (problem statement + sample output preview + real sample/file submission form — no custom domain, no backend app yet):
+```bash
+aisaaskit discover smoke-test create --slug "<slug>" --title "<preheat headline>" --env production --json
+aisaaskit discover smoke-test list --env production --json
+aisaaskit discover smoke-test touch --env production --json
+aisaaskit discover smoke-test status --env production --json
+aisaaskit discover smoke-test lifecycle-tick --dry-run --max-auto-create 2 --env production --json
+```
+- **Outreach-Triggered 7-Day Clock**: The **7-day validation countdown starts ONLY after `>= 10` real outreach touches** are logged (`discover smoke-test touch`) to vetted seed leads or target communities.
+- **Pass Threshold**: **`>= 3–5` qualified sample submissions** (real user files, pasted workflows, or concrete early-access commitments with email — vanity clicks alone do not pass).
+- **Anti-False-Kill Rule**: If a page has **`< 10` logged outreach touches**, **auto-extend** the observation window and schedule outreach rather than false-killing a cold page with `NO-GO`.
+- **On Pass**: Retain the seed leads list so S4 Prod Launch wakes them immediately (`growth distribution wake-leads`).
+
+### C. Dual-Track Keyword Lock (`discover keyword-lock`)
+Prevent cross-site cannibalization across the AISaaS fleet before claiming keywords for a new standalone app or hub comparison page:
+```bash
+aisaaskit discover keyword-lock check --env production --json
+aisaaskit discover keyword-lock acquire --env production --json
+aisaaskit discover keyword-lock release --env production --json
+```
+| Lock Track | Owner Scope | Allowed Pages | Prevents |
+|---|---|---|---|
+| **`app_tool`** | Dedicated standalone app (`tool-first` / `ai_tool`) | Interactive tool landing pages (`/`, `/tools/<slug>`, `/audit`) | Hub articles or sibling apps targeting the same transactional tool head term |
+| **`site_comparison`** | Persona hub or pSEO comparison directory | `X vs Y`, `best <category>`, `<competitor> alternative` pages | Standalone micro-apps cannibalizing hub comparison clusters |
+
+Always `check` before `acquire`; immediately `release` locks if a smoke test fails (`NO-GO`) or a project is frozen/merged.
+
+## 5. Step 5–6: Structured Pre-Mortem Brief, Safe Wiki Writeback & Handoff
 Deliver a concise **Discovery Brief** with:
 1. **Verdict**: `GO` / `MERGE_INTO:<site>` / `WATCH` / `NO-GO` + 1-sentence rationale (confirming WIP freeze status and `site/*` overlap check).
 2. **Pre-Mortem Kill-Gate Audit**: #1 free Page-1 incumbent & workflow moat; exact `402` paywall button + annual usage frequency; high-CPC trap check; `MERGE_INTO:<site>` vs standalone justification.

@@ -2,7 +2,13 @@
 
 Load this reference when diagnosing search visibility, AI citations, indexing gaps, competitor structural advantages, or keyword opportunities under `aisaaskit-seo-geo`.
 
-## 1. Free-First Diagnostic Stack (Always Run Before Paid Tools)
+## 1. Free-First Diagnostic Stack & Platform vs BYO Credit Rates
+- **Platform-Managed vs BYO Credit Transparency (always preview with `--dry-run` first)**:
+  - **`0 cr` (BYO / Pro Included)**: `growth seo-verify` (`seo/verify`, BYO GSC/Bing, included in Pro), `growth sync run` (`seo/collectors` for BYO GSC/Bing, included in Pro), `growth indexnow`, `discover keywords` (BYOK OpenSEO), `discover wiki eval run` (deterministic mode), and `@aisaaskit/plugin-patrol` (Open-Source BYO Runner).
+  - **Platform-Managed (Console Credits, FIFO)**: `growth geo sweep` (`1 cr` Perplexity, `2 cr` each for ChatGPT / Gemini / Claude; `7 cr` full 4-engine prompt sweep; pass `--byok` for `0 cr`), `growth geo-evolve` (`1 cr / run`, `0 cr` on `--dry-run`), `discover keywords --managed` (`1 cr / batch <= 25 keywords`), and `discover wiki eval run --dispatch-judge` (`2 cr`).
+  - Preview credit breakdown & wallet balance before any metered call:
+    - `aisaaskit growth geo sweep --project <id> --env production --engines perplexity,chatgpt,gemini,claude --dry-run --json`
+    - `aisaaskit growth geo-evolve --env production --dry-run --json`
 - **Zero-Manual-Login Launch Indexing Pipeline (New Sites & Rebuilds)**:
   1. **Fetch Verification Tokens**: Run `aisaaskit growth seo-verify --project <id> --action token --env production --json` to generate/retrieve Google Search Console and Bing Webmaster verification tokens without manual browser login.
   2. **Commit Verification Files & Explicit AI-Crawler `robots.txt`**: Commit `public/google*.html`, `public/BingSiteAuth.xml`, and `public/<32hex>.txt` (IndexNow key) alongside an explicit AI-crawler allowlist in `public/robots.txt` (`GPTBot`, `OAI-SearchBot`, `ClaudeBot`, `PerplexityBot`, `Google-Extended`), then deploy production.
@@ -38,7 +44,7 @@ Check budget and economics before any paid OpenSEO call (`research_keywords`, `g
 - `aisaaskit growth economics --project <id> --env production --json`
 - `aisaaskit growth keyword-expand --project <id> --env production --dry-run --json`
 - **Hard Caps**: `≤600 credits/site/week`, `≤5,000 credits/global/month`, `>2,000 credits/batch` requires explicit human approval (`A4`). `BUDGET_EXCEEDED_READONLY` enforces **0 paid calls**.
-- **Trigger & Dedupe**: Only mine on 7-day cycle or genuinely uncovered GSC queries outside 48h cooldown; cross-check `covered_keywords`, `seen_gsc_queries`, `backlog`, and `rejected_keywords` first.
+- **Trigger & Dedupe**: Only mine on 7-day cycle or genuinely uncovered GSC queries outside 48h cooldown; cross-check `covered_keywords`, `seen_gsc_queries`, `backlog`, `rejected_keywords`, and **dual-track fleet `keyword_locks`** (`aisaaskit discover keyword-lock check --env production --json`) first so `site_comparison` hub/comparison pSEO pages never cannibalize `app_tool` keywords locked by standalone apps (and vice versa).
 - **Low-Cost Selection**: Limit to 3–5 focused seeds + `get_serp_results` on top 2–3 candidates (~200–400 credits). Prioritize interactive tool terms and `X vs Y` / `alternative` comparisons (`KD ≤ 25`, US volume `≥ 200` or `≥ 100` & CPC `≥ $3` for high-ACV B2B); avoid SERPs where `.gov`/giants hold `≥6/10`.
 - **Mandatory Recording**: Log paid discovery spend and rationale via `aisaaskit growth keyword-expand --project <id> --env production --with-volume --budget-cap-usd 0.25 --json` or project operational memory (`aisaaskit ops memory add --project <id> --key "seo.budget_spend" --content "<credits and rationale>" --env production --json`).
 
@@ -61,3 +67,4 @@ Check budget and economics before any paid OpenSEO call (`research_keywords`, `g
 - **A/B Experiment Observation-Window Whitelist**: Always run `aisaaskit growth experiment list --project <id> --env production --json` before touching copy on a live site. During an active observation window, enforce **zero body copy, zero `<title>`/`<h1>`/meta description, and zero `/llms.txt` edits**; restrict changes strictly to pure technical metadata (`canonical`/`hreflang`/`robots`/HSTS/charset/sitemap), accessibility (`a11y`), and SDK/security upgrades.
 - **Programmatic Directory Thin-Page `noindex` Guard**: Any programmatic aggregation, hub, or directory page (e.g., topic, industry, or category hubs) backed by **fewer than 3 real, unique entities** (`entity_count < 3`) MUST emit `<meta name="robots" content="noindex, follow">` (or `noindex, nofollow`) and stay excluded from `/sitemap.xml` until `>= 3` real entities exist. This prevents thin-shell directory demotion across the entire domain.
 - **Read-Only Share Snapshot Crawl & Privacy Guard (`/s/:token`, `/r/:token`)**: Tokenized read-only share/report snapshot routes (`/s/:token`, `/r/:token`) MUST default to `<meta name="robots" content="noindex, nofollow">` (plus `X-Robots-Tag: noindex, nofollow`), `Cache-Control: no-store`, and `Referrer-Policy: no-referrer` so private or ephemeral snapshots never leak into search indexes or third-party referer headers.
+- **Desensitized Flagship Sample Index (`/reports/index.json`)**: While keeping raw tokenized snapshots `noindex`, expose a curated, PII-scrubbed `/reports/index.json` (`Content-Type: application/json; charset=utf-8`) listing 3–5 public flagship sample reports (title, sanitized metrics, canonical sample URL, updated timestamp) so `aisaaskit.app/apps` can safely reverse-feed live proof cards without exposing private user data.

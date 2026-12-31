@@ -1,3 +1,5 @@
+import type { CreditPreflightEstimate } from '../../core/credit-preflight.js'
+
 export type FetchLike = typeof fetch
 
 export const MAX_BATCH_SPY_URLS = 10
@@ -322,7 +324,8 @@ export interface DiscoverKeywordMetricsRow {
 }
 
 export interface DiscoverKeywordsReport {
-  provider?: 'openseo'
+  provider?: 'openseo' | 'console_managed'
+  billing_mode?: 'byok' | 'platform_managed'
   location_code: number
   language_code: string
   total: number
@@ -335,6 +338,7 @@ export interface DiscoverKeywordsReport {
   degrade_reason?: string
   credits_charged?: number
   credits_remaining?: number
+  cost_estimate?: CreditPreflightEstimate
   keywords: DiscoverKeywordMetricsRow[]
 }
 

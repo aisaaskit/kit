@@ -141,14 +141,19 @@ export function formatPlanOrCreditGateError(
     .toLowerCase()
     .replace(/[\s-]+/g, '_')
 
-  let cliCode: 'INSUFFICIENT_PATROL_CREDITS' | 'PLAN_UPGRADE_REQUIRED' | 'PLAN_QUOTA_EXCEEDED' | null =
-    null
+  let cliCode:
+    | 'INSUFFICIENT_PATROL_CREDITS'
+    | 'INSUFFICIENT_CREDITS'
+    | 'PLAN_UPGRADE_REQUIRED'
+    | 'PLAN_QUOTA_EXCEEDED'
+    | null = null
 
   if (opts.status === 402) {
-    if (
+    if (rawCode === 'insufficient_credits') {
+      cliCode = 'INSUFFICIENT_CREDITS'
+    } else if (
       !rawCode ||
       rawCode === 'insufficient_patrol_credits' ||
-      rawCode === 'insufficient_credits' ||
       rawCode === 'patrol_credits_exhausted' ||
       rawCode === 'payment_required'
     ) {
@@ -198,16 +203,23 @@ export function formatPlanOrCreditGateError(
 
   let reason: string
   let hint: string
-  if (cliCode === 'INSUFFICIENT_PATROL_CREDITS') {
+  if (cliCode === 'INSUFFICIENT_PATROL_CREDITS' || cliCode === 'INSUFFICIENT_CREDITS') {
     const creditParts: string[] = []
     if (balance !== null) creditParts.push(`balance: ${balance}`)
     if (requiredCredits !== null) creditParts.push(`required: ${requiredCredits}`)
     if (currentPlan) creditParts.push(`plan: ${normalizeGatePlanLabel(currentPlan)}`)
     const suffix = creditParts.length > 0 ? ` (${creditParts.join(', ')})` : ''
+    const defaultLabel =
+      cliCode === 'INSUFFICIENT_CREDITS'
+        ? `Insufficient credits${suffix}.`
+        : `Insufficient Patrol & GEO credits${suffix}.`
     reason = cleanServerMessage
       ? `${cleanServerMessage}${creditParts.length > 0 && !cleanServerMessage.includes(String(balance ?? '')) ? suffix : ''}`
-      : `Insufficient Patrol & GEO credits${suffix}.`
-    hint = `Top up Patrol & GEO credits or upgrade your plan at ${upgradeUrl} (run \`aisaaskit console workspace billing\` to view current balance).`
+      : defaultLabel
+    hint =
+      cliCode === 'INSUFFICIENT_CREDITS'
+        ? `Top up credits or upgrade your plan at ${upgradeUrl} (run \`aisaaskit console workspace billing\` to view current balance).`
+        : `Top up Patrol & GEO credits or upgrade your plan at ${upgradeUrl} (run \`aisaaskit console workspace billing\` to view current balance).`
   } else if (cliCode === 'PLAN_UPGRADE_REQUIRED') {
     const planParts: string[] = []
     if (currentPlan) planParts.push(`current: ${normalizeGatePlanLabel(currentPlan)}`)
@@ -246,7 +258,7 @@ export function formatPlanOrCreditGateError(
     category: 'billing',
     reason,
     exitCode:
-      cliCode === 'INSUFFICIENT_PATROL_CREDITS'
+      cliCode === 'INSUFFICIENT_PATROL_CREDITS' || cliCode === 'INSUFFICIENT_CREDITS'
         ? EXIT_CODES.BUDGET_EXCEEDED
         : EXIT_CODES.FORBIDDEN,
     retryable: false,

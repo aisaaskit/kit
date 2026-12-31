@@ -8,7 +8,6 @@ import {
   analyzePromotionGap,
   auditProjectSeoGeo,
   classifyInboundEmail,
-  handleMcpRpcMessage,
   resolvePromoteAppContext,
   runCli,
   triageInboundEmails,
@@ -53,7 +52,7 @@ const SAMPLE_EMAILS: InboundEmailInput[] = [
   {
     id: 'msg-gsc-robots',
     from: 'Google Search Console Team <sc-noreply@google.com>',
-    to: 'convee.cn@gmail.com',
+    to: 'user@example.com',
     subject: '新原因导致网站 anglecue.app 上的网页无法被编入索引',
     body: '已被 robots.txt 屏蔽',
   },
@@ -67,7 +66,7 @@ const SAMPLE_EMAILS: InboundEmailInput[] = [
   {
     id: 'msg-paddle-test',
     from: 'Paddle <help@paddle.com>',
-    to: 'convee.cn@gmail.com',
+    to: 'user@example.com',
     subject: '[TEST]-订阅已确认',
     body: 'Sandbox subscription test',
   },
@@ -137,26 +136,17 @@ describe('ops inbox triage, expanded catalog, GitHub issue sync, and robots.txt 
     const emailsPath = join(dir, 'emails.json')
     writeFileSync(emailsPath, JSON.stringify(SAMPLE_EMAILS, null, 2), 'utf8')
 
-    // 1. Read-only MCP exposure
-    const mcpRes = await handleMcpRpcMessage(
-      {
-        jsonrpc: '2.0',
-        id: 88,
-        method: 'tools/call',
-        params: {
-          name: 'aisaas_ops_inbox_triage',
-          arguments: { project: 'anglecue', source: 'file', file: emailsPath },
-        },
-      },
-      { cwd: dir, runCliFn: runCli },
+    // 1. Read-only CLI triage invocation
+    const cliRes = await runCli(
+      ['ops', 'inbox', 'triage', '--project', 'anglecue', '--source', 'file', '--file', emailsPath, '--json'],
+      { cwd: dir },
     )
-    const mcpResult = mcpRes?.result as { isError: boolean; content: Array<{ text: string }> }
-    expect(mcpResult.isError).toBe(false)
-    const mcpPayload = JSON.parse(mcpResult.content[0].text) as {
+    expect(cliRes.exitCode).toBe(EXIT_CODES.OK)
+    const cliPayload = JSON.parse(cliRes.stdout) as {
       data: { counts: { customer_support: number; noise_or_pitch: number } }
     }
-    expect(mcpPayload.data.counts.customer_support).toBe(1)
-    expect(mcpPayload.data.counts.noise_or_pitch).toBe(3)
+    expect(cliPayload.data.counts.customer_support).toBe(1)
+    expect(cliPayload.data.counts.noise_or_pitch).toBe(3)
 
     // 2. --apply against mock Control Plane (verifies duplicate ticket skip + distribution upsert)
     const postedDists: Array<Record<string, unknown>> = []

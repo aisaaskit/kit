@@ -30,7 +30,7 @@ describe('TK-5c39d43548e0: project adopt --tier1, project verify Tier-1 parity, 
 
       writeFileSync(
         join(dir, 'package.json'),
-        JSON.stringify({ name: 'marble-alchemy', private: true }, null, 2) + '\n',
+        JSON.stringify({ name: 'example-app', private: true }, null, 2) + '\n',
         'utf8',
       )
       writeFileSync(
@@ -95,13 +95,13 @@ describe('TK-5c39d43548e0: project adopt --tier1, project verify Tier-1 parity, 
       })
       expect(data.gaps.some((g) => g.area === 'seo_geo')).toBe(false)
 
-      // 1b. Without --project on a fresh worktree dir, falls back to package.json name ("marble-alchemy"), not worktree basename
+      // 1b. Without --project on a fresh worktree dir, falls back to package.json name ("example-app"), not worktree basename
       const freshParent = makeTempDir('aisaas-tk5c39-wt-pkg-')
       const freshDir = join(freshParent, 'chaos-geo-1225')
       mkdirSync(freshDir, { recursive: true })
       writeFileSync(
         join(freshDir, 'package.json'),
-        JSON.stringify({ name: 'marble-alchemy', private: true }, null, 2) + '\n',
+        JSON.stringify({ name: 'example-app', private: true }, null, 2) + '\n',
         'utf8',
       )
       const dryPkgRes = await runCli(
@@ -110,7 +110,7 @@ describe('TK-5c39d43548e0: project adopt --tier1, project verify Tier-1 parity, 
       )
       expect(dryPkgRes.exitCode).toBe(EXIT_CODES.OK)
       const dryPkgData = dryPkgRes.result.envelope.data as { project_name: string }
-      expect(dryPkgData.project_name).toBe('marble-alchemy')
+      expect(dryPkgData.project_name).toBe('example-app')
     })
 
     it('reports missing robots.txt / sitemap.xml / llms.txt against wrangler [assets].directory when absent', async () => {

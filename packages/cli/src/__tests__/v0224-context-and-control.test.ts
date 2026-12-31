@@ -58,7 +58,7 @@ function createDashboardSourceFixture(baseDir: string): string {
   writeFileSync(join(srcDir, 'src', 'worker', 'index.ts'), 'export default { fetch() { return new Response("ok") } }\n', 'utf8')
   writeFileSync(join(srcDir, 'package.json'), JSON.stringify({ name: 'aisaas-dashboard', private: true }, null, 2), 'utf8')
 
-  // Include JSONC comments, trailing commas, upstream convee.cn & aisaaskit.app routes, hardcoded D1 IDs, and internal service binding
+  // Include JSONC comments, trailing commas, upstream example.test & aisaaskit.app routes, hardcoded D1 IDs, and internal service binding
   const wranglerJsonc = `{
   // Upstream Control Plane Wrangler config
   "$schema": "node_modules/wrangler/config-schema.json",
@@ -67,7 +67,7 @@ function createDashboardSourceFixture(baseDir: string): string {
   "workers_dev": true,
   "routes": [
     { "pattern": "dashboard-sandbox.aisaaskit.app", "custom_domain": true },
-    { "pattern": "aisaas-sandbox.convee.cn", "custom_domain": true },
+    { "pattern": "console-sandbox.example.test", "custom_domain": true },
   ],
   "vars": {
     "DASHBOARD_ENV": "sandbox",
@@ -110,8 +110,8 @@ function createDashboardSourceFixture(baseDir: string): string {
       ],
       "services": [
         {
-          "binding": "CONVEE_DASHBOARD",
-          "service": "convee-dashboard",
+          "binding": "LEGACY_DASHBOARD",
+          "service": "legacy-dashboard",
         },
       ],
     },
@@ -475,7 +475,7 @@ describe('v0.2.24 Multi-Context Config Management (context) & Self-Hosted Contro
       expect(dryData.next_steps.length).toBeGreaterThan(0)
       expect(existsSync(dryDest)).toBe(false)
 
-      // Real init without custom domains -> strips upstream convee.cn & aisaaskit.app routes + D1 IDs
+      // Real init without custom domains -> strips upstream example.test & aisaaskit.app routes + D1 IDs
       const destNoDomain = join(workRoot, 'acme-ctrl')
       const initRes = await runCli(
         [
@@ -510,11 +510,11 @@ describe('v0.2.24 Multi-Context Config Management (context) & Self-Hosted Contro
 
       // Verify sanitized wrangler.jsonc
       const patchedRaw = readFileSync(join(destNoDomain, 'wrangler.jsonc'), 'utf8')
-      expect(patchedRaw).not.toContain('convee.cn')
+      expect(patchedRaw).not.toContain('example.test')
       expect(patchedRaw).not.toContain('aisaaskit.app')
       expect(patchedRaw).not.toContain('8ddbae8a-0c6d-46bf-a9dc-0780fb41ac2f')
       expect(patchedRaw).not.toContain('2ad9ca1f-6e4b-40ce-bfb5-883c90744a3e')
-      expect(patchedRaw).not.toContain('convee-dashboard')
+      expect(patchedRaw).not.toContain('legacy-dashboard')
       const patched = JSON.parse(patchedRaw)
       expect(patched.name).toBe('acme-ctrl-sandbox')
       expect(patched.routes).toBeUndefined()

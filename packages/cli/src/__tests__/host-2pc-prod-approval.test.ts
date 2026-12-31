@@ -1,32 +1,59 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { describe, expect, it } from 'vitest'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterAll, describe, expect, it } from 'vitest'
 import { EXIT_CODES } from '@aisaaskit/contracts'
 import { acquireProductionDeployCloudLock } from '../services/project/deploy/console.js'
 import {
+  signControlledHost2pcProductionContext,
   validateControlledHost2pcProductionContext,
   validateProductionApprovalToken,
 } from '../services/project/deploy/shared.js'
 
 describe('Host 2PC controlled production deployment context gate & cloud lock verification', () => {
+  const keyDir = mkdtempSync(join(tmpdir(), 'aisaas-host-2pc-key-'))
+  const hostKeyFilePath = join(keyDir, 'host-2pc.key')
+  const signingSecret = 'test-host-2pc-signing-secret-9999'
+  writeFileSync(hostKeyFilePath, `${signingSecret}\n`, { encoding: 'utf8', mode: 0o600 })
+
+  afterAll(() => {
+    rmSync(keyDir, { recursive: true, force: true })
+  })
+
+  const signed = signControlledHost2pcProductionContext(
+    {
+      autonomy: 'A3',
+      projectId: 'anglecue',
+      ticketId: 'TK-123456',
+      leaseId: 'lease-abc123',
+      lockKey: 'deploy:anglecue:production',
+      fencingToken: 42,
+    },
+    signingSecret,
+  )
   const validEnv: NodeJS.ProcessEnv = {
     AISAAS_HOST_2PC_CONTROLLED_DEPLOY: '1',
-    AISAAS_HOST_2PC_AUTONOMY: 'A2',
+    AISAAS_HOST_2PC_AUTONOMY: 'A3',
     AISAAS_HOST_2PC_PROJECT_ID: 'anglecue',
     AISAAS_HOST_2PC_TICKET_ID: 'TK-123456',
     AISAAS_HOST_2PC_LEASE_ID: 'lease-abc123',
     AISAAS_DEPLOY_LOCK_KEY: 'deploy:anglecue:production',
     AISAAS_DEPLOY_LOCK_FENCING_TOKEN: '42',
+    AISAAS_HOST_2PC_ISSUED_AT: signed.issuedAt,
+    AISAAS_HOST_2PC_SIGNATURE: signed.signature,
   }
 
-  it('authorizes A2 and A3 non-protected production sites with matching active deploy lock', () => {
-    const resA2 = validateControlledHost2pcProductionContext(validEnv, {
+  it('authorizes ONLY A3 non-protected production sites with valid HMAC signature verified against the host key file (rejects A2, unsigned env, and self-signed process.env secrets)', () => {
+    const resA3 = validateControlledHost2pcProductionContext(validEnv, {
       env: 'production',
       projectId: 'anglecue',
+      hostKeyFilePath,
     })
-    expect(resA2).toEqual({
+    expect(resA3).toEqual({
       ok: true,
-      autonomy: 'A2',
+      autonomy: 'A3',
       projectId: 'anglecue',
       ticketId: 'TK-123456',
       leaseId: 'lease-abc123',
@@ -34,14 +61,87 @@ describe('Host 2PC controlled production deployment context gate & cloud lock ve
       fencingToken: 42,
     })
 
-    const resA3 = validateControlledHost2pcProductionContext(
-      { ...validEnv, AISAAS_HOST_2PC_AUTONOMY: 'A3' },
-      { env: 'production', projectId: 'anglecue' },
+    // P0-3 regression: a child process supplying its OWN AISAAS_APPROVAL_SIGNING_SECRET and
+    // self-signing the HMAC MUST BE REJECTED because verification only trusts the host key file.
+    const attackerSecret = 'attacker-controlled-env-signing-secret-1234'
+    const attackerSigned = signControlledHost2pcProductionContext(
+      {
+        autonomy: 'A3',
+        projectId: 'anglecue',
+        ticketId: 'TK-123456',
+        leaseId: 'lease-abc123',
+        lockKey: 'deploy:anglecue:production',
+        fencingToken: 42,
+      },
+      attackerSecret,
     )
-    expect(resA3.ok).toBe(true)
+    const selfSignedRes = validateControlledHost2pcProductionContext(
+      {
+        ...validEnv,
+        AISAAS_APPROVAL_SIGNING_SECRET: attackerSecret,
+        AISAAS_HOST_2PC_ISSUED_AT: attackerSigned.issuedAt,
+        AISAAS_HOST_2PC_SIGNATURE: attackerSigned.signature,
+      },
+      {
+        env: 'production',
+        projectId: 'anglecue',
+        hostKeyFilePath,
+      },
+    )
+    expect(selfSignedRes).toEqual({ ok: false, reason: 'invalid_host_2pc_signature' })
+
+    // Missing host key file MUST fail closed even if caller passes AISAAS_APPROVAL_SIGNING_SECRET
+    const missingKeyRes = validateControlledHost2pcProductionContext(
+      {
+        ...validEnv,
+        AISAAS_APPROVAL_SIGNING_SECRET: attackerSecret,
+        AISAAS_HOST_2PC_ISSUED_AT: attackerSigned.issuedAt,
+        AISAAS_HOST_2PC_SIGNATURE: attackerSigned.signature,
+      },
+      {
+        env: 'production',
+        projectId: 'anglecue',
+        hostKeyFilePath: join(keyDir, 'does-not-exist.key'),
+      },
+    )
+    expect(missingKeyRes).toEqual({ ok: false, reason: 'missing_host_2pc_key_file' })
+
+    // P0-3: A2 MUST be rejected for automatic production deployment
+    const resA2 = validateControlledHost2pcProductionContext(
+      { ...validEnv, AISAAS_HOST_2PC_AUTONOMY: 'A2' },
+      { env: 'production', projectId: 'anglecue', hostKeyFilePath },
+    )
+    expect(resA2.ok).toBe(false)
+
+    // P0-3: Unsigned / forged plain env vars MUST be rejected
+    const unsignedEnv = { ...validEnv }
+    delete unsignedEnv.AISAAS_HOST_2PC_SIGNATURE
+    expect(
+      validateControlledHost2pcProductionContext(unsignedEnv, {
+        env: 'production',
+        projectId: 'anglecue',
+        hostKeyFilePath,
+      }).ok,
+    ).toBe(false)
+
+    // P0-3: Tampered signature or expired timestamp MUST be rejected
+    expect(
+      validateControlledHost2pcProductionContext(
+        { ...validEnv, AISAAS_HOST_2PC_SIGNATURE: '0'.repeat(64) },
+        { env: 'production', projectId: 'anglecue', hostKeyFilePath },
+      ).ok,
+    ).toBe(false)
+    expect(
+      validateControlledHost2pcProductionContext(validEnv, {
+        env: 'production',
+        projectId: 'anglecue',
+        hostKeyFilePath,
+        nowMs: Number(signed.issuedAt) + 15 * 60 * 1000,
+      }).ok,
+    ).toBe(false)
   })
 
-  it('strictly blocks protected projects (_console, _platform, _*), A1/A4 levels, read_only mode, and mismatched locks', () => {
+  it('strictly blocks protected projects (_console, _platform, _*), A1/A2/A4 levels, read_only mode, and mismatched locks', () => {
     // Protected projects
     for (const proj of ['_console', '_platform', '_internal']) {
       const res = validateControlledHost2pcProductionContext(
@@ -55,8 +155,8 @@ describe('Host 2PC controlled production deployment context gate & cloud lock ve
       expect(res.ok).toBe(false)
     }
 
-    // A1 and A4 strictly rejected
-    for (const level of ['A1', 'A4', '']) {
+    // A1, A2, and A4 strictly rejected
+    for (const level of ['A1', 'A2', 'A4', '']) {
       const res = validateControlledHost2pcProductionContext(
         { ...validEnv, AISAAS_HOST_2PC_AUTONOMY: level },
         { env: 'production', projectId: 'anglecue' },
@@ -89,7 +189,7 @@ describe('Host 2PC controlled production deployment context gate & cloud lock ve
     ).toBe(false)
 
     // Forged self-signed token prefix still strictly rejected by token validator
-    expect(validateProductionApprovalToken('patrol-host-deploy:netcup-01:TK-1')).toMatchObject({
+    expect(validateProductionApprovalToken('patrol-host-deploy:runner-01:TK-1')).toMatchObject({
       ok: false,
       reason: 'forged_prefix',
     })
@@ -147,6 +247,7 @@ describe('Host 2PC controlled production deployment context gate & cloud lock ve
       dir: process.cwd(),
       flags: {},
       envVars: { ...validEnv },
+      hostKeyFilePath,
     })
     expect(offlineRes.lock).toBeNull()
     expect(offlineRes.notice).toContain('deploy:anglecue:production')
@@ -183,6 +284,7 @@ describe('Host 2PC controlled production deployment context gate & cloud lock ve
             'allow-insecure-http': true,
           },
           envVars: { ...validEnv },
+          hostKeyFilePath,
         }),
       ).rejects.toMatchObject({
         code: 'FORGED_HOST_2PC_LOCK',
@@ -214,6 +316,7 @@ describe('Host 2PC controlled production deployment context gate & cloud lock ve
             'allow-insecure-http': true,
           },
           envVars: { ...validEnv },
+          hostKeyFilePath,
         }),
       ).rejects.toMatchObject({
         code: 'FORGED_HOST_2PC_LOCK',
@@ -242,6 +345,7 @@ describe('Host 2PC controlled production deployment context gate & cloud lock ve
             'allow-insecure-http': true,
           },
           envVars: { ...validEnv },
+          hostKeyFilePath,
         }),
       ).rejects.toMatchObject({
         code: 'FORGED_HOST_2PC_LOCK',
@@ -270,6 +374,7 @@ describe('Host 2PC controlled production deployment context gate & cloud lock ve
           'allow-insecure-http': true,
         },
         envVars: { ...validEnv },
+        hostKeyFilePath,
       })
       expect(verified.lock).toBeNull()
       expect(verified.notice).toContain('Verified host-managed cloud deploy lock')

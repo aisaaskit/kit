@@ -25,7 +25,7 @@ import {
   evaluateGlobalCliPolicy,
   hasConfiguredConsoleCredentials,
 } from './core/update-notifier.js'
-import { runCli, runMcpStdioServer } from './index.js'
+import { runCli } from './index.js'
 
 installSqliteExperimentalWarningFilter()
 
@@ -287,28 +287,6 @@ async function main(): Promise<void> {
   }
 
   const parsedMain = parseArgv(argv)
-  let mainFlagsNormalized = true
-  try {
-    normalizeFlags(parsedMain.flags)
-  } catch {
-    // Let runCli emit the canonical JSON/human error envelope without entering mcp serve.
-    mainFlagsNormalized = false
-  }
-  if (
-    mainFlagsNormalized &&
-    parsedMain.positionals[0] === 'mcp' &&
-    parsedMain.positionals[1] === 'serve' &&
-    !getBooleanFlag(parsedMain.flags, 'help') &&
-    !getBooleanFlag(parsedMain.flags, 'dry-run')
-  ) {
-    const pluginDirs = getArrayFlag(parsedMain.flags, 'plugins-dir')
-    await runMcpStdioServer({
-      cwd: process.cwd(),
-      ...(pluginDirs.length > 0 ? { pluginDirs } : {}),
-      runCliFn: (toolArgv, toolOpts) => runCli(toolArgv, toolOpts),
-    })
-    return
-  }
   const policyRefreshEnabled =
     !process.env.CI &&
     process.env.AISAAS_NO_UPDATE_CHECK !== '1' &&

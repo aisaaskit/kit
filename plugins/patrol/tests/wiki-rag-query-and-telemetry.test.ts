@@ -126,7 +126,7 @@ async function startWikiRagMockServer(opts: {
           lock_key: `ticket:${ticketId}`,
           fencing_token: 1,
           holder_agent_id: 'agent',
-          holder_runner_id: 'netcup-01',
+          holder_runner_id: 'runner-01',
           expires_at: new Date(Date.now() + 300_000).toISOString(),
         },
       })
@@ -367,7 +367,7 @@ describe('Patrol Daemon Auto-RAG query normalization and structured telemetry', 
       const client = new DashboardHttpClient({ baseUrl: mock.baseUrl, token: 'tok' })
       const summary = await runDaemonTick({
         client,
-        runnerId: 'netcup-01',
+        runnerId: 'runner-01',
         smokeUrl: 'https://anglecue.app',
         autonomy: 'A2',
         executor: 'agy',

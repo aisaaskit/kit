@@ -15,6 +15,7 @@ requires:
   commands:
     - discover.keywords
     - discover.spy
+    - discover.keyword_lock.check
     - project.qa.seo
     - project.qa.smoke
     - project.qa.walkthrough
@@ -25,6 +26,8 @@ requires:
     - growth.seo
     - growth.seo.verify
     - growth.seo.matrix
+    - growth.geo.sweep
+    - growth.geo.evolve
     - growth.keyword.expand
     - growth.indexnow
     - growth.openseo.init
@@ -35,6 +38,8 @@ requires:
   permissions: [workspace.read, qa.run, dashboard.read, network.read, usage.read]
   step_permissions:
     growth.seo.verify: [dashboard.write]
+    growth.geo.sweep: [dashboard.write]
+    growth.geo.evolve: [dashboard.write]
     growth.keyword.expand: [dashboard.write, network.write]
     growth.indexnow: [network.write]
     growth.openseo.init: [network.write]

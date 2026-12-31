@@ -127,6 +127,69 @@ export interface ShareArtifactBrandingOptions {
   ctaLabel?: string
   ctaUrl?: string
   baseOrigin?: string
+  /**
+   * Optional subtle secondary footer link to the AISaaSKit Hub / Persona Hub.
+   * Only rendered when non-white-label (`whiteLabel !== true`), keeping the primary CTA on-domain.
+   */
+  hubUrl?: string
+  /** Custom label for the subtle Hub footer link (default: `'Built with AISaaSKit · Explore more tools'`). */
+  hubCtaLabel?: string
+}
+
+export interface ReportsIndexItem {
+  id: string
+  title: string
+  url: string
+  slug?: string
+  kind?: string
+  summary?: string
+  target_domain?: string
+  score?: number | null
+  verdict?: string | null
+  og_image_url?: string
+  published_at?: string
+  updated_at?: string
+  tags: string[]
+}
+
+export interface ReportsIndexItemInput {
+  id: string
+  title: string
+  url: string
+  slug?: string
+  kind?: string
+  summary?: string
+  targetDomain?: string
+  target_domain?: string
+  score?: number | null
+  verdict?: string | null
+  ogImageUrl?: string
+  og_image_url?: string
+  publishedAt?: string
+  published_at?: string
+  updatedAt?: string
+  updated_at?: string
+  tags?: readonly string[]
+}
+
+export interface BuildReportsIndexOptions {
+  projectId?: string
+  siteName?: string
+  baseOrigin?: string
+  generatedAt?: Date | string
+  limit?: number
+}
+
+export interface ReportsIndexPayload {
+  schema_version: 1
+  generated_at: string
+  site?: {
+    project_id?: string
+    name?: string
+    origin?: string
+  }
+  count: number
+  reports: ReportsIndexItem[]
 }
 
 export interface RenderShareArtifactHtmlOptions extends ShareArtifactBrandingOptions {
@@ -800,6 +863,155 @@ function buildViralFooterUrl(
   }
 }
 
+function sanitizeSafeHubUrl(rawHubUrl: string | undefined): string | null {
+  const trimmed = rawHubUrl?.trim()
+  if (!trimmed) return null
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null
+    }
+    return parsed.toString()
+  } catch {
+    return null
+  }
+}
+
+function normalizeReportsIndexUrl(
+  rawUrl: string | undefined,
+  baseOrigin: string | undefined,
+): string | null {
+  const trimmed = rawUrl?.trim()
+  if (!trimmed) return null
+  const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)
+  if (hasScheme && !/^https?:/i.test(trimmed)) return null
+  try {
+    if (!hasScheme) {
+      if (baseOrigin) {
+        const parsed = new URL(trimmed, baseOrigin)
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+        return parsed.toString()
+      }
+      const parsed = new URL(trimmed, 'https://reports.invalid')
+      return `${parsed.pathname}${parsed.search}${parsed.hash}`
+    }
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+    return parsed.toString()
+  } catch {
+    return null
+  }
+}
+
+function normalizeOptionalIsoTimestamp(raw: string | undefined): string | undefined {
+  const trimmed = raw?.trim()
+  if (!trimmed) return undefined
+  const ms = Date.parse(trimmed)
+  if (!Number.isFinite(ms)) return undefined
+  return new Date(ms).toISOString()
+}
+
+/**
+ * Builds a clean, Hub-crawlable `/reports/index.json` payload for independent sites
+ * exposing flagship read-only reports. Sanitizes URLs (blocking non-HTTP(S) schemes),
+ * deduplicates by `id`, normalizes optional timestamps/tags, and preserves curation order.
+ */
+export function buildReportsIndexPayload(
+  reports: readonly ReportsIndexItemInput[],
+  options: BuildReportsIndexOptions = {},
+): ReportsIndexPayload {
+  const baseOrigin = sanitizeSafeHubUrl(options.baseOrigin)?.replace(/\/+$/, '') ?? undefined
+  const generatedAt = resolveNowIso(options.generatedAt)
+  const limit =
+    typeof options.limit === 'number' && Number.isFinite(options.limit) && options.limit >= 0
+      ? Math.floor(options.limit)
+      : undefined
+
+  const seenIds = new Set<string>()
+  const normalized: ReportsIndexItem[] = []
+
+  for (const raw of reports) {
+    if (limit !== undefined && normalized.length >= limit) break
+    if (!raw || typeof raw !== 'object') continue
+    const id = typeof raw.id === 'string' ? raw.id.trim() : ''
+    const title = typeof raw.title === 'string' ? raw.title.trim() : ''
+    const url = normalizeReportsIndexUrl(raw.url, baseOrigin)
+    if (!id || !title || !url || seenIds.has(id)) continue
+    seenIds.add(id)
+
+    const slug = typeof raw.slug === 'string' && raw.slug.trim() ? raw.slug.trim() : undefined
+    const kind = typeof raw.kind === 'string' && raw.kind.trim() ? raw.kind.trim() : undefined
+    const summary =
+      typeof raw.summary === 'string' && raw.summary.trim() ? raw.summary.trim() : undefined
+    const targetDomain =
+      (typeof raw.target_domain === 'string' && raw.target_domain.trim()
+        ? raw.target_domain.trim()
+        : undefined) ??
+      (typeof raw.targetDomain === 'string' && raw.targetDomain.trim()
+        ? raw.targetDomain.trim()
+        : undefined)
+    const score =
+      raw.score === null
+        ? null
+        : typeof raw.score === 'number' && Number.isFinite(raw.score)
+          ? raw.score
+          : undefined
+    const verdict =
+      raw.verdict === null
+        ? null
+        : typeof raw.verdict === 'string' && raw.verdict.trim()
+          ? raw.verdict.trim()
+          : undefined
+    const ogImageUrl = normalizeReportsIndexUrl(raw.og_image_url ?? raw.ogImageUrl, baseOrigin)
+    const publishedAt = normalizeOptionalIsoTimestamp(raw.published_at ?? raw.publishedAt)
+    const updatedAt = normalizeOptionalIsoTimestamp(raw.updated_at ?? raw.updatedAt)
+
+    const tagsSet = new Set<string>()
+    if (Array.isArray(raw.tags)) {
+      for (const tag of raw.tags) {
+        if (typeof tag === 'string' && tag.trim().length > 0) {
+          tagsSet.add(tag.trim())
+        }
+      }
+    }
+
+    normalized.push({
+      id,
+      title,
+      url,
+      ...(slug ? { slug } : {}),
+      ...(kind ? { kind } : {}),
+      ...(summary ? { summary } : {}),
+      ...(targetDomain ? { target_domain: targetDomain } : {}),
+      ...(score !== undefined ? { score } : {}),
+      ...(verdict !== undefined ? { verdict } : {}),
+      ...(ogImageUrl ? { og_image_url: ogImageUrl } : {}),
+      ...(publishedAt ? { published_at: publishedAt } : {}),
+      ...(updatedAt ? { updated_at: updatedAt } : {}),
+      tags: [...tagsSet],
+    })
+  }
+
+  const projectId = options.projectId?.trim() || undefined
+  const siteName = options.siteName?.trim() || undefined
+  const site =
+    projectId || siteName || baseOrigin
+      ? {
+          ...(projectId ? { project_id: projectId } : {}),
+          ...(siteName ? { name: siteName } : {}),
+          ...(baseOrigin ? { origin: baseOrigin } : {}),
+        }
+      : undefined
+
+  return {
+    schema_version: 1,
+    generated_at: generatedAt,
+    ...(site ? { site } : {}),
+    count: normalized.length,
+    reports: normalized,
+  }
+}
+
 /**
  * Renders a self-contained, noindex/no-referrer read-only HTML snapshot page
  * with dynamic OG/Twitter card metadata and an optional viral conversion footer
@@ -867,10 +1079,21 @@ ${extracted.highlights.map((item) => `          <li>${escapeShareHtml(item)}</li
         ? `<span style="display:inline-block;padding:6px 12px;border-radius:9999px;background:#09090b;color:#34d399;font-size:13px;font-weight:600;">${escapeShareHtml(extracted.verdict)}</span>`
         : ''
 
+  const safeHubUrl = sanitizeSafeHubUrl(opts.hubUrl)
+  const hubCtaLabel = escapeShareHtml(
+    opts.hubCtaLabel?.trim() || 'Built with AISaaSKit · Explore more tools',
+  )
+  const hubFooterLinkHtml = safeHubUrl
+    ? `<a href="${escapeShareHtml(safeHubUrl)}" rel="noopener noreferrer" style="font-size:12px;color:#a1a1aa;text-decoration:underline;text-underline-offset:2px;">${hubCtaLabel}</a>`
+    : ''
+
   const footerBarHtml = showBranding
     ? `<footer style="position:fixed;left:0;right:0;bottom:0;background:rgba(9,9,11,0.96);color:#fafafa;border-top:1px solid #27272a;padding:12px 16px;z-index:50;">
     <div style="max-width:760px;margin:0 auto;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;">
-      <span style="font-size:13px;font-weight:600;color:#fafafa;">Powered by ${safeBrand}</span>
+      <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;">
+        <span style="font-size:13px;font-weight:600;color:#fafafa;">Powered by ${safeBrand}</span>
+        ${hubFooterLinkHtml}
+      </div>
       <a href="${viralCtaHref}" style="display:inline-flex;align-items:center;padding:8px 16px;border-radius:8px;background:#10b981;color:#09090b;font-size:13px;font-weight:700;text-decoration:none;">${ctaLabel} &rarr;</a>
     </div>
   </footer>`

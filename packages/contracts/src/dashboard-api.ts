@@ -147,3 +147,88 @@ export const PolicyFeedbackSchema = z.object({
   evidence_refs: z.array(z.string()).default([]),
 })
 export type PolicyFeedback = z.infer<typeof PolicyFeedbackSchema>
+
+export const DualFlywheelAcquisitionTypeSchema = z.enum([
+  'seo',
+  'geo',
+  'directory',
+  'social',
+  'community_reply',
+  'outreach',
+  'user_share',
+  'hub_referral',
+  'mcp',
+  'chrome_extension',
+  'email',
+  'paid',
+  'direct',
+  'other',
+])
+export type DualFlywheelAcquisitionType = z.infer<typeof DualFlywheelAcquisitionTypeSchema>
+
+export const DualFlywheelFunnelSplitSchema = z.object({
+  visitors: z.number().int().nonnegative(),
+  sample_viewed_visitors: z.number().int().nonnegative(),
+  own_input_preview_visitors: z.number().int().nonnegative(),
+  paid_visitors: z.number().int().nonnegative().default(0),
+  sample_to_own_input_rate: z.number().finite().min(0).max(1).nullable().optional(),
+  own_input_rate: z.number().finite().min(0).max(1).nullable().optional(),
+})
+export type DualFlywheelFunnelSplit = z.infer<typeof DualFlywheelFunnelSplitSchema>
+
+export const DualFlywheelAttributionRowSchema = z.object({
+  acquisition_type: z.string().min(1),
+  utm_source: z.string().nullable().optional(),
+  utm_content: z.string().nullable().optional(),
+  placement: z.string().nullable().optional(),
+  visitors: z.number().int().nonnegative(),
+  sample_viewed: z.number().int().nonnegative().default(0),
+  own_input_preview_done: z.number().int().nonnegative().default(0),
+  signups: z.number().int().nonnegative().default(0),
+  paid_conversions: z.number().int().nonnegative().default(0),
+  revenue_usd: z.number().finite().nonnegative().default(0),
+})
+export type DualFlywheelAttributionRow = z.infer<typeof DualFlywheelAttributionRowSchema>
+
+export const DualFlywheelReconciliationSummarySchema = z.object({
+  status: z.enum(['ok', 'reconciling_required']),
+  error_code: z.literal('RECONCILING_REQUIRED').optional(),
+  unreconciled_count: z.number().int().nonnegative().default(0),
+  checked_at: z.string().datetime(),
+  details: z.record(z.unknown()).optional(),
+})
+export type DualFlywheelReconciliationSummary = z.infer<
+  typeof DualFlywheelReconciliationSummarySchema
+>
+
+export const ReportsIndexEntrySchema = z.object({
+  id: z.string().min(1),
+  slug: z.string().min(1).optional(),
+  title: z.string().min(1),
+  url: z.string().min(1),
+  kind: z.string().min(1).optional(),
+  summary: z.string().optional(),
+  target_domain: z.string().optional(),
+  score: z.number().finite().nullable().optional(),
+  verdict: z.string().nullable().optional(),
+  og_image_url: z.string().optional(),
+  published_at: z.string().datetime().optional(),
+  updated_at: z.string().datetime().optional(),
+  tags: z.array(z.string()).default([]),
+})
+export type ReportsIndexEntry = z.infer<typeof ReportsIndexEntrySchema>
+
+export const ReportsIndexPayloadSchema = z.object({
+  schema_version: z.literal(1).default(1),
+  generated_at: z.string().datetime(),
+  site: z
+    .object({
+      project_id: z.string().min(1).optional(),
+      name: z.string().min(1).optional(),
+      origin: z.string().url().optional(),
+    })
+    .optional(),
+  count: z.number().int().nonnegative(),
+  reports: z.array(ReportsIndexEntrySchema),
+})
+export type ReportsIndexPayloadContract = z.infer<typeof ReportsIndexPayloadSchema>

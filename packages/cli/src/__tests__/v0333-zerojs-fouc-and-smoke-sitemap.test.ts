@@ -78,8 +78,8 @@ describe('v0.3.33 regression: visual.zero_js_fouc stylesheet load, ResponsivePic
 
     const finding = await captureZeroJsPageAudit({
       browser: mockBrowser,
-      pageUrlStr: 'https://example-sandbox.convee-cn.workers.dev/',
-      targetOrigin: 'https://example-sandbox.convee-cn.workers.dev',
+      pageUrlStr: 'https://example-sandbox.example-account.workers.dev/',
+      targetOrigin: 'https://example-sandbox.example-account.workers.dev',
       path: '/',
       viewport: { width: 1280, height: 800 },
     })

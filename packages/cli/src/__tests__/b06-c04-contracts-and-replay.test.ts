@@ -2,10 +2,9 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { PassThrough } from 'node:stream'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { CliEnvelopeSchema, EXIT_CODES } from '@aisaaskit/contracts'
-import { createCliRuntime, handleMcpRpcMessage, runCli, runMcpStdioServer } from '../index.js'
+import { createCliRuntime, runCli } from '../index.js'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..', '..', '..', '..')
 const OFFICIAL_PLUGIN_DIRS = [
@@ -174,62 +173,6 @@ requires: []
       disableTelemetry: true,
     })
     expect(dryRes.exitCode).toBe(EXIT_CODES.OK)
-  })
-
-  it('MCP rejects unknown/mistyped/invalid-enum arguments with -32602 and keeps stdio session alive for ping', async () => {
-    const unknownRes = await handleMcpRpcMessage(
-      {
-        jsonrpc: '2.0',
-        id: 10,
-        method: 'tools/call',
-        params: { name: 'aisaas_schema', arguments: { query: 'mcp', bogus_arg: true } },
-      },
-      { cwd: root, runCliFn: runCli },
-    )
-    expect(unknownRes?.error?.code).toBe(-32602)
-    expect(unknownRes?.error?.message).toContain('bogus_arg')
-
-    const badTypeRes = await handleMcpRpcMessage(
-      {
-        jsonrpc: '2.0',
-        id: 11,
-        method: 'tools/call',
-        params: { name: 'aisaas_schema', arguments: { compact: 'not-a-bool' } },
-      },
-      { cwd: root, runCliFn: runCli },
-    )
-    expect(badTypeRes?.error?.code).toBe(-32602)
-    expect(badTypeRes?.error?.message).toContain('boolean')
-
-    // Verify stdio transport survives invalid args and immediately responds to ping
-    const stdin = new PassThrough()
-    const stdout = new PassThrough()
-    const stderr = new PassThrough()
-    const chunks: string[] = []
-    stdout.on('data', (c) => chunks.push(String(c)))
-    const serverPromise = runMcpStdioServer({ cwd: root, stdin, stdout, stderr, runCliFn: runCli })
-    stdin.write(
-      JSON.stringify({
-        jsonrpc: '2.0',
-        id: 20,
-        method: 'tools/call',
-        params: { name: 'aisaas_schema', arguments: { badFlag: 123 } },
-      }) + '\n',
-    )
-    stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 21, method: 'ping' }) + '\n')
-    stdin.end()
-    await serverPromise
-
-    const responses = chunks
-      .join('')
-      .trim()
-      .split('\n')
-      .map((line) => JSON.parse(line) as { id: number; error?: { code: number }; result?: unknown })
-    expect(responses).toHaveLength(2)
-    expect(responses[0]?.id).toBe(20)
-    expect(responses[0]?.error?.code).toBe(-32602)
-    expect(responses[1]?.id).toBe(21)
-    expect(responses[1]?.result).toEqual({})
   })
 })
 

@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { CliEnvelopeSchema, EXIT_CODES } from '@aisaaskit/contracts'
 import { CommandRegistry } from '../core/registry.js'
-import { createCliRuntime, handleMcpRpcMessage, runCli } from '../index.js'
+import { createCliRuntime, runCli } from '../index.js'
 import {
   evaluateCommercialKillGates,
   evaluateProductDemandDecision,
@@ -109,7 +109,7 @@ describe('P1-01: Contract parity across registry, schema, help, MCP & entrypoint
     expect(fetchCalls).toBe(0)
   })
 
-  it('fixes MCP tool command paths (aisaas_env_check & aisaas_db_status) so they dispatch to registered project.* commands', async () => {
+  it('dispatches project.env.check & project.db.status directly as registered project.* commands', async () => {
     const projectDir = makeTempDir('aisaas-p101-mcp-')
     writeFileSync(
       join(projectDir, 'aisaas.config.ts'),
@@ -117,31 +117,19 @@ describe('P1-01: Contract parity across registry, schema, help, MCP & entrypoint
       'utf8',
     )
 
-    const envCheckResp = await handleMcpRpcMessage(
-      {
-        jsonrpc: '2.0',
-        id: 101,
-        method: 'tools/call',
-        params: { name: 'aisaas_env_check', arguments: { dir: projectDir, env: 'local' } },
-      },
-      { cwd: projectDir, runCliFn: runCli },
+    const envCheckRes = await runCli(
+      ['project', 'env', 'check', '--dir', projectDir, '--env', 'local', '--json'],
+      { cwd: projectDir },
     )
-    const envCheckText = (envCheckResp?.result as { content: Array<{ text: string }> }).content[0]!.text
-    const envCheckParsed = JSON.parse(envCheckText) as { command_id: string; error?: { code: string } }
+    const envCheckParsed = JSON.parse(envCheckRes.stdout) as { command_id: string; error?: { code: string } }
     expect(envCheckParsed.error?.code).not.toBe('UNKNOWN_COMMAND')
     expect(envCheckParsed.command_id).toBe('project.env.check')
 
-    const dbStatusResp = await handleMcpRpcMessage(
-      {
-        jsonrpc: '2.0',
-        id: 102,
-        method: 'tools/call',
-        params: { name: 'aisaas_db_status', arguments: { dir: projectDir, env: 'local' } },
-      },
-      { cwd: projectDir, runCliFn: runCli },
+    const dbStatusRes = await runCli(
+      ['project', 'db', 'status', '--dir', projectDir, '--env', 'local', '--json'],
+      { cwd: projectDir },
     )
-    const dbStatusText = (dbStatusResp?.result as { content: Array<{ text: string }> }).content[0]!.text
-    const dbStatusParsed = JSON.parse(dbStatusText) as { command_id: string; error?: { code: string } }
+    const dbStatusParsed = JSON.parse(dbStatusRes.stdout) as { command_id: string; error?: { code: string } }
     expect(dbStatusParsed.error?.code).not.toBe('UNKNOWN_COMMAND')
     expect(dbStatusParsed.command_id).toBe('project.db.status')
   })
@@ -394,8 +382,8 @@ describe('P1-02: Skill conflict preview, local edit protection & CLI capability 
     const staleSummary = staleRegistry.getCapabilitySummary('/usr/local/bin/aisaaskit')
 
     expect(fullSummary.cli_version).toBe(staleSummary.cli_version)
-    expect(fullSummary.builtin_command_count).toBe(241)
-    expect(staleSummary.builtin_command_count).toBe(240)
+    expect(fullSummary.builtin_command_count).toBe(273)
+    expect(staleSummary.builtin_command_count).toBe(272)
     expect(fullSummary.builtin_command_count - staleSummary.builtin_command_count).toBe(1)
     expect(fullSummary.capability_digest).not.toBe(staleSummary.capability_digest)
     expect(fullSummary.cli_entry_path).not.toBe(staleSummary.cli_entry_path)

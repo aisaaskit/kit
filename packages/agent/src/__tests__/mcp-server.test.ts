@@ -462,13 +462,13 @@ describe('@aisaaskit/agent/mcp-server — Streamable HTTP, Auth Tiers, Quota & T
     expect(() => renderMcpRegistryAuth('not valid!@#')).toThrow()
 
     const glama = renderGlamaManifest({
-      maintainers: ['youziba'],
+      maintainers: ['developer'],
       name: 'demo-mcp',
       mcpUrl: 'https://demo.example.com/api/mcp',
     })
     expect(glama).toMatchObject({
       $schema: 'https://glama.ai/mcp/schemas/connector.json',
-      maintainers: ['youziba'],
+      maintainers: ['developer'],
       name: 'demo-mcp',
     })
 

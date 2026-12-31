@@ -42,18 +42,35 @@ import {
   smartTrimCopy,
   type DirectoryTarget,
 } from './kit.js'
-import { runPromoteRadar } from './radar.js'
+import {
+  applyRadarOpportunityAttribution,
+  classifyRadarPostType,
+  isPre2024Timestamp,
+  runPromoteRadar,
+} from './radar.js'
 import {
   analyzePromotionGap,
+  buildContentFunnelRoiReport,
   computePromotionRoi,
   fetchDashboardJsonOptional,
   resolvePromoteEnv,
   type DistributionAssetRecord,
 } from './gap-roi.js'
+import {
+  handlePromoteMediaCommand,
+  PROMOTE_MEDIA_SPEC,
+} from './media.js'
+import {
+  derivePublishDedupKey,
+  resolvePublishPlatformPolicy,
+  validateIsoTimestamp,
+  type PublishPlatform,
+} from '../publish.js'
 
 export * from './kit.js'
 export * from './radar.js'
 export * from './gap-roi.js'
+export * from './media.js'
 
 const PROMOTE_KIT_SPEC: CommandSpec = {
   id: 'growth.promote.kit',
@@ -78,7 +95,28 @@ const PROMOTE_KIT_SPEC: CommandSpec = {
       campaign: { type: 'string', description: 'UTM campaign slug (default: <project>-launch)' },
       channels: {
         type: 'string',
-        description: 'Comma-separated channels: directory,x,reddit,producthunt,newsletter',
+        description: 'Comma-separated channels: directory,x,reddit,producthunt,newsletter,github_rules_repo',
+      },
+      register: {
+        type: 'boolean',
+        description:
+          'Register draft distribution assets in Console first to obtain asset_id and inject utm_content=<asset_id> and ak_pl=<placement> into every generated link',
+      },
+      schedule: {
+        type: 'boolean',
+        description:
+          'After generating channel copy and registering distribution_assets, schedule qualifying channels (github_rules_repo, x_official, reddit_draft) into Console POST /v1/control/publish-schedules with utm_content=<asset_id>&ak_pl=...',
+      },
+      'scheduled-for': {
+        type: 'string',
+        description:
+          'Optional ISO-8601 UTC publish timestamp applied when --schedule is passed',
+      },
+      env: {
+        type: 'string',
+        enum: ['sandbox', 'production'],
+        default: 'production',
+        description: 'Target Console environment when --register or --schedule is passed (default: production)',
       },
     },
   },
@@ -89,6 +127,8 @@ const PROMOTE_KIT_SPEC: CommandSpec = {
       campaign: { type: 'string' },
       utm_links: { type: 'object' },
       assets: { type: 'object' },
+      registered_assets: { type: 'array' },
+      scheduled_posts: { type: 'array' },
     },
   },
   useWhen: ['Preparing launch or feature-release promotional copy and UTM links across multiple creator channels'],
@@ -129,6 +169,25 @@ const PROMOTE_RADAR_SPEC: CommandSpec = {
       triage: {
         type: 'boolean',
         description: 'Push top high-intent opportunities into Console Action Center as A4 human-review items',
+      },
+      'save-leads': {
+        type: 'boolean',
+        description:
+          'Save qualifying opportunities (excluding self_promo and pre-2024 posts) to Console via POST /v1/control/leads and inject ak_pl=reply_<lead_id>',
+      },
+      'asset-id': {
+        type: 'string',
+        description: 'Optional distribution asset_id to inject as utm_content=<asset_id> in reply links',
+      },
+      placement: {
+        type: 'string',
+        description: 'Optional placement tag (ak_pl) for generated reply tracked links (default when --save-leads: reply_<lead_id>)',
+      },
+      env: {
+        type: 'string',
+        enum: ['sandbox', 'production'],
+        default: 'production',
+        description: 'Target Console environment when --triage or --save-leads is enabled (default: production)',
       },
     },
   },
@@ -232,7 +291,7 @@ const PROMOTE_ROI_SPEC: CommandSpec = {
 export function registerPromoteService(registry: CommandRegistry): void {
   registry.registerService('growth', 'builtin')
 
-  registry.register(PROMOTE_KIT_SPEC, (ctx) => {
+  registry.register(PROMOTE_KIT_SPEC, async (ctx) => {
     const app = resolvePromoteAppContext({
       projectDir: ctx.projectDir ?? getStringFlag(ctx.flags, 'dir') ?? ctx.cwd,
       appId: ctx.project ?? getStringFlag(ctx.flags, 'project'),
@@ -244,8 +303,244 @@ export function registerPromoteService(registry: CommandRegistry): void {
     const channels = channelsRaw
       ? channelsRaw.split(',').map((s) => s.trim()).filter(Boolean)
       : undefined
-    const kit = generatePromotionKit(app, { campaign, channels })
-    return okResult('growth.promote.kit', kit)
+    const shouldSchedule = getBooleanFlag(ctx.flags, 'schedule')
+    const scheduledForRaw = getStringFlag(ctx.flags, 'scheduled-for')?.trim() || undefined
+    const scheduledForIso = scheduledForRaw
+      ? validateIsoTimestamp(scheduledForRaw, 'scheduled-for')
+      : undefined
+    const shouldRegister = getBooleanFlag(ctx.flags, 'register') || shouldSchedule
+    const env = resolvePromoteEnv(ctx)
+
+    const assetIds: Partial<Record<string, string>> = {}
+    const placements: Partial<Record<string, string>> = {}
+    const registeredAssets: Array<Record<string, unknown>> = []
+    const scheduledPosts: Array<Record<string, unknown>> = []
+    const notices: string[] = []
+
+    if (shouldRegister) {
+      const channelSpecs: Array<{
+        key: string
+        channel: string
+        kind: string
+        placement: string
+        title: string
+      }> = [
+        { key: 'directory', channel: 'directory', kind: 'directory', placement: 'directory_listing', title: `${app.name} Directory Card` },
+        { key: 'x', channel: 'x', kind: 'social_post', placement: 'social_x_post', title: `${app.name} X Launch Post` },
+        { key: 'reddit', channel: 'reddit', kind: 'community_reply', placement: 'reply_reddit_launch', title: `${app.name} Reddit Launch Post` },
+        { key: 'producthunt', channel: 'producthunt', kind: 'directory', placement: 'directory_producthunt', title: `${app.name} Product Hunt Launch` },
+        { key: 'newsletter', channel: 'newsletter', kind: 'newsletter', placement: 'outreach_newsletter', title: `${app.name} Newsletter Blurb` },
+        { key: 'github_rules_repo', channel: 'github_rules_repo', kind: 'github_rules_repo', placement: 'readme_rules_cta', title: `${app.name} Open-Source Rules Repo` },
+      ]
+      const activeSet = new Set(
+        (channels ?? channelSpecs.map((c) => c.key)).map((c) => c.trim().toLowerCase()),
+      )
+      const effectiveCampaign = campaign ?? `${app.app_id}-launch`
+
+      for (const spec of channelSpecs) {
+        const matched =
+          activeSet.has(spec.key) ||
+          (spec.key === 'x' && activeSet.has('twitter')) ||
+          (spec.key === 'github_rules_repo' && (activeSet.has('github') || activeSet.has('rules_repo')))
+        if (!matched) continue
+
+        placements[spec.key] = spec.placement
+        const regRes = await fetchDashboardJsonOptional<Record<string, unknown>>(
+          ctx,
+          env,
+          projectApiPath(app.app_id, env, '/distributions'),
+          'POST',
+          {
+            kind: spec.kind,
+            channel: spec.channel,
+            title: spec.title,
+            target_name: spec.title,
+            status: 'draft',
+            placement: spec.placement,
+            utm_campaign: effectiveCampaign,
+            url: app.base_url,
+          },
+        )
+        if (regRes.ok) {
+          const data = regRes.data ?? {}
+          const nested =
+            data.asset && typeof data.asset === 'object'
+              ? (data.asset as Record<string, unknown>)
+              : null
+          const resolvedId = String(
+            data.asset_id ?? data.id ?? nested?.asset_id ?? nested?.id ?? '',
+          ).trim()
+          if (resolvedId) {
+            assetIds[spec.key] = resolvedId
+          }
+          registeredAssets.push({
+            channel: spec.key,
+            kind: spec.kind,
+            placement: spec.placement,
+            asset_id: resolvedId || null,
+            status: 'draft',
+          })
+        } else {
+          notices.push(`register_draft_skipped:${spec.key}:${regRes.reason}`)
+        }
+      }
+    }
+
+    const kit = generatePromotionKit(app, {
+      campaign,
+      channels,
+      ...(shouldRegister ? { assetIds, placements } : {}),
+    })
+
+    if (shouldSchedule) {
+      interface ScheduleCandidate {
+        channel: string
+        platform: PublishPlatform
+        title: string
+        body: string
+        tracked_url: string
+        canonical_url: string
+        angle_key: string
+        asset_id?: string
+        tags?: string[]
+      }
+
+      const scheduleCandidates: ScheduleCandidate[] = []
+      const rulesAsset = kit.assets.github_rules_repo as
+        | {
+            repo_name?: string
+            readme_template?: string
+            tracked_url?: string
+            topics?: string[]
+          }
+        | undefined
+      if (rulesAsset && typeof rulesAsset.readme_template === 'string') {
+        scheduleCandidates.push({
+          channel: 'github_rules_repo',
+          platform: 'github_rules_repo',
+          title: `${app.name} Open-Source Rules Repo (${rulesAsset.repo_name ?? `${app.app_id}-rules`})`,
+          body: rulesAsset.readme_template,
+          tracked_url: rulesAsset.tracked_url ?? kit.utm_links.github_rules_repo,
+          canonical_url: app.base_url,
+          angle_key: `${kit.campaign}:github_rules_repo`,
+          ...(assetIds.github_rules_repo ? { asset_id: assetIds.github_rules_repo } : {}),
+          ...(Array.isArray(rulesAsset.topics) ? { tags: rulesAsset.topics } : {}),
+        })
+      }
+
+      const xAsset = kit.assets.x_thread as
+        | {
+            cold_start_template?: {
+              main_post?: { text?: string }
+              reply_1?: { text?: string; tracked_url?: string }
+              reply_2?: { text?: string; tracked_url?: string }
+            }
+          }
+        | undefined
+      if (xAsset?.cold_start_template?.main_post?.text) {
+        const reply1Url = xAsset.cold_start_template.reply_1?.tracked_url ?? kit.utm_links.x_reply_1
+        const bodyParts = [
+          xAsset.cold_start_template.main_post.text,
+          xAsset.cold_start_template.reply_1?.text
+            ? `---\n[Reply 1]\n${xAsset.cold_start_template.reply_1.text}`
+            : '',
+          xAsset.cold_start_template.reply_2?.text
+            ? `---\n[Reply 2]\n${xAsset.cold_start_template.reply_2.text}`
+            : '',
+        ].filter(Boolean)
+        scheduleCandidates.push({
+          channel: 'x',
+          platform: 'x_official',
+          title: `${app.name} X Cold-Start Thread (${kit.campaign})`,
+          body: bodyParts.join('\n\n'),
+          tracked_url: reply1Url,
+          canonical_url: app.base_url,
+          angle_key: `${kit.campaign}:x_official`,
+          ...(assetIds.x ? { asset_id: assetIds.x } : {}),
+        })
+      }
+
+      const redditAsset = kit.assets.reddit_post as
+        | {
+            title?: string
+            body?: string
+            tracked_url?: string
+          }
+        | undefined
+      if (redditAsset && typeof redditAsset.title === 'string' && typeof redditAsset.body === 'string') {
+        scheduleCandidates.push({
+          channel: 'reddit',
+          platform: 'reddit_draft',
+          title: redditAsset.title,
+          body: redditAsset.body,
+          tracked_url: redditAsset.tracked_url ?? kit.utm_links.reddit,
+          canonical_url: app.base_url,
+          angle_key: `${kit.campaign}:reddit_draft`,
+          ...(assetIds.reddit ? { asset_id: assetIds.reddit } : {}),
+        })
+      }
+
+      for (const item of scheduleCandidates) {
+        const policy = resolvePublishPlatformPolicy(item.platform)
+        const schedRes = await fetchDashboardJsonOptional<Record<string, unknown>>(
+          ctx,
+          env,
+          controlApiPath('/publish-schedules'),
+          'POST',
+          {
+            project_id: app.app_id,
+            platform: item.platform,
+            title: item.title,
+            body_markdown: item.body,
+            canonical_url: item.canonical_url,
+            tracked_url: item.tracked_url,
+            autonomy_mode: policy.autonomy_level,
+            autonomy_level: policy.autonomy_level,
+            angle_key: item.angle_key,
+            dedup_key: derivePublishDedupKey(app.app_id, item.platform, item.title, item.angle_key),
+            ...(item.tags && item.tags.length > 0 ? { tags: item.tags } : {}),
+            ...(item.asset_id ? { asset_id: item.asset_id } : {}),
+            ...(scheduledForIso ? { scheduled_for: scheduledForIso } : {}),
+          },
+        )
+        if (schedRes.ok) {
+          const data = schedRes.data ?? {}
+          const nested =
+            data.schedule && typeof data.schedule === 'object'
+              ? (data.schedule as Record<string, unknown>)
+              : null
+          const scheduleId = String(
+            data.schedule_id ?? data.id ?? nested?.schedule_id ?? nested?.id ?? '',
+          ).trim()
+          const resolvedStatus = String(
+            data.status ??
+              nested?.status ??
+              (policy.requires_human_approval ? 'awaiting_a4' : 'queued_l1'),
+          )
+          scheduledPosts.push({
+            channel: item.channel,
+            platform: item.platform,
+            autonomy_level: policy.autonomy_level,
+            asset_id: item.asset_id ?? null,
+            tracked_url: item.tracked_url,
+            schedule_id: scheduleId || null,
+            status: resolvedStatus,
+          })
+        } else {
+          notices.push(`schedule_post_skipped:${item.platform}:${schedRes.reason}`)
+        }
+      }
+    }
+
+    return okResult(
+      'growth.promote.kit',
+      {
+        ...kit,
+        ...(shouldRegister ? { registered: true, env, registered_assets: registeredAssets } : {}),
+        ...(shouldSchedule ? { scheduled: true, scheduled_posts: scheduledPosts } : {}),
+      },
+      notices.length > 0 ? { notices } : undefined,
+    )
   })
 
   registry.register(PROMOTE_RADAR_SPEC, async (ctx) => {
@@ -267,6 +562,9 @@ export function registerPromoteService(registry: CommandRegistry): void {
     const days = Number(getStringFlag(ctx.flags, 'days') ?? 14) || 14
     const limit = Number(getStringFlag(ctx.flags, 'limit') ?? 10) || 10
     const triage = getBooleanFlag(ctx.flags, 'triage')
+    const saveLeads = getBooleanFlag(ctx.flags, 'save-leads')
+    const assetId = getStringFlag(ctx.flags, 'asset-id')?.trim() || undefined
+    const explicitPlacement = getStringFlag(ctx.flags, 'placement')?.trim() || undefined
     const env = resolvePromoteEnv(ctx)
 
     const report = await runPromoteRadar({
@@ -277,10 +575,90 @@ export function registerPromoteService(registry: CommandRegistry): void {
       sources,
       days,
       limit,
+      assetId,
+      placement: explicitPlacement,
     })
 
     let triagedCount = 0
     const triageNotices: string[] = []
+    const savedLeads: Array<Record<string, unknown>> = []
+    let skippedSelfPromoCount = 0
+    let skippedPre2024Count = 0
+
+    if (saveLeads && report.opportunities.length > 0) {
+      for (let i = 0; i < report.opportunities.length; i += 1) {
+        const opp = report.opportunities[i]!
+        const postType = opp.post_type ?? classifyRadarPostType(opp)
+        if (postType === 'self_promo') {
+          skippedSelfPromoCount += 1
+          continue
+        }
+        if (isPre2024Timestamp(opp.created_at)) {
+          skippedPre2024Count += 1
+          continue
+        }
+        const externalId = `${opp.source}:${opp.url.replace(/^https?:\/\//i, '').replace(/\/+$/, '')}`.slice(0, 240)
+        const res = await fetchDashboardJsonOptional<Record<string, unknown>>(
+          ctx,
+          env,
+          controlApiPath('/leads'),
+          'POST',
+          {
+            project_id: app.app_id,
+            post_type: postType,
+            source_platform: opp.source,
+            external_id: externalId,
+            url: opp.url,
+            title: opp.title,
+            excerpt: smartTrimCopy(opp.title, 240),
+            reply_draft: opp.reply_draft,
+            intent_score: opp.intent_score,
+            ...(opp.created_at ? { source_published_at: opp.created_at } : {}),
+            ...(assetId ? { asset_id: assetId, source_asset_id: assetId } : {}),
+          },
+        )
+        if (res.ok) {
+          const data = res.data ?? {}
+          const nested =
+            data.lead && typeof data.lead === 'object'
+              ? (data.lead as Record<string, unknown>)
+              : null
+          const acceptedArr = Array.isArray(data.accepted)
+            ? (data.accepted as Array<Record<string, unknown>>)
+            : null
+          const rejectedArr = Array.isArray(data.rejected)
+            ? (data.rejected as Array<Record<string, unknown>>)
+            : null
+          const firstAccepted = acceptedArr?.[0] ?? null
+          if (acceptedArr && acceptedArr.length === 0 && rejectedArr && rejectedArr.length > 0) {
+            const reason = String(rejectedArr[0]?.reason ?? 'rejected_by_console')
+            triageNotices.push(`save_lead_rejected:${reason}`)
+            continue
+          }
+          const leadId = String(
+            data.lead_id ?? data.id ?? nested?.lead_id ?? nested?.id ?? firstAccepted?.lead_id ?? firstAccepted?.id ?? '',
+          ).trim()
+          const targetPlacement = explicitPlacement ?? (leadId ? `reply_${leadId}` : undefined)
+          const updatedOpp = applyRadarOpportunityAttribution(opp, app, {
+            assetId,
+            placement: targetPlacement,
+            leadId: leadId || undefined,
+          })
+          report.opportunities[i] = updatedOpp
+          savedLeads.push({
+            lead_id: leadId || null,
+            source_platform: opp.source,
+            post_type: postType,
+            url: opp.url,
+            placement: updatedOpp.placement ?? null,
+            tracked_landing_url: updatedOpp.tracked_landing_url,
+          })
+        } else {
+          triageNotices.push(`save_lead_skipped:${res.reason}`)
+        }
+      }
+    }
+
     if (triage && report.opportunities.length > 0) {
       const top = report.opportunities.filter((o) => o.intent_score >= 45).slice(0, 3)
       for (const opp of top) {
@@ -316,6 +694,14 @@ export function registerPromoteService(registry: CommandRegistry): void {
     return okResult('growth.promote.radar', {
       ...report,
       ...(triage ? { triaged_a4_items: triagedCount } : {}),
+      ...(saveLeads
+        ? {
+            saved_leads_count: savedLeads.length,
+            saved_leads: savedLeads,
+            skipped_self_promo_count: skippedSelfPromoCount,
+            skipped_pre_2024_count: skippedPre2024Count,
+          }
+        : {}),
     }, {
       notices: triageNotices.length > 0 ? triageNotices : undefined,
     })
@@ -372,6 +758,42 @@ export function registerPromoteService(registry: CommandRegistry): void {
     }
     const env = resolvePromoteEnv(ctx)
     const days = Math.max(1, Math.min(90, Number(getStringFlag(ctx.flags, 'days') ?? 7) || 7))
+
+    // Dual-Flywheel primary path: try Console per-content true attribution funnel first
+    const contentFunnelPath = projectApiPath(appId, env, `/content-funnel?days=${days}`)
+    const contentFunnelRes = await fetchDashboardJsonOptional<Record<string, unknown>>(
+      ctx,
+      env,
+      contentFunnelPath,
+      'GET',
+      undefined,
+      { timeoutMs: 8_000 },
+    )
+    if (!contentFunnelRes.ok && (contentFunnelRes.status === 401 || contentFunnelRes.status === 403)) {
+      throw createConsoleAuthHttpError({
+        status: contentFunnelRes.status,
+        env,
+        endpoint: contentFunnelPath,
+      })
+    }
+    if (contentFunnelRes.ok && contentFunnelRes.data && typeof contentFunnelRes.data === 'object') {
+      const hasContentArray =
+        Array.isArray(contentFunnelRes.data.items) ||
+        Array.isArray(contentFunnelRes.data.contents) ||
+        Array.isArray(contentFunnelRes.data.rows) ||
+        Array.isArray(contentFunnelRes.data.assets)
+      if (hasContentArray) {
+        const cfReport = buildContentFunnelRoiReport({
+          appId,
+          windowDays: days,
+          rawPayload: contentFunnelRes.data,
+        })
+        return okResult('growth.promote.roi', {
+          ...cfReport,
+          env,
+        })
+      }
+    }
 
     const [sourceRes, distRes, revRes] = await Promise.all([
       fetchDashboardJsonOptional<{
@@ -573,6 +995,11 @@ export function registerPromoteService(registry: CommandRegistry): void {
     })
     const env = resolvePromoteEnv(ctx)
     return handlePromoteMcpRegistryCommand(ctx, app, env)
+  })
+
+  registry.register(PROMOTE_MEDIA_SPEC, handlePromoteMediaCommand, {
+    service: 'growth',
+    owner: 'builtin',
   })
 }
 

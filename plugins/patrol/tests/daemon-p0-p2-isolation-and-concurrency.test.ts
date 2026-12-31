@@ -313,9 +313,9 @@ describe('Daemon P0-1, P0-2, P1-5, P2-6 upgrades', () => {
           created_at: '2026-12-24T01:02:00.000Z',
         },
         {
-          ticket_id: 'TK-hol-netcup-target',
+          ticket_id: 'TK-hol-runner-target',
           project_id: 'dtcshield',
-          title: 'Local netcup-01 ready ticket after other-runner tickets',
+          title: 'Local runner-01 ready ticket after other-runner tickets',
           priority: 'P1',
           created_at: '2026-12-24T01:03:00.000Z',
         },
@@ -333,13 +333,13 @@ describe('Daemon P0-1, P0-2, P1-5, P2-6 upgrades', () => {
             status: 'scheduled',
           },
         },
-        'TK-hol-netcup-target': {
-          dispatch_id: 'disp-netcup-1',
-          ticket_id: 'TK-hol-netcup-target',
+        'TK-hol-runner-target': {
+          dispatch_id: 'disp-runner-1',
+          ticket_id: 'TK-hol-runner-target',
           dispatched: true,
           env: 'production',
           status: 'running',
-          selected_agent: { agent_id: 'netcup-agy-coder-neon-01', runner_id: 'netcup-01' },
+          selected_agent: { agent_id: 'runner-agy-coder-neon-01', runner_id: 'runner-01' },
         },
       },
     })
@@ -375,7 +375,7 @@ describe('Daemon P0-1, P0-2, P1-5, P2-6 upgrades', () => {
       const client = new DashboardHttpClient({ baseUrl: mock.baseUrl, token: 'tok' })
       const summary = await runDaemonTick({
         client,
-        runnerId: 'netcup-01',
+        runnerId: 'runner-01',
         smokeUrl: 'https://dtcshield.com',
         autonomy: 'A2',
         executor: 'agy',
@@ -390,12 +390,12 @@ describe('Daemon P0-1, P0-2, P1-5, P2-6 upgrades', () => {
 
       expect(summary.ok).toBe(true)
       expect(summary.status).toBe('completed')
-      expect(executedTickets).toEqual(['TK-hol-netcup-target'])
+      expect(executedTickets).toEqual(['TK-hol-runner-target'])
       expect(agyRunner).toHaveBeenCalledTimes(1)
-      expect(mock.state.claimCalls.map((c) => c.ticket_id)).toEqual(['TK-hol-netcup-target'])
-      expect(mock.state.tickets.get('TK-hol-netcup-target')?.status).toBe('done')
+      expect(mock.state.claimCalls.map((c) => c.ticket_id)).toEqual(['TK-hol-runner-target'])
+      expect(mock.state.tickets.get('TK-hol-runner-target')?.status).toBe('done')
       // Primary summary fields must point to the actually executed ticket, not the skipped head-of-line item
-      expect(summary.ticket_id).toBe('TK-hol-netcup-target')
+      expect(summary.ticket_id).toBe('TK-hol-runner-target')
       expect(summary.verdict).toBe('passed')
     } finally {
       await mock.close()
@@ -494,7 +494,7 @@ describe('Daemon P0-1, P0-2, P1-5, P2-6 upgrades', () => {
       const client = new DashboardHttpClient({ baseUrl: mock.baseUrl, token: 'tok' })
       const summary = await runDaemonTick({
         client,
-        runnerId: 'netcup-01',
+        runnerId: 'runner-01',
         smokeUrl: 'https://dtcshield.com',
         autonomy: 'A2',
         executor: 'agy',
@@ -681,7 +681,7 @@ describe('Daemon P0-1, P0-2, P1-5, P2-6 upgrades', () => {
       const client = new DashboardHttpClient({ baseUrl: mock.baseUrl, token: 'tok' })
       const summary = await runDaemonTick({
         client,
-        runnerId: 'netcup-01',
+        runnerId: 'runner-01',
         smokeUrl: 'https://dtcshield.com',
         autonomy: 'A2',
         executor: 'agy',
@@ -792,7 +792,7 @@ describe('Daemon P0-1, P0-2, P1-5, P2-6 upgrades', () => {
       const client = new DashboardHttpClient({ baseUrl: mock.baseUrl, token: 'tok' })
       const summary = await runDaemonTick({
         client,
-        runnerId: 'netcup-01',
+        runnerId: 'runner-01',
         smokeUrl: 'https://listvaro.com',
         autonomy: 'A2',
         executor: 'agy',

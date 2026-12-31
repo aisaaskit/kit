@@ -28,6 +28,7 @@ import {
 import {
   ConsoleHttpError,
   consoleFetchJson,
+  formatPlanOrCreditGateError,
   resolveConsoleConnection,
 } from '../../../core/console-client.js'
 import {
@@ -470,19 +471,42 @@ export async function probeWhoamiRemoteSession(
     }
   }
 
-  if (response.status === 403) {
-    return {
-      authenticated: false,
-      sessionVerified: false,
-      sessionStatus: 'forbidden',
-      sessionError: {
-        code: FORBIDDEN_CODE,
-        http_status: 403,
-        message: `Access denied by ${baseUrl} (HTTP 403).`,
-        hint: 'Verify your workspace/role permissions in AISaaS Console (/access).',
-      },
-      reauthCommand: loginCmd,
-      notice: `Credentials present for ${env}, but Console returned HTTP 403 Forbidden from ${baseUrl}.`,
+  if (response.status === 402 || response.status === 403) {
+    const errBody = await response.text().catch(() => '')
+    const gateError = formatPlanOrCreditGateError({
+      status: response.status,
+      body: errBody,
+      consoleUrl: baseUrl,
+    })
+    if (gateError) {
+      return {
+        authenticated: false,
+        sessionVerified: false,
+        sessionStatus: 'forbidden',
+        sessionError: {
+          code: gateError.code,
+          http_status: response.status,
+          message: gateError.reason,
+          hint: gateError.hint ?? 'Inspect plan entitlements via `aisaaskit console workspace billing`.',
+        },
+        reauthCommand: null,
+        notice: gateError.reason,
+      }
+    }
+    if (response.status === 403) {
+      return {
+        authenticated: false,
+        sessionVerified: false,
+        sessionStatus: 'forbidden',
+        sessionError: {
+          code: FORBIDDEN_CODE,
+          http_status: 403,
+          message: `Access denied by ${baseUrl} (HTTP 403).`,
+          hint: 'Verify your workspace/role permissions in AISaaS Console (/access).',
+        },
+        reauthCommand: loginCmd,
+        notice: `Credentials present for ${env}, but Console returned HTTP 403 Forbidden from ${baseUrl}.`,
+      }
     }
   }
 
@@ -525,6 +549,18 @@ export async function verifyControlToken(
       exitCode: EXIT_CODES.EXECUTION_FAILED,
       retryable: true,
     })
+  }
+
+  if (response.status === 402 || response.status === 403) {
+    const errBody = await response.text().catch(() => '')
+    const gateError = formatPlanOrCreditGateError({
+      status: response.status,
+      body: errBody,
+      consoleUrl: dashboardUrl,
+    })
+    if (gateError) {
+      throw gateError
+    }
   }
 
   if (response.status === 401 || response.status === 403) {

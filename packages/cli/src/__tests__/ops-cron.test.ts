@@ -43,7 +43,7 @@ const SAMPLE_JOBS = [
     job_name: 'host-patrol-heartbeat',
     source: 'host',
     label: 'Host Patrol Heartbeat',
-    description: 'Netcup host systemd patrol tick',
+    description: 'Runner host systemd patrol tick',
     schedule_label: '*/5 * * * *',
     enabled: false,
     can_manual_run: false,

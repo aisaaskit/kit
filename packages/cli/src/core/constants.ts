@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-export const CLI_VERSION = '0.7.11'
+export const CLI_VERSION = '0.7.14'
 export const CLI_API_VERSION = '2.0.0'
 
 export const BUILTIN_SERVICES = [
@@ -17,7 +17,6 @@ export const BUILTIN_SERVICES = [
   'ops',
   'skill',
   'plugin',
-  'mcp',
 ] as const
 
 export const RESERVED_TOP_LEVEL_TOKENS = new Set<string>([
@@ -32,7 +31,6 @@ export const RESERVED_TOP_LEVEL_TOKENS = new Set<string>([
   'ops',
   'skill',
   'plugin',
-  'mcp',
   'next',
   'login',
   'logout',

@@ -360,7 +360,7 @@ describe('@aisaaskit/kit/workspace-fs — normalizeWorkspacePath & multi-backend
       '..\\windows\\win.ini',
       'src/bad\0file.ts',
       '/etc/passwd',
-      '/Users/youziba/.ssh/id_rsa',
+      '/path/to/workspace/.ssh/id_rsa',
       '/workspace_evil/leak.txt',
       'C:\\Windows\\System32\\drivers\\etc\\hosts',
       '~/secrets.env',

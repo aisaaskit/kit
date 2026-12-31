@@ -579,7 +579,7 @@ exit 1
       // *.workers.dev host without websiteUrl skips host alignment for valid reverse-DNS slugs,
       // while still reporting a format warning when card name is not reverse-DNS
       const workersReverseDnsNoSite = await runMcpComplianceProbe(
-        'https://mytool-sandbox.convee-cn.workers.dev/api/mcp',
+        'https://mytool-sandbox.example-account.workers.dev/api/mcp',
         {
           skipAuthProbe: true,
           fetchImpl: makeMockMcpFetch(
@@ -595,7 +595,7 @@ exit 1
       expect(workersReverseDnsSlug?.status).toBe('skip')
 
       const workersNonReverseDns = await runMcpComplianceProbe(
-        'https://mytool-sandbox.convee-cn.workers.dev/api/mcp',
+        'https://mytool-sandbox.example-account.workers.dev/api/mcp',
         {
           skipAuthProbe: true,
           fetchImpl: makeMockMcpFetch({ name: 'mytool-mcp' }, 'mytool-mcp'),
@@ -611,7 +611,7 @@ exit 1
 
       // *.workers.dev host WITH serverCard.websiteUrl aligns against websiteUrl
       const workersWithSite = await runMcpComplianceProbe(
-        'https://listvaro-sandbox.convee-cn.workers.dev/api/mcp',
+        'https://listvaro-sandbox.example-account.workers.dev/api/mcp',
         {
           skipAuthProbe: true,
           fetchImpl: makeMockMcpFetch(

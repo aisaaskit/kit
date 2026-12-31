@@ -1,16 +1,39 @@
-# AISaaS Kit (`v0.7.11`)
+# AISaaS Kit (`v0.7.14`)
 
-Open-source SDK, CLI, templates, and AI agent skills for scaffolding, verifying, deploying, and operating **Edge-first AI SaaS applications** and **HTML5 game portals** on Cloudflare Workers.
+**The Stack-Agnostic AI SaaS Operating Kit** — plus a **$5/mo Cloudflare Workers** official starter — for auditing, verifying, monetizing, deploying, and operating AI SaaS apps & HTML5 game portals.
 
-- **Website**: [https://aisaaskit.app](https://aisaaskit.app)
-- **License**: [MIT](./LICENSE)
-- **Runtime**: Node.js >= 22.5 (CLI & tooling) · Cloudflare Workers / WinterCG Edge (runtime SDKs)
+- **Try in 10 Seconds (Zero Install)**: [https://aisaaskit.app/audit](https://aisaaskit.app/audit)
+- **Pricing & Optional Console Cloud**: [https://aisaaskit.app/pricing](https://aisaaskit.app/pricing)
+- **Documentation**: [https://aisaaskit.app/docs](https://aisaaskit.app/docs)
+- **License**: [MIT](./LICENSE) · Node.js `>= 22.5` (CLI) · Cloudflare Workers / WinterCG Edge (runtime SDKs)
 
 ---
 
-## Quickstart
+## Try It in 10 Seconds (Zero Install)
 
-Scaffold a new Edge-first AI SaaS app or HTML5 game portal in seconds:
+Audit any live site for technical SEO, zero-JS SSR readiness, JSON-LD parity, and AI citation (GEO) hygiene right now — **0 credits, no login, no global install**:
+
+```bash
+npx aisaaskit project qa seo --url https://your-site.com
+```
+
+Prefer a browser? Run the instant web audit at **[aisaaskit.app/audit](https://aisaaskit.app/audit)**.
+
+---
+
+## Two Ways to Use AISaaS Kit
+
+### 1. Stack-Agnostic AI SaaS Operating Kit (Bring Any Existing App)
+Already running **Next.js, Vercel, Astro, Remix, or Cloudflare**? Adopt AISaaS Kit in one command without rewriting your stack — unlock AppGraph impact diffing, static + live SEO/GEO audits, billing/paywall QA, and 14 deterministic AI coding-agent skills:
+
+```bash
+npx aisaaskit project adopt
+npx aisaaskit project verify --json
+npx aisaaskit skill install --global --agent all
+```
+
+### 2. `$5/mo` Cloudflare Workers Official Default Starter (New Apps)
+Starting from scratch? Scaffold a production-ready **React 19 + Hono + Cloudflare Workers + D1** SaaS app (or HTML5 game portal) that runs comfortably on Cloudflare's `$5/mo` Workers Paid plan with built-in Auth, Billing (Paddle/Stripe/Polar/Creem), FIFO Credits Ledger, SSR SEO/GEO, and 1P Telemetry:
 
 ```bash
 npm create aisaaskit@latest my-app
@@ -19,27 +42,49 @@ pnpm install
 pnpm run dev
 ```
 
-Run a standalone technical SEO & GEO readiness audit against any live URL without global installation:
+---
+
+## MIT Open Core (`$0` Forever) vs. Optional Console Cloud
+
+All **11 packages**, both starter templates, all **14 AI agent skills**, and the local patrol runner are **MIT open source (`$0` forever)**. Optional **[AISaaS Console Cloud](https://aisaaskit.app/pricing)** adds hosted fleet telemetry, automated daily digests, encrypted credential vaults, and metered multi-engine GEO/keyword proxies.
+
+| Capability / Tier | MIT Open Core (`$0` Forever) | Optional Console Cloud ([aisaaskit.app/pricing](https://aisaaskit.app/pricing)) |
+| --- | --- | --- |
+| **11 SDK/CLI/Agent Packages + Templates + 14 Skills** | Included (MIT, unlimited self-host) | Included |
+| **`project adopt`, `project verify`, `qa seo`, `qa billing`** | Unlimited local runs (`0 cr`) | Syncs reports, AppGraph diffs & change logs |
+| **`@aisaaskit/plugin-patrol` Autonomous Runner** | **Open-Source BYO Runner (`0 cr`)** — run on your own machine/CI | Fleet ticket queue, shared locks & multi-repo orchestration |
+| **Hobby (`$0`)** | — | Free workspace onboarding & local CLI sync |
+| **Pro Indie (`$29/mo`)** | — | `250 cr/mo` included + BYO GSC/Bing collectors & verify (`0 cr`) |
+| **Studio Fleet (`$99/mo`)** | — | `1,200 cr/mo` included + multi-site fleet economics, Wiki Eval & team RBAC |
+| **Enterprise** | — | **Contact Sales** (`support@aisaaskit.app`) |
+| **Top-Up Credit Packs** | — | **`$10 / 250 cr`** (never expire; **FIFO** deduction — monthly credits spend first & expire on renewal, top-up packs never expire) |
+
+---
+
+## Transparent Billing: Platform-Managed (Credits) vs. BYO (`0 cr`)
+
+Every metered CLI command supports `--dry-run` for a **zero-credit pre-flight estimate** showing per-engine costs and your current wallet balance before spending a single credit.
+
+| Workflow / Command | BYO / Local (`0 cr`) | Platform-Managed (Console Credits) |
+| --- | --- | --- |
+| **`growth seo-verify` (`seo/verify`) & `growth sync run` (`seo/collectors`)** | **`0 cr`** (BYO GSC & Bing credentials, included in Pro) | — |
+| **`discover keywords`** | **`0 cr`** (BYOK OpenSEO MCP, up to 700 kw/call) | **`1 cr / batch <= 25 keywords`** (`--managed`) |
+| **`growth geo sweep`** | **`0 cr`** (`--byok`) | Perplexity **`1 cr`** · ChatGPT **`2 cr`** · Gemini (`google_aio`) **`2 cr`** · Claude **`2 cr`** (**`7 cr`** full 4-engine / prompt) |
+| **`growth geo-evolve`** | **`0 cr`** (`--dry-run`) | **`1 cr / run`** |
+| **`discover wiki eval run`** | **`0 cr`** (deterministic retrieval eval) | **`2 cr / run`** (`--dispatch-judge` Wiki Eval Judge) |
+| **`@aisaaskit/plugin-patrol`** | **`0 cr`** (Open-Source BYO Runner) | Optional Console ticket queue & lock coordination |
+
+Preview exact costs anytime with zero charges:
 
 ```bash
-npx aisaaskit project qa seo --url https://your-app.com
-```
-
-Verify AppGraph contracts, environment isolation, and static SEO guards locally:
-
-```bash
-npx aisaaskit project verify --json
-```
-
-Install the 14 bundled AI coding-agent skills globally (Claude Code, Codex, Cursor, Gemini / Antigravity):
-
-```bash
-npx aisaaskit skill install --global --agent all
+npx aisaaskit growth geo sweep --project my-app --engines perplexity,chatgpt,gemini,claude --dry-run --json
+npx aisaaskit discover keywords --queries "csv validator,json formatter" --managed --dry-run --json
+npx aisaaskit discover wiki eval run --split all --dispatch-judge --dry-run --json
 ```
 
 ---
 
-## Packages (11 MIT Packages · `v0.7.11`)
+## Packages (11 MIT Packages · `v0.7.14`)
 
 AISaaS Kit follows a strict **4-Tier Architecture** keeping Edge/browser runtime packages completely free of `node:*` builtins and platform CLI coupling:
 
@@ -53,13 +98,13 @@ AISaaS Kit follows a strict **4-Tier Architecture** keeping Edge/browser runtime
 | `@aisaaskit/agent` | `packages/agent` | Tier 3 | AI agent runtime: tool execution loops, MCP client/server, D1/R2 virtual workspace FS, eval harness, and HTTP/Cloudflare/E2B sandbox adapters |
 | `@aisaaskit/cli` | `packages/cli` | Tier 3 | Core CLI engine powering `project`, `discover`, `growth`, `game`, `ml`, `ops`, `skill`, and `plugin` workflows |
 | `@aisaaskit/sandbox-runner` | `services/sandbox-runner` | Tier 3 | Zero-dependency HTTP & SSE sandbox runner with fail-closed Linux `bubblewrap` (`bwrap`) namespace isolation |
-| `@aisaaskit/plugin-patrol` | `plugins/patrol` | Tier 3 | Autonomous L1–L4 closed-loop patrol orchestrator, Host-2PC release daemon, and CLI plugin |
+| `@aisaaskit/plugin-patrol` | `plugins/patrol` | Tier 3 | Open-source BYO autonomous L1–L4 closed-loop patrol orchestrator, Host-2PC release daemon, and CLI plugin (`0 cr`) |
 | `aisaaskit` | `packages/aisaaskit` | Tier 4 | Top-level CLI distribution bundling `@aisaaskit/cli` and `@aisaaskit/plugin-patrol` (`npx aisaaskit ...`) |
 | `create-aisaaskit` | `packages/create-aisaaskit` | Tier 4 | Interactive & zero-config project initializer (`npm create aisaaskit@latest my-app`) |
 
 ### Starter Templates
 
-- `templates/tool-first` — Isomorphic React 19 + Hono + Cloudflare Workers + D1 AI/SaaS starter with built-in SSR, auth, billing, and 1P telemetry.
+- `templates/tool-first` — Isomorphic React 19 + Hono + Cloudflare Workers + D1 AI/SaaS starter (`$5/mo` Workers Paid ready) with SSR, auth, billing, credits ledger, and 1P telemetry.
 - `templates/game-portal` — High-CLS-discipline HTML5 game portal & solver starter wired with `@aisaaskit/game-sdk`.
 
 ---

@@ -43,6 +43,12 @@ import {
   OPPORTUNITY_VERDICT_SORT_RANK,
   isStrongSoftConflict,
 } from './scoring.js'
+import {
+  buildUpworkAndActionDorkQueries,
+  buildUs4KeywordKdSummary,
+  classifyDeliveryFit,
+  registerDiscoverDualFlywheelCommands,
+} from './dual-flywheel.js'
 
 const MAX_BATCH_BRIEF_SEEDS = 10
 
@@ -93,6 +99,11 @@ const DISCOVER_PAIN_SPEC: CommandSpec = {
       query: { type: 'string', description: 'Topic or problem space to search' },
       limit: { type: 'number', description: 'Max items per source (1..20, default: 8)' },
       'timeout-ms': { type: 'number', description: 'Per-source HTTP timeout in milliseconds (default: 4000)' },
+      'upwork-dorks': {
+        type: 'boolean',
+        description:
+          'Include Upwork dork queries and recurring-pain action-keyword templates (manual reconciliation, every Monday, change fields myself, handover) plus delivery_fit classification',
+      },
     },
     required: ['query'],
   },
@@ -104,6 +115,9 @@ const DISCOVER_PAIN_SPEC: CommandSpec = {
       filtered_irrelevant_count: { type: 'number' },
       filtered_noise_count: { type: 'number' },
       signals: { type: 'array' },
+      upwork_dorks: { type: 'array' },
+      action_keyword_templates: { type: 'array' },
+      delivery_fit: { type: 'object' },
     },
   },
   effects: { local: 'none', remote: 'read' },
@@ -219,13 +233,13 @@ const DISCOVER_KEYWORDS_SPEC: CommandSpec = {
   id: 'discover.keywords',
   path: ['discover', 'keywords'],
   summary:
-    'Batch-fetch keyword Volume, KD, CPC, competition, and main intent via Console Vault OpenSEO MCP with disk caching',
+    'Batch-fetch keyword Volume, KD, CPC, competition, and intent via BYOK OpenSEO MCP (0 cr) or Platform-Managed Console proxy (--managed: 1 cr / batch <= 25 keywords)',
   inputSchema: {
     type: 'object',
     properties: {
       queries: {
         type: 'string',
-        description: 'Comma- or newline-separated keywords to query in a single OpenSEO batch (up to 700 per call)',
+        description: 'Comma- or newline-separated keywords to query (BYOK OpenSEO up to 700/call at 0 cr; --managed Console proxy at 1 cr / batch <= 25 keywords)',
       },
       file: {
         type: 'string',
@@ -233,6 +247,10 @@ const DISCOVER_KEYWORDS_SPEC: CommandSpec = {
       },
       location: { type: 'number', description: 'OpenSEO location code (default: 2840 for US)' },
       lang: { type: 'string', description: 'OpenSEO language code (default: en)' },
+      managed: {
+        type: 'boolean',
+        description: 'Use Console Platform-Managed keyword-metrics proxy (1 cr / batch <= 25 keywords) instead of BYOK OpenSEO MCP (0 cr)',
+      },
       'cache-dir': {
         type: 'string',
         description: 'Optional directory override for keyword metrics disk cache (defaults to ~/.config/aisaas/cache/keywords)',
@@ -241,12 +259,14 @@ const DISCOVER_KEYWORDS_SPEC: CommandSpec = {
       'timeout-ms': { type: 'number', description: 'HTTP timeout in ms (default: 15000)' },
       offline: { type: 'boolean', description: 'Read cache only without live network fetch' },
       'no-cache': { type: 'boolean', description: 'Bypass disk cache read and force fresh OpenSEO fetch' },
+      'dry-run': { type: 'boolean', description: 'Zero-credit cost preview showing BYOK (0 cr) vs Platform-Managed (1 cr / batch <= 25 keywords) estimate & wallet balance' },
     },
   },
   outputSchema: {
     type: 'object',
     properties: {
       provider: { type: 'string' },
+      billing_mode: { type: 'string' },
       location_code: { type: 'number' },
       language_code: { type: 'string' },
       total: { type: 'number' },
@@ -257,6 +277,7 @@ const DISCOVER_KEYWORDS_SPEC: CommandSpec = {
       elapsed_ms: { type: 'number' },
       degraded: { type: 'boolean' },
       degrade_reason: { type: 'string' },
+      cost_estimate: { type: 'object' },
       keywords: { type: 'array' },
     },
   },
@@ -265,15 +286,16 @@ const DISCOVER_KEYWORDS_SPEC: CommandSpec = {
   risk: 'low',
   permissions: ['workspace.read', 'network.read'],
   confirmation: 'none',
-  mayIncurCost: false,
+  mayIncurCost: true,
   supports: { dryRun: true, async: false, resume: false },
   outputMode: 'json',
   useWhen: [
-    'Batch-checking Volume, KD, CPC, competition, and intent for multiple keywords in a single OpenSEO MCP call without triggering SERP requests',
+    'Batch-checking Volume, KD, CPC, competition, and intent via BYOK OpenSEO (0 cr) or Platform-Managed Console proxy (--managed, 1 cr / batch <= 25 keywords)',
   ],
   avoidWhen: [],
   examples: [
     'aisaaskit discover keywords --queries "csv validator,json formatter,email cleaner" --json',
+    'aisaaskit discover keywords --queries "csv validator,json formatter" --managed --dry-run --json',
     'aisaaskit discover keywords --file ./keywords.txt --location 2840 --lang en --json',
   ],
 }
@@ -350,6 +372,11 @@ const DISCOVER_BRIEF_SPEC: CommandSpec = {
         type: 'boolean',
         description: 'Fetch 5-year Google Trends evergreen/pulse curve via DataForSEO when configured',
       },
+      'upwork-dorks': {
+        type: 'boolean',
+        description:
+          'Include Upwork dorks and recurring-pain action-keyword templates (manual reconciliation, every Monday, change fields myself, handover)',
+      },
     },
   },
   outputSchema: {
@@ -361,6 +388,10 @@ const DISCOVER_BRIEF_SPEC: CommandSpec = {
       seed: { type: 'string' },
       opportunity_score: { type: 'number' },
       score_breakdown: { type: 'object' },
+      delivery_fit: { type: 'object' },
+      us_4_keyword_kd_summary: { type: 'object' },
+      upwork_dorks: { type: 'array' },
+      action_keyword_templates: { type: 'array' },
       filtered_irrelevant_count: { type: 'number' },
       filtered_noise_count: { type: 'number' },
       serp_weakness_score: { type: 'number' },
@@ -551,12 +582,26 @@ export function registerDiscoverService(registry: CommandRegistry): void {
       const limit = parsePositiveNumberFlag(limitRaw, 'limit', { integer: true }) ?? 8
       const timeoutRaw = getStringFlag(ctx.flags, 'timeout-ms') ?? getStringFlag(ctx.flags, 'timeoutMs')
       const parsedTimeout = parsePositiveNumberFlag(timeoutRaw, 'timeout-ms')
+      const includeUpworkDorks = getBooleanFlag(ctx.flags, 'upwork-dorks')
       const data = await runPainMining(query, {
         limit,
         ...(parsedTimeout !== undefined ? { timeoutMs: parsedTimeout } : {}),
         consoleOpts: { flags: ctx.flags },
       })
-      return okResult(DISCOVER_PAIN_SPEC.id, data)
+      if (!includeUpworkDorks) {
+        return okResult(DISCOVER_PAIN_SPEC.id, data)
+      }
+      const dorks = buildUpworkAndActionDorkQueries(query)
+      const deliveryFit = classifyDeliveryFit({
+        seed: query,
+        painTitles: data.signals.map((s) => s.title),
+      })
+      return okResult(DISCOVER_PAIN_SPEC.id, {
+        ...data,
+        upwork_dorks: dorks.upwork_dorks,
+        action_keyword_templates: dorks.action_keyword_templates,
+        delivery_fit: deliveryFit,
+      })
     },
     { service: 'discover', owner: 'builtin' },
   )
@@ -747,6 +792,8 @@ export function registerDiscoverService(registry: CommandRegistry): void {
       const timeoutMs = parsePositiveNumberFlag(timeoutRaw, 'timeout-ms') ?? 15_000
       const offline = getBooleanFlag(ctx.flags, 'offline')
       const noCache = getBooleanFlag(ctx.flags, 'no-cache') || getBooleanFlag(ctx.flags, 'noCache')
+      const managed = getBooleanFlag(ctx.flags, 'managed')
+      const dryRun = Boolean(ctx.dryRun || getBooleanFlag(ctx.flags, 'dry-run'))
 
       const report = await lookupKeywordsWithCache({
         keywords,
@@ -757,15 +804,23 @@ export function registerDiscoverService(registry: CommandRegistry): void {
         timeoutMs,
         offline,
         noCache,
-        dryRun: ctx.dryRun,
+        dryRun,
+        managed,
         consoleOpts: { flags: ctx.flags },
       })
 
       const notices: string[] = []
+      if (report.cost_estimate && (managed || dryRun)) {
+        notices.push(report.cost_estimate.summary)
+      }
       if (report.degraded) {
         if (report.degrade_reason === 'missing_openseo_credentials') {
           notices.push(
-            'openseo_api_key / OPENSEO_BASE_URL unavailable in Console Vault or local env (set via `aisaaskit console cred set --key openseo_api_key --value <key> --base-url https://your-openseo-host.example`).',
+            'openseo_api_key / OPENSEO_BASE_URL unavailable in Console Vault or local env (set via `aisaaskit console cred set --key openseo_api_key --value <key> --base-url https://your-openseo-host.example`, or pass `--managed` for Console Platform-Managed lookup at 1 cr / batch <= 25 keywords).',
+          )
+        } else if (report.degrade_reason === 'missing_console_credentials') {
+          notices.push(
+            'Console credentials unavailable for Platform-Managed keyword lookup (`--managed`, 1 cr / batch <= 25 keywords). Run `aisaaskit console login` or configure BYOK OpenSEO credentials (`0 cr`).',
           )
         } else {
           notices.push(`Batch keyword lookup degraded (${report.degrade_reason ?? 'unknown'}).`)
@@ -891,6 +946,7 @@ export function registerDiscoverService(registry: CommandRegistry): void {
       const offline = getBooleanFlag(ctx.flags, 'offline')
       const noCache = getBooleanFlag(ctx.flags, 'no-cache') || getBooleanFlag(ctx.flags, 'noCache')
       const trendsFlag = getBooleanFlag(ctx.flags, 'trends')
+      const includeUpworkDorks = getBooleanFlag(ctx.flags, 'upwork-dorks')
       const serpDryRun = Boolean(ctx.dryRun || getBooleanFlag(ctx.flags, 'dry-run'))
       const consoleOpts: ResolveConsoleConnectionOptions = { flags: ctx.flags }
 
@@ -969,6 +1025,17 @@ export function registerDiscoverService(registry: CommandRegistry): void {
             site_type: siteType,
             opportunity_score: 0,
             score_breakdown: scoreBreakdown,
+            delivery_fit: classifyDeliveryFit({ seed, siteType }),
+            us_4_keyword_kd_summary: buildUs4KeywordKdSummary({ seed }),
+            ...(includeUpworkDorks
+              ? (() => {
+                  const dorks = buildUpworkAndActionDorkQueries(seed)
+                  return {
+                    upwork_dorks: dorks.upwork_dorks,
+                    action_keyword_templates: dorks.action_keyword_templates,
+                  }
+                })()
+              : {}),
             recommendation: 'blocked_trademark' as const,
             research_status: demandDecision.research_status,
             opportunity_verdict: demandDecision.opportunity_verdict,
@@ -1354,11 +1421,34 @@ export function registerDiscoverService(registry: CommandRegistry): void {
           )
         }
 
+        const deliveryFit = classifyDeliveryFit({
+          seed,
+          siteType,
+          painTitles: pain.signals.map((s) => s.title),
+        })
+        const us4KeywordKdSummary = buildUs4KeywordKdSummary({
+          seed,
+          keywordMetrics: serp.keyword_metrics,
+          suggestions: suggest.suggestions,
+        })
+        const dorkExtras = includeUpworkDorks
+          ? (() => {
+              const dorks = buildUpworkAndActionDorkQueries(seed)
+              return {
+                upwork_dorks: dorks.upwork_dorks,
+                action_keyword_templates: dorks.action_keyword_templates,
+              }
+            })()
+          : {}
+
         const payload = {
           seed,
           site_type: siteType,
           opportunity_score: opportunityScore,
           score_breakdown: scoreBreakdown,
+          delivery_fit: deliveryFit,
+          us_4_keyword_kd_summary: us4KeywordKdSummary,
+          ...dorkExtras,
           recommendation,
           research_status: demandDecision.research_status,
           opportunity_verdict: demandDecision.opportunity_verdict,
@@ -1439,6 +1529,8 @@ export function registerDiscoverService(registry: CommandRegistry): void {
           seed: entry.payload.seed,
           opportunity_score: entry.payload.opportunity_score,
           score_breakdown: entry.payload.score_breakdown,
+          delivery_fit: entry.payload.delivery_fit.delivery_fit,
+          us_4_keyword_kd_summary: entry.payload.us_4_keyword_kd_summary,
           recommendation: entry.payload.recommendation,
           research_status: entry.payload.research_status,
           opportunity_verdict: entry.payload.opportunity_verdict,
@@ -1530,4 +1622,6 @@ export function registerDiscoverService(registry: CommandRegistry): void {
     },
     { service: 'discover', owner: 'builtin' },
   )
+
+  registerDiscoverDualFlywheelCommands(registry)
 }

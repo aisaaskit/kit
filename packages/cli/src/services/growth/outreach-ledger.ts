@@ -10,9 +10,14 @@ import {
   closeSync,
 } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
-import { EXIT_CODES } from '@aisaaskit/contracts'
-import { getStringFlag } from '../../core/argv.js'
+import { EXIT_CODES, projectApiPath } from '@aisaaskit/contracts'
+import { getBooleanFlag, getStringFlag } from '../../core/argv.js'
 import { writeFileAtomicSecure } from '../../core/atomic-fs.js'
+import {
+  consoleFetchJson,
+  resolveConsoleConnection,
+  type ConsoleTargetEnv,
+} from '../../core/console-client.js'
 import { CliExecutionError } from '../../core/envelope.js'
 import { resolveConfigDir, resolveHomeDir } from '../../core/paths.js'
 import type { CommandContext } from '../../core/registry.js'
@@ -29,6 +34,7 @@ export type OutreachEntryStatus =
   | 'due_for_followup'
   | 'bounced'
   | 'auto_reply'
+  | 'reconciling'
 
 export interface OutreachLedgerEntry {
   id: string
@@ -529,4 +535,143 @@ export function classifyThreadMessages(
     }
   }
   return { outcome: 'none' }
+}
+
+export interface ConsoleOutreachSyncResult {
+  ok: boolean
+  synced: boolean
+  offline_fallback: boolean
+  entry?: Record<string, unknown>
+  reason?: string
+}
+
+export interface ConsoleOutreachListResult {
+  ok: boolean
+  entries: OutreachLedgerEntry[]
+  offline_fallback: boolean
+  reason?: string
+}
+
+/**
+ * Sync an outreach ledger entry to AISaaS Console D1 (`POST ${projBase}/outreach-entries`).
+ * Gracefully falls back to local ledger when Console credentials are unconfigured or unreachable.
+ */
+export async function syncOutreachEntryToConsole(
+  ctx: Pick<CommandContext, 'flags' | 'cwd'>,
+  env: ConsoleTargetEnv,
+  projectId: string,
+  entry: OutreachLedgerEntry,
+  opts?: { fetchImpl?: typeof fetch; timeoutMs?: number },
+): Promise<ConsoleOutreachSyncResult> {
+  try {
+    const targetEnv: 'sandbox' | 'production' = env === 'sandbox' ? 'sandbox' : 'production'
+    const conn = resolveConsoleConnection({
+      flags: ctx.flags,
+      cwd: ctx.cwd,
+      targetEnv,
+      allowInsecureHttp: getBooleanFlag(ctx.flags, 'allow-insecure-http'),
+      allowMissing: true,
+    })
+    if (!conn.baseUrl || !conn.token) {
+      return {
+        ok: false,
+        synced: false,
+        offline_fallback: true,
+        reason: 'console_not_configured',
+      }
+    }
+    const data = await consoleFetchJson<Record<string, unknown>>(
+      conn,
+      projectApiPath(projectId, targetEnv, '/outreach-entries'),
+      {
+        method: 'POST',
+        body: entry,
+        timeoutMs: opts?.timeoutMs ?? 8_000,
+        maxRetries: 0,
+        fetchImpl: opts?.fetchImpl,
+      },
+    )
+    return {
+      ok: true,
+      synced: true,
+      offline_fallback: false,
+      entry: data,
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      synced: false,
+      offline_fallback: true,
+      reason: err instanceof Error ? err.message : String(err),
+    }
+  }
+}
+
+/**
+ * List outreach entries from AISaaS Console D1 (`GET ${projBase}/outreach-entries`).
+ * Gracefully falls back to empty list (`offline_fallback: true`) when offline or Solo Local.
+ */
+export async function listOutreachEntriesFromConsole(
+  ctx: Pick<CommandContext, 'flags' | 'cwd'>,
+  env: ConsoleTargetEnv,
+  projectId: string,
+  opts?: {
+    status?: OutreachEntryStatus
+    campaign?: string
+    fetchImpl?: typeof fetch
+    timeoutMs?: number
+  },
+): Promise<ConsoleOutreachListResult> {
+  try {
+    const targetEnv: 'sandbox' | 'production' = env === 'sandbox' ? 'sandbox' : 'production'
+    const conn = resolveConsoleConnection({
+      flags: ctx.flags,
+      cwd: ctx.cwd,
+      targetEnv,
+      allowInsecureHttp: getBooleanFlag(ctx.flags, 'allow-insecure-http'),
+      allowMissing: true,
+    })
+    if (!conn.baseUrl || !conn.token) {
+      return {
+        ok: false,
+        entries: [],
+        offline_fallback: true,
+        reason: 'console_not_configured',
+      }
+    }
+    const qs = new URLSearchParams()
+    if (opts?.status) qs.set('status', opts.status)
+    if (opts?.campaign) qs.set('campaign', opts.campaign)
+    const suffix = qs.toString() ? `/outreach-entries?${qs.toString()}` : '/outreach-entries'
+    const data = await consoleFetchJson<Record<string, unknown>>(
+      conn,
+      projectApiPath(projectId, targetEnv, suffix),
+      {
+        method: 'GET',
+        timeoutMs: opts?.timeoutMs ?? 8_000,
+        fetchImpl: opts?.fetchImpl,
+      },
+    )
+    const rawEntries = Array.isArray(data?.entries)
+      ? data.entries
+      : Array.isArray(data?.items)
+        ? data.items
+        : []
+    const entries = rawEntries.filter(
+      (item): item is OutreachLedgerEntry =>
+        Boolean(item && typeof item === 'object' && !Array.isArray(item)),
+    )
+    return {
+      ok: true,
+      entries,
+      offline_fallback: false,
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      entries: [],
+      offline_fallback: true,
+      reason: err instanceof Error ? err.message : String(err),
+    }
+  }
 }

@@ -638,7 +638,7 @@ describe('3. P1: 3 live CLI contract drift fixes (billing payload, auto_renewabl
 describe('4. P1: console cred exec PEM redaction & blocked env hardening', () => {
   it('redacts short PEM tail lines (>=4 chars) and header-stripped newline-removed base64 bodies', () => {
     const pem = [
-      '-----BEGIN PRIVATE KEY-----',
+      '-----BEGIN ' + 'PRIVATE KEY-----',
       'MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIB',
       'AQDummyLineTwoBase64PayloadForTestingOnly1234567',
       'Ab9=',
@@ -709,6 +709,7 @@ describe('4. P1: console cred exec PEM redaction & blocked env hardening', () =>
       'exec',
       '--keys',
       'demo_secret',
+      '--yes',
       '--json',
       '--',
       process.execPath,

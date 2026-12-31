@@ -1376,7 +1376,13 @@ export class SqlCreditsLedgerStore implements CreditsLedgerStore {
       const batchRes = await this.db.batch(batchStmts)
       const transitionRes = batchRes[split.length]
       if (!transitionRes || transitionRes.changes === 0) {
-        const latest = (await this.getReservation(operationId))!
+        const latest = await this.getReservation(operationId)
+        if (!latest || latest.status !== 'settled') {
+          throw new AisaasError(
+            'VALIDATION_ERROR',
+            `Cannot commit credit reservation "${operationId}" because its status is "${latest?.status ?? 'missing'}" (expected "reserved" or "settled")`,
+          )
+        }
         const bal = await this.getBalance(current.accountId, nowMs)
         const s = latest.settledAmount ?? latest.amount
         return {
@@ -1396,7 +1402,13 @@ export class SqlCreditsLedgerStore implements CreditsLedgerStore {
       )
 
       if (transition.changes === 0) {
-        const latest = (await this.getReservation(operationId))!
+        const latest = await this.getReservation(operationId)
+        if (!latest || latest.status !== 'settled') {
+          throw new AisaasError(
+            'VALIDATION_ERROR',
+            `Cannot commit credit reservation "${operationId}" because its status is "${latest?.status ?? 'missing'}" (expected "reserved" or "settled")`,
+          )
+        }
         const bal = await this.getBalance(current.accountId, nowMs)
         const s = latest.settledAmount ?? latest.amount
         return {
@@ -1552,8 +1564,10 @@ export class SqlCreditsLedgerStore implements CreditsLedgerStore {
       const upd = await this.db.run(
         `UPDATE ${this.grantsTable}
          SET remaining_amount = remaining_amount - ?
-         WHERE grant_id = ? AND remaining_amount >= ?`,
-        [unused, g.grantId, unused],
+         WHERE grant_id = ?
+           AND remaining_amount >= ?
+           AND (remaining_amount - reserved_amount) >= ?`,
+        [unused, g.grantId, unused, unused],
       )
       if (upd.changes === 0) continue
 
@@ -1683,16 +1697,42 @@ export class SqlCreditsLedgerStore implements CreditsLedgerStore {
     const nowMs = Math.floor(input.nowMs)
     const entryId = `clawback:${eventId}`
 
-    const existing = await this.db.first<SqlLedgerRow>(
-      `SELECT * FROM ${this.ledgerTable} WHERE entry_id = ?`,
-      [entryId],
+    // Atomically claim the idempotent clawback ledger entry BEFORE mutating grants
+    // so concurrent webhook deliveries for the same eventId cannot double-clawback.
+    const claimRes = await this.db.run(
+      this.insertIgnoreSql(
+        this.ledgerTable,
+        'entry_id, account_id, grant_id, operation_id, entry_type, delta, balance_after, feature, model_id, cost_usd, metadata_json, created_at_ms',
+      ),
+      [
+        entryId,
+        accountId,
+        null,
+        null,
+        'clawback',
+        0,
+        0,
+        null,
+        null,
+        null,
+        JSON.stringify({
+          status: 'in_progress',
+          sourceRef,
+          ...(input.reason ? { reason: input.reason } : {}),
+        }),
+        nowMs,
+      ],
     )
-    if (existing) {
-      const meta = parseJsonObject(existing.metadata_json)
+    if (claimRes.changes === 0) {
+      const existing = await this.db.first<SqlLedgerRow>(
+        `SELECT * FROM ${this.ledgerTable} WHERE entry_id = ?`,
+        [entryId],
+      )
+      const meta = parseJsonObject(existing?.metadata_json)
       const bal = await this.getBalance(accountId, nowMs)
       return {
         alreadyProcessed: true,
-        clawedBack: Math.abs(Number(existing.delta)),
+        clawedBack: existing ? Math.abs(Number(existing.delta)) : 0,
         unrecoveredShortfall: Number(meta?.unrecoveredShortfall ?? 0),
         affectedGrantIds: Array.isArray(meta?.affectedGrantIds)
           ? (meta.affectedGrantIds as string[])
@@ -1701,82 +1741,94 @@ export class SqlCreditsLedgerStore implements CreditsLedgerStore {
       }
     }
 
-    const rows = await this.db.query<SqlGrantRow>(
-      `SELECT * FROM ${this.grantsTable}
-       WHERE account_id = ? AND source_ref = ? AND revoked_at_ms IS NULL
-       ORDER BY created_at_ms DESC`,
-      [accountId, sourceRef],
-    )
-    let grants = rows.map(hydrateGrant)
-    const totalInitial = grants.reduce((sum, g) => sum + g.initialAmount, 0)
-    const targetAmount =
-      input.amount !== undefined
-        ? Math.max(0, Math.floor(input.amount))
-        : totalInitial
-
-    // If available spendable balance on matching grants is insufficient because credits are locked
-    // in unsettled `reserved` holds, revoke those active holds first so clawback recovers them!
-    const initialSpendable = grants.reduce(
-      (sum, g) => sum + Math.max(0, g.remainingAmount - g.reservedAmount),
-      0,
-    )
+    let clawedBack = 0
+    let targetAmount = 0
+    const affectedGrantIds: string[] = []
     const revokedReservationIds: string[] = []
-    if (initialSpendable < targetAmount && grants.some((g) => g.reservedAmount > 0)) {
-      const targetGrantIdSet = new Set(grants.map((g) => g.grantId))
-      const activeResRows = await this.db.query<SqlReservationRow>(
-        `SELECT * FROM ${this.reservationsTable}
-         WHERE account_id = ? AND status = 'reserved'
+    try {
+      const rows = await this.db.query<SqlGrantRow>(
+        `SELECT * FROM ${this.grantsTable}
+         WHERE account_id = ? AND source_ref = ? AND revoked_at_ms IS NULL
          ORDER BY created_at_ms DESC`,
-        [accountId],
+        [accountId, sourceRef],
       )
-      for (const rRow of activeResRows) {
-        const resObj = hydrateReservation(rRow)
-        if (resObj.allocations.some((a) => targetGrantIdSet.has(a.grantId))) {
-          await this.releaseAtomic(resObj.operationId, nowMs, 'revoked_by_refund_clawback')
-          revokedReservationIds.push(resObj.operationId)
+      let grants = rows.map(hydrateGrant)
+      const totalInitial = grants.reduce((sum, g) => sum + g.initialAmount, 0)
+      targetAmount =
+        input.amount !== undefined
+          ? Math.max(0, Math.floor(input.amount))
+          : totalInitial
+
+      // If available spendable balance on matching grants is insufficient because credits are locked
+      // in unsettled `reserved` holds, revoke those active holds first so clawback recovers them!
+      const initialSpendable = grants.reduce(
+        (sum, g) => sum + Math.max(0, g.remainingAmount - g.reservedAmount),
+        0,
+      )
+      if (initialSpendable < targetAmount && grants.some((g) => g.reservedAmount > 0)) {
+        const targetGrantIdSet = new Set(grants.map((g) => g.grantId))
+        const activeResRows = await this.db.query<SqlReservationRow>(
+          `SELECT * FROM ${this.reservationsTable}
+           WHERE account_id = ? AND status = 'reserved'
+           ORDER BY created_at_ms DESC`,
+          [accountId],
+        )
+        for (const rRow of activeResRows) {
+          const resObj = hydrateReservation(rRow)
+          if (resObj.allocations.some((a) => targetGrantIdSet.has(a.grantId))) {
+            await this.releaseAtomic(resObj.operationId, nowMs, 'revoked_by_refund_clawback')
+            revokedReservationIds.push(resObj.operationId)
+          }
+        }
+        if (revokedReservationIds.length > 0) {
+          const refreshedRows = await this.db.query<SqlGrantRow>(
+            `SELECT * FROM ${this.grantsTable}
+             WHERE account_id = ? AND source_ref = ? AND revoked_at_ms IS NULL
+             ORDER BY created_at_ms DESC`,
+            [accountId, sourceRef],
+          )
+          grants = refreshedRows.map(hydrateGrant)
         }
       }
-      if (revokedReservationIds.length > 0) {
-        const refreshedRows = await this.db.query<SqlGrantRow>(
-          `SELECT * FROM ${this.grantsTable}
-           WHERE account_id = ? AND source_ref = ? AND revoked_at_ms IS NULL
-           ORDER BY created_at_ms DESC`,
-          [accountId, sourceRef],
-        )
-        grants = refreshedRows.map(hydrateGrant)
-      }
-    }
 
-    let remainingToClaw = targetAmount
-    let clawedBack = 0
-    const affectedGrantIds: string[] = []
+      let remainingToClaw = targetAmount
 
-    for (const g of grants) {
-      if (remainingToClaw <= 0) break
-      const spendable = Math.max(0, g.remainingAmount - g.reservedAmount)
-      const take = Math.min(spendable, remainingToClaw)
-      const isFullGrantRevoke = input.amount === undefined
+      for (const g of grants) {
+        if (remainingToClaw <= 0) break
+        const spendable = Math.max(0, g.remainingAmount - g.reservedAmount)
+        const take = Math.min(spendable, remainingToClaw)
+        const isFullGrantRevoke = input.amount === undefined
 
-      if (take > 0) {
-        const upd = await this.db.run(
-          `UPDATE ${this.grantsTable}
-           SET remaining_amount = remaining_amount - ?,
-               revoked_at_ms = CASE WHEN ? = 1 THEN ? ELSE revoked_at_ms END
-           WHERE grant_id = ? AND (remaining_amount - reserved_amount) >= ?`,
-          [take, isFullGrantRevoke ? 1 : 0, nowMs, g.grantId, take],
-        )
-        if (upd.changes > 0) {
-          clawedBack += take
-          remainingToClaw -= take
+        if (take > 0) {
+          const upd = await this.db.run(
+            `UPDATE ${this.grantsTable}
+             SET remaining_amount = remaining_amount - ?,
+                 revoked_at_ms = CASE WHEN ? = 1 THEN ? ELSE revoked_at_ms END
+             WHERE grant_id = ? AND (remaining_amount - reserved_amount) >= ?`,
+            [take, isFullGrantRevoke ? 1 : 0, nowMs, g.grantId, take],
+          )
+          if (upd.changes > 0) {
+            clawedBack += take
+            remainingToClaw -= take
+            affectedGrantIds.push(g.grantId)
+          }
+        } else if (isFullGrantRevoke) {
+          await this.db.run(
+            `UPDATE ${this.grantsTable} SET revoked_at_ms = ? WHERE grant_id = ? AND revoked_at_ms IS NULL`,
+            [nowMs, g.grantId],
+          )
           affectedGrantIds.push(g.grantId)
         }
-      } else if (isFullGrantRevoke) {
-        await this.db.run(
-          `UPDATE ${this.grantsTable} SET revoked_at_ms = ? WHERE grant_id = ? AND revoked_at_ms IS NULL`,
-          [nowMs, g.grantId],
-        )
-        affectedGrantIds.push(g.grantId)
       }
+    } catch (err) {
+      if (clawedBack === 0 && affectedGrantIds.length === 0) {
+        try {
+          await this.db.run(`DELETE FROM ${this.ledgerTable} WHERE entry_id = ?`, [entryId])
+        } catch {
+          // best-effort cleanup of unclaimed placeholder
+        }
+      }
+      throw err
     }
 
     const unrecoveredShortfall = Math.max(0, targetAmount - clawedBack)
@@ -1785,21 +1837,13 @@ export class SqlCreditsLedgerStore implements CreditsLedgerStore {
       unrecoveredShortfall > 0 ? `clawback_shortfall:${eventId}` : null
 
     await this.db.run(
-      this.insertIgnoreSql(
-        this.ledgerTable,
-        'entry_id, account_id, grant_id, operation_id, entry_type, delta, balance_after, feature, model_id, cost_usd, metadata_json, created_at_ms',
-      ),
+      `UPDATE ${this.ledgerTable}
+       SET grant_id = ?, delta = ?, balance_after = ?, metadata_json = ?
+       WHERE entry_id = ?`,
       [
-        entryId,
-        accountId,
         affectedGrantIds[0] ?? null,
-        null,
-        'clawback',
         -clawedBack,
         bal.available,
-        null,
-        null,
-        null,
         JSON.stringify({
           sourceRef,
           targetAmount,
@@ -1811,7 +1855,7 @@ export class SqlCreditsLedgerStore implements CreditsLedgerStore {
           ...(input.reason ? { reason: input.reason } : {}),
           ...(input.metadata ?? {}),
         }),
-        nowMs,
+        entryId,
       ],
     )
 
@@ -3459,7 +3503,7 @@ export async function resolvePlanAQuotaOrCredits(
   const cost = Math.max(1, Math.floor(input.cost))
   const operationId =
     input.operationId?.trim() ||
-    `op_${input.action}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
+    `op_${input.action}_${crypto.randomUUID().replace(/-/g, '')}`
   try {
     const reservation = await input.ledger.reserve({
       operationId,
@@ -3570,17 +3614,7 @@ export async function withCreditReservation<T>(
 }
 
 const FREE_PLAN_SLUGS = new Set(['', 'free', 'anon', 'anonymous', 'guest', 'none'])
-const INACTIVE_SUBSCRIPTION_STATUSES = new Set([
-  'canceled',
-  'cancelled',
-  'expired',
-  'revoked',
-  'unpaid',
-  'past_due',
-  'paused',
-  'incomplete',
-  'incomplete_expired',
-])
+const ACTIVE_SUBSCRIPTION_STATUSES = new Set(['active', 'trialing'])
 
 export interface PaidQuotaBypassInput {
   /** Paid/Pro flag from account record (boolean or SQLite 0/1 integer). */
@@ -3602,8 +3636,8 @@ export interface PaidQuotaBypassInput {
 /**
  * Immediate post-upgrade / paid-entitlement quota bypass predicate (`mem-5b5d67d074a1`).
  * Ensures upgraded subscribers, active pass holders, and users with spendable credit packs
- * immediately bypass free daily/anonymous caps while preventing canceled/expired subscriptions
- * from retaining stale bypasses.
+ * immediately bypass free daily/anonymous caps while strictly allowlisting subscription
+ * statuses (`active` | `trialing`) whenever a non-empty status is present.
  */
 export function hasPaidQuotaBypass(input: PaidQuotaBypassInput | null | undefined): boolean {
   if (!input) return false
@@ -3628,12 +3662,12 @@ export function hasPaidQuotaBypass(input: PaidQuotaBypassInput | null | undefine
     typeof input.subscriptionStatus === 'string'
       ? input.subscriptionStatus.trim().toLowerCase()
       : ''
-  if (status && INACTIVE_SUBSCRIPTION_STATUSES.has(status)) {
-    return false
-  }
-
   const normalizedPlan = typeof input.plan === 'string' ? input.plan.trim().toLowerCase() : ''
-  if (status === 'active' || status === 'trialing') {
+
+  if (status) {
+    if (!ACTIVE_SUBSCRIPTION_STATUSES.has(status)) {
+      return false
+    }
     return normalizedPlan ? !FREE_PLAN_SLUGS.has(normalizedPlan) : true
   }
 

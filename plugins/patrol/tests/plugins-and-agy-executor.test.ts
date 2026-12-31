@@ -307,7 +307,7 @@ function makeSampleActionItem(overrides: Partial<ControlActionItem> = {}): Contr
       loop_id: 'L1_saas_qa_repair',
       required_role: 'inspector',
       action_kind: 'diagnose',
-      smoke_url: 'https://aisaas-demo-sandbox.convee-cn.workers.dev',
+      smoke_url: 'https://aisaas-demo-sandbox.example-account.workers.dev',
     },
     ...overrides,
   }
@@ -1048,12 +1048,12 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
       agents: [
         {
           agent_id: 'agy-insp-1',
-          runner_id: 'netcup-01',
+          runner_id: 'runner-01',
           runtime: 'workspace-cli',
           model_profile_id: 'gemini-2.5-pro',
           model_family: 'gemini',
           roles: ['inspector', 'triage'],
-          quota_group_id: 'agy_netcup_account',
+          quota_group_id: 'agy_runner_account',
           slots: 2,
           active_leases: 0,
           busy_state: 'idle',
@@ -1064,12 +1064,12 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
         },
         {
           agent_id: 'agy-rep-1',
-          runner_id: 'netcup-01',
+          runner_id: 'runner-01',
           runtime: 'workspace-cli',
           model_profile_id: 'gemini-2.5-pro',
           model_family: 'gemini',
           roles: ['inspector', 'repairer'],
-          quota_group_id: 'agy_netcup_account',
+          quota_group_id: 'agy_runner_account',
           slots: 1,
           active_leases: 1,
           busy_state: 'full',
@@ -1078,7 +1078,7 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
         },
         {
           agent_id: 'agy-drain-1',
-          runner_id: 'netcup-01',
+          runner_id: 'runner-01',
           runtime: 'workspace-cli',
           model_profile_id: 'gemini-2.5-pro',
           model_family: 'gemini',
@@ -1092,12 +1092,12 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
         },
         {
           agent_id: 'agy-off-1',
-          runner_id: 'netcup-01',
+          runner_id: 'runner-01',
           runtime: 'workspace-cli',
           model_profile_id: 'gemini-2.5-pro',
           model_family: 'gemini',
           roles: [],
-          quota_group_id: 'agy_netcup_account',
+          quota_group_id: 'agy_runner_account',
           slots: 1,
           active_leases: 0,
           busy_state: 'idle',
@@ -1107,7 +1107,7 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
       ],
       quotaGroups: [
         {
-          quota_group_id: 'agy_netcup_account',
+          quota_group_id: 'agy_runner_account',
           max_parallel: 3,
           active_count: 1,
           rpm_limit: null,
@@ -1148,7 +1148,7 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
           offline: 0,
           other: 0,
           agents: ['agy-insp-1', 'agy-rep-1'],
-          quota_groups: ['agy_netcup_account'],
+          quota_groups: ['agy_runner_account'],
         },
         {
           role: 'repairer',
@@ -1161,7 +1161,7 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
           offline: 0,
           other: 0,
           agents: ['agy-rep-1', 'agy-drain-1'],
-          quota_groups: ['agy_netcup_account', 'agy_backup_account'],
+          quota_groups: ['agy_runner_account', 'agy_backup_account'],
         },
         {
           role: 'triage',
@@ -1174,7 +1174,7 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
           offline: 0,
           other: 0,
           agents: ['agy-insp-1'],
-          quota_groups: ['agy_netcup_account'],
+          quota_groups: ['agy_runner_account'],
         },
         {
           role: 'unassigned',
@@ -1187,7 +1187,7 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
           offline: 1,
           other: 0,
           agents: ['agy-off-1'],
-          quota_groups: ['agy_netcup_account'],
+          quota_groups: ['agy_runner_account'],
         },
       ])
 
@@ -1217,7 +1217,7 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
       expect(drained).toEqual({
         ok: true,
         agent_id: 'agy-insp-1',
-        runner_id: 'netcup-01',
+        runner_id: 'runner-01',
         previous_status: 'online',
         status: 'draining',
         synced: true,
@@ -1228,10 +1228,10 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
         quota_groups: Array<Record<string, unknown>>
         instances: Array<Record<string, unknown>>
       }
-      expect(drainSnap.runner_id).toBe('netcup-01')
+      expect(drainSnap.runner_id).toBe('runner-01')
       expect(drainSnap.quota_groups).toEqual([
         {
-          quota_group_id: 'agy_netcup_account',
+          quota_group_id: 'agy_runner_account',
           max_parallel: 3,
           active_count: 1,
           daily_budget_usd: 25,
@@ -1248,12 +1248,12 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
       expect(drainSnap.instances).toHaveLength(4)
       expect(drainSnap.instances.find((i) => i.agent_id === 'agy-insp-1')).toEqual({
         agent_id: 'agy-insp-1',
-        runner_id: 'netcup-01',
+        runner_id: 'runner-01',
         runtime: 'workspace-cli',
         model_profile_id: 'gemini-2.5-pro',
         model_family: 'gemini',
         roles: ['inspector', 'triage'],
-        quota_group_id: 'agy_netcup_account',
+        quota_group_id: 'agy_runner_account',
         slots: 2,
         active_leases: 0,
         status: 'draining',
@@ -1275,7 +1275,7 @@ describe('Unified patrol v2.0.1 CLI plugin execute() routes across all 23 comman
       expect(enabled).toEqual({
         ok: true,
         agent_id: 'agy-insp-1',
-        runner_id: 'netcup-01',
+        runner_id: 'runner-01',
         previous_status: 'draining',
         status: 'online',
         synced: true,
@@ -1475,7 +1475,7 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
     expect(fromFlag.executor).toBe('agy')
     expect(fromFlag.agentsConfigPath).toBe('/tmp/custom-agents.yaml')
 
-    // Production netcup systemd invocation compatibility (--project, --dashboard-url, --env-file)
+    // Production runner systemd invocation compatibility (--project, --dashboard-url, --env-file)
     const systemdArgs = parseDaemonCliArgs(
       [
         '--interval',
@@ -1741,7 +1741,7 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
       const summary = await runDaemonTick({
         client,
         runnerId: 'runner-agy-test',
-        smokeUrl: 'https://aisaas-demo-sandbox.convee-cn.workers.dev',
+        smokeUrl: 'https://aisaas-demo-sandbox.example-account.workers.dev',
         autonomy: 'A2',
         executor: 'agy',
         env: 'sandbox',
@@ -1799,13 +1799,13 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
     }
   })
 
-  it('resolveAgyAgentConfig & buildAgyDaemonInvocation parse array-style model_profiles, cli_args, tier, and binary from netcup agents.yaml', () => {
+  it('resolveAgyAgentConfig & buildAgyDaemonInvocation parse array-style model_profiles, cli_args, tier, and binary from runner agents.yaml', () => {
     const dir = makeTempDir()
-    const yamlPath = join(dir, 'netcup-agents.yaml')
+    const yamlPath = join(dir, 'runner-agents.yaml')
     writeFileSync(
       yamlPath,
       [
-        'runner_id: netcup-01',
+        'runner_id: runner-01',
         'binary: /usr/local/bin/agy',
         'model_profiles:',
         '  - model_profile_id: gemini-helium-low',
@@ -1829,16 +1829,16 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
         '    cli_args: ["--model", "gemini-4-neon-high", "--effort", "high", "--output-format", "json"]',
         '    tier: flagship',
         'instances:',
-        '  - agent_id: netcup-agy-triage-01',
+        '  - agent_id: runner-agy-triage-01',
         '    model_profile_id: gemini-helium-low',
         '    roles: [triage, growth-analyst]',
-        '  - agent_id: netcup-agy-coder-carbon-01',
+        '  - agent_id: runner-agy-coder-carbon-01',
         '    model_profile_id: gemini-4-carbon-high',
         '    roles: [builder, repairer]',
-        '  - agent_id: netcup-agy-judge-neon-01',
+        '  - agent_id: runner-agy-judge-neon-01',
         '    model_profile_id: gemini-4-neon-high',
         '    roles: [planner, diagnostician, reviewer]',
-        '  - agent_id: netcup-agy-visual-01',
+        '  - agent_id: runner-agy-visual-01',
         '    model_profile_id: gemini-4-carbon-medium',
         '    roles: [inspector]',
       ].join('\n'),
@@ -1853,7 +1853,7 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
     expect(inspInv.allowed).toBe(true)
     if (!inspInv.allowed) return
     expect(inspInv.command).toBe('/usr/local/bin/agy')
-    expect(inspInv.agent_id).toBe('netcup-agy-visual-01')
+    expect(inspInv.agent_id).toBe('runner-agy-visual-01')
     expect(inspInv.model).toBe('gemini-4-carbon-medium')
     expect(inspInv.effort).toBe('medium')
 
@@ -1864,7 +1864,7 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
     })
     expect(repairInv.allowed).toBe(true)
     if (!repairInv.allowed) return
-    expect(repairInv.agent_id).toBe('netcup-agy-coder-carbon-01')
+    expect(repairInv.agent_id).toBe('runner-agy-coder-carbon-01')
     expect(repairInv.model).toBe('gemini-4-carbon-high')
     expect(repairInv.effort).toBe('high')
 
@@ -1875,7 +1875,7 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
     })
     expect(triageInv.allowed).toBe(true)
     if (!triageInv.allowed) return
-    expect(triageInv.agent_id).toBe('netcup-agy-triage-01')
+    expect(triageInv.agent_id).toBe('runner-agy-triage-01')
     expect(triageInv.model).toBe('gemini-helium-low')
     expect(triageInv.effort).toBe('low')
   })
@@ -1969,8 +1969,8 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
       const client = new DashboardHttpClient({ baseUrl: mock.baseUrl, token: 'tok' })
       const summary = await runDaemonTick({
         client,
-        runnerId: 'netcup-01',
-        smokeUrl: 'https://aisaas-demo-sandbox.convee-cn.workers.dev',
+        runnerId: 'runner-01',
+        smokeUrl: 'https://aisaas-demo-sandbox.example-account.workers.dev',
         autonomy: 'A2',
         executor: 'agy',
         env: 'sandbox',
@@ -1997,13 +1997,13 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
   it('buildAgentsSnapshotFromYaml preserves declared quota_groups array/map without creating spurious qg-<runner_id>', async () => {
     const fixedTs = '2026-12-20T08:15:00.000Z'
 
-    // 1. quota_groups as array (netcup agents.yaml format) + instance-level override
+    // 1. quota_groups as array (runner agents.yaml format) + instance-level override
     const fromArray = buildAgentsSnapshotFromYaml(
       {
-        runner_id: 'netcup-01',
+        runner_id: 'runner-01',
         quota_groups: [
           {
-            quota_group_id: 'agy_netcup_account',
+            quota_group_id: 'agy_runner_account',
             max_parallel: 3,
             daily_budget_usd: 25,
             rpm_limit: 60,
@@ -2032,15 +2032,15 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
           },
         ],
       },
-      'netcup-01',
+      'runner-01',
       fixedTs,
     )
 
     expect(fromArray).not.toBeNull()
-    expect(fromArray!.runner_id).toBe('netcup-01')
+    expect(fromArray!.runner_id).toBe('runner-01')
     expect(fromArray!.quota_groups).toEqual([
       {
-        quota_group_id: 'agy_netcup_account',
+        quota_group_id: 'agy_runner_account',
         max_parallel: 3,
         active_count: 1,
         rpm_limit: 60,
@@ -2055,9 +2055,9 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
         cooldown_until: null,
       },
     ])
-    // Must NEVER emit spurious qg-netcup-01!
-    expect(fromArray!.quota_groups!.map((q) => q.quota_group_id)).not.toContain('qg-netcup-01')
-    expect(fromArray!.instances![0]?.quota_group_id).toBe('agy_netcup_account')
+    // Must NEVER emit spurious qg-runner-01!
+    expect(fromArray!.quota_groups!.map((q) => q.quota_group_id)).not.toContain('qg-runner-01')
+    expect(fromArray!.instances![0]?.quota_group_id).toBe('agy_runner_account')
     expect(fromArray!.instances![1]?.quota_group_id).toBe('agy_overflow')
 
     // 2. quota_groups as map + instances array
@@ -2104,16 +2104,16 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
     writeFileSync(
       yamlPath,
       [
-        'runner_id: netcup-01',
+        'runner_id: runner-01',
         'quota_groups:',
-        '  - quota_group_id: agy_netcup_account',
+        '  - quota_group_id: agy_runner_account',
         '    max_parallel: 3',
         '    daily_budget_usd: 25',
         'instances:',
         '  - agent_id: agy-inspector-01',
         '    model_profile_id: gemini-2.5-pro',
         '    roles: [inspector, triage]',
-        '    quota_group_id: agy_netcup_account',
+        '    quota_group_id: agy_runner_account',
         '    slots: 2',
       ].join('\n'),
       'utf8',
@@ -2123,8 +2123,8 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
       const client = new DashboardHttpClient({ baseUrl: mock.baseUrl, token: 'tok' })
       const summary = await runDaemonTick({
         client,
-        runnerId: 'netcup-01',
-        smokeUrl: 'https://aisaas-demo-sandbox.convee-cn.workers.dev',
+        runnerId: 'runner-01',
+        smokeUrl: 'https://aisaas-demo-sandbox.example-account.workers.dev',
         autonomy: 'A1',
         executor: 'agy',
         env: 'sandbox',
@@ -2139,17 +2139,17 @@ describe('cli-daemon agy CLI subprocess executor & A1-A4 safety guards', () => {
         quota_groups: Array<{ quota_group_id: string; max_parallel: number; daily_budget_usd?: number }>
         instances: Array<{ agent_id: string; quota_group_id: string }>
       }
-      expect(pushed.runner_id).toBe('netcup-01')
+      expect(pushed.runner_id).toBe('runner-01')
       expect(pushed.quota_groups).toHaveLength(1)
       expect(pushed.quota_groups[0]).toMatchObject({
-        quota_group_id: 'agy_netcup_account',
+        quota_group_id: 'agy_runner_account',
         max_parallel: 3,
         daily_budget_usd: 25,
       })
       expect(pushed.instances).toHaveLength(1)
       expect(pushed.instances[0]).toMatchObject({
         agent_id: 'agy-inspector-01',
-        quota_group_id: 'agy_netcup_account',
+        quota_group_id: 'agy_runner_account',
       })
     } finally {
       await mock.close()

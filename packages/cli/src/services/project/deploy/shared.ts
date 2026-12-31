@@ -1,5 +1,7 @@
-import { existsSync, readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { createHmac, timingSafeEqual } from 'node:crypto'
+import { existsSync, lstatSync, readFileSync } from 'node:fs'
+import { homedir, userInfo } from 'node:os'
+import { join, resolve } from 'node:path'
 import { ReleaseRecordSchema, type ReleaseRecord, type TargetEnv } from '@aisaaskit/contracts'
 import { writeFileAtomicSecure } from '../../../core/atomic-fs.js'
 import {
@@ -243,11 +245,76 @@ export function validateProductionApprovalToken(
 }
 
 const PROTECTED_CONTROLLED_DEPLOY_PROJECTS = new Set(['_platform', '_console'])
+const HOST_2PC_SIGNATURE_MAX_SKEW_MS = 10 * 60 * 1000
+const MIN_HOST_2PC_KEY_BYTES = 16
+
+/**
+ * Resolves the trusted OS-level home directory for the current process user,
+ * ignoring caller-controlled `process.env.HOME` overrides on POSIX hosts.
+ */
+export function resolveDefaultHost2pcKeyFilePath(): string {
+  let realHome = ''
+  try {
+    realHome = userInfo().homedir?.trim() || ''
+  } catch {
+    realHome = ''
+  }
+  if (!realHome) {
+    realHome = homedir()
+  }
+  return join(realHome, '.config', 'aisaas', 'host-2pc.key')
+}
+
+/**
+ * Reads the Host 2PC HMAC signing secret exclusively from a trusted host-local key file.
+ * NEVER reads caller-controllable process.env variables (such as AISAAS_APPROVAL_SIGNING_SECRET),
+ * preventing a prompt-injected child process from self-signing production deploy approvals.
+ */
+export function resolveHost2pcSigningSecret(opts?: { hostKeyFilePath?: string }): string | null {
+  const keyPath = opts?.hostKeyFilePath?.trim() || resolveDefaultHost2pcKeyFilePath()
+  if (!keyPath || !existsSync(keyPath)) return null
+  try {
+    const lst = lstatSync(keyPath)
+    if (!lst.isFile() || lst.isSymbolicLink()) return null
+    const raw = readFileSync(keyPath, 'utf8').trim()
+    if (raw.length < MIN_HOST_2PC_KEY_BYTES) return null
+    return raw
+  } catch {
+    return null
+  }
+}
+
+export function signControlledHost2pcProductionContext(
+  input: {
+    autonomy: 'A3'
+    projectId: string
+    ticketId: string
+    leaseId: string
+    lockKey: string
+    fencingToken: number
+    issuedAtMs?: number
+  },
+  secret: string,
+): { signature: string; issuedAt: string } {
+  const issuedAt = String(Math.floor(input.issuedAtMs ?? Date.now()))
+  const payload = [
+    'v1',
+    input.autonomy,
+    input.projectId.trim(),
+    input.ticketId.trim(),
+    input.leaseId.trim(),
+    input.lockKey.trim(),
+    String(input.fencingToken),
+    issuedAt,
+  ].join('|')
+  const signature = createHmac('sha256', secret).update(payload, 'utf8').digest('hex')
+  return { signature, issuedAt }
+}
 
 export type ControlledHost2pcProductionContextValidation =
   | {
       ok: true
-      autonomy: 'A2' | 'A3'
+      autonomy: 'A3'
       projectId: string
       ticketId: string
       leaseId: string
@@ -261,15 +328,21 @@ export type ControlledHost2pcProductionContextValidation =
 
 /**
  * Validates whether a production deploy push is running inside the Patrol Daemon's
- * controlled Host 2PC runner for an explicitly authorized A2/A3 non-protected site,
- * holding an active Console cloud deploy lock.
+ * controlled Host 2PC runner for an explicitly authorized A3 non-protected site,
+ * holding an active Console cloud deploy lock AND a valid HMAC-SHA256 host approval
+ * signature (or valid explicit `AISAAS_DEPLOY_APPROVAL_TOKEN`).
  *
- * Protected projects (`_console`, `_platform`, `_*`), A1/A4 levels, read-only execution mode,
- * or missing/mismatched deploy locks are ALWAYS rejected.
+ * Protected projects (`_console`, `_platform`, `_*`), A1/A2/A4 levels, read-only execution mode,
+ * unsigned/forged env contexts, or missing/mismatched deploy locks are ALWAYS rejected.
  */
 export function validateControlledHost2pcProductionContext(
   envVars: NodeJS.ProcessEnv,
-  target: { env: TargetEnv; projectId?: string | null },
+  target: {
+    env: TargetEnv
+    projectId?: string | null
+    nowMs?: number
+    hostKeyFilePath?: string
+  },
 ): ControlledHost2pcProductionContextValidation {
   if (target.env !== 'production') {
     return { ok: false, reason: 'not_production_env' }
@@ -281,7 +354,7 @@ export function validateControlledHost2pcProductionContext(
     return { ok: false, reason: 'read_only_execution_mode_forbidden' }
   }
   const autonomy = (envVars.AISAAS_HOST_2PC_AUTONOMY ?? '').trim().toUpperCase()
-  if (autonomy !== 'A2' && autonomy !== 'A3') {
+  if (autonomy !== 'A3') {
     return { ok: false, reason: `unsupported_autonomy_level:${autonomy || 'missing'}` }
   }
   const ctxProjectId = (envVars.AISAAS_HOST_2PC_PROJECT_ID ?? '').trim()
@@ -320,9 +393,49 @@ export function validateControlledHost2pcProductionContext(
   if (!ticketId) {
     return { ok: false, reason: 'missing_ticket_id' }
   }
+
+  // Cryptographic anti-forgery verification: either a valid explicit production approval token
+  // OR a fresh HMAC-SHA256 signature minted by the trusted Patrol host process.
+  const explicitApproval = validateProductionApprovalToken(envVars.AISAAS_DEPLOY_APPROVAL_TOKEN)
+  if (!explicitApproval.ok) {
+    const providedSig = (envVars.AISAAS_HOST_2PC_SIGNATURE ?? '').trim().toLowerCase()
+    const issuedAtRaw = (envVars.AISAAS_HOST_2PC_ISSUED_AT ?? '').trim()
+    if (!providedSig || !/^[0-9a-f]{64}$/.test(providedSig) || !/^\d+$/.test(issuedAtRaw)) {
+      return { ok: false, reason: 'missing_or_malformed_host_2pc_signature' }
+    }
+    const issuedAtMs = Number(issuedAtRaw)
+    const nowMs = target.nowMs ?? Date.now()
+    if (!Number.isFinite(issuedAtMs) || Math.abs(nowMs - issuedAtMs) > HOST_2PC_SIGNATURE_MAX_SKEW_MS) {
+      return { ok: false, reason: 'expired_host_2pc_signature' }
+    }
+    const signingSecret = resolveHost2pcSigningSecret({
+      hostKeyFilePath: target.hostKeyFilePath,
+    })
+    if (!signingSecret) {
+      return { ok: false, reason: 'missing_host_2pc_key_file' }
+    }
+    const expected = signControlledHost2pcProductionContext(
+      {
+        autonomy: 'A3',
+        projectId: ctxProjectId,
+        ticketId,
+        leaseId,
+        lockKey,
+        fencingToken,
+        issuedAtMs,
+      },
+      signingSecret,
+    ).signature
+    const sigBuf = Buffer.from(providedSig, 'hex')
+    const expBuf = Buffer.from(expected, 'hex')
+    if (sigBuf.length !== expBuf.length || !timingSafeEqual(sigBuf, expBuf)) {
+      return { ok: false, reason: 'invalid_host_2pc_signature' }
+    }
+  }
+
   return {
     ok: true,
-    autonomy,
+    autonomy: 'A3',
     projectId: ctxProjectId,
     ticketId,
     leaseId,

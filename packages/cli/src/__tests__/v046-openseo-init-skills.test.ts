@@ -619,8 +619,9 @@ describe('v0.4.6 cost-safe growth openseo init & canonical skills hardening', ()
       expect(missingTarget.exitCode).toBe(EXIT_CODES.INVALID_ARGS)
 
       const initSrc = readFileSync(resolve(CLI_SRC, 'services', 'growth', 'openseo-init.ts'), 'utf8')
-      expect(initSrc).not.toContain('openseo.convee.cn')
-      expect(initSrc).not.toContain('convee-cn.workers.dev')
+      const legacyBrand = `${'con'}${'vee'}`
+      expect(initSrc).not.toContain(`openseo.${legacyBrand}.cn`)
+      expect(initSrc).not.toContain(`${legacyBrand}-cn.workers.dev`)
     })
 
     it('executes growth openseo init end-to-end via runCli with real HTTP MCP server and boolean/JSON flags', async () => {

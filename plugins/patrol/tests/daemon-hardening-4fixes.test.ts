@@ -489,7 +489,7 @@ describe('Patrol Daemon 4-point hardening', () => {
       })
 
       const res = await client.pushAgentsSnapshot({
-        runner_id: 'netcup-01',
+        runner_id: 'runner-01',
         quota_groups: [{ quota_group_id: 'qg-1', max_parallel: 2 }],
         instances: [
           {

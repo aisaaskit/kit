@@ -54,7 +54,15 @@ export {
   type SanitizedPaddleError,
 } from './commerce.js'
 
-export { detectBrowserEnv, detectDeviceClass, type DeviceClass } from './browser.js'
+export {
+  buildCrossDomainHref,
+  detectBrowserEnv,
+  detectDeviceClass,
+  parseLocation,
+  type BuildCrossDomainHrefParams,
+  type DeviceClass,
+  type ParsedUrlContext,
+} from './browser.js'
 export {
   parseAckCounts,
   ISO_CURRENCY_MINOR_UNITS,
@@ -73,9 +81,14 @@ export {
   FIRST_CLASS_ATTRIBUTION_CHANNELS,
   normalizeAttributionChannel,
   resolveAttributionChannel,
+  ACQUISITION_TYPES,
+  normalizeAcquisitionType,
+  resolveAcquisitionType,
   type ParsedAckCounts,
   type AttributionChannel,
   type AttributionChannelSignals,
+  type AcquisitionType,
+  type AcquisitionTypeSignals,
   type DashboardEventForwarderOptions,
   type DashboardEventForwardResult,
   type DashboardEventForwarder,
@@ -421,6 +434,7 @@ export {
   renderShareArtifactHtml,
   extractShareAttributionFromUrl,
   buildPeerFirstValueEvent,
+  buildReportsIndexPayload,
   generateShareToken,
   hashShareToken,
   createShareArtifactStore,
@@ -434,6 +448,10 @@ export {
   type ShareArtifactMetric,
   type ShareArtifactExtractedSummary,
   type ShareArtifactBrandingOptions,
+  type ReportsIndexItem,
+  type ReportsIndexItemInput,
+  type BuildReportsIndexOptions,
+  type ReportsIndexPayload,
   type RenderShareArtifactHtmlOptions,
   type ShareArtifactDatabaseLike,
   type ShareArtifactReviewRecord,

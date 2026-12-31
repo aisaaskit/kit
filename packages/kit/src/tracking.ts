@@ -6,6 +6,7 @@ import {
   type TargetEnv,
 } from '@aisaaskit/core'
 import {
+  ACQUISITION_TYPES,
   classifyTrafficEvent,
   createDashboardEventForwarder,
   DEFAULT_BOT_USER_AGENT_PATTERNS,
@@ -13,8 +14,12 @@ import {
   FIRST_CLASS_ATTRIBUTION_CHANNELS,
   isBotUserAgent,
   isUnauthenticatedMcpHandshake,
+  normalizeAcquisitionType,
   normalizeAttributionChannel,
+  resolveAcquisitionType,
   resolveAttributionChannel,
+  type AcquisitionType,
+  type AcquisitionTypeSignals,
   type AttributionChannel,
   type AttributionChannelSignals,
   type EdgeCfMetadata,
@@ -24,12 +29,17 @@ import {
 } from './analytics.js'
 
 export {
+  ACQUISITION_TYPES,
   DEFAULT_BOT_USER_AGENT_PATTERNS,
   FIRST_CLASS_ATTRIBUTION_CHANNELS,
   isBotUserAgent,
   isUnauthenticatedMcpHandshake,
+  normalizeAcquisitionType,
   normalizeAttributionChannel,
+  resolveAcquisitionType,
   resolveAttributionChannel,
+  type AcquisitionType,
+  type AcquisitionTypeSignals,
   type AttributionChannel,
   type AttributionChannelSignals,
 }
@@ -57,6 +67,12 @@ export const CollectEventPayloadSchema = z.object({
   is_internal: z.boolean().optional(),
   utm_source: z.string().optional(),
   first_touch_utm_source: z.string().optional(),
+  utm_content: z.string().optional(),
+  placement: z.string().optional(),
+  acquisition_type: z.string().optional(),
+  first_touch_content_id: z.string().optional(),
+  ref_share_id: z.string().optional(),
+  cross_domain_vid: z.string().optional(),
   channel: z.string().optional(),
   referrer: z.string().optional(),
   props: z.record(z.unknown()).default({}),
@@ -515,7 +531,67 @@ export async function handleCollectEvents(
       eventProps.channel = normalizedItemChannel ?? resolvedChannel
     }
 
+    const rawUtmContent =
+      item.utm_content?.trim() ||
+      (typeof sanitizedProps.utm_content === 'string' ? sanitizedProps.utm_content.trim() : '') ||
+      undefined
+    const rawPlacement =
+      item.placement?.trim() ||
+      (typeof sanitizedProps.placement === 'string' ? sanitizedProps.placement.trim() : '') ||
+      undefined
+    const rawFirstTouchContentId =
+      item.first_touch_content_id?.trim() ||
+      (typeof sanitizedProps.first_touch_content_id === 'string'
+        ? sanitizedProps.first_touch_content_id.trim()
+        : '') ||
+      undefined
+    const rawRefShareId =
+      item.ref_share_id?.trim() ||
+      (typeof sanitizedProps.ref_share_id === 'string' ? sanitizedProps.ref_share_id.trim() : '') ||
+      undefined
+    const rawCrossDomainVid =
+      item.cross_domain_vid?.trim() ||
+      (typeof sanitizedProps.cross_domain_vid === 'string'
+        ? sanitizedProps.cross_domain_vid.trim()
+        : '') ||
+      undefined
+    const rawAcquisitionType =
+      item.acquisition_type?.trim() ||
+      (typeof sanitizedProps.acquisition_type === 'string'
+        ? sanitizedProps.acquisition_type.trim()
+        : '') ||
+      undefined
+    const resolvedAcquisitionType =
+      (rawAcquisitionType
+        ? normalizeAcquisitionType(rawAcquisitionType) ?? rawAcquisitionType
+        : undefined) ??
+      resolveAcquisitionType({
+        channel: item.channel,
+        utmSource: effectiveUtmSource,
+        firstTouchUtmSource: item.first_touch_utm_source,
+        utmContent: rawUtmContent,
+        placement: rawPlacement,
+        firstTouchContentId: rawFirstTouchContentId,
+        refShareId: rawRefShareId,
+        referrer: item.referrer ?? request.headers.get('referer'),
+        path: item.path,
+        eventName: item.event_name,
+        origin: request.headers.get('origin'),
+        clientHeader: request.headers.get('x-aisaas-client'),
+        isInternal,
+        props: sanitizedProps,
+      })
+
     if (db) {
+      const d1Props: Record<string, unknown> = {
+        ...eventProps,
+        ...(rawUtmContent ? { utm_content: rawUtmContent } : {}),
+        ...(rawPlacement ? { placement: rawPlacement } : {}),
+        acquisition_type: resolvedAcquisitionType,
+        ...(rawFirstTouchContentId ? { first_touch_content_id: rawFirstTouchContentId } : {}),
+        ...(rawRefShareId ? { ref_share_id: rawRefShareId } : {}),
+        ...(rawCrossDomainVid ? { cross_domain_vid: rawCrossDomainVid } : {}),
+      }
       statements.push(
         db.prepare(INSERT_EVENT_SQL).bind(
           eventId,
@@ -525,7 +601,7 @@ export async function handleCollectEvents(
           isInternal ? 1 : 0,
           traffic,
           effectiveUtmSource ?? null,
-          JSON.stringify(eventProps),
+          JSON.stringify(d1Props),
           occurredAt,
         ),
       )
@@ -550,6 +626,12 @@ export async function handleCollectEvents(
       ...(item.first_touch_utm_source
         ? { first_touch_utm_source: item.first_touch_utm_source }
         : {}),
+      ...(rawUtmContent ? { utm_content: rawUtmContent } : {}),
+      ...(rawPlacement ? { placement: rawPlacement } : {}),
+      acquisition_type: resolvedAcquisitionType,
+      ...(rawFirstTouchContentId ? { first_touch_content_id: rawFirstTouchContentId } : {}),
+      ...(rawRefShareId ? { ref_share_id: rawRefShareId } : {}),
+      ...(rawCrossDomainVid ? { cross_domain_vid: rawCrossDomainVid } : {}),
       props: eventProps,
     })
   }

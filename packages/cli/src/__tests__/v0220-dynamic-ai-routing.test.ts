@@ -206,7 +206,7 @@ describe('v0.2.20 Dashboard Dynamic AI Model Routing CLI & Scaffold', () => {
           JSON.stringify({
             ok: true,
             gateways: storedGateways,
-            updated_by: 'ops@convee.cn',
+            updated_by: 'ops@example.com',
             updated_at: '2026-12-22T10:00:00.000Z',
           }),
         )
@@ -250,7 +250,7 @@ describe('v0.2.20 Dashboard Dynamic AI Model Routing CLI & Scaffold', () => {
     expect(listEnv.data).toMatchObject({
       env: 'sandbox',
       gateway_count: 1,
-      updated_by: 'ops@convee.cn',
+      updated_by: 'ops@example.com',
       updated_at: '2026-12-22T10:00:00.000Z',
     })
     expect(mock.requests[0]).toMatchObject({
@@ -411,7 +411,7 @@ describe('v0.2.20 Dashboard Dynamic AI Model Routing CLI & Scaffold', () => {
               },
               fallbacks: [],
             },
-            updated_by: 'ops@convee.cn',
+            updated_by: 'ops@example.com',
             updated_at: '2026-12-22T10:30:00.000Z',
           }),
         )
@@ -476,7 +476,7 @@ describe('v0.2.20 Dashboard Dynamic AI Model Routing CLI & Scaffold', () => {
       project_id: 'chaoschemy',
       env: 'production',
       configured: true,
-      updated_by: 'ops@convee.cn',
+      updated_by: 'ops@example.com',
     })
     expect(mock.requests[0]).toMatchObject({
       method: 'GET',

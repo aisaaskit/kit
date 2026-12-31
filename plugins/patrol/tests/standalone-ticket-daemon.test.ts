@@ -709,7 +709,7 @@ describe('Resident standalone ticket-repair daemon', () => {
       const summary = await runDaemonTick({
         client,
         runnerId: 'runner-research-test',
-        smokeUrl: 'https://aisaas-demo-sandbox.convee-cn.workers.dev',
+        smokeUrl: 'https://aisaas-demo-sandbox.example-account.workers.dev',
         autonomy: 'A3',
         executor: 'agy',
         env: 'sandbox',
@@ -758,7 +758,7 @@ describe('Resident standalone ticket-repair daemon', () => {
       const summary = await runDaemonTick({
         client,
         runnerId: 'runner-404-test',
-        smokeUrl: 'https://aisaas-demo-sandbox.convee-cn.workers.dev',
+        smokeUrl: 'https://aisaas-demo-sandbox.example-account.workers.dev',
         autonomy: 'A2',
         executor: 'agy',
         env: 'sandbox',

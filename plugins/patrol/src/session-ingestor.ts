@@ -374,7 +374,7 @@ function inferProjectId(command: string, cwd?: string, projectHint?: string): st
     }
   }
 
-  // 3. Claude project directory hint (e.g. -Users-youziba-repos-draftlens)
+  // 3. Claude project directory hint (e.g. -Users-developer-repos-example-app)
   if (projectHint) {
     const hintMatch = /-repos-([a-zA-Z0-9][a-zA-Z0-9._-]{1,62})$/.exec(projectHint)
     if (hintMatch?.[1]) {

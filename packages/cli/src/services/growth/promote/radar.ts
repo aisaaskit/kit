@@ -46,11 +46,19 @@ import {
 
 export type RadarCandidateKind = 'thread' | 'repository' | 'awesome_list'
 export type RadarActionType = 'community_reply' | 'pr_submission' | 'competitor_research'
+export type RadarPostType =
+  | 'question'
+  | 'switching_intent'
+  | 'pain_report'
+  | 'awesome_list'
+  | 'self_promo'
+  | 'discussion'
 
 export interface RadarOpportunity {
   source: PainSignal['source']
   candidate_kind: RadarCandidateKind
   action_type: RadarActionType
+  post_type?: RadarPostType
   title: string
   url: string
   score: number
@@ -62,7 +70,40 @@ export interface RadarOpportunity {
   matched_signals: string[]
   tracked_landing_url: string
   reply_draft: string
+  asset_id?: string
+  placement?: string
+  lead_id?: string
   approval_required: 'A4_HUMAN'
+}
+
+const SELF_PROMO_TITLE_RE =
+  /^(?:\[[^\]]+\]\s*)?(?:show\s+hn\b|launch\s+hn\b|i\s+(?:built|made|created|launched)\b|we\s+(?:built|made|created|launched)\b|introducing\b|announcing\b|check\s+out\s+(?:my|our)\b|my\s+new\s+(?:app|tool|saas|project|extension)\b|\[self[- ]?promo\])/i
+
+const PRE_2024_CUTOFF_MS = Date.parse('2024-01-01T00:00:00.000Z')
+
+export function classifyRadarPostType(input: {
+  title: string
+  candidate_kind?: RadarCandidateKind
+}): RadarPostType {
+  if (input.candidate_kind === 'awesome_list') return 'awesome_list'
+  const title = (input.title ?? '').trim()
+  if (SELF_PROMO_TITLE_RE.test(title)) return 'self_promo'
+  if (/\b(alternative|alternatives|replace|replacement|instead of|vs\.?)\b/i.test(title)) {
+    return 'switching_intent'
+  }
+  if (/\?|\b(looking for|searching for|anyone know|recommend|how do i|how to|is there a tool)\b/i.test(title)) {
+    return 'question'
+  }
+  if (/\b(frustrated|annoying|broken|manual reconciliation|every monday|handover|too expensive|paywall)\b/i.test(title)) {
+    return 'pain_report'
+  }
+  return 'discussion'
+}
+
+export function isPre2024Timestamp(createdAt?: string): boolean {
+  if (!createdAt) return false
+  const ts = Date.parse(createdAt)
+  return Number.isFinite(ts) && ts < PRE_2024_CUTOFF_MS
 }
 
 export interface RadarCompetitorRepo {
@@ -796,9 +837,19 @@ async function searchOpenGithubIssueThreads(
 export function scoreAndDraftRadarOpportunity(
   signal: PainSignal,
   app: PromoteAppContext,
-  opts: { nowMs: number; maxDays: number; relevance?: { relevant: boolean; relevance_score: number } },
+  opts: {
+    nowMs: number
+    maxDays: number
+    relevance?: { relevant: boolean; relevance_score: number }
+    assetId?: string
+    placement?: string
+  },
 ): RadarOpportunity {
   const classification = classifyRadarCandidate(signal)
+  const postType = classifyRadarPostType({
+    title: signal.title,
+    candidate_kind: classification.candidate_kind,
+  })
   const isRepoHomepage = classification.candidate_kind !== 'thread'
   let intentScore = 20
   const matchedSignals: string[] = []
@@ -858,6 +909,8 @@ export function scoreAndDraftRadarOpportunity(
     source: signal.source,
     medium: classification.candidate_kind === 'awesome_list' ? 'github_pr' : 'community',
     campaign: campaignSlug,
+    content: opts.assetId,
+    placement: opts.placement,
   })
 
   const conciseTagline = stripTrailingPeriod(smartTrimCopy(app.tagline, 110))
@@ -881,6 +934,7 @@ export function scoreAndDraftRadarOpportunity(
     source: signal.source,
     candidate_kind: classification.candidate_kind,
     action_type: classification.action_type,
+    post_type: postType,
     title: signal.title,
     url: signal.url,
     score: signal.score,
@@ -892,7 +946,39 @@ export function scoreAndDraftRadarOpportunity(
     matched_signals: matchedSignals,
     tracked_landing_url: trackedLandingUrl,
     reply_draft: replyDraft,
+    ...(opts.assetId ? { asset_id: opts.assetId } : {}),
+    ...(opts.placement ? { placement: opts.placement } : {}),
     approval_required: 'A4_HUMAN',
+  }
+}
+
+export function applyRadarOpportunityAttribution(
+  opp: RadarOpportunity,
+  app: PromoteAppContext,
+  opts: { assetId?: string; placement?: string; leadId?: string },
+): RadarOpportunity {
+  const effectiveAssetId = opts.assetId ?? opp.asset_id
+  const effectivePlacement =
+    opts.placement ?? (opts.leadId ? `reply_${opts.leadId}` : opp.placement)
+  const campaignSlug = `radar-${opp.source}-${slugifyCampaign(opp.title).slice(0, 24)}`
+  const nextUrl = buildTrackedUrl(app.base_url, {
+    source: opp.source,
+    medium: opp.candidate_kind === 'awesome_list' ? 'github_pr' : 'community',
+    campaign: campaignSlug,
+    content: effectiveAssetId,
+    placement: effectivePlacement,
+  })
+  const nextDraft =
+    opp.reply_draft && opp.tracked_landing_url
+      ? opp.reply_draft.split(opp.tracked_landing_url).join(nextUrl)
+      : opp.reply_draft
+  return {
+    ...opp,
+    tracked_landing_url: nextUrl,
+    reply_draft: nextDraft,
+    ...(effectiveAssetId ? { asset_id: effectiveAssetId } : {}),
+    ...(effectivePlacement ? { placement: effectivePlacement } : {}),
+    ...(opts.leadId ? { lead_id: opts.leadId } : {}),
   }
 }
 
@@ -924,6 +1010,8 @@ export async function runPromoteRadar(opts: {
   limit?: number
   nowMs?: number
   timeoutMs?: number
+  assetId?: string
+  placement?: string
   fetchImpl?: FetchLike
 }) {
   const days = Math.max(1, Math.min(90, opts.days ?? 14))
@@ -1197,7 +1285,13 @@ export async function runPromoteRadar(opts: {
   }
   const opportunities = deduped
     .map(({ signal, relevance }) =>
-      scoreAndDraftRadarOpportunity(signal, opts.app, { nowMs, maxDays: days, relevance }),
+      scoreAndDraftRadarOpportunity(signal, opts.app, {
+        nowMs,
+        maxDays: days,
+        relevance,
+        assetId: opts.assetId,
+        placement: opts.placement,
+      }),
     )
     .sort(
       (a, b) =>

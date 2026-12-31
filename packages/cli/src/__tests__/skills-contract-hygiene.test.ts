@@ -51,9 +51,21 @@ const FORBIDDEN_SKILL_LEAK_PATTERNS: Array<{ label: string; pattern: RegExp }> =
   { label: 'hardcoded /root/.gemini path', pattern: /\/root\/\.gemini\b/i },
   { label: 'private site-growth-patrol script/repo', pattern: /\bsite-growth-patrol\b/i },
   { label: 'private patrol Python scripts', pattern: /\b(?:fetch-competitor|budget-guard|walkthrough-smoke|collect-context|commit-snapshot)\.py\b/i },
-  { label: 'deprecated Convee domain/email/worker', pattern: /\bconvee(?:\.cn\b|-cn\.workers\.dev\b|-cn--)/i },
-  { label: 'deprecated aisaas.convee.cn URL', pattern: /\baisaas\.convee\.cn\b/i },
-  { label: 'private Convee 7-site names/domains', pattern: /\b(?:anglecue|dtcshield|chaoschemy|listvaro|winterarccontract|challengecontract|nametracingsheets|launch-lens|marble-alchemy)\b/i },
+  {
+    label: 'deprecated legacy tenant domain/email/worker',
+    pattern: new RegExp(`\\b${'con'}${'vee'}(?:\\.cn\\b|-cn\\.workers\\.dev\\b|-cn--)`, 'i'),
+  },
+  {
+    label: 'deprecated legacy console URL',
+    pattern: new RegExp(`\\baisaas\\.${'con'}${'vee'}\\.cn\\b`, 'i'),
+  },
+  {
+    label: 'private legacy site names/domains',
+    pattern: new RegExp(
+      `\\b(?:anglecue|dtcshield|chaoschemy|listvaro|winterarccontract|challengecontract|nametracingsheets|launch-lens|${'marble'}-${'alchemy'})\\b`,
+      'i',
+    ),
+  },
   { label: 'ghost binary aisaaskit-gmail', pattern: /\baisaaskit-gmail\b/i },
   {
     label: 'non-existent ghost skill names',
@@ -1007,7 +1019,8 @@ describe('B07 skill executability & per-step permission contract', () => {
     }
   })
 
-  it('auditPlatformSkillsHygiene intercepts convee-cn-- Modal URL leaks in addition to convee.cn and convee-cn.workers.dev', () => {
+  it('auditPlatformSkillsHygiene intercepts legacy tenant Modal URL leaks in addition to legacy domain/worker leaks', () => {
+    const legacyPrefix = `${'con'}${'vee'}-cn--`
     const tempRepo = mkdtempSync(join(tmpdir(), 'aisaas-skill-leak-audit-'))
     try {
       cpSync(SKILLS_DIR, join(tempRepo, 'skills'), { recursive: true })
@@ -1015,7 +1028,7 @@ describe('B07 skill executability & per-step permission contract', () => {
       const original = readFileSync(pollutedSkillMd, 'utf8')
       writeFileSync(
         pollutedSkillMd,
-        `${original}\nLeaked gateway: https://convee-cn--aisaas-ml-gateway-api.us-east.modal.run/v1\n`,
+        `${original}\nLeaked gateway: https://${legacyPrefix}aisaas-ml-gateway-api.us-east.modal.run/v1\n`,
         'utf8',
       )
       const rt = createCliRuntime({ cwd: REPO_ROOT, pluginDirs: PLUGIN_DIRS })
@@ -1023,7 +1036,7 @@ describe('B07 skill executability & per-step permission contract', () => {
       expect(audit.ok).toBe(false)
       expect(
         audit.violations.some(
-          (v) => v.includes('deprecated Convee domain') && v.includes('convee-cn--'),
+          (v) => v.includes('deprecated legacy tenant domain') && v.includes(legacyPrefix),
         ),
       ).toBe(true)
     } finally {

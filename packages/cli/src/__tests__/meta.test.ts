@@ -115,7 +115,7 @@ describe('`aisaaskit meta next` & `aisaaskit meta gate` platform self-evolution 
         res.end(
           JSON.stringify({
             ok: true,
-            locks: [{ lock_key: 'deploy:alpha:production', holder: 'netcup-01' }],
+            locks: [{ lock_key: 'deploy:alpha:production', holder: 'runner-01' }],
           }),
         )
         return

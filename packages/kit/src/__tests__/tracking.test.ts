@@ -372,6 +372,7 @@ describe('@aisaaskit/kit/tracking — batching, validation & dedup', () => {
       schema_version: '1.0.0',
       utm_source: 'google',
       first_touch_utm_source: 'bing',
+      acquisition_type: 'seo',
       props: { a: 1, referrer: 'https://ref.example/' },
     })
   })
@@ -431,7 +432,7 @@ describe('@aisaaskit/kit/browser — tracker singleton & env detection', () => {
     expect(detectBrowserEnv('localhost')).toBe('local')
     expect(detectBrowserEnv('[::1]')).toBe('local')
     expect(detectBrowserEnv('myapp.local')).toBe('local')
-    expect(detectBrowserEnv('demo.convee-cn.workers.dev')).toBe('sandbox')
+    expect(detectBrowserEnv('demo.example-account.workers.dev')).toBe('sandbox')
     expect(detectBrowserEnv('sandbox.returnflow.app')).toBe('sandbox')
     expect(detectBrowserEnv('returnflow-sandbox.example.com')).toBe('sandbox')
     expect(detectBrowserEnv('https://returnflow.app/pricing')).toBe('production')

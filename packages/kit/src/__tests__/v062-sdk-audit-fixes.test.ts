@@ -831,6 +831,7 @@ describe('v062 audit fixes: billing.ts & export-guard.ts', () => {
       rawBody: creemBody,
       headers: { 'creem-signature': creemSig },
       webhookSecret: creemSecret,
+      nowSeconds: 1_766_836_810,
     })
     expect(creemEvent).toMatchObject({
       provider: 'creem',

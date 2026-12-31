@@ -36,6 +36,9 @@ requires:
     - growth.indexnow
     - growth.distribution.list
     - growth.distribution.add
+    - growth.distribution.retire
+    - growth.distribution.reconcile
+    - growth.distribution.content_funnel
     - growth.change.log
     - growth.change.list
     - growth.experiment.create
@@ -46,6 +49,14 @@ requires:
     - growth.promote.radar
     - growth.promote.gap
     - growth.promote.roi
+    - growth.promote.media
+    - growth.publish.adapters
+    - growth.publish.schedule
+    - growth.publish.list
+    - growth.publish.approve
+    - growth.publish.cancel
+    - growth.publish.run_due
+    - growth.review.weekly
     - growth.mail.profile
     - growth.mail.list
     - growth.mail.read
@@ -74,9 +85,16 @@ requires:
     growth.sync.run: [dashboard.write]
     growth.indexnow: [network.write]
     growth.distribution.add: [dashboard.write]
+    growth.distribution.retire: [dashboard.write]
+    growth.distribution.reconcile: [dashboard.write]
     growth.change.log: [dashboard.write]
     growth.experiment.create: [dashboard.write]
     growth.experiment.stop: [dashboard.write]
+    growth.publish.schedule: [dashboard.write]
+    growth.publish.approve: [dashboard.write]
+    growth.publish.cancel: [dashboard.write]
+    growth.publish.run_due: [dashboard.write]
+    growth.review.weekly: [dashboard.write]
     growth.mail.draft: [mail.write]
     growth.mail.send: [mail.send]
     growth.mail.modify: [mail.write]

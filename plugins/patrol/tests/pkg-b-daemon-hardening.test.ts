@@ -288,7 +288,7 @@ describe('Package B: patrol daemon process hardening', () => {
       // 1) Business site standalone ticket WITHOUT hostDeployRunner -> MUST route to in_review (never done)
       const noDeploySummary = await runDaemonTick({
         client: siteClient,
-        runnerId: 'netcup-01',
+        runnerId: 'runner-01',
         smokeUrl: 'https://dtcshield.com',
         autonomy: 'A2',
         executor: 'agy',
@@ -369,7 +369,7 @@ describe('Package B: patrol daemon process hardening', () => {
       const consoleClient = new DashboardHttpClient({ baseUrl: consoleMock.baseUrl, token: 'tok' })
       const failDeploySummary = await runDaemonTick({
         client: consoleClient,
-        runnerId: 'netcup-01',
+        runnerId: 'runner-01',
         smokeUrl: 'https://console.aisaaskit.app',
         autonomy: 'A2',
         executor: 'agy',
@@ -534,7 +534,7 @@ describe('Package B: patrol daemon process hardening', () => {
       const client = new DashboardHttpClient({ baseUrl: mock.baseUrl, token: 'tok' })
       const summary = await runDaemonTick({
         client,
-        runnerId: 'netcup-01',
+        runnerId: 'runner-01',
         smokeUrl: 'https://console.aisaaskit.app',
         autonomy: 'A2',
         executor: 'agy',
@@ -822,7 +822,7 @@ describe('Package B: patrol daemon process hardening', () => {
       const client = new DashboardHttpClient({ baseUrl: mock.baseUrl, token: 'tok' })
       await runDaemonTick({
         client,
-        runnerId: 'netcup-01',
+        runnerId: 'runner-01',
         smokeUrl: 'https://dtcshield.com',
         autonomy: 'A2',
         executor: 'agy',

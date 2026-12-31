@@ -400,6 +400,7 @@ export async function verifyPolarWebhookSignature(
 
 export interface CreemSignatureCheckResult {
   ok: boolean
+  timestamp?: number
   reason?: string
 }
 
@@ -414,12 +415,14 @@ export async function signCreemWebhookPayload(
 }
 
 /**
- * Verify Creem `creem-signature` header (HMAC-SHA256 hex over raw body, constant-time compare).
+ * Verify Creem `creem-signature` header (HMAC-SHA256 hex over raw body, constant-time compare),
+ * plus optional replay-window validation on payload `created_at` when present.
  */
 export async function verifyCreemWebhookSignature(
   rawBody: string,
   signatureHeader: string | null,
   webhookSecret: string,
+  options: { toleranceSeconds?: number; nowSeconds?: number } = {},
 ): Promise<CreemSignatureCheckResult> {
   if (!webhookSecret || webhookSecret.trim().length === 0) {
     return { ok: false, reason: 'missing_webhook_secret' }
@@ -435,6 +438,37 @@ export async function verifyCreemWebhookSignature(
   const expected = await hmacSha256Hex(webhookSecret, rawBody)
   if (!timingSafeEqualHex(candidate.toLowerCase(), expected)) {
     return { ok: false, reason: 'signature_mismatch' }
+  }
+  if (options.toleranceSeconds !== undefined && options.toleranceSeconds > 0) {
+    let createdAtSec: number | null = null
+    try {
+      const parsed = JSON.parse(rawBody) as { created_at?: unknown; timestamp?: unknown }
+      const rawTs = parsed?.created_at ?? parsed?.timestamp
+      if (typeof rawTs === 'number' && Number.isFinite(rawTs)) {
+        createdAtSec = Math.floor(rawTs > 1e12 ? rawTs / 1000 : rawTs)
+      } else if (typeof rawTs === 'string' && rawTs.trim()) {
+        const trimmed = rawTs.trim()
+        if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+          const num = Number(trimmed)
+          if (Number.isFinite(num)) {
+            createdAtSec = Math.floor(num > 1e12 ? num / 1000 : num)
+          }
+        } else {
+          const ms = Date.parse(trimmed)
+          if (Number.isFinite(ms)) createdAtSec = Math.floor(ms / 1000)
+        }
+      }
+    } catch {
+      return { ok: false, reason: 'missing_timestamp' }
+    }
+    if (createdAtSec === null) {
+      return { ok: false, reason: 'missing_timestamp' }
+    }
+    const nowSeconds = options.nowSeconds ?? Math.floor(Date.now() / 1000)
+    if (Math.abs(nowSeconds - createdAtSec) > options.toleranceSeconds) {
+      return { ok: false, timestamp: createdAtSec, reason: 'timestamp_outside_tolerance' }
+    }
+    return { ok: true, timestamp: createdAtSec }
   }
   return { ok: true }
 }
@@ -1026,7 +1060,10 @@ export async function verifyAndNormalizeBillingWebhook(params: {
   } else if (params.provider === 'creem') {
     const header =
       params.signatureHeader ?? readWebhookHeader(params.headers, ['creem-signature'])
-    sigResult = await verifyCreemWebhookSignature(params.rawBody, header, params.webhookSecret)
+    sigResult = await verifyCreemWebhookSignature(params.rawBody, header, params.webhookSecret, {
+      toleranceSeconds: params.toleranceSeconds ?? 300,
+      nowSeconds: params.nowSeconds,
+    })
   } else {
     const header =
       params.signatureHeader ?? readWebhookHeader(params.headers, ['paddle-signature'])

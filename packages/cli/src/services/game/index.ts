@@ -976,7 +976,7 @@ function resolveBuiltTargetDir(projectDir: string, slug: string, channel?: strin
   const candidates = [
     ...targetSubdirs.map((sub) => resolve(projectDir, 'games', slug, 'build', sub)),
     ...targetSubdirs.map((sub) => resolve(projectDir, 'site', 'games', slug, 'play', 'build', sub)),
-    ...targetSubdirs.map((sub) => resolve(projectDir, '..', 'chaoschemy-cocos', 'games', slug, 'build', sub)),
+    ...targetSubdirs.map((sub) => resolve(projectDir, '..', 'cocos-games', 'games', slug, 'build', sub)),
     resolve(projectDir, 'games', slug, 'dist'),
     ...(!isMiniGameChannel(channel ?? '')
       ? [
@@ -2002,7 +2002,7 @@ export async function execute(
         : []
       const todayUtc = new Date().toISOString().slice(0, 10)
       const repoBaseUrl =
-        resolveGitSourceBaseUrl(projectDir) ?? 'https://github.com/convee/marble-alchemy'
+        resolveGitSourceBaseUrl(projectDir) ?? 'https://github.com/my-studio/my-game'
       const resolvedSourcePath = `${repoBaseUrl}/tree/main/site/games/${res.slug}/play`
       const v2DefaultEntry: Record<string, unknown> = {
         slug: res.slug,
@@ -3277,7 +3277,7 @@ export async function execute(
       const candidates = [
         ...buildSubdirs.map((sub) => resolve(projectDir, 'games', targetSlug, 'build', sub)),
         ...buildSubdirs.map((sub) => resolve(projectDir, 'site', 'games', targetSlug, 'play', 'build', sub)),
-        ...buildSubdirs.map((sub) => resolve(projectDir, '..', 'chaoschemy-cocos', 'games', targetSlug, 'build', sub)),
+        ...buildSubdirs.map((sub) => resolve(projectDir, '..', 'cocos-games', 'games', targetSlug, 'build', sub)),
         resolve(projectDir, 'games', targetSlug, 'dist'),
         ...(!isMiniGameChannel(channelStr)
           ? [

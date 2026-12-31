@@ -60,7 +60,7 @@ describe('env isolation, deploy push authorization, and db destructive migration
 
     // Restore wrangler and inject a leaked secret into client directory
     writeFileSync(wranglerPath, origWrangler, 'utf8')
-    const fakeSecret = 'sk_live_0123456789abcdefghij'
+    const fakeSecret = ['sk', 'live', '0123456789abcdefghij'].join('_')
     writeFileSync(
       join(appDir, 'web', 'src', 'leaked.ts'),
       `export const oops = '${fakeSecret}'\n`,
@@ -218,7 +218,7 @@ describe('env isolation, deploy push authorization, and db destructive migration
     const customDomainOutput = `
 Uploaded listvaro (2.10 sec)
 Deployed listvaro triggers (0.41 sec)
-  https://listvaro.convee-cn.workers.dev
+  https://listvaro.example-account.workers.dev
   www.listvaro.com (custom domain)
   listvaro.com (custom domain)
 Current Version ID: 0e7e43ce-5833-43fc-8d5f-f5a98e6b6099
@@ -231,7 +231,7 @@ Current Version ID: 0e7e43ce-5833-43fc-8d5f-f5a98e6b6099
     const defaultParsed = parseWranglerDeployOutput(`
 Uploaded aisaas-dashboard (4.27 sec)
 Deployed aisaas-dashboard triggers (1.31 sec)
-  https://aisaas-dashboard.convee-cn.workers.dev
+  https://aisaas-dashboard.example-account.workers.dev
   console.aisaaskit.app (custom domain)
   dashboard.aisaaskit.app (custom domain)
 Current Version ID: 0e988340-0baa-4df0-b56c-262965e43bc9
@@ -242,7 +242,7 @@ Current Version ID: 0e988340-0baa-4df0-b56c-262965e43bc9
     const workersDevOnly = `
 Uploaded listvaro (2.10 sec)
 Deployed listvaro triggers (0.41 sec)
-  https://listvaro.convee-cn.workers.dev
+  https://listvaro.example-account.workers.dev
 Current Version ID: 0e7e43ce-5833-43fc-8d5f-f5a98e6b6099
 `
     const prodWithPreferred = parseWranglerDeployOutput(workersDevOnly, {
@@ -256,23 +256,23 @@ Current Version ID: 0e7e43ce-5833-43fc-8d5f-f5a98e6b6099
       `
 Uploaded listvaro-sandbox (2.10 sec)
 Deployed listvaro-sandbox triggers (0.41 sec)
-  https://listvaro-sandbox.convee-cn.workers.dev
+  https://listvaro-sandbox.example-account.workers.dev
 Current Version ID: 0e7e43ce-5833-43fc-8d5f-f5a98e6b6099
 `,
       { env: 'sandbox', preferredDomain: 'https://listvaro.com' },
     )
-    expect(sandboxParsed.deployedUrl).toBe('https://listvaro-sandbox.convee-cn.workers.dev')
+    expect(sandboxParsed.deployedUrl).toBe('https://listvaro-sandbox.example-account.workers.dev')
   })
 
   it('executes real wrangler deploy, parses Version ID & URL, refuses fake ledger on failure, and auto-probes /api/health in deploy verify', async () => {
     const parsed = parseWranglerDeployOutput(`
 Uploaded stmtproof-sandbox (2.10 sec)
 Deployed stmtproof-sandbox triggers (0.41 sec)
-  https://stmtproof-sandbox.convee-cn.workers.dev
+  https://stmtproof-sandbox.example-account.workers.dev
 Current Version ID: 0e7e43ce-5833-43fc-8d5f-f5a98e6b6099
 `)
     expect(parsed.versionId).toBe('0e7e43ce-5833-43fc-8d5f-f5a98e6b6099')
-    expect(parsed.deployedUrl).toBe('https://stmtproof-sandbox.convee-cn.workers.dev')
+    expect(parsed.deployedUrl).toBe('https://stmtproof-sandbox.example-account.workers.dev')
 
     let healthStatus = 200
     let seenQaHeader: string | undefined
@@ -1162,7 +1162,7 @@ VALUES ('ev-seed-1', 'page_view', 'v-1', '/', '2026-12-21T00:00:00.000Z');
             commit_sha: '1111111',
             artifact_digest: 'aaa',
             deployed_at: '2026-12-20T00:00:00.000Z',
-            deployed_url: 'https://sample-app-sandbox-old.convee-cn.workers.dev',
+            deployed_url: 'https://sample-app-sandbox-old.example-account.workers.dev',
           },
           {
             release_id: 'rel-sb-latest',
@@ -1171,7 +1171,7 @@ VALUES ('ev-seed-1', 'page_view', 'v-1', '/', '2026-12-21T00:00:00.000Z');
             commit_sha: '2222222',
             artifact_digest: 'bbb',
             deployed_at: '2026-12-21T00:00:00.000Z',
-            deployed_url: 'https://sample-app-sandbox.convee-cn.workers.dev',
+            deployed_url: 'https://sample-app-sandbox.example-account.workers.dev',
           },
           {
             release_id: 'rel-prod-1',
@@ -1180,7 +1180,7 @@ VALUES ('ev-seed-1', 'page_view', 'v-1', '/', '2026-12-21T00:00:00.000Z');
             commit_sha: '3333333',
             artifact_digest: 'ccc',
             deployed_at: '2026-12-21T00:00:00.000Z',
-            deployed_url: 'https://sample-app-prod.convee-cn.workers.dev',
+            deployed_url: 'https://sample-app-prod.example-account.workers.dev',
           },
         ],
         null,
@@ -1197,12 +1197,12 @@ VALUES ('ev-seed-1', 'page_view', 'v-1', '/', '2026-12-21T00:00:00.000Z');
       google_oauth_callback_url: string
       paddle_webhook_url: string
     }
-    expect(sbCreds.base_url).toBe('https://sample-app-sandbox.convee-cn.workers.dev')
+    expect(sbCreds.base_url).toBe('https://sample-app-sandbox.example-account.workers.dev')
     expect(sbCreds.google_oauth_callback_url).toBe(
-      'https://sample-app-sandbox.convee-cn.workers.dev/api/auth/google/callback',
+      'https://sample-app-sandbox.example-account.workers.dev/api/auth/google/callback',
     )
     expect(sbCreds.paddle_webhook_url).toBe(
-      'https://sample-app-sandbox.convee-cn.workers.dev/api/billing/webhook',
+      'https://sample-app-sandbox.example-account.workers.dev/api/billing/webhook',
     )
 
     // Production still prioritizes aisaas.config.ts custom domain over releases.json

@@ -8,7 +8,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 
-export const SANDBOX_RUNNER_VERSION = '0.7.11'
+export const SANDBOX_RUNNER_VERSION = '0.7.14'
 
 export type SandboxIsolationMode = 'auto' | 'bwrap' | 'process'
 export type ResolvedIsolationMode = 'bwrap' | 'process'

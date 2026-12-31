@@ -9,7 +9,6 @@ import {
   buildTrackedUrl,
   computePromotionRoi,
   generatePromotionKit,
-  handleMcpRpcMessage,
   resolvePromoteAppContext,
   runCli,
   runPromoteRadar,
@@ -277,26 +276,18 @@ describe('aisaas growth promote (kit, radar, gap, roi) & MCP exposure', () => {
       'growth.promote.gap',
       'growth.promote.kit',
       'growth.promote.mcp-registry',
+      'growth.promote.media',
       'growth.promote.radar',
       'growth.promote.roi',
     ])
 
     const dir = makeTempApp({ project_id: 'demo-tool', name: 'DemoTool', domain: 'demotool.io' })
-    const mcpRes = await handleMcpRpcMessage(
-      {
-        jsonrpc: '2.0',
-        id: 77,
-        method: 'tools/call',
-        params: {
-          name: 'aisaas_growth_promote_kit',
-          arguments: { dir, campaign: 'mcp-test' },
-        },
-      },
-      { cwd: dir, runCliFn: runCli },
+    const kitRes = await runCli(
+      ['growth', 'promote', 'kit', '--dir', dir, '--campaign', 'cli-test', '--json'],
+      { cwd: dir },
     )
-    const callResult = mcpRes?.result as { isError: boolean; content: Array<{ text: string }> }
-    expect(callResult.isError).toBe(false)
-    expect(callResult.content[0].text).toContain('utm_campaign=mcp-test')
+    expect(kitRes.exitCode).toBe(EXIT_CODES.OK)
+    expect(kitRes.stdout).toContain('utm_campaign=cli-test')
 
     // Helper sanity check
     expect(

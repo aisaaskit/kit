@@ -266,11 +266,11 @@ describe('QA Walkthrough Engine v3 (TK-61e06d5cf343)', () => {
     it('parseAuthCookieHeader parses single and multi-cookie headers cleanly', () => {
       const cookies = parseAuthCookieHeader(
         'aisaas_session=tok_12345; theme=dark',
-        'https://listvaro-sandbox.convee-cn.workers.dev/account',
+        'https://listvaro-sandbox.example-account.workers.dev/account',
       )
       expect(cookies).toEqual([
-        { name: 'aisaas_session', value: 'tok_12345', url: 'https://listvaro-sandbox.convee-cn.workers.dev' },
-        { name: 'theme', value: 'dark', url: 'https://listvaro-sandbox.convee-cn.workers.dev' },
+        { name: 'aisaas_session', value: 'tok_12345', url: 'https://listvaro-sandbox.example-account.workers.dev' },
+        { name: 'theme', value: 'dark', url: 'https://listvaro-sandbox.example-account.workers.dev' },
       ])
     })
 

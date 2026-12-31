@@ -455,7 +455,7 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
           dispatched: true,
           env: 'production',
           status: 'running',
-          selected_agent: { agent_id: 'netcup-inspector', runner_id: 'netcup-01' },
+          selected_agent: { agent_id: 'runner-inspector', runner_id: 'runner-01' },
         },
         'TK-ac-sbx-1': {
           dispatch_id: 'disp-ac-sbx-1',
@@ -463,7 +463,7 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
           dispatched: true,
           env: 'sandbox',
           status: 'running',
-          selected_agent: { agent_id: 'netcup-inspector', runner_id: 'netcup-01' },
+          selected_agent: { agent_id: 'runner-inspector', runner_id: 'runner-01' },
         },
         'TK-prod-1': {
           dispatch_id: 'disp-tk-prod-1',
@@ -471,7 +471,7 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
           dispatched: true,
           env: 'production',
           status: 'running',
-          selected_agent: { agent_id: 'netcup-coder', runner_id: 'netcup-01' },
+          selected_agent: { agent_id: 'runner-coder', runner_id: 'runner-01' },
         },
         'TK-sbx-1': {
           dispatch_id: 'disp-tk-sbx-1',
@@ -479,7 +479,7 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
           dispatched: true,
           env: 'sandbox',
           status: 'running',
-          selected_agent: { agent_id: 'netcup-coder', runner_id: 'netcup-01' },
+          selected_agent: { agent_id: 'runner-coder', runner_id: 'runner-01' },
         },
       },
     })
@@ -505,7 +505,7 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
       const client = new DashboardHttpClient({ baseUrl: mock.baseUrl, token: 'tok' })
       const summary = await runDaemonTick({
         client,
-        runnerId: 'netcup-01',
+        runnerId: 'runner-01',
         smokeUrl: 'https://dtcshield.com',
         autonomy: 'A2',
         executor: 'smoke',
@@ -543,10 +543,10 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
       expect(
         mock.state.clusterDispatchCalls.map((c) => [c.ticket_id, c.env, c.runner_id, c.mark_running]),
       ).toEqual([
-        ['TK-ac-prod-1', 'production', 'netcup-01', true],
-        ['TK-prod-1', 'production', 'netcup-01', true],
-        ['TK-ac-sbx-1', 'sandbox', 'netcup-01', true],
-        ['TK-sbx-1', 'sandbox', 'netcup-01', true],
+        ['TK-ac-prod-1', 'production', 'runner-01', true],
+        ['TK-prod-1', 'production', 'runner-01', true],
+        ['TK-ac-sbx-1', 'sandbox', 'runner-01', true],
+        ['TK-sbx-1', 'sandbox', 'runner-01', true],
       ])
     } finally {
       await mock.close()
@@ -562,7 +562,7 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
           env: 'production',
           kind: 'finding',
           title: 'Action item assigned to mac-01',
-          summary: 'Should not be stolen by netcup-01',
+          summary: 'Should not be stolen by runner-01',
           severity: 'P1',
           autonomy_level: 'A2',
           status: 'open',
@@ -635,8 +635,8 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
       const directRes = await client.dispatchClusterTicket({
         ticket_id: 'TK-other-runner-reason',
         env: 'production',
-        actor: 'daemon:netcup-01',
-        runner_id: 'netcup-01',
+        actor: 'daemon:runner-01',
+        runner_id: 'runner-01',
         mark_running: true,
       })
       expect(directRes?.dispatched).toBe(false)
@@ -648,7 +648,7 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
 
       const summary = await runDaemonTick({
         client,
-        runnerId: 'netcup-01',
+        runnerId: 'runner-01',
         smokeUrl: 'https://dtcshield.com',
         autonomy: 'A2',
         executor: 'agy',
@@ -674,7 +674,7 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
       }
 
       for (const call of mock.state.clusterDispatchCalls) {
-        expect(call.runner_id).toBe('netcup-01')
+        expect(call.runner_id).toBe('runner-01')
         expect(call.mark_running).toBe(true)
       }
     } finally {
@@ -696,16 +696,16 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
     writeFileSync(
       agentsYamlPath,
       [
-        'runner_id: netcup-01',
+        'runner_id: runner-01',
         'model_profiles:',
         '  - model_profile_id: gemini-4-neon-high',
         '    cli_args: ["--model", "gemini-4-neon-high", "--effort", "high"]',
         '    tier: flagship',
         'instances:',
-        '  - agent_id: netcup-neon-high',
+        '  - agent_id: runner-neon-high',
         '    model_profile_id: gemini-4-neon-high',
         '    roles: [reviewer, diagnostician, repairer]',
-        '    quota_group_id: qg-netcup',
+        '    quota_group_id: qg-runner',
         '    slots: 1',
       ].join('\n'),
       'utf8',
@@ -760,8 +760,8 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
           status: 'running',
           category: seoCategory,
           selected_agent: {
-            agent_id: 'netcup-neon-high',
-            runner_id: 'netcup-01',
+            agent_id: 'runner-neon-high',
+            runner_id: 'runner-01',
             model_profile_id: 'gemini-4-neon-high',
           },
         },
@@ -773,8 +773,8 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
           status: 'running',
           category: seoCategory,
           selected_agent: {
-            agent_id: 'netcup-neon-high',
-            runner_id: 'netcup-01',
+            agent_id: 'runner-neon-high',
+            runner_id: 'runner-01',
             model_profile_id: 'gemini-4-neon-high',
           },
         },
@@ -812,7 +812,7 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
       const client = new DashboardHttpClient({ baseUrl: mock.baseUrl, token: 'tok' })
       const summary = await runDaemonTick({
         client,
-        runnerId: 'netcup-01',
+        runnerId: 'runner-01',
         smokeUrl: 'https://dtcshield.com',
         autonomy: 'A2',
         executor: 'agy',
@@ -836,13 +836,13 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
         category_id: 'seo_geo_audit',
         skill_id: 'site-seo-geo-audit',
         execution_mode: 'read_only_diagnose',
-        selected_agent_id: 'netcup-neon-high',
+        selected_agent_id: 'runner-neon-high',
         status: 'completed',
       })
 
       const firstInv = agyRunner.mock.calls[0]![0]
       expect(firstInv.mode).toBe('read_only_diagnose')
-      expect(firstInv.agent_id).toBe('netcup-neon-high')
+      expect(firstInv.agent_id).toBe('runner-neon-high')
       expect(firstInv.model).toBe('gemini-4-neon-high')
       expect(firstInv.prompt).toContain('ASSIGNED SKILL: site-seo-geo-audit')
       expect(firstInv.prompt).toContain(
@@ -951,8 +951,8 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
             dispatch_id: 'dsp-cross-002',
             ticket_id: ticketId,
             status: 'running',
-            selected_agent_id: 'netcup-agy-coder-carbon-01',
-            selected_runner_id: 'netcup-01',
+            selected_agent_id: 'runner-agy-coder-carbon-01',
+            selected_runner_id: 'runner-01',
             selected_model_profile: 'gemini-4-carbon-high',
           },
           category: {
@@ -1046,7 +1046,7 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
 
       const tick = await runDaemonTick({
         client,
-        runnerId: 'netcup-01',
+        runnerId: 'runner-01',
         projectId: 'anglecue',
         env: 'production',
         smokeUrl: 'https://anglecue.app',
@@ -1082,7 +1082,7 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
         kind: 'ticket_lease' as const,
         lease_id: String(input.lease_id ?? 'lease-1'),
         fencing_token: Number(input.fencing_token),
-        holder_runner_id: 'netcup-01',
+        holder_runner_id: 'runner-01',
         holder_agent_id: 'agent-1',
         expires_at: new Date(Date.now() + 300_000).toISOString(),
       },
@@ -1246,7 +1246,7 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
       const client = new DashboardHttpClient({ baseUrl: mock.baseUrl, token: 'tok' })
       const summary = await runDaemonTick({
         client,
-        runnerId: 'netcup-01',
+        runnerId: 'runner-01',
         smokeUrl: DEFAULT_SMOKE_URL,
         autonomy: 'A2',
         executor: 'agy',
@@ -1312,7 +1312,7 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
           dispatched: true,
           env: 'production',
           status: 'running',
-          selected_agent: { agent_id: 'netcup-inspector', runner_id: 'netcup-01' },
+          selected_agent: { agent_id: 'runner-inspector', runner_id: 'runner-01' },
         },
         'TK-standalone-race-rejected': {
           dispatch_id: 'disp-race-tk',
@@ -1320,7 +1320,7 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
           dispatched: true,
           env: 'production',
           status: 'running',
-          selected_agent: { agent_id: 'netcup-coder', runner_id: 'netcup-01' },
+          selected_agent: { agent_id: 'runner-coder', runner_id: 'runner-01' },
         },
       },
     })
@@ -1362,7 +1362,7 @@ describe('P0 #3, P1 #6a/6b, P2 #8 daemon hardening', () => {
       const client = new DashboardHttpClient({ baseUrl: mock.baseUrl, token: 'tok' })
       const summary = await runDaemonTick({
         client,
-        runnerId: 'netcup-01',
+        runnerId: 'runner-01',
         smokeUrl: 'https://dtcshield.com',
         autonomy: 'A2',
         executor: 'agy',

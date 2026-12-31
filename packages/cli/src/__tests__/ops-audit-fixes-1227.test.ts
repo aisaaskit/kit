@@ -73,7 +73,7 @@ describe('ops audit fixes 1227', () => {
         },
         {
           job_name: 'host-daily-patrol',
-          source: 'host:netcup-01',
+          source: 'host:runner-01',
           enabled: true,
           last_status: 'ok',
           last_summary: multilineJson,
@@ -97,7 +97,7 @@ describe('ops audit fixes 1227', () => {
         {
           run_id: 'r2',
           job_name: 'host-daily-patrol',
-          source: 'host:netcup-01',
+          source: 'host:runner-01',
           status: 'failed',
           error_message: 'Error line 1\nError line 2\r\n' + 'x'.repeat(120),
         },
@@ -716,6 +716,27 @@ describe('ops audit fixes 1227', () => {
       expect(seen[0]?.url).toContain('env=sandbox')
       expect(seen[0]?.url).not.toContain('project_id=linked-site')
 
+      const relBlocked = await runCli(
+        [
+          'ops',
+          'lock',
+          'release',
+          'deploy:linked-site:production',
+          '--fencing-token',
+          '7',
+          '--force',
+          '--reason',
+          'Stuck runner',
+          '--env',
+          'production',
+          ...auth,
+          '--json',
+        ],
+        { cwd },
+      )
+      expect(relBlocked.exitCode).toBe(EXIT_CODES.AWAITING_AUTH)
+      expect(JSON.parse(relBlocked.stdout).error?.code).toBe('CONFIRMATION_REQUIRED')
+
       const relRes = await runCli(
         [
           'ops',
@@ -725,6 +746,7 @@ describe('ops audit fixes 1227', () => {
           '--fencing-token',
           '7',
           '--force',
+          '--yes',
           '--reason',
           'Stuck runner',
           '--env',
@@ -1211,7 +1233,7 @@ console.log(JSON.stringify([{ success: true, results: [{ seq: 1, event_id: 'ev-t
       const clusterHuman = formatHuman(
         okResult('ops.cluster.status', {
           kpis: { online_agents: 1, active_dispatches: 1 },
-          agents: [{ agent_id: 'coder-01', role: 'coder', status: 'online', model_profile: 'gemini-pro', runner_id: 'netcup' }],
+          agents: [{ agent_id: 'coder-01', role: 'coder', status: 'online', model_profile: 'gemini-pro', runner_id: 'runner' }],
           categories: [],
           recent_dispatches: [{ ticket_id: 'TK-1', agent_id: 'coder-01', status: 'running', dispatch_id: 'dsp_1' }],
         }),
@@ -1252,6 +1274,144 @@ console.log(JSON.stringify([{ success: true, results: [{ seq: 1, event_id: 'ev-t
       )
       expect(patrolHuman).toContain('AISaaS Evolution Proposals')
       expect(patrolHuman).toContain('prop-1')
+    })
+  })
+
+  describe('7. Live ops friction elimination (12-31): close aliases, human-takeover, env fencing token & IndexNow dirs', () => {
+    it('normalizes close reason aliases (resolved/canceled/dup), inherits AISAAS_TICKET_FENCING_TOKEN, and sends human_takeover fields', async () => {
+      const seenPayloads: Array<{ url: string; method: string; body: Record<string, unknown> }> = []
+      vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        const method = init?.method ?? 'GET'
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {}
+        seenPayloads.push({ url, method, body })
+        return new Response(JSON.stringify({ ok: true, status: body.status ?? 'done' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      })
+
+      process.env.AISAAS_TICKET_ID = 'TK-env-lease'
+      process.env.AISAAS_TICKET_FENCING_TOKEN = '7'
+      try {
+        const closeRes = await runCli(
+          [
+            'ops',
+            'ticket',
+            'close',
+            'TK-env-lease',
+            '--env',
+            'production',
+            '--reason',
+            'resolved',
+            '--human-takeover',
+            '--note',
+            'Verified fix',
+            '--url',
+            'https://console.example.com',
+            '--token',
+            'tok_test',
+            '--json',
+          ],
+          { cwd },
+        )
+        expect(closeRes.exitCode).toBe(0)
+        expect(seenPayloads[0]?.body.reason).toBe('fixed')
+        expect(seenPayloads[0]?.body.status).toBe('done')
+        expect(seenPayloads[0]?.body.fencing_token).toBe(7)
+        expect(seenPayloads[0]?.body.human_takeover).toBe(true)
+        expect(seenPayloads[0]?.body.author_role).toBe('human')
+        expect(seenPayloads[0]?.body.caller_role).toBe('human')
+
+        // Different ticket ID must NOT inherit another ticket's AISAAS_TICKET_FENCING_TOKEN
+        const beforeOther = seenPayloads.length
+        const otherRes = await runCli(
+          [
+            'ops',
+            'ticket',
+            'close',
+            'TK-other',
+            '--env',
+            'production',
+            '--reason',
+            'canceled',
+            '--url',
+            'https://console.example.com',
+            '--token',
+            'tok_test',
+            '--json',
+          ],
+          { cwd },
+        )
+        expect(otherRes.exitCode).toBe(0)
+        expect(seenPayloads[beforeOther]?.body.reason).toBe('dismissed')
+        expect(seenPayloads[beforeOther]?.body.status).toBe('rejected')
+        expect(seenPayloads[beforeOther]?.body.fencing_token).toBeUndefined()
+      } finally {
+        delete process.env.AISAAS_TICKET_ID
+        delete process.env.AISAAS_TICKET_FENCING_TOKEN
+      }
+    })
+
+    it('surfaces actionable hints on HTTP 409 human_owner_protected and stale_fencing_token', async () => {
+      vi.stubGlobal('fetch', async () => {
+        return new Response(JSON.stringify({ error: 'human_owner_protected' }), {
+          status: 409,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      })
+      const res = await runCli(
+        [
+          'ops',
+          'ticket',
+          'close',
+          'TK-human-1',
+          '--env',
+          'production',
+          '--reason',
+          'duplicate',
+          '--url',
+          'https://console.example.com',
+          '--token',
+          'tok_test',
+          '--json',
+        ],
+        { cwd },
+      )
+      expect(res.exitCode).not.toBe(0)
+      const errEnvelope = JSON.parse(res.stdout) as { error?: { hint?: string } }
+      expect(errEnvelope.error?.hint).toContain('--human-takeover')
+    })
+
+    it('auto-detects IndexNow key in site/public and dist directories', async () => {
+      const siteRepo = join(cwd, 'chaos-like-site')
+      mkdirSync(join(siteRepo, 'site', 'public'), { recursive: true })
+      const fakeKey = 'a1b2c3d4e5f60718293a4b5c6d7e8f90'
+      writeFileSync(join(siteRepo, 'site', 'public', `${fakeKey}.txt`), `${fakeKey}\n`, 'utf8')
+      const res = await runCli(
+        [
+          'growth',
+          'indexnow',
+          '--dir',
+          siteRepo,
+          '--domain',
+          'chaoschemy.com',
+          '--urls',
+          'https://chaoschemy.com/',
+          '--dry-run',
+          '--env',
+          'production',
+          '--json',
+        ],
+        { cwd: siteRepo },
+      )
+      expect(res.exitCode).toBe(0)
+      const okEnvelope = JSON.parse(res.stdout) as {
+        data?: { key_location?: string; key_source?: string; key_file?: string }
+      }
+      expect(okEnvelope.data?.key_source).toBe('public_dir_autodetect')
+      expect(okEnvelope.data?.key_location).toBe(`https://chaoschemy.com/${fakeKey}.txt`)
+      expect(okEnvelope.data?.key_file).toContain(join('site', 'public', `${fakeKey}.txt`))
     })
   })
 })

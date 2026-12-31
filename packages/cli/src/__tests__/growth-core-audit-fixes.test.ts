@@ -680,6 +680,9 @@ describe('6. promote/* & mcp-registry.ts fixes', () => {
       } else if (req.url?.includes('/distributions')) {
         res.statusCode = 500
         res.end(JSON.stringify({ error: 'db_error' }))
+      } else {
+        res.statusCode = 404
+        res.end(JSON.stringify({ error: 'not_found' }))
       }
     })
     const roiRes = await runCli([

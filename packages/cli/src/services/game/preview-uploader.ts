@@ -102,7 +102,7 @@ function resolveChannelBuildDir(
   const candidates = [
     ...subdirs.map((sub) => resolve(projectDir, 'games', slug, 'build', sub)),
     ...subdirs.map((sub) => resolve(projectDir, 'site', 'games', slug, 'play', 'build', sub)),
-    ...subdirs.map((sub) => resolve(projectDir, '..', 'chaoschemy-cocos', 'games', slug, 'build', sub)),
+    ...subdirs.map((sub) => resolve(projectDir, '..', 'cocos-games', 'games', slug, 'build', sub)),
     resolve(projectDir, 'games', slug, 'dist'),
     resolve(projectDir, 'site', 'games', slug, 'play', 'dist'),
   ]

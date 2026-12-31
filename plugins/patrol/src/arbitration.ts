@@ -49,7 +49,25 @@ const NON_TEST_PROTECTION_PATTERNS: readonly RegExp[] = READ_ONLY_PROTECTION_PAT
   (re) => re !== READ_ONLY_TEST_SUITE_PATTERN,
 )
 
-const RELAXABLE_TEST_TICKET_TYPES = new Set<string>(['feature', 'growth', 'bug'])
+const RELAXABLE_TEST_TICKET_TYPES = new Set<string>(['feature', 'growth', 'bug', 'seo'])
+
+const PLATFORM_PROJECT_IDS = new Set<string>([
+  '_platform',
+  '_console',
+  'aisaas',
+  'aisaaskit',
+])
+
+const BUSINESS_SITE_SCRIPT_PATTERN = /(^|\/)scripts(\/|$)/i
+const NON_TEST_NON_SCRIPT_PROTECTION_PATTERNS: readonly RegExp[] =
+  NON_TEST_PROTECTION_PATTERNS.filter((re) => re.source !== BUSINESS_SITE_SCRIPT_PATTERN.source)
+const SENSITIVE_SCRIPT_NAME_RE =
+  /(?:^|[\/._-])(?:release|publish|deploy|migrate|migrations|secret|secrets|auth|authz|authn|guard|guardrail|eval|golden|bootstrap|install|patrol|daemon|policy|billing|payment|stripe|paddle|l0[-_]?gate|2pc|rbac|security)(?:$|[\/._-])/i
+
+function isBusinessSiteProject(projectId?: string | null): boolean {
+  const clean = String(projectId ?? '').trim().toLowerCase()
+  return clean.length > 0 && !PLATFORM_PROJECT_IDS.has(clean)
+}
 
 export interface ModifiedFileStatusEntry {
   path: string
@@ -155,6 +173,7 @@ function extractStemTokens(raw: string): string[] {
 export function resolveAllowedScopedRepairTestPaths(params: {
   modifiedFiles: ReadonlyArray<ModifiedFileStatusEntry>
   ticketType?: string | null
+  projectId?: string | null
 }): Set<string> {
   const allowed = new Set<string>()
   const cleanType = String(params.ticketType ?? '').trim().toLowerCase()
@@ -162,6 +181,7 @@ export function resolveAllowedScopedRepairTestPaths(params: {
     return allowed
   }
 
+  const businessSite = isBusinessSiteProject(params.projectId)
   const normalizedEntries = params.modifiedFiles
     .map((entry) => ({
       rawPath: entry.path,
@@ -189,8 +209,35 @@ export function resolveAllowedScopedRepairTestPaths(params: {
   }
 
   for (const entry of normalizedEntries) {
-    if (!READ_ONLY_TEST_SUITE_PATTERN.test(entry.normPath)) continue
+    if (entry.status === 'D') {
+      continue
+    }
     const candidates = normalizeProtectionTargetCandidates(entry.rawPath)
+    const isTestDir = READ_ONLY_TEST_SUITE_PATTERN.test(entry.normPath)
+    const isScriptDir = BUSINESS_SITE_SCRIPT_PATTERN.test(entry.normPath)
+    const isTestFileName = /\.(?:test|spec)\.[cm]?[jt]sx?$/i.test(entry.normPath)
+
+    if (!isTestDir && !(businessSite && isScriptDir)) {
+      continue
+    }
+
+    // For business sites (non-platform repos), allow non-sensitive site helper scripts
+    // (e.g., scripts/page-lastmod.mjs, scripts/prerender.mjs, scripts/verify-site-cache.test.mjs)
+    if (businessSite && isScriptDir) {
+      if (candidates.some((c) => NON_TEST_NON_SCRIPT_PROTECTION_PATTERNS.some((re) => re.test(c)))) {
+        continue
+      }
+      if (candidates.some((c) => SENSITIVE_SCRIPT_NAME_RE.test(c))) {
+        continue
+      }
+      if (isTestFileName && candidates.some((c) => PROTECTED_SECURITY_OR_GOLDEN_TEST_RE.test(c))) {
+        continue
+      }
+      allowed.add(entry.normPath)
+      continue
+    }
+
+    // Standard test-directory checks
     if (
       candidates.some((c) => NON_TEST_PROTECTION_PATTERNS.some((re) => re.test(c)))
     ) {
@@ -201,14 +248,15 @@ export function resolveAllowedScopedRepairTestPaths(params: {
     ) {
       continue
     }
-    if (entry.status === 'D') {
-      continue
-    }
     if (entry.status === 'A') {
       allowed.add(entry.normPath)
       continue
     }
     if (entry.status === 'M' && modifiedSourceFilesCount > 0) {
+      if (businessSite) {
+        allowed.add(entry.normPath)
+        continue
+      }
       const testStem = extractTestFileStem(entry.normPath)
       const exactStemMatch = testStem.length >= 3 && modifiedSourceStems.has(testStem)
       const genericSiteTestMatch = GENERIC_SITE_INTEGRATION_TEST_STEMS.has(testStem)
@@ -265,20 +313,37 @@ export function checkReadOnlyProtectionZone(
   for (const rawTarget of touchedPaths) {
     const candidates = normalizeProtectionTargetCandidates(rawTarget)
     if (candidates.length === 0) continue
-    const hitsNonTest = candidates.some((candidate) =>
-      NON_TEST_PROTECTION_PATTERNS.some((re) => re.test(candidate)),
+    const normKey = normalizeProtectionPathKey(rawTarget)
+    const isExplicitlyExempt = Boolean(exemptTestPaths && normKey && exemptTestPaths.has(normKey))
+
+    const hitsHardNonScript = candidates.some((candidate) =>
+      NON_TEST_NON_SCRIPT_PROTECTION_PATTERNS.some((re) => re.test(candidate)),
     )
-    if (hitsNonTest) {
+    if (hitsHardNonScript) {
       violations.push(rawTarget)
       continue
     }
+
+    const hitsScriptDir = candidates.some((candidate) =>
+      BUSINESS_SITE_SCRIPT_PATTERN.test(candidate),
+    )
+    if (hitsScriptDir) {
+      const isExemptScript =
+        isExplicitlyExempt &&
+        !candidates.some((candidate) => SENSITIVE_SCRIPT_NAME_RE.test(candidate)) &&
+        !candidates.some((candidate) => PROTECTED_SECURITY_OR_GOLDEN_TEST_RE.test(candidate))
+      if (!isExemptScript) {
+        violations.push(rawTarget)
+      }
+      continue
+    }
+
     const hitsTestSuite = candidates.some((candidate) =>
       READ_ONLY_TEST_SUITE_PATTERN.test(candidate),
     )
     if (hitsTestSuite) {
-      const normKey = normalizeProtectionPathKey(rawTarget)
       const isExempt =
-        Boolean(exemptTestPaths && normKey && exemptTestPaths.has(normKey)) &&
+        isExplicitlyExempt &&
         !candidates.some((candidate) => PROTECTED_SECURITY_OR_GOLDEN_TEST_RE.test(candidate))
       if (!isExempt) {
         violations.push(rawTarget)

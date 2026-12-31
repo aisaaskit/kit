@@ -28,6 +28,18 @@ export const EXIT_CODES = {
 
 export type ExitCode = (typeof EXIT_CODES)[keyof typeof EXIT_CODES]
 
+/**
+ * Canonical error code indicating remote state reconciliation is required before retrying
+ * or proceeding with a mutating / dual-flywheel workflow step.
+ */
+export const RECONCILING_REQUIRED = 'RECONCILING_REQUIRED' as const
+
+export const CLI_ERROR_CODES = {
+  RECONCILING_REQUIRED,
+} as const
+
+export type CliErrorCode = (typeof CLI_ERROR_CODES)[keyof typeof CLI_ERROR_CODES]
+
 export const CliStatusSchema = z.enum([
   'accepted',
   'running',

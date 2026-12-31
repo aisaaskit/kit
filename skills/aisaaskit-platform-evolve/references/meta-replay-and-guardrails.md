@@ -53,3 +53,48 @@ Load this reference during Loop 4 (`aisaaskit-platform-evolve` / `L4_meta_evolve
   - `aisaaskit skill sync --global --env production --dry-run --json`
   - `aisaaskit skill install --global --agent all --dry-run --json`
   - `aisaaskit skill install --global --agent all --json`
+
+## 5. Skill Invocation Adoption Loop & Brand/Voice Prerequisite Check
+Inspect full CLI flag schemas with `aisaaskit schema "ops skill-metrics" --json`.
+
+### A. Skill Invocation Adoption Telemetry (`ops skill-metrics`)
+Every non-trivial skill invocation (especially copy, discovery, growth, and triage skills) logs real operator adoption so Loop 4 optimizes on **observed rework** rather than vibes:
+```bash
+aisaaskit ops skill-metrics log --env production --json
+aisaaskit ops skill-metrics report --env production --json
+```
+Required telemetry fields to track and aggregate per skill version:
+| Field | Purpose | Decision Signal |
+|---|---|---|
+| **`actual_skill_version`** | Exact installed semver executed by the runtime | Separates genuine prompt defects from stale local/global skill drift |
+| **`adoption_status`** | Operator disposition (`adopted_as_is`, `light_edit`, `heavy_rewrite`, `rejected`) | Primary adoption quality metric across versions |
+| **`edit_minutes`** | Human minutes spent rewriting or fixing output | Quantifies hidden rework cost (triggers Loop 4 when median spikes) |
+| **`has_factual_error`** | Boolean flag for fabricated metric, broken URL, wrong price, or false claim | Hard redline — immediately triggers deterministic regex demotion (Section 6) |
+
+### B. Brand/Voice Prerequisite Gate (`product/brand-profile` & `product/voice-guide`)
+Before blaming a skill (`skill_gap`) for off-tone copy, high `edit_minutes`, or rejected marketing/outreach drafts, verify both canonical Wiki context docs exist and contain **zero unfilled placeholders** (`TBD`, `[TODO]`, `<placeholder>`, template boilerplate):
+```bash
+aisaaskit discover wiki read product/brand-profile --env production --json
+aisaaskit discover wiki read product/voice-guide --env production --json
+```
+- **Hard Prerequisite Rule**: If `product/brand-profile` or `product/voice-guide` is missing or contains placeholder blocks, **block skill-quality judgment and Loop 4 skill edits**—author/complete the brand & voice docs first so the eval signal is not confounded by missing product context.
+
+## 6. Cross-Model Critic-Judge Rule, L1 2h Delay Queue & Daily Action Brief
+Inspect full CLI flag schemas with `aisaaskit schema "ops delay-queue" --json` and `aisaaskit schema "ops brief" --json`.
+
+### A. Cross-Model Critic-Judge & Deterministic Regex Demotion
+- **Heterogeneous Model Requirement**: Never let the same model family grade its own generated copy, skill diffs, or outreach drafts. Route critique/judging to a **distinct model family** (cross-model critic-judge) to break self-confirmation bias.
+- **Channel Calibration Set**: Anchor every critic-judge prompt with a versioned channel-specific **good/bad calibration set** (e.g., X cold-start posts, Reddit help replies, cold emails, discovery briefs) so scores stay comparable across runs.
+- **Automatic Veto on Hard Factual / Security Errors**: Any hard factual error (`has_factual_error: true`, invented numbers, wrong pricing, broken URL) or security/privacy leak (secret, PII, internal domain, unverified claim) is an **automatic hard veto**—never averaged out by high tone/style scores.
+- **Mandatory Demotion to Deterministic Regex / Static Check**: Every recurring hard factual or security veto caught by the critic-judge MUST be **demoted into a deterministic regex or static validator** (e.g., `growth promote media` leak check, `skills-contract-hygiene` leak regex, or pre-send linter) so future runs block the defect deterministically at `$0` LLM cost.
+
+### B. L1 2-Hour Delay Queue (`ops delay-queue`) & Daily Action Brief (`ops brief`)
+- **L1 2h Delay Queue**: Non-urgent L1 outbound/mutation jobs (e.g., scheduled social posts, directory updates, lifecycle nudges, safe low-risk config syncs) enqueue into a **2-hour delay window** before execution so operators have a low-friction async veto window without manual approval bottlenecks:
+  ```bash
+  aisaaskit ops delay-queue list --env production --json
+  aisaaskit ops delay-queue veto --env production --json
+  ```
+- **Daily Action Brief**: Run the consolidated daily operator brief each morning to review pending L1 delay-queue items (veto if needed), skill adoption/rework regressions (`ops skill-metrics report`), `reconciling` distribution assets, and top `ops meta next` friction sinks in one pass:
+  ```bash
+  aisaaskit ops brief --env production --json
+  ```

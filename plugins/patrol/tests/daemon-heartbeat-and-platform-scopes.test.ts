@@ -275,17 +275,17 @@ describe('P0-1: Independent background heartbeat loop', () => {
     const errors: unknown[] = []
     const beats: Array<{ ok: boolean; skipped?: boolean }> = []
     const sampleSnapshot: AgentsSnapshotPayload = {
-      runner_id: 'netcup-01',
-      quota_groups: [{ quota_group_id: 'qg-netcup', max_parallel: 3, active_count: 0 }],
+      runner_id: 'runner-01',
+      quota_groups: [{ quota_group_id: 'qg-runner', max_parallel: 3, active_count: 0 }],
       instances: [
         {
-          agent_id: 'netcup-neon-high',
-          runner_id: 'netcup-01',
+          agent_id: 'runner-neon-high',
+          runner_id: 'runner-01',
           runtime: 'workspace-cli',
           model_profile_id: 'gemini-4-neon-high',
           model_family: 'gemini',
           roles: ['coder'],
-          quota_group_id: 'qg-netcup',
+          quota_group_id: 'qg-runner',
           slots: 1,
           active_leases: 0,
           status: 'online',
@@ -300,7 +300,7 @@ describe('P0-1: Independent background heartbeat loop', () => {
       const client = new DashboardHttpClient({ baseUrl: mock.baseUrl, token: 'tok', retryDelaysMs: [] })
       const hb = startBackgroundHeartbeatLoop({
         client,
-        runnerId: 'netcup-01',
+        runnerId: 'runner-01',
         env: 'all',
         intervalMs: 25,
         getSnapshotPayload: () => sampleSnapshot,
@@ -386,7 +386,7 @@ describe('P0-1: Independent background heartbeat loop', () => {
       const client = new DashboardHttpClient({ baseUrl: mock.baseUrl, token: 'tok' })
       const summary = await runDaemonTick({
         client,
-        runnerId: 'netcup-01',
+        runnerId: 'runner-01',
         smokeUrl: 'https://dtcshield.com',
         autonomy: 'A2',
         executor: 'agy',
@@ -753,7 +753,7 @@ describe('P1-3: Fine-grained _platform sub-module concurrency scope resolution',
       const client = new DashboardHttpClient({ baseUrl: mock.baseUrl, token: 'tok' })
       const summary = await runDaemonTick({
         client,
-        runnerId: 'netcup-01',
+        runnerId: 'runner-01',
         smokeUrl: 'https://dtcshield.com',
         autonomy: 'A2',
         executor: 'agy',
@@ -886,7 +886,7 @@ describe('Wiki Read-Before-Act auto-injection', () => {
       const client = new DashboardHttpClient({ baseUrl: mock.baseUrl, token: 'tok' })
       const summary = await runDaemonTick({
         client,
-        runnerId: 'netcup-01',
+        runnerId: 'runner-01',
         smokeUrl: 'https://dtcshield.com',
         autonomy: 'A2',
         executor: 'agy',

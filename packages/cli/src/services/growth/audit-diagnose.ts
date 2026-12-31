@@ -555,6 +555,7 @@ export const GROWTH_AUDIT_SPEC: CommandSpec = {
       portfolio_blind_spots: { type: 'array' },
       d7_d13_return_rate: { type: 'object' },
       peer_share_conversion: { type: 'object' },
+      trial_split: { type: 'object' },
       retention_stop_loss: { type: 'object' },
     },
   },
@@ -596,6 +597,7 @@ export const GROWTH_DIAGNOSE_SPEC: CommandSpec = {
       opportunities: { type: 'array' },
       d7_d13_return_rate: { type: 'object' },
       peer_share_conversion: { type: 'object' },
+      trial_split: { type: 'object' },
       retention_stop_loss: { type: 'object' },
     },
   },
@@ -681,6 +683,7 @@ export const GROWTH_FUNNEL_SPEC: CommandSpec = {
       tracking_inversions: { type: 'array' },
       d7_d13_return_rate: { type: 'object' },
       peer_share_conversion: { type: 'object' },
+      trial_split: { type: 'object' },
       retention_stop_loss: { type: 'object' },
     },
   },
@@ -736,7 +739,8 @@ export const GROWTH_SYNC_STATUS_SPEC: CommandSpec = {
 export const GROWTH_SYNC_RUN_SPEC: CommandSpec = {
   id: 'growth.sync.run',
   path: ['growth', 'sync', 'run'],
-  summary: 'Trigger native D1 rollup & external collectors (GSC, Bing, OpenSEO, AdSense, Adsterra, CWS) or sync Wrangler D1 QA events (--local-events)',
+  summary:
+    'Trigger native D1 rollup & external collectors (GSC/Bing: 0 cr BYO included in Pro; plus OpenSEO/AdSense/Adsterra/CWS) or sync Wrangler D1 QA events (--local-events)',
   inputSchema: {
     type: 'object',
     properties: {

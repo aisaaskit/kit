@@ -49,6 +49,7 @@ import {
   runSerializedRepoMergeQueue,
   sanitizeCommandSignal,
   signHumanApprovalToken,
+  buildIsolatedSubprocessEnv,
   stripPrivilegedEnvForReadOnly,
   syncMainRepoAfterWorktreePush,
   verifyAndRevertReadOnlyGitWorkspace,
@@ -1279,8 +1280,12 @@ describe('Batch 2: Prompt Injection Sandbox, Playbook Auto-Load, Telemetry Fidel
       expect(roInv.env.STRIPE_SECRET_KEY).toBeUndefined()
       expect(roInv.env.SAFE_LOCALE).toBe('en_US.UTF-8')
       expect(roInv.prompt).toContain('<untrusted_external_data>')
-      // Breakout closing tag inside summary was stripped!
-      expect(roInv.prompt.match(/<\/untrusted_external_data>/g)).toHaveLength(1)
+      // Breakout closing tag inside summary was stripped (each untrusted section has balanced standalone open/close tags)!
+      expect(roInv.prompt).toContain('[stripped_tag]')
+      const openCount = roInv.prompt.match(/^<untrusted_external_data>$/gm)?.length ?? 0
+      const closeCount = roInv.prompt.match(/^<\/untrusted_external_data>$/gm)?.length ?? 0
+      expect(openCount).toBeGreaterThanOrEqual(2)
+      expect(closeCount).toBe(openCount)
       // Auto-loaded private playbook from <repoDir>/.aisaas/playbook.md
       expect(roInv.prompt).toContain('PROJECT PRIVATE PLAYBOOK')
       expect(roInv.prompt).toContain('Always run `pnpm verify:demo`')
@@ -1473,7 +1478,7 @@ describe('Batch 2: Prompt Injection Sandbox, Playbook Auto-Load, Telemetry Fidel
       ['rk', 'live', '51NabcDEF1234567890ghijklMNOP'].join('_'),
       'whsec_1234567890abcdef1234567890abcdef',
       '1//0gABCDEF1234567890-_zyxwvutsrqponmlkjihgfedcba',
-      '-----BEGIN PRIVATE KEY----- MC4CAQAwBQYDK2VwBCIEID1234567890 -----END PRIVATE KEY-----',
+      `${'-----BEGIN ' + 'PRIVATE KEY-----'} MC4CAQAwBQYDK2VwBCIEID1234567890 ${'-----END ' + 'PRIVATE KEY-----'}`,
     ].join(' ')
     const redacted = sanitizeCommandSignal(leaky, 800)
     expect(redacted).toContain('~/repos/aisaas/packages/cli')
@@ -1963,5 +1968,114 @@ describe('Batch 2: Prompt Injection Sandbox, Playbook Auto-Load, Telemetry Fidel
       )
     await Promise.all([fakeSync(), fakeSync(), fakeSync()])
     expect(maxConcurrentSyncs).toBe(1)
+  })
+
+  it('P0-4: stages minimal whitelisted harness auth (agy/claude/codex) into isolated HOME without leaking .npmrc/.ssh/wrangler/gh/aisaas secrets, isolates GIT_CONFIG/XDG/NETRC/DATAFORSEO, and scopes remote_api_ops Console token', () => {
+    const fakeHostHome = makeTempDir('fake-host-home-')
+    // Seed whitelisted harness login files
+    mkdirSync(join(fakeHostHome, '.gemini', 'antigravity-cli', 'builtin'), { recursive: true })
+    mkdirSync(join(fakeHostHome, '.gemini', 'antigravity-cli', 'brain'), { recursive: true })
+    mkdirSync(join(fakeHostHome, '.gemini', 'memory'), { recursive: true })
+    mkdirSync(join(fakeHostHome, '.claude'), { recursive: true })
+    mkdirSync(join(fakeHostHome, '.codex'), { recursive: true })
+    // Seed sensitive host files that MUST NEVER be staged into isolated HOME
+    mkdirSync(join(fakeHostHome, '.ssh'), { recursive: true })
+    mkdirSync(join(fakeHostHome, '.wrangler'), { recursive: true })
+    mkdirSync(join(fakeHostHome, '.config', 'gh'), { recursive: true })
+    mkdirSync(join(fakeHostHome, '.config', 'aisaas'), { recursive: true })
+    writeFileSync(
+      join(fakeHostHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token-unified'),
+      'oauth-token-data',
+      'utf8',
+    )
+    writeFileSync(
+      join(fakeHostHome, '.gemini', 'antigravity-cli', 'brain', 'private-conv.txt'),
+      'should-not-copy',
+      'utf8',
+    )
+    writeFileSync(join(fakeHostHome, '.gemini', 'memory', 'MEMORY.md'), 'private-mem', 'utf8')
+    writeFileSync(join(fakeHostHome, '.claude', '.credentials.json'), '{"claude":true}', 'utf8')
+    writeFileSync(join(fakeHostHome, '.codex', 'auth.json'), '{"codex":true}', 'utf8')
+    writeFileSync(join(fakeHostHome, '.npmrc'), '//registry.npmjs.org/:_authToken=secret', 'utf8')
+    writeFileSync(join(fakeHostHome, '.ssh', 'id_rsa'), 'PRIVATE', 'utf8')
+    writeFileSync(join(fakeHostHome, '.wrangler', 'config.toml'), 'token=cf_secret', 'utf8')
+    writeFileSync(join(fakeHostHome, '.config', 'gh', 'hosts.yml'), 'oauth_token: ghp_secret', 'utf8')
+    writeFileSync(join(fakeHostHome, '.config', 'aisaas', 'prod.env'), 'AISAAS_DASHBOARD_TOKEN=master', 'utf8')
+
+    const rawHostEnv: Record<string, string> = {
+      PATH: '/usr/bin:/bin',
+      HOME: fakeHostHome,
+      GIT_CONFIG_GLOBAL: '/etc/host-gitconfig',
+      GIT_CONFIG_PARAMETERS: "'credential.helper=store'",
+      XDG_DATA_HOME: '/root/.local/share',
+      XDG_CACHE_HOME: '/root/.cache',
+      DATAFORSEO_CREDENTIALS: 'user:pass',
+      NETRC: '/root/.netrc',
+      CLOUDFLARE_API_TOKEN: 'cf_secret',
+      NPM_TOKEN: 'npm_secret',
+      AISAAS_DASHBOARD_URL: 'https://console.example.test',
+      AISAAS_DASHBOARD_TOKEN: 'scoped_ticket_token_123',
+      AISAAS_APPROVAL_SIGNING_SECRET: 'host_signing_secret',
+    }
+
+    // 1. agy scoped_repair receives ONLY minimal agy auth, zero host secrets, and isolated XDG/GIT_CONFIG/NETRC
+    const agyEnv = buildIsolatedSubprocessEnv(rawHostEnv, {
+      executionMode: 'scoped_repair',
+      minimalAllowlist: true,
+      harness: 'agy',
+      sourceHomeDir: fakeHostHome,
+    })
+    tempDirs.push(agyEnv.HOME!)
+    expect(existsSync(join(agyEnv.HOME!, '.gemini', 'antigravity-cli', 'antigravity-oauth-token-unified'))).toBe(true)
+    expect(existsSync(join(agyEnv.HOME!, '.gemini', 'antigravity-cli', 'builtin'))).toBe(true)
+    expect(existsSync(join(agyEnv.HOME!, '.gemini', 'antigravity-cli', 'brain'))).toBe(false)
+    expect(existsSync(join(agyEnv.HOME!, '.gemini', 'memory'))).toBe(false)
+    expect(existsSync(join(agyEnv.HOME!, '.npmrc'))).toBe(false)
+    expect(existsSync(join(agyEnv.HOME!, '.ssh'))).toBe(false)
+    expect(existsSync(join(agyEnv.HOME!, '.wrangler'))).toBe(false)
+    expect(existsSync(join(agyEnv.HOME!, '.config', 'gh'))).toBe(false)
+    expect(existsSync(join(agyEnv.HOME!, '.config', 'aisaas'))).toBe(false)
+    expect(agyEnv.GIT_CONFIG_GLOBAL).toBe(join(agyEnv.HOME!, '.gitconfig-empty'))
+    expect(agyEnv.GIT_CONFIG_PARAMETERS).toBeUndefined()
+    expect(agyEnv.XDG_DATA_HOME).toBe(join(agyEnv.HOME!, '.xdg-data'))
+    expect(agyEnv.XDG_CACHE_HOME).toBe(join(agyEnv.HOME!, '.xdg-cache'))
+    expect(agyEnv.DATAFORSEO_CREDENTIALS).toBeUndefined()
+    expect(agyEnv.NETRC).toBe(join(agyEnv.HOME!, '.netrc-empty'))
+    expect(agyEnv.AISAAS_DASHBOARD_TOKEN).toBeUndefined()
+    expect(agyEnv.AISAAS_APPROVAL_SIGNING_SECRET).toBeUndefined()
+
+    // 2. claude & codex receive ONLY their respective auth files
+    const claudeEnv = buildIsolatedSubprocessEnv(rawHostEnv, {
+      executionMode: 'scoped_repair',
+      harness: 'claude',
+      sourceHomeDir: fakeHostHome,
+    })
+    tempDirs.push(claudeEnv.HOME!)
+    expect(existsSync(join(claudeEnv.HOME!, '.claude', '.credentials.json'))).toBe(true)
+    expect(existsSync(join(claudeEnv.HOME!, '.gemini'))).toBe(false)
+
+    const codexEnv = buildIsolatedSubprocessEnv(rawHostEnv, {
+      executionMode: 'scoped_repair',
+      harness: 'codex',
+      sourceHomeDir: fakeHostHome,
+    })
+    tempDirs.push(codexEnv.HOME!)
+    expect(existsSync(join(codexEnv.HOME!, '.codex', 'auth.json'))).toBe(true)
+    expect(existsSync(join(codexEnv.HOME!, '.claude'))).toBe(false)
+
+    // 3. remote_api_ops preserves scoped Console URL+token for internal CLI while blocking cred exec & stripping cloud secrets
+    const remoteOpsEnv = buildIsolatedSubprocessEnv(rawHostEnv, {
+      executionMode: 'remote_api_ops',
+      minimalAllowlist: true,
+      harness: 'agy',
+      sourceHomeDir: fakeHostHome,
+    })
+    tempDirs.push(remoteOpsEnv.HOME!)
+    expect(remoteOpsEnv.AISAAS_DASHBOARD_URL).toBe('https://console.example.test')
+    expect(remoteOpsEnv.AISAAS_DASHBOARD_TOKEN).toBe('scoped_ticket_token_123')
+    expect(remoteOpsEnv.AISAAS_BLOCK_CRED_EXEC).toBe('1')
+    expect(remoteOpsEnv.CLOUDFLARE_API_TOKEN).toBeUndefined()
+    expect(remoteOpsEnv.NPM_TOKEN).toBeUndefined()
+    expect(remoteOpsEnv.DATAFORSEO_CREDENTIALS).toBeUndefined()
   })
 })

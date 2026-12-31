@@ -293,7 +293,7 @@ describe('@aisaaskit/kit/analytics: 5-layer anti-bot/QA filter, /e ingest, clien
     // 1. Chunking 105 events -> 2 chunks (100 + 5) and resolves URL from baseUrl + projectId + env
     const sentChunks: Array<{ url: string; auth: string | null; count: number }> = []
     const chunkRes = await forwardEventsToDashboard(makeEvents(105), {
-      baseUrl: 'https://aisaas.convee.cn/',
+      baseUrl: 'https://console.example.test/',
       projectId: 'demo',
       env: 'production',
       token: 'tok_secret_1',
@@ -329,12 +329,12 @@ describe('@aisaaskit/kit/analytics: 5-layer anti-bot/QA filter, /e ingest, clien
     })
     expect(sentChunks).toEqual([
       {
-        url: 'https://aisaas.convee.cn/v1/projects/demo/environments/production/events/batch',
+        url: 'https://console.example.test/v1/projects/demo/environments/production/events/batch',
         auth: 'Bearer tok_secret_1',
         count: 100,
       },
       {
-        url: 'https://aisaas.convee.cn/v1/projects/demo/environments/production/events/batch',
+        url: 'https://console.example.test/v1/projects/demo/environments/production/events/batch',
         auth: 'Bearer tok_secret_1',
         count: 5,
       },
@@ -343,7 +343,7 @@ describe('@aisaaskit/kit/analytics: 5-layer anti-bot/QA filter, /e ingest, clien
     // 2. Retries HTTP 503 then succeeds
     let retryAttempts = 0
     const retryRes = await forwardEventsToDashboard(makeEvents(3), {
-      ingestUrl: 'https://aisaas.convee.cn/v1/projects/demo/environments/sandbox/events/batch',
+      ingestUrl: 'https://console.example.test/v1/projects/demo/environments/sandbox/events/batch',
       token: 'tok_secret_2',
       maxRetries: 1,
       fetchImpl: async () => {
@@ -376,7 +376,7 @@ describe('@aisaaskit/kit/analytics: 5-layer anti-bot/QA filter, /e ingest, clien
       throw new Error('onError threw too')
     })
     const failRes = await forwardEventsToDashboard(makeEvents(2), {
-      ingestUrl: 'https://aisaas.convee.cn/v1/projects/demo/environments/production/events/batch',
+      ingestUrl: 'https://console.example.test/v1/projects/demo/environments/production/events/batch',
       token: 'tok_secret_3',
       maxRetries: 1,
       onError,
@@ -396,7 +396,7 @@ describe('@aisaaskit/kit/analytics: 5-layer anti-bot/QA filter, /e ingest, clien
     // 4. createDashboardEventForwarder.forwardInBackground wires into ctx.waitUntil and falls back cleanly
     const waited: Promise<unknown>[] = []
     const forwarder = createDashboardEventForwarder({
-      baseUrl: 'https://aisaas.convee.cn',
+      baseUrl: 'https://console.example.test',
       projectId: 'demo',
       env: 'production',
       token: 'tok_secret_4',

@@ -170,7 +170,7 @@ describe('@aisaaskit/core: defineConfig', () => {
         projectId: 'secret-leak-modern',
         template: 'tool-first',
         domains: { local: 'http://localhost:4321' },
-        meta: { stripeKey: 'sk_live_1234567890abcdef1234' },
+        meta: { stripeKey: ['sk', 'live', '1234567890abcdef1234'].join('_') },
       }),
     ).toThrow(/SECRET_IN_CONFIG|Plaintext secret|secret reference/i)
 

@@ -62,29 +62,29 @@ describe('Patrol Daemon 6-point hardening (routing, live leases, independent ver
 
   it('overlays real-time inFlightByAgent counts onto heartbeat snapshot active_leases & quota_groups', () => {
     const baseSnapshot = {
-      runner_id: 'netcup-01',
-      quota_groups: [{ quota_group_id: 'agy_netcup_account', max_parallel: 3, active_count: 0 }],
+      runner_id: 'runner-01',
+      quota_groups: [{ quota_group_id: 'agy_runner_account', max_parallel: 3, active_count: 0 }],
       instances: [
         {
-          agent_id: 'netcup-agy-coder-neon-01',
-          runner_id: 'netcup-01',
+          agent_id: 'runner-agy-coder-neon-01',
+          runner_id: 'runner-01',
           runtime: 'workspace-cli' as const,
           model_profile_id: 'gemini-4-neon-medium',
           model_family: 'gemini-neon',
           roles: ['builder', 'repairer'],
-          quota_group_id: 'agy_netcup_account',
+          quota_group_id: 'agy_runner_account',
           slots: 2,
           active_leases: 0,
           status: 'online' as const,
         },
         {
-          agent_id: 'netcup-agy-coder-helium-01',
-          runner_id: 'netcup-01',
+          agent_id: 'runner-agy-coder-helium-01',
+          runner_id: 'runner-01',
           runtime: 'workspace-cli' as const,
           model_profile_id: 'gemini-helium-high',
           model_family: 'gemini-helium',
           roles: ['builder', 'repairer'],
-          quota_group_id: 'agy_netcup_account',
+          quota_group_id: 'agy_runner_account',
           slots: 2,
           active_leases: 0,
           status: 'online' as const,
@@ -94,7 +94,7 @@ describe('Patrol Daemon 6-point hardening (routing, live leases, independent ver
 
     const updated = applyLiveAgentLeases(
       baseSnapshot,
-      new Map([['netcup-agy-coder-neon-01', 2]]),
+      new Map([['runner-agy-coder-neon-01', 2]]),
     )
     expect(updated.instances?.[0]?.active_leases).toBe(2)
     expect(updated.instances?.[1]?.active_leases).toBe(0)

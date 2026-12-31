@@ -1095,15 +1095,12 @@ export async function handleProjectLogs(ctx: CommandContext): Promise<CommandRes
         allowInsecureHttp: getBooleanFlag(ctx.flags, 'allow-insecure-http'),
       })
       if (!resolvedToken) {
-        if (explicitUrlFlag) {
-          throw authRequiredError({
-            env: envRaw,
-            legacyCode: 'DASHBOARD_TOKEN_MISSING',
-            missing: ['token'],
-          })
-        }
-        localOnlyAuthEnv = envRaw
-        notices.push(authRequiredLocalOnlyNotice(envRaw))
+        throw authRequiredError({
+          env: envRaw,
+          legacyCode: explicitUrlFlag ? 'DASHBOARD_TOKEN_MISSING' : 'MISSING_CONSOLE_CREDENTIALS',
+          missing: ['token'],
+          extraHint: 'Use `--local` or `--file <path>` to inspect local JSONL logs offline.',
+        })
       } else {
         remoteTarget = {
           appId,
@@ -1113,8 +1110,12 @@ export async function handleProjectLogs(ctx: CommandContext): Promise<CommandRes
         }
       }
     } else {
-      localOnlyAuthEnv = envRaw
-      notices.push(authRequiredLocalOnlyNotice(envRaw))
+      throw authRequiredError({
+        env: envRaw,
+        legacyCode: 'MISSING_CONSOLE_CREDENTIALS',
+        missing: ['url', 'token'],
+        extraHint: 'Use `--local` or `--file <path>` to inspect local JSONL logs offline.',
+      })
     }
   }
 

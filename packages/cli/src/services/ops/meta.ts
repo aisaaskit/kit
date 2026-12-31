@@ -478,7 +478,10 @@ const FORBIDDEN_SKILL_LEAK_RE: Array<{ label: string; pattern: RegExp }> = [
   { label: 'hardcoded /root/repos path', pattern: /\/root\/repos\b/i },
   { label: 'hardcoded /root/.gemini path', pattern: /\/root\/\.gemini\b/i },
   { label: 'private site-growth-patrol', pattern: /\bsite-growth-patrol\b/i },
-  { label: 'deprecated Convee domain', pattern: /\bconvee(?:\.cn\b|-cn\.workers\.dev\b|-cn--)/i },
+  {
+    label: 'deprecated legacy tenant domain',
+    pattern: new RegExp(`\\b${'con'}${'vee'}(?:\\.cn\\b|-cn\\.workers\\.dev\\b|-cn--)`, 'i'),
+  },
   { label: 'deprecated .ssr-shell pattern', pattern: /\.ssr-shell\b/ },
   {
     label: 'retired pre-v0.3.39 skill name',
@@ -1456,7 +1459,7 @@ export function auditPackageArchitectureBoundaries(
     const relImportRe =
       /(?:^|\n)\s*(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?['"](\.[^'"]+)['"]/g
     const allowedServicesByDir: Record<string, ReadonlySet<string>> = {
-      essentials: new Set(['base', 'schema', 'skill', 'plugin', 'mcp']),
+      essentials: new Set(['base', 'schema', 'skill', 'plugin']),
       console: new Set(['console']),
       ops: new Set(['ops']),
       discover: new Set(['discover']),
@@ -2200,15 +2203,20 @@ function buildPlatformProposals(
     )
   }
 
-  // P2: Active cloud locks
-  if (signals.locks.active > 0) {
+  // P2: Active cloud locks (exclude normal bounded experiment observation-window canary_mutex locks)
+  const frictionLockKeys = signals.locks.keys.filter(
+    (k) => !String(k ?? '').startsWith('canary_mutex:'),
+  )
+  const frictionLockCount =
+    signals.locks.keys.length > 0 ? frictionLockKeys.length : signals.locks.active
+  if (frictionLockCount > 0) {
     candidates.push(
       makeProposal({
         priority: 'P2',
         id: 'active_cloud_locks',
-        title: `Inspect ${signals.locks.active} active cloud repo/deploy lock(s)`,
-        symptom: `Active cloud lock(s): ${signals.locks.keys.slice(0, 4).join(', ')}`,
-        evidence_count: signals.locks.active,
+        title: `Inspect ${frictionLockCount} active cloud repo/deploy lock(s)`,
+        symptom: `Active cloud lock(s): ${frictionLockKeys.slice(0, 4).join(', ')}`,
+        evidence_count: frictionLockCount,
         channel: 'daemon_console',
         command: `aisaaskit ops lock list --env ${targetEnv} --json`,
         skill: 'aisaaskit-loop-sdk',

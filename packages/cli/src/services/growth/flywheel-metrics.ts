@@ -7,9 +7,24 @@
  * - Two-round 14d retention stop-loss valve (<10% D7-D13 + $0 revenue)
  */
 
+import {
+  NON_RETURN_EMAIL_EVENTS,
+  OWN_INPUT_PREVIEW_EVENTS,
+  SAMPLE_VIEW_EVENTS,
+} from '@aisaaskit/core'
+
 const DAY_MS = 86_400_000
 
+const SAMPLE_VIEW_EVENT_SET = new Set(SAMPLE_VIEW_EVENTS.map((e) => e.trim().toLowerCase()))
+const OWN_INPUT_PREVIEW_EVENT_SET = new Set(
+  OWN_INPUT_PREVIEW_EVENTS.map((e) => e.trim().toLowerCase()),
+)
+const NON_RETURN_EMAIL_EVENT_SET = new Set(
+  NON_RETURN_EMAIL_EVENTS.map((e) => e.trim().toLowerCase()),
+)
+
 export const DEFAULT_FIRST_VALUE_EVENTS = [
+  'own_input_preview_done',
   'tool_generated',
   'first_value',
   'first_value_completed',
@@ -72,6 +87,14 @@ export interface PeerShareConversionSummary {
   peer_open_to_activation_rate: number | null
   viral_k_per_share: number | null
   viral_k_factor: number | null
+  status: 'measured' | 'unmeasured'
+}
+
+export interface SampleVsOwnInputSplitSummary {
+  sample_viewed_visitors: number
+  own_input_preview_visitors: number
+  sample_to_own_input_rate: number | null
+  sample_to_own_input_rate_pct: number | null
   status: 'measured' | 'unmeasured'
 }
 
@@ -195,8 +218,16 @@ export function computeD7D13ReturnRateFromEvents(
       'second_usage_completed',
     ]
 
-  const firstValueSet = new Set(firstValueList.map((e) => e.trim().toLowerCase()))
-  const valueSet = new Set(valueList.map((e) => e.trim().toLowerCase()))
+  const firstValueSet = new Set(
+    firstValueList
+      .map((e) => e.trim().toLowerCase())
+      .filter((e) => e.length > 0 && !NON_RETURN_EMAIL_EVENT_SET.has(e)),
+  )
+  const valueSet = new Set(
+    valueList
+      .map((e) => e.trim().toLowerCase())
+      .filter((e) => e.length > 0 && !NON_RETURN_EMAIL_EVENT_SET.has(e)),
+  )
 
   const parsedAsOf = opts?.asOf ? Date.parse(opts.asOf) : Number.NaN
   const asOfMs = Number.isFinite(parsedAsOf) ? parsedAsOf : Date.now()
@@ -212,7 +243,7 @@ export function computeD7D13ReturnRateFromEvents(
     const ts = Date.parse(ev.occurred_at)
     if (!Number.isFinite(ts)) continue
     const name = typeof ev.event_name === 'string' ? ev.event_name.trim().toLowerCase() : ''
-    if (!name) continue
+    if (!name || NON_RETURN_EMAIL_EVENT_SET.has(name)) continue
 
     if (firstValueSet.has(name)) {
       const prev = earliestFirstValue.get(actor)
@@ -861,6 +892,177 @@ function appendUniqueAlert(existing: unknown, alert: RetentionStopLossAlert): un
   return list
 }
 
+function isSampleModeEvent(ev: FlywheelEventRecord): boolean {
+  const props = asRecord(ev.props)
+  const meta = asRecord(ev.metadata)
+  if (props?.is_sample === true || meta?.is_sample === true) return true
+  const mode = String(props?.input_mode ?? meta?.input_mode ?? '')
+    .trim()
+    .toLowerCase()
+  return mode === 'sample'
+}
+
+function buildSampleVsOwnInputSummary(input: {
+  sampleViewedVisitors: number
+  ownInputPreviewVisitors: number
+  measured: boolean
+}): SampleVsOwnInputSplitSummary {
+  const sampleViewed = Math.max(0, Math.trunc(input.sampleViewedVisitors))
+  const ownInput = Math.max(0, Math.trunc(input.ownInputPreviewVisitors))
+  if (!input.measured) {
+    return {
+      sample_viewed_visitors: sampleViewed,
+      own_input_preview_visitors: ownInput,
+      sample_to_own_input_rate: null,
+      sample_to_own_input_rate_pct: null,
+      status: 'unmeasured',
+    }
+  }
+  const rate = sampleViewed > 0 ? round4(ownInput / sampleViewed) : null
+  const ratePct = rate !== null ? round2(rate * 100) : null
+  return {
+    sample_viewed_visitors: sampleViewed,
+    own_input_preview_visitors: ownInput,
+    sample_to_own_input_rate: rate,
+    sample_to_own_input_rate_pct: ratePct,
+    status: 'measured',
+  }
+}
+
+/**
+ * Dual-flywheel 2a vs 2b funnel split:
+ * - 2a (`sample_viewed`): events with `props.is_sample === true`, `props.input_mode === 'sample'`,
+ *   or event_name in `SAMPLE_VIEW_EVENTS`
+ * - 2b (`own_input_preview_done`): real non-sample events in `OWN_INPUT_PREVIEW_EVENTS`
+ */
+export function computeSampleVsOwnInputSplitFromEvents(
+  events: readonly FlywheelEventRecord[],
+): SampleVsOwnInputSplitSummary {
+  const sampleActors = new Set<string>()
+  let sampleAnon = 0
+  const ownInputActors = new Set<string>()
+  let ownInputAnon = 0
+
+  for (const ev of events) {
+    if (!ev || typeof ev !== 'object') continue
+    if (isExcludedTraffic(ev)) continue
+    const name = typeof ev.event_name === 'string' ? ev.event_name.trim().toLowerCase() : ''
+    if (!name || NON_RETURN_EMAIL_EVENT_SET.has(name)) continue
+    const actor = resolveActorKey(ev)
+    const sampleFlag = isSampleModeEvent(ev)
+
+    if (sampleFlag || SAMPLE_VIEW_EVENT_SET.has(name)) {
+      if (actor) sampleActors.add(actor)
+      else sampleAnon += 1
+      continue
+    }
+
+    if (OWN_INPUT_PREVIEW_EVENT_SET.has(name)) {
+      if (actor) ownInputActors.add(actor)
+      else ownInputAnon += 1
+    }
+  }
+
+  const sampleViewedVisitors = sampleActors.size + sampleAnon
+  const ownInputPreviewVisitors = ownInputActors.size + ownInputAnon
+  const measured = sampleViewedVisitors > 0 || ownInputPreviewVisitors > 0
+
+  return buildSampleVsOwnInputSummary({
+    sampleViewedVisitors,
+    ownInputPreviewVisitors,
+    measured,
+  })
+}
+
+export function extractSampleVsOwnInputSplit(
+  payload: Record<string, unknown>,
+): SampleVsOwnInputSplitSummary {
+  const funnelObj = asRecord(payload.funnel)
+  const structured =
+    asRecord(payload.trial_split) ??
+    asRecord(payload.funnel_split) ??
+    asRecord(funnelObj?.trial_split)
+
+  if (structured) {
+    const sampleViewed =
+      toNum(structured.sample_viewed_visitors ?? structured.sample_viewed) ?? 0
+    const ownInput =
+      toNum(structured.own_input_preview_visitors ?? structured.own_input_preview_done) ?? 0
+    const hasData = sampleViewed > 0 || ownInput > 0
+    const measured = structured.status === 'unmeasured' ? false : hasData
+    const explicitRate = toNum(structured.sample_to_own_input_rate)
+    if (measured && explicitRate !== undefined && explicitRate >= 0) {
+      const rate = round4(explicitRate)
+      return {
+        sample_viewed_visitors: Math.max(0, Math.trunc(sampleViewed)),
+        own_input_preview_visitors: Math.max(0, Math.trunc(ownInput)),
+        sample_to_own_input_rate: rate,
+        sample_to_own_input_rate_pct: round2(rate * 100),
+        status: 'measured',
+      }
+    }
+    return buildSampleVsOwnInputSummary({
+      sampleViewedVisitors: sampleViewed,
+      ownInputPreviewVisitors: ownInput,
+      measured,
+    })
+  }
+
+  const rawEvents = Array.isArray(payload.events)
+    ? payload.events
+    : Array.isArray(payload.value_events)
+      ? payload.value_events
+      : null
+  if (rawEvents) {
+    return computeSampleVsOwnInputSplitFromEvents(rawEvents as FlywheelEventRecord[])
+  }
+
+  const steps = Array.isArray(payload.steps)
+    ? payload.steps
+    : Array.isArray(funnelObj?.steps)
+      ? funnelObj.steps
+      : null
+  if (steps) {
+    let sampleViewed = 0
+    let ownInput = 0
+    let hasSampleStep = false
+    let hasOwnInputStep = false
+
+    for (const item of steps) {
+      const rec = asRecord(item)
+      if (!rec) continue
+      const name = String(rec.step ?? rec.name ?? rec.event ?? rec.event_name ?? '')
+        .trim()
+        .toLowerCase()
+      const cnt = Math.max(0, toNum(rec.count ?? rec.visitors ?? rec.users ?? rec.total) ?? 0)
+      const isSampleStep =
+        rec.is_sample === true ||
+        String(rec.input_mode ?? '').trim().toLowerCase() === 'sample' ||
+        SAMPLE_VIEW_EVENT_SET.has(name)
+      if (isSampleStep) {
+        sampleViewed = Math.max(sampleViewed, cnt)
+        hasSampleStep = true
+      } else if (OWN_INPUT_PREVIEW_EVENT_SET.has(name)) {
+        ownInput = Math.max(ownInput, cnt)
+        hasOwnInputStep = true
+      }
+    }
+
+    const measured = (hasSampleStep || hasOwnInputStep) && (sampleViewed > 0 || ownInput > 0)
+    return buildSampleVsOwnInputSummary({
+      sampleViewedVisitors: sampleViewed,
+      ownInputPreviewVisitors: ownInput,
+      measured,
+    })
+  }
+
+  return buildSampleVsOwnInputSummary({
+    sampleViewedVisitors: 0,
+    ownInputPreviewVisitors: 0,
+    measured: false,
+  })
+}
+
 export function attachFlywheelDiagnostics(
   payload: Record<string, unknown>,
   opts?: AttachFlywheelOptions,
@@ -871,6 +1073,7 @@ export function attachFlywheelDiagnostics(
     asNonEmptyString(payload.app_id)
   const d7d13 = extractD7D13ReturnRate(payload, opts?.asOf ? { asOf: opts.asOf } : undefined)
   const peerShare = extractPeerShareConversion(payload)
+  const trialSplit = extractSampleVsOwnInputSplit(payload)
   const stopLoss = evaluateRetentionStopLoss(payload, d7d13, { projectId })
   const alert = buildRetentionStopLossAlert(stopLoss, projectId)
 
@@ -878,6 +1081,7 @@ export function attachFlywheelDiagnostics(
     ...payload,
     d7_d13_return_rate: d7d13,
     peer_share_conversion: peerShare,
+    trial_split: trialSplit,
     retention_stop_loss: stopLoss,
     ...(alert ? { alerts: appendUniqueAlert(payload.alerts, alert) } : {}),
   }

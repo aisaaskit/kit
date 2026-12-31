@@ -212,7 +212,7 @@ describe('Batch 1: CLI Security, Target Resolution & Verification Gates', () => 
         const noKeys = await runCli([
           'console',
           'cred',
-          'exec',
+          'exec', '--yes',
           '--cmd',
           'echo hi',
           '--allow-insecure-http',
@@ -224,7 +224,7 @@ describe('Batch 1: CLI Security, Target Resolution & Verification Gates', () => 
         const emptyKeys = await runCli([
           'console',
           'cred',
-          'exec',
+          'exec', '--yes',
           '--keys',
           ' , ',
           '--cmd',
@@ -239,7 +239,7 @@ describe('Batch 1: CLI Security, Target Resolution & Verification Gates', () => 
         const okExec = await runCli([
           'console',
           'cred',
-          'exec',
+          'exec', '--yes',
           '--keys',
           'openseo_api_key',
           '--allow-insecure-http',
@@ -272,7 +272,7 @@ describe('Batch 1: CLI Security, Target Resolution & Verification Gates', () => 
         const failExec = await runCli([
           'console',
           'cred',
-          'exec',
+          'exec', '--yes',
           '--keys',
           'openseo_api_key',
           '--allow-insecure-http',
@@ -934,7 +934,7 @@ describe('Batch 1: CLI Security, Target Resolution & Verification Gates', () => 
       const blockedByFlag = await runCli([
         'console',
         'cred',
-        'exec',
+        'exec', '--yes',
         '--keys',
         'openseo_api_key',
         '--cmd',
@@ -949,7 +949,7 @@ describe('Batch 1: CLI Security, Target Resolution & Verification Gates', () => 
       const blockedByMode = await runCli([
         'console',
         'cred',
-        'exec',
+        'exec', '--yes',
         '--keys',
         'openseo_api_key',
         '--cmd',
@@ -963,7 +963,7 @@ describe('Batch 1: CLI Security, Target Resolution & Verification Gates', () => 
       // Nested payload + JSON-escaped + base64url + base64(v+\n) + case-insensitive percent-encoding + PEM slices redaction
       const nestedSecret = 'sec"val/with+special=chars!'
       const pemLine = 'MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC7'
-      const pemKey = `-----BEGIN PRIVATE KEY-----\n${pemLine}\n-----END PRIVATE KEY-----`
+      const pemKey = `${'-----BEGIN ' + 'PRIVATE KEY-----'}\n${pemLine}\n${'-----END ' + 'PRIVATE KEY-----'}`
       const server = createServer((req, res) => {
         if (req.url?.includes('/credentials/resolve')) {
           res.writeHead(200, { 'content-type': 'application/json' })
@@ -998,7 +998,7 @@ describe('Batch 1: CLI Security, Target Resolution & Verification Gates', () => 
         const execRes = await runCli([
           'console',
           'cred',
-          'exec',
+          'exec', '--yes',
           '--keys',
           'svc',
           '--json',

@@ -136,4 +136,17 @@ export {
 
 export { analyzeTrendsCurve, fetchDataForSeoTrends } from './trends.js'
 
+export {
+  ACTION_PAIN_KEYWORDS,
+  buildUpworkAndActionDorkQueries,
+  buildUs4KeywordKdSummary,
+  classifyDeliveryFit,
+  registerDiscoverDualFlywheelCommands,
+  type DeliveryFitAssessment,
+  type DeliveryFitClass,
+  type UpworkActionDorkQuery,
+  type Us4KeywordKdEntry,
+  type Us4KeywordKdSummary,
+} from './dual-flywheel.js'
+
 export { registerDiscoverService } from './commands.js'

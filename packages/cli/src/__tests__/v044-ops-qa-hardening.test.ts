@@ -714,7 +714,7 @@ exit 1
         'file://listvaro.com/etc/passwd',
       ]) {
         const badProtoRep = await runMcpComplianceProbe(
-          'https://listvaro-sandbox.convee-cn.workers.dev/api/mcp',
+          'https://listvaro-sandbox.example-account.workers.dev/api/mcp',
           {
             skipAuthProbe: true,
             fetchImpl: makeMockMcpFetch(
@@ -729,7 +729,7 @@ exit 1
         expect(badProtoRep.passed).toBe(false)
         // Also ensure alignmentHost did NOT adopt listvaro.com from the rejected URL
         const slugCheck = badProtoRep.checks.find((c) => c.id === 'mcp.registry_slug_alignment')
-        expect(slugCheck?.details?.alignment_host).toBe('listvaro-sandbox.convee-cn.workers.dev')
+        expect(slugCheck?.details?.alignment_host).toBe('listvaro-sandbox.example-account.workers.dev')
       }
 
       // Preview/loopback host with non-reverse-DNS cardName emits warning (NOT passed+skipped)

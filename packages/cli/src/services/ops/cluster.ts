@@ -566,9 +566,9 @@ const CLUSTER_REMOVE_SPEC: CommandSpec = {
   },
   effects: { local: 'none', remote: 'destructive' },
   auth: 'required',
-  risk: 'medium',
+  risk: 'high',
   permissions: ['dashboard.write'],
-  confirmation: 'none',
+  confirmation: 'required',
   mayIncurCost: false,
   supports: { dryRun: true, async: false, resume: false },
   outputMode: 'json',
@@ -763,7 +763,7 @@ const CLUSTER_DISPATCH_SPEC: CommandSpec = {
   avoidWhen: [],
   examples: [
     'aisaaskit ops cluster dispatch TK-101 --env production --json',
-    'aisaaskit ops cluster dispatch --project chaos --runner netcup-01 --mark-running --dry-run --json',
+    'aisaaskit ops cluster dispatch --project my-app --runner runner-01 --mark-running --dry-run --json',
   ],
 }
 

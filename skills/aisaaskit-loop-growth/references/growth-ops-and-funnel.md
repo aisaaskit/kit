@@ -97,10 +97,98 @@ Aggregate funnel counts hide *why* visitors drop off. Before editing conversion 
   - **Chrome Web Store**: Newer publisher accounts may be capped on initial published extensions until tenure/activity review; save drafts or use a verified publisher account with available quota.
   - **YouTube / Pinterest APIs**: YouTube Data API v3 uploads stay forced `private` until app verification; Pinterest API v5 Trial is sandbox-only until Standard Access approval. Use browser upload/scheduling until verified.
 
-## 6. Dual-Flywheel Metrics, Cold-Start Snapshots & Retention Stop-Loss Valve
-- **`d7_d13_return_rate` (Matured 14d Non-QA Retention)**: Automatically surfaced by `aisaaskit growth funnel --project <id> --days 28 --env production --json`, `aisaaskit growth diagnose --project <id> --days 7 --env production --json`, and `aisaaskit growth audit --days 7 --env production --json`. Excludes QA/internal/bot events, anchors each non-QA visitor on their earliest `first_value` timestamp (`t0`), includes only matured cohorts (`t0 <= as_of - 14d`), and counts visitors who complete a repeat value event (`tool_generated`, `export_copied`, `csv_exported`, `share_created`, `repeat_usage`, `second_usage_completed`) within Day 7–13 (`[t0+7d, t0+14d)`). Treat `status: "immature_window"` or `"unmeasured"` as pending—never as `0%` retention.
+## 6. Dual-Flywheel Metrics, `2a`/`2b` Honest Telemetry & Retention Stop-Loss Valve
+- **`2a` vs `2b` Activation Funnel Split**: Never lump demo clicks and real user runs into a single conversion number:
+  - **`2a` (`sample_viewed`)**: Visitor loads or runs a pre-populated demo/flagship sample (proves landing relevance & curiosity).
+  - **`2b` (`own_input_preview_done`)**: Visitor supplies their **own** file, paste, or URL and completes a real preview/audit (true activation).
+- **Honest Telemetry & Non-Fabrication Rules**:
+  - **Never count email delivery (`email_sent`) as D7–D13 return**: `d7_d13_return_rate` counts ONLY real user-initiated repeat value events (`tool_generated`, `own_input_preview_done`, `export_copied`, `csv_exported`, `share_created`, `repeat_usage`, `second_usage_completed`) within `[t0+7d, t0+14d)` for matured non-QA cohorts (`t0 <= as_of - 14d`). Treat `status: "immature_window"` or `"unmeasured"` as pending—never `0%`.
+  - **Never fabricate `0` for platform-omitted metrics**: When an external channel API omits outbound clicks or impressions (e.g., X Basic/free tier, Reddit view limits, directory listings without click stats), record **`null`** with reason **`unavailable_platform_omitted`** — NEVER coerce missing data to `0` or penalize ROI against it.
+  - **Low-Sample Guard (`< 30` 7d Visitors)**: Whenever a page, asset, or channel has **`< 30` non-QA visitors over 7 days**, emit an informational alert/observation ONLY — **NEVER auto-prune, auto-pause, or kill** a distribution asset or experiment on sub-30 sample noise.
+  - **Ban 28-Day Removal of SEO Long-Tail Pages**: Never delete or unpublish programmatic/long-tail SEO pages at Day 28 due to low early traffic; search discovery, indexing, and rank stabilization routinely exceed 28 days (fix technical/internal-link gaps or enrich content instead).
 - **`peer_share_conversion` (Viral Share Loop & K-Factor)**: Tracks `share_created` -> `share_opened` (`is_peer: true`, excluding owner self-opens) -> `peer_first_value` against `total_first_value`, reporting `peer_share_of_activations`, `peer_open_to_activation_rate`, `viral_k_per_share` (`peer_first_value / share_created`), and `viral_k_factor` (`peer_first_value / total_first_value`).
 - **Two-Round 14d Retention Stop-Loss Valve (`P1 low_d7_d13_retention_zero_revenue`)**: When a project completes `>= 2` consecutive 14-day experiments with measured `d7_d13_return_rate < 10%` AND confirmed `$0` revenue (never triggered when revenue telemetry is missing), `growth diagnose` and `growth audit` emit a P1 `retention_stop_loss` recommendation:
   1. Ship a recurring pull-back hook (**Weekly Patrol Digest** / scheduled monitoring alert), **OR**
   2. Stop zero-retention bleed via `aisaaskit project freeze --project <id> --env production --reason "2x14d_low_retention_zero_rev" --json`.
-- **Week-1 Cold-Start Flagship Snapshots (`/s/` or `/r/`)**: During 0–100 UV cold-start Week 1, pre-run 3–5 real flagship-company problem snapshots on shareable read-only routes (`/s/` or `/r/`) for community/outreach icebreaking to validate `first_value_rate` and seed initial `peer_share_conversion` signal before scaling outreach.
+- **Week-1 Cold-Start Flagship Snapshots (`/s/`, `/r/` & `/reports/index.json`)**: During 0–100 UV cold-start Week 1, pre-run 3–5 real flagship-company problem snapshots on shareable read-only routes (`/s/` or `/r/`) and expose their desensitized index at `/reports/index.json` (reverse-feeding `aisaaskit.app/apps`) for community/outreach icebreaking to validate `first_value_rate` and seed `peer_share_conversion` before scaling outreach.
+
+## 7. Asset-First Attribution, Reconciling Guardrails & High-Leverage Playbooks
+
+### A. Asset-First Attribution Rule (`<asset_id>` vs `ak_pl`)
+Every outbound link (social posts, replies, directories, newsletters, GitHub repos, emails) MUST follow Asset-First registration:
+1. **Register first** in `distribution_assets` via `aisaaskit growth distribution add --project <id> --env production ... --json` to mint a canonical **`<asset_id>`**.
+2. **Bind `utm_content=<asset_id>`** strictly to the registered asset ID so every click, `2a`/`2b` activation, and checkout joins 1:1 back to the exact creative/post in `content-funnel` and `promote roi`.
+3. **Decouple placement via `ak_pl=<placement>`**: pass placement context separately (`ak_pl=bio`, `ak_pl=pinned`, `ak_pl=reply_<lead_id>`, `ak_pl=readme`, `ak_pl=footer`).
+4. **Hard Ban**: **NEVER put `bio`, `pinned`, or generic placement labels into `utm_content`** — doing so destroys per-asset attribution and collides across campaigns.
+
+### B. Reconciling & Anti-Mispublish Guardrails (`reconcile` & `retire`)
+Inspect schemas with `aisaaskit schema "growth distribution" --json`.
+- **Reconciling State on Unknown Publish/Send Timeout**:
+  - Whenever an external publish or email send times out or returns ambiguous status (`remote_applied = unknown` / `RECONCILING_REQUIRED`), the asset enters **`reconciling`** state.
+  - **NEVER blindly retry** a publish/send in `reconciling` state. First run read-back verification:
+    ```bash
+    aisaaskit growth distribution reconcile --project <id> --env production --json
+    ```
+  - Only retry if read-back confirms `remote_applied = false`. After **3 consecutive `unknown` read-backs**, **stop retrying and escalate to human verification** to prevent duplicate posts or double-emailed leads.
+- **Retiring Superseded Drafts (`retired`)**:
+  - Whenever copy, screenshots, or campaign URLs are rewritten or replaced, explicitly retire the older draft with a pointer (`replaced_by_asset_id`) so neither humans nor scheduled agents accidentally publish stale copy:
+    ```bash
+    aisaaskit growth distribution retire --project <id> --env production --json
+    ```
+
+### C. High-Leverage Distribution Playbooks & Per-Content Attribution
+- **X (Twitter) Cold-Start Rule (0 Links in Main Post)**:
+  - Keep **0 external links in the main post** (avoids algorithmic link suppression and the **13.3× API link surcharge** on link-bearing posts).
+  - Put the Asset-First UTM link (`?utm_source=x&utm_medium=social&utm_content=<asset_id>&ak_pl=reply_<id>`) in **Reply #1 / Reply #2**, staggered **2–3 hours** apart (or pair with a native visual/GIF in the main post).
+- **GitHub Open-Source Rules Repo Hook (`kind: github_rules_repo`)**:
+  - Pair each vertical app with a clean, MIT-licensed open-source rules / schemas / checklists repo (e.g., validation rules, compliance checklists, parser fixtures) registered in `distribution_assets` with `kind: github_rules_repo` (`--file` payload or `--kind github_rules_repo`). Earns durable developer backlinks, GitHub search traffic, and high-trust GEO citations at zero ad spend.
+- **Lightweight Visual Factory (`growth promote media`)**:
+  - Generate standardized, leak-checked distribution visuals before publishing:
+    ```bash
+    aisaaskit growth promote media --project <id> --env production --json
+    ```
+  - Produces **3-viewport screenshots** (desktop/tablet/mobile), a **15s MP4/GIF** walkthrough clip, a **1200×630 OG card**, and runs a **deterministic leak check** (blocks localhost URLs, test tokens, PII, or placeholder text before assets leave the workspace).
+- **Post-Publish Reply Harvesting & Per-Content Funnel**:
+  - Run `social_metrics_reply_watch` after posts go live to harvest genuine commenter questions/pain directly into **`opportunity_seed_leads`** linked via **`source_asset_id`** (closing the loop back into S0.5 discovery & wake-up outreach).
+  - Measure true per-asset conversion (impressions/clicks with `null` honesty -> landing -> `2a` -> `2b` -> revenue) via:
+    ```bash
+    aisaaskit growth distribution content-funnel --project <id> --env production --json
+    aisaaskit growth promote roi --project <id> --days 14 --env production --json
+    ```
+
+### D. Four-Path Drop-Off Accountability Matrix
+Always classify a campaign or funnel bottleneck into one of these 4 exact paths before proposing edits:
+
+| Drop-Off Pattern | Root Accountability | Required Action |
+|---|---|---|
+| **1. Low landing clicks / visits** | **Channel / topic / angle mismatch** (weak hook, wrong subreddit/audience, or link throttled in X main post) | Iterate topic angle, test visual hook via `growth promote media`, verify X 0-link main post rule; respect `<30` 7d low-sample guard |
+| **2. High `2a` (`sample_viewed`), low `2b` (`own_input_preview_done`)** | **Hero / CTA / first-input friction** (users browse sample but stall uploading/pasting their own data) | Clarify above-the-fold upload/paste CTA, add `zero_oauth` drag-and-drop / sample-to-own bridge, run bounded single-variable experiment |
+| **3. `2b` error or login-wall drop** | **Product / UX / auth defect** | Inspect **5–10 non-QA Session-Trails** (Section 2) to pinpoint exact error code/step and route directly to product fix (`aisaaskit-loop-qa` / `aisaaskit-dev`) |
+| **4. `2b` completed, no D7–D13 return or paid conversion** | **Missing recurring trigger or WTP gap** | Send a **1-question micro-interview email** (`growth email campaign` / `growth mail draft`) to active `2b` users asking what prevented repeat/paid use -> log findings back into Wiki `pitfall/*` or `playbook/*` (via `aisaaskit-platform-evolve` / `aisaaskit-site-discovery`) |
+
+### E. Multi-Platform Publish Queue, Before/After Media & Weekly Fleet Review
+- **Inspect Configured Publishers**:
+  ```bash
+  aisaaskit growth publish adapters --env production --json
+  ```
+- **Capture QA-Isolated `1280×720` Before/After Visuals** (injects `utm_source=qa` and `X-AISaaS-QA: 1`, writes into `.aisaas/media/<project>/`, never pollutes live funnels):
+  ```bash
+  aisaaskit growth promote media --url https://<domain> --project <id> --capture-before-after --dry-run --json
+  ```
+- **Generate Kit & Auto-Schedule Qualifying Channels** (`github_rules_repo` / `x_official` as `L1_delayed`, `reddit_draft` as `A4_human_approval`, carrying exact `utm_content=<asset_id>&ak_pl=...`):
+  ```bash
+  aisaaskit growth promote kit --project <id> --schedule --env production --json
+  ```
+- **Direct Schedule, List, Approve, Cancel & Dispatch Due Posts**:
+  ```bash
+  aisaaskit growth publish schedule --project <id> --platform devto --title "<title>" --body-file ./post.md --canonical-url https://<domain>/blog/post --tags webdev,saas --env production --dry-run --json
+  aisaaskit growth publish list --project <id> --env production --json
+  aisaaskit growth publish approve <schedule_id> --published-url https://reddit.com/r/saas/comments/xyz --env production --dry-run --json
+  aisaaskit growth publish cancel <schedule_id> --env production --dry-run --json
+  aisaaskit growth publish run-due --dry-run --env production --json
+  ```
+- **Weekly Automated Fleet Growth Review** (supports `--dry-run`, `--notify-feishu`, `--auto-create-work-orders`):
+  ```bash
+  aisaaskit growth review weekly --dry-run --env production --json
+  aisaaskit growth review weekly --notify-feishu --auto-create-work-orders --env production --json
+  ```

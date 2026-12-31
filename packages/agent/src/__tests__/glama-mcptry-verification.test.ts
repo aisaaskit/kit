@@ -24,12 +24,12 @@ describe('TK-cb8ad2d0ad40: Glama claim schema & mcptry verify helpers', () => {
 
   it('renderGlamaManifest preserves legacy maintainers format when claimToken is omitted', () => {
     const manifest = renderGlamaManifest({
-      maintainers: ['youziba'],
+      maintainers: ['developer'],
       name: 'legacy-mcp',
     })
     expect(manifest).toEqual({
       $schema: 'https://glama.ai/mcp/schemas/connector.json',
-      maintainers: ['youziba'],
+      maintainers: ['developer'],
       name: 'legacy-mcp',
     })
   })

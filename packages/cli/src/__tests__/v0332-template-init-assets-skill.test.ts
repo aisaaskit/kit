@@ -54,7 +54,7 @@ describe('v0.3.32 template/CLI/skill alignment (PADDLE_ENV, --sandbox-domain, og
         '--domain',
         'storevet.com',
         '--sandbox-domain',
-        'https://storevet-sandbox.convee-cn.workers.dev/',
+        'https://storevet-sandbox.example-account.workers.dev/',
         '--dir',
         dryDir,
         '--dry-run',
@@ -65,7 +65,7 @@ describe('v0.3.32 template/CLI/skill alignment (PADDLE_ENV, --sandbox-domain, og
     expect(dryRes.exitCode).toBe(EXIT_CODES.OK)
     const dryData = JSON.parse(dryRes.stdout).data as { domain: string; sandbox_domain: string }
     expect(dryData.domain).toBe('storevet.com')
-    expect(dryData.sandbox_domain).toBe('storevet-sandbox.convee-cn.workers.dev')
+    expect(dryData.sandbox_domain).toBe('storevet-sandbox.example-account.workers.dev')
 
     const appDir = join(root, 'storevet')
     const initRes = await runCli(
@@ -78,7 +78,7 @@ describe('v0.3.32 template/CLI/skill alignment (PADDLE_ENV, --sandbox-domain, og
         '--domain',
         'storevet.com',
         '--sandbox-domain',
-        'storevet-sandbox.convee-cn.workers.dev',
+        'storevet-sandbox.example-account.workers.dev',
         '--dir',
         appDir,
         '--json',
@@ -88,11 +88,11 @@ describe('v0.3.32 template/CLI/skill alignment (PADDLE_ENV, --sandbox-domain, og
     expect(initRes.exitCode).toBe(EXIT_CODES.OK)
     const initData = JSON.parse(initRes.stdout).data as { domain: string; sandbox_domain: string }
     expect(initData.domain).toBe('storevet.com')
-    expect(initData.sandbox_domain).toBe('storevet-sandbox.convee-cn.workers.dev')
+    expect(initData.sandbox_domain).toBe('storevet-sandbox.example-account.workers.dev')
 
     const cfg = readFileSync(join(appDir, 'aisaas.config.ts'), 'utf8')
     expect(cfg).toContain("production: 'https://storevet.com'")
-    expect(cfg).toContain("sandbox: 'https://storevet-sandbox.convee-cn.workers.dev'")
+    expect(cfg).toContain("sandbox: 'https://storevet-sandbox.example-account.workers.dev'")
     expect(cfg).not.toContain('https://sandbox.storevet.com')
   })
 

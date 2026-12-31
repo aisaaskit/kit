@@ -370,6 +370,26 @@ export function slugifyCampaign(raw: string): string {
   )
 }
 
+export function sanitizeTrackingContent(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64)
+  return cleaned || 'asset'
+}
+
+export function sanitizeTrackingPlacement(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '_')
+    .replace(/^[_-]+|[_-]+$/g, '')
+    .slice(0, 64)
+  return cleaned
+}
+
 export function buildTrackedUrl(
   baseUrl: string,
   params: {
@@ -378,15 +398,23 @@ export function buildTrackedUrl(
     medium: string
     campaign: string
     content?: string
+    placement?: string
   },
 ): string {
   const normalizedBase = /^https?:\/\//i.test(baseUrl) ? baseUrl : `https://${baseUrl}`
-  const url = new URL(params.path ?? '/', normalizedBase)
+  const baseObj = new URL(normalizedBase)
+  const url = params.path ? new URL(params.path, baseObj) : baseObj
   url.searchParams.set('utm_source', params.source)
   url.searchParams.set('utm_medium', params.medium)
   url.searchParams.set('utm_campaign', slugifyCampaign(params.campaign))
-  if (params.content) {
-    url.searchParams.set('utm_content', slugifyCampaign(params.content))
+  if (params.content && params.content.trim()) {
+    url.searchParams.set('utm_content', sanitizeTrackingContent(params.content))
+  }
+  if (params.placement && params.placement.trim()) {
+    const cleanPlacement = sanitizeTrackingPlacement(params.placement)
+    if (cleanPlacement) {
+      url.searchParams.set('ak_pl', cleanPlacement)
+    }
   }
   return url.toString()
 }
@@ -1081,24 +1109,103 @@ export function resolvePromoteAppContext(opts: {
   }
 }
 
+export interface GeneratePromotionKitOptions {
+  campaign?: string
+  channels?: string[]
+  assetIds?: Partial<Record<string, string>>
+  placements?: Partial<Record<string, string>>
+}
+
+function fitTweetWithin280(prefix: string, url: string): string {
+  const suffix = url ? `\n\n${url}` : ''
+  const maxPrefix = Math.max(20, 280 - suffix.length)
+  const trimmedPrefix = prefix.length <= maxPrefix ? prefix : smartTrimCopy(prefix, maxPrefix)
+  return `${trimmedPrefix}${suffix}`
+}
+
 export function generatePromotionKit(
   app: PromoteAppContext,
-  opts?: { campaign?: string; channels?: string[] },
+  opts?: GeneratePromotionKitOptions,
 ) {
   const campaign = slugifyCampaign(opts?.campaign ?? `${app.app_id}-launch`)
+  const defaultChannels = [
+    'directory',
+    'x',
+    'reddit',
+    'producthunt',
+    'newsletter',
+    'github_rules_repo',
+  ]
   const requestedChannels = new Set(
-    (opts?.channels ?? ['directory', 'x', 'reddit', 'producthunt', 'newsletter']).map((c) =>
-      c.trim().toLowerCase(),
-    ),
+    (opts?.channels ?? defaultChannels).map((c) => c.trim().toLowerCase()),
   )
+  const assetIds = opts?.assetIds ?? {}
+  const placements = opts?.placements ?? {}
 
   const links = {
-    directory: buildTrackedUrl(app.base_url, { source: 'directory', medium: 'listing', campaign }),
-    x: buildTrackedUrl(app.base_url, { source: 'x', medium: 'social', campaign }),
-    reddit: buildTrackedUrl(app.base_url, { source: 'reddit', medium: 'community', campaign }),
-    hackernews: buildTrackedUrl(app.base_url, { source: 'hackernews', medium: 'community', campaign }),
-    producthunt: buildTrackedUrl(app.base_url, { source: 'producthunt', medium: 'launch', campaign }),
-    newsletter: buildTrackedUrl(app.base_url, { source: 'newsletter', medium: 'outreach', campaign }),
+    directory: buildTrackedUrl(app.base_url, {
+      source: 'directory',
+      medium: 'listing',
+      campaign,
+      content: assetIds.directory,
+      placement: placements.directory,
+    }),
+    x: buildTrackedUrl(app.base_url, {
+      source: 'x',
+      medium: 'social',
+      campaign,
+      content: assetIds.x,
+      placement: placements.x,
+    }),
+    x_reply_1: buildTrackedUrl(app.base_url, {
+      source: 'x',
+      medium: 'social',
+      campaign,
+      content: assetIds.x,
+      placement: placements.x_reply_1 ?? 'reply_x_1',
+    }),
+    x_reply_2: buildTrackedUrl(app.base_url, {
+      source: 'x',
+      medium: 'social',
+      campaign,
+      content: assetIds.x,
+      placement: placements.x_reply_2 ?? 'reply_x_2',
+    }),
+    reddit: buildTrackedUrl(app.base_url, {
+      source: 'reddit',
+      medium: 'community',
+      campaign,
+      content: assetIds.reddit,
+      placement: placements.reddit,
+    }),
+    hackernews: buildTrackedUrl(app.base_url, {
+      source: 'hackernews',
+      medium: 'community',
+      campaign,
+      content: assetIds.hackernews,
+      placement: placements.hackernews,
+    }),
+    producthunt: buildTrackedUrl(app.base_url, {
+      source: 'producthunt',
+      medium: 'launch',
+      campaign,
+      content: assetIds.producthunt,
+      placement: placements.producthunt,
+    }),
+    newsletter: buildTrackedUrl(app.base_url, {
+      source: 'newsletter',
+      medium: 'outreach',
+      campaign,
+      content: assetIds.newsletter,
+      placement: placements.newsletter,
+    }),
+    github_rules_repo: buildTrackedUrl(app.base_url, {
+      source: 'github',
+      medium: 'oss_rules',
+      campaign,
+      content: assetIds.github_rules_repo,
+      placement: placements.github_rules_repo ?? 'readme_rules_cta',
+    }),
   }
 
   const shortTagline = smartTrimCopy(app.tagline, 60)
@@ -1110,9 +1217,18 @@ export function generatePromotionKit(
   const capabilitiesSection = `Key capabilities & routes: ${routeHighlights}. Free instant access in the browser${app.pricing_url ? `; Pro plans at ${app.pricing_url}` : ''}.`
 
   const xTweets = [
-    `Shipped ${app.name}: ${shortTaglineClean}.\n\nBuilt to work right in the browser with zero signup wall.\n\nTry it live: ${links.x}`,
-    `Why we built it: existing tools bury simple workflows behind paywalls or slow forms.\n\nCore entry pages: ${routeHighlights}\n\nEverything runs on edge SSR for instant first paint.`,
-    `If you try ${app.name}, reply with the #1 edge case that breaks or is missing — shipping fixes daily.\n\nLink: ${links.x}`,
+    fitTweetWithin280(
+      `Shipped ${app.name}: ${shortTaglineClean}.\n\nBuilt to work right in the browser with zero signup wall.\n\nTry it live:`,
+      links.x,
+    ),
+    smartTrimCopy(
+      `Why we built it: existing tools bury simple workflows behind paywalls or slow forms.\n\nCore entry pages: ${routeHighlights}\n\nEverything runs on edge SSR for instant first paint.`,
+      280,
+    ),
+    fitTweetWithin280(
+      `If you try ${app.name}, reply with the #1 edge case that breaks or is missing — shipping fixes daily.`,
+      links.x,
+    ),
   ].map((text, idx) => ({
     index: idx + 1,
     char_count: text.length,
@@ -1120,10 +1236,24 @@ export function generatePromotionKit(
     text,
   }))
 
+  const xColdStartMainText = smartTrimCopy(
+    `Built ${app.name}: ${shortTaglineClean}.\n\nZero signup wall — paste your own input and get an instant structured result right in the browser.\n\nReply with your edge case and I will test it live.`,
+    280,
+  ).replace(/https?:\/\/\S+/gi, '').trim()
+  const xColdStartReply1Text = fitTweetWithin280(
+    `Try ${app.name} directly in the browser (no login required):`,
+    links.x_reply_1,
+  )
+  const xColdStartReply2Text = fitTweetWithin280(
+    `Core entry pages (${routeHighlights}) — drop any failing edge case below:`,
+    links.x_reply_2,
+  )
+
   const assets: Record<string, unknown> = {}
 
   if (requestedChannels.has('directory')) {
     assets.directory_card = {
+      ...(assetIds.directory ? { asset_id: assetIds.directory } : {}),
       name: app.name,
       short_tagline_60: shortTagline,
       tagline_160: mediumTagline,
@@ -1142,14 +1272,40 @@ export function generatePromotionKit(
 
   if (requestedChannels.has('x') || requestedChannels.has('twitter')) {
     assets.x_thread = {
+      ...(assetIds.x ? { asset_id: assetIds.x } : {}),
       approval_required: 'A4_HUMAN',
       tracked_url: links.x,
       tweets: xTweets,
+      cold_start_template: {
+        strategy:
+          '0-link main post to avoid X link suppression during cold start, followed by Reply #1 and Reply #2 carrying tracked UTM + ak_pl placement links',
+        main_post: {
+          has_external_link: /https?:\/\//i.test(xColdStartMainText),
+          char_count: xColdStartMainText.length,
+          within_280: xColdStartMainText.length <= 280,
+          text: xColdStartMainText,
+        },
+        reply_1: {
+          placement: placements.x_reply_1 ?? 'reply_x_1',
+          tracked_url: links.x_reply_1,
+          char_count: xColdStartReply1Text.length,
+          within_280: xColdStartReply1Text.length <= 280,
+          text: xColdStartReply1Text,
+        },
+        reply_2: {
+          placement: placements.x_reply_2 ?? 'reply_x_2',
+          tracked_url: links.x_reply_2,
+          char_count: xColdStartReply2Text.length,
+          within_280: xColdStartReply2Text.length <= 280,
+          text: xColdStartReply2Text,
+        },
+      },
     }
   }
 
   if (requestedChannels.has('reddit')) {
     assets.reddit_post = {
+      ...(assetIds.reddit ? { asset_id: assetIds.reddit } : {}),
       approval_required: 'A4_HUMAN',
       tracked_url: links.reddit,
       anti_spam_guidance:
@@ -1169,6 +1325,7 @@ export function generatePromotionKit(
 
   if (requestedChannels.has('producthunt')) {
     assets.product_hunt = {
+      ...(assetIds.producthunt ? { asset_id: assetIds.producthunt } : {}),
       approval_required: 'A4_HUMAN',
       tracked_url: links.producthunt,
       tagline_60: shortTagline,
@@ -1185,10 +1342,60 @@ export function generatePromotionKit(
 
   if (requestedChannels.has('newsletter')) {
     assets.newsletter_blurb = {
+      ...(assetIds.newsletter ? { asset_id: assetIds.newsletter } : {}),
       approval_required: 'A4_HUMAN',
       tracked_url: links.newsletter,
       subject_line: `${app.name}: ${shortTaglineClean}`,
       blurb: `${app.name} — ${ensureSentenceEnding(mediumTagline)} Works right in the browser with no signup required: ${links.newsletter}`,
+    }
+  }
+
+  if (
+    requestedChannels.has('github_rules_repo') ||
+    requestedChannels.has('github') ||
+    requestedChannels.has('rules_repo')
+  ) {
+    const repoName = `${slugifyCampaign(app.app_id)}-rules`
+    assets.github_rules_repo = {
+      ...(assetIds.github_rules_repo ? { asset_id: assetIds.github_rules_repo } : {}),
+      kind: 'github_rules_repo',
+      approval_required: 'A4_HUMAN',
+      repo_name: repoName,
+      description: `Open-source validation rules, checklists, and edge-case fixtures maintained alongside ${app.name}.`,
+      topics: [slugifyCampaign(app.app_id), 'rules', 'checklist', 'validation', 'open-source'],
+      tracked_url: links.github_rules_repo,
+      files: ['README.md', 'rules/baseline.json', 'fixtures/sample-cases.json', 'LICENSE'],
+      readme_template: [
+        `# ${repoName}`,
+        '',
+        `Open-source ruleset and reproducible edge-case fixtures for **${app.name}** — ${shortTaglineClean}.`,
+        '',
+        `## Instant Browser Runner`,
+        '',
+        `Run these checks against your own input with zero login required: [${app.name}](${links.github_rules_repo})`,
+        '',
+        `## Included Rules`,
+        '',
+        `- \`rules/baseline.json\` — machine-readable rule definitions and severity tiers`,
+        `- \`fixtures/sample-cases.json\` — reproducible passing and failing test cases`,
+        '',
+        `## Contributing`,
+        '',
+        `Open an issue or PR with a minimal failing fixture to add a new rule.`,
+      ].join('\n'),
+      rules_json_template: {
+        schema_version: 1,
+        project: app.app_id,
+        runner_url: links.github_rules_repo,
+        rules: [
+          {
+            id: `${slugifyCampaign(app.app_id)}-001`,
+            severity: 'error',
+            title: 'Baseline structural validation check',
+            reference_url: links.github_rules_repo,
+          },
+        ],
+      },
     }
   }
 

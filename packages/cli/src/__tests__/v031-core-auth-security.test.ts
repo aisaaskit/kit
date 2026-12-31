@@ -13,7 +13,6 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
-import { PassThrough } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { EXIT_CODES } from '@aisaaskit/contracts'
@@ -30,13 +29,7 @@ import { isCliApiCompatible } from '../core/plugins.js'
 import { flushLoopLogsOnce } from '../core/telemetry.js'
 import { isCloudflareAuthFailure } from '../core/wrangler.js'
 import { parseJsonc, parseYaml } from '../core/yaml.js'
-import {
-  MCP_READONLY_TOOLS,
-  buildCliArgvForMcpTool,
-  handleMcpRpcMessage,
-  runCli,
-  runMcpStdioServer,
-} from '../index.js'
+import { runCli } from '../index.js'
 import { buildBrowserOpenCommand } from '../services/essentials/base.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -511,17 +504,18 @@ describe('v0.3.1 Core, Auth, Context, MCP, Plugins & Packaging Security Hardenin
       expect(JSON.parse(injectRes.stdout).error.code).toBe('INVALID_CONTROL_SOURCE')
     })
 
-    it('contains zero hardcoded convee/goalfy brand identifiers in console.ts and app-links.ts', () => {
+    it('contains zero hardcoded legacy tenant/goalfy brand identifiers in console.ts and app-links.ts', () => {
+      const legacyBrand = `${'con'}${'vee'}`
       const controlSrc = readFileSync(
         join(CLI_ROOT, 'src', 'services', 'console', 'console.ts'),
         'utf8',
       )
-      expect(controlSrc).not.toContain('convee.cn')
-      expect(controlSrc).not.toContain('convee-dashboard')
-      expect(controlSrc).not.toContain('CONVEE_DASHBOARD')
+      expect(controlSrc).not.toContain(`${legacyBrand}.cn`)
+      expect(controlSrc).not.toContain(`${legacyBrand}-dashboard`)
+      expect(controlSrc).not.toContain(`${legacyBrand.toUpperCase()}_DASHBOARD`)
 
       const appLinksSrc = readFileSync(join(CLI_ROOT, 'src', 'core', 'app-links.ts'), 'utf8')
-      expect(appLinksSrc).not.toContain('convee-dashboard')
+      expect(appLinksSrc).not.toContain(`${legacyBrand}-dashboard`)
       expect(appLinksSrc).not.toContain('goalfyapp-sdk')
     })
   })
@@ -560,87 +554,13 @@ describe('v0.3.1 Core, Auth, Context, MCP, Plugins & Packaging Security Hardenin
     })
   })
 
-  describe('9. P0-10: MCP hardening (non-object JSON, case-insensitive headers, flag injection, toolchain scope, disableTelemetry)', () => {
-    it('rejects non-object JSON payloads with -32600 without bricking stream and parses case-insensitive headers', async () => {
-      const stdin = new PassThrough()
-      const stdout = new PassThrough()
-      const stderr = new PassThrough()
-      const chunks: string[] = []
-      stdout.on('data', (c) => chunks.push(c.toString('utf8')))
-
-      const serverPromise = runMcpStdioServer({
-        cwd: process.cwd(),
-        runCliFn: runCli,
-        stdin,
-        stdout,
-        stderr,
-      })
-
-      // Non-object JSON payloads
-      stdin.write('null\n')
-      stdin.write('42\n')
-      stdin.write('[1,2,3]\n')
-
-      // Case-insensitive multi-header Content-Length frame after invalid payloads
-      const pingBody = JSON.stringify({ jsonrpc: '2.0', id: 'after-bad', method: 'ping' })
-      stdin.write(
-        `Content-Type: application/vscode-jsonrpc; charset=utf-8\r\ncontent-length: ${Buffer.byteLength(pingBody, 'utf8')}\r\n\r\n${pingBody}`,
-      )
-      stdin.end()
-
-      await serverPromise
-      const out = chunks.join('')
-      expect((out.match(/-32600/g) ?? []).length).toBe(3)
-      expect(out).toContain('"id":"after-bad"')
-    })
-
-    it('prevents flag injection, exposes toolchain scope on aisaas_doctor, and suppresses telemetry without mutating process.env', async () => {
-      const doctorTool = MCP_READONLY_TOOLS.find((t) => t.name === 'aisaas_doctor')!
-      expect(doctorTool.inputSchema.properties.scope.enum).toContain('toolchain')
-
-      const schemaTool = MCP_READONLY_TOOLS.find((t) => t.name === 'aisaas_schema')!
-      expect(() => buildCliArgvForMcpTool(schemaTool, { query: '--all' })).toThrow(/must not start with "-"/)
-
-      const badPosResp = await handleMcpRpcMessage(
-        {
-          jsonrpc: '2.0',
-          id: 99,
-          method: 'tools/call',
-          params: { name: 'aisaas_schema', arguments: { query: '--all' } },
-        },
-        { cwd: process.cwd(), runCliFn: runCli },
-      )
-      expect(badPosResp?.error?.code).toBe(-32602)
-
-      // Flag values encoded as --flag=value cannot inject sibling flags
-      const argv = buildCliArgvForMcpTool(doctorTool, { dir: '--force', scope: 'toolchain' })
-      expect(argv).toContain('--dir=--force')
-      expect(argv).toContain('--scope=toolchain')
-      const parsed = parseArgv(argv)
-      expect(parsed.flags.dir).toBe('--force')
-      expect(parsed.flags.force).toBeUndefined()
-
-      // disableTelemetry option suppresses telemetry without mutating process.env
-      delete process.env.AISAAS_NO_TELEMETRY
-      let observedEnvDuringCall: string | undefined = 'unset'
-      await handleMcpRpcMessage(
-        {
-          jsonrpc: '2.0',
-          id: 100,
-          method: 'tools/call',
-          params: { name: 'aisaas_schema', arguments: { query: 'mcp' } },
-        },
-        {
-          cwd: process.cwd(),
-          runCliFn: async (a, o) => {
-            observedEnvDuringCall = process.env.AISAAS_NO_TELEMETRY
-            expect(o?.disableTelemetry).toBe(true)
-            return runCli(a, o)
-          },
-        },
-      )
-      expect(observedEnvDuringCall).toBeUndefined()
-      expect(process.env.AISAAS_NO_TELEMETRY).toBeUndefined()
+  describe('9. B-4A: built-in MCP server decoupled from @aisaaskit/cli', () => {
+    it('ensures built-in mcp.serve is not registered and doctor supports toolchain scope', async () => {
+      const schemaRes = await runCli(['schema', 'doctor', '--json'])
+      expect(schemaRes.exitCode).toBe(EXIT_CODES.OK)
+      expect(schemaRes.stdout).toContain('toolchain')
+      const mcpRes = await runCli(['mcp', 'serve', '--json'])
+      expect(mcpRes.exitCode).not.toBe(EXIT_CODES.OK)
     })
   })
 

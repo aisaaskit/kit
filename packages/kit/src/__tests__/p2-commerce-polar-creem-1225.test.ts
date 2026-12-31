@@ -1069,11 +1069,12 @@ describe('Creem Payment Driver (HMAC-SHA256 Webhooks, Checkout, Portal, Refunds)
       }
 
       // 3. Tampered `creem-signature` -> HTTP 401
+      const nowSec = Math.floor(Date.now() / 1000)
       const badWh = await sendCreemWh(
         {
           id: 'evt_creem_bad_1',
           eventType: 'checkout.completed',
-          created_at: 1_766_650_000,
+          created_at: nowSec - 20,
           object: {
             id: 'ch_creem_1',
             order: { id: 'ord_creem_1', amount: 1900, currency: 'USD' },
@@ -1092,7 +1093,7 @@ describe('Creem Payment Driver (HMAC-SHA256 Webhooks, Checkout, Portal, Refunds)
       const paidPayload = {
         id: 'evt_creem_paid_1',
         eventType: 'checkout.completed',
-        created_at: 1_766_650_000,
+        created_at: nowSec - 15,
         object: {
           id: 'ch_creem_1',
           order: { id: 'ord_creem_1', amount: 1900, currency: 'USD' },
@@ -1135,7 +1136,7 @@ describe('Creem Payment Driver (HMAC-SHA256 Webhooks, Checkout, Portal, Refunds)
           await sendCreemWh({
             id: 'evt_creem_sub_act_1',
             eventType: 'subscription.active',
-            created_at: 1_766_650_100,
+            created_at: nowSec - 10,
             object: {
               id: 'sub_creem_1',
               customer: { id: 'cust_creem_1' },
@@ -1155,7 +1156,7 @@ describe('Creem Payment Driver (HMAC-SHA256 Webhooks, Checkout, Portal, Refunds)
           await sendCreemWh({
             id: 'evt_creem_sub_paid_2',
             eventType: 'subscription.paid',
-            created_at: 1_766_650_200,
+            created_at: nowSec - 8,
             object: {
               id: 'sub_creem_1',
               last_transaction_id: 'txn_creem_renew_2',
@@ -1203,7 +1204,7 @@ describe('Creem Payment Driver (HMAC-SHA256 Webhooks, Checkout, Portal, Refunds)
           await sendCreemWh({
             id: 'evt_creem_ref_part_1',
             eventType: 'refund.created',
-            created_at: 1_766_650_300,
+            created_at: nowSec - 6,
             object: {
               id: 'ref_creem_1',
               refund_amount: 500,
@@ -1226,7 +1227,7 @@ describe('Creem Payment Driver (HMAC-SHA256 Webhooks, Checkout, Portal, Refunds)
           await sendCreemWh({
             id: 'evt_creem_ref_full_2',
             eventType: 'refund.created',
-            created_at: 1_766_650_400,
+            created_at: nowSec - 4,
             object: {
               id: 'ref_creem_2',
               refund_amount: 1400,
@@ -1250,7 +1251,7 @@ describe('Creem Payment Driver (HMAC-SHA256 Webhooks, Checkout, Portal, Refunds)
           await sendCreemWh({
             id: 'evt_creem_sub_cancel_1',
             eventType: 'subscription.canceled',
-            created_at: 1_766_650_500,
+            created_at: nowSec - 2,
             object: {
               id: 'sub_creem_1',
               customer: { id: 'cust_creem_1' },

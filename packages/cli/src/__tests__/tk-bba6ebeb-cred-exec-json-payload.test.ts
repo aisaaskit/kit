@@ -95,7 +95,7 @@ describe('TK-bba6ebeb5760: console cred exec JSON-payload mapping & unresolved-k
     const res = await runCli([
       'console',
       'cred',
-      'exec',
+      'exec', '--yes',
       '--keys',
       'google_login_oauth_client',
       '--argv',
@@ -163,7 +163,7 @@ describe('TK-bba6ebeb5760: console cred exec JSON-payload mapping & unresolved-k
     const res = await runCli([
       'console',
       'cred',
-      'exec',
+      'exec', '--yes',
       '--keys',
       'google_login_oauth_client',
       '--argv',
@@ -220,7 +220,7 @@ describe('TK-bba6ebeb5760: console cred exec JSON-payload mapping & unresolved-k
     const res = await runCli([
       'console',
       'cred',
-      'exec',
+      'exec', '--yes',
       '--keys',
       'custom_oauth_app',
       '--argv',
@@ -274,7 +274,7 @@ describe('TK-bba6ebeb5760: console cred exec JSON-payload mapping & unresolved-k
     const resEmpty = await runCli([
       'console',
       'cred',
-      'exec',
+      'exec', '--yes',
       '--keys',
       'empty_cred',
       '--argv',
@@ -317,7 +317,7 @@ describe('TK-bba6ebeb5760: console cred exec JSON-payload mapping & unresolved-k
     const resPartial = await runCli([
       'console',
       'cred',
-      'exec',
+      'exec', '--yes',
       '--keys',
       'openseo_api_key,nonexistent_cred',
       '--argv',

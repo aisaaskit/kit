@@ -221,13 +221,13 @@ describe('Soak lab P0/P1/P2 regressions (Wave-1 & Wave-2)', () => {
 
   it('Bug 3 (P1): app init --domain strips https:// and trailing /, and never creates sandbox.*.workers.dev double-subdomain', async () => {
     expect(sanitizeDomain('https://My-Tool.example.com/')).toBe('my-tool.example.com')
-    expect(sanitizeDomain('http://demo.convee-cn.workers.dev/foo')).toBe('demo.convee-cn.workers.dev')
+    expect(sanitizeDomain('http://demo.example-account.workers.dev/foo')).toBe('demo.example-account.workers.dev')
     expect(deriveSandboxDomain('https://my-tool.example.com/')).toBe('sandbox.my-tool.example.com')
-    expect(deriveSandboxDomain('https://my-tool.convee-cn.workers.dev/')).toBe(
-      'my-tool-sandbox.convee-cn.workers.dev',
+    expect(deriveSandboxDomain('https://my-tool.example-account.workers.dev/')).toBe(
+      'my-tool-sandbox.example-account.workers.dev',
     )
-    expect(deriveSandboxDomain('my-tool-sandbox.convee-cn.workers.dev')).toBe(
-      'my-tool-sandbox.convee-cn.workers.dev',
+    expect(deriveSandboxDomain('my-tool-sandbox.example-account.workers.dev')).toBe(
+      'my-tool-sandbox.example-account.workers.dev',
     )
 
     const root = makeTempDir('aisaas-domain-sanitize-')
@@ -265,7 +265,7 @@ describe('Soak lab P0/P1/P2 regressions (Wave-1 & Wave-2)', () => {
         '--template',
         'game-portal',
         '--domain',
-        'https://arcade-app.convee-cn.workers.dev/',
+        'https://arcade-app.example-account.workers.dev/',
         '--dir',
         workerDir,
         '--json',
@@ -276,8 +276,8 @@ describe('Soak lab P0/P1/P2 regressions (Wave-1 & Wave-2)', () => {
     const workerCfg = readFileSync(join(workerDir, 'aisaas.config.ts'), 'utf8')
     expect(workerCfg).not.toContain('https://https://')
     expect(workerCfg).not.toContain('sandbox.arcade-app')
-    expect(workerCfg).toContain("sandbox: 'https://arcade-app-sandbox.convee-cn.workers.dev'")
-    expect(workerCfg).toContain("production: 'https://arcade-app.convee-cn.workers.dev'")
+    expect(workerCfg).toContain("sandbox: 'https://arcade-app-sandbox.example-account.workers.dev'")
+    expect(workerCfg).toContain("production: 'https://arcade-app.example-account.workers.dev'")
 
     // Case 3: already-sandbox *.workers.dev domain -> reused directly
     const sbWorkerDir = join(root, 'sb-worker-site')
@@ -289,7 +289,7 @@ describe('Soak lab P0/P1/P2 regressions (Wave-1 & Wave-2)', () => {
         '--template',
         'tool-first',
         '--domain',
-        'https://crm-sandbox.convee-cn.workers.dev/',
+        'https://crm-sandbox.example-account.workers.dev/',
         '--dir',
         sbWorkerDir,
         '--json',
@@ -298,7 +298,7 @@ describe('Soak lab P0/P1/P2 regressions (Wave-1 & Wave-2)', () => {
     )
     expect(sbInit.exitCode).toBe(EXIT_CODES.OK)
     const sbCfg = readFileSync(join(sbWorkerDir, 'aisaas.config.ts'), 'utf8')
-    expect(sbCfg).toContain("sandbox: 'https://crm-sandbox.convee-cn.workers.dev'")
+    expect(sbCfg).toContain("sandbox: 'https://crm-sandbox.example-account.workers.dev'")
     expect(sbCfg).not.toContain('sandbox-sandbox')
   })
 

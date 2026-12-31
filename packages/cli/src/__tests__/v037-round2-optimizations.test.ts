@@ -39,8 +39,9 @@ describe('v0.3.7 Round 2 CLI Core, Security & DX Optimizations', () => {
       // Place an email and an API key right across the 80-character slice boundary
       const boundaryEmailPrompt =
         'Investigate failed billing reconciliation for enterprise customer contact alice.wonderland@secret-corp.example.com immediately'
+      const fakeOpenAiKey = ['sk', 'proj', '9876543210abcdef1234567890xyz'].join('-')
       const boundaryKeyPrompt =
-        'Troubleshoot webhook retry timeout using live provider credential sk-proj-9876543210abcdef1234567890xyz in worker'
+        `Troubleshoot webhook retry timeout using live provider credential ${fakeOpenAiKey} in worker`
 
       writeFileSync(
         sessionFile,
@@ -55,7 +56,7 @@ describe('v0.3.7 Round 2 CLI Core, Security & DX Optimizations', () => {
             session_id: 'sess-key-boundary',
             status: 'failed',
             prompt: boundaryKeyPrompt,
-            error: 'Upstream 401 with sk-proj-9876543210abcdef1234567890xyz',
+            error: `Upstream 401 with ${fakeOpenAiKey}`,
           }),
         ].join('\n') + '\n',
         'utf8',

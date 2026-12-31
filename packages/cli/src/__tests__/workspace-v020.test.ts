@@ -46,7 +46,6 @@ describe('AISaaS CLI v0.2.3 Concurrency-Safe App × Env Model & Bidirectional --
       'discover',
       'game',
       'growth',
-      'mcp',
       'ml',
       'ops',
       'plugin',
@@ -141,7 +140,6 @@ describe('AISaaS CLI v0.2.3 Concurrency-Safe App × Env Model & Bidirectional --
       'skill install',
       'plugin list',
       'plugin install',
-      'mcp serve',
     ]) {
       expect(paths.has(expected), `Expected command "${expected}" to be registered`).toBe(true)
     }
@@ -200,14 +198,16 @@ describe('AISaaS CLI v0.2.3 Concurrency-Safe App × Env Model & Bidirectional --
     const opsSvc = data.services.find((s) => s.service === 'ops')
     const skillSvc = data.services.find((s) => s.service === 'skill')
     const pluginSvc = data.services.find((s) => s.service === 'plugin')
-    const mcpSvc = data.services.find((s) => s.service === 'mcp')
-    expect(discoverSvc?.command_count).toBe(30)
+    expect(data.services.find((s) => s.service === 'mcp')).toBeUndefined()
+    expect(discoverSvc?.command_count).toBe(44)
     expect(discoverSvc?.group_counts.wiki).toBe(23)
     expect(projectSvc?.command_count).toBe(46)
     expect(projectSvc?.group_counts.deploy).toBe(7)
     expect(projectSvc?.group_counts.qa).toBe(6)
-    expect(growthSvc?.command_count).toBe(46)
+    expect(growthSvc?.command_count).toBe(60)
     expect(growthSvc?.group_counts.mail).toBe(6)
+    expect(growthSvc?.group_counts.publish).toBe(6)
+    expect(growthSvc?.group_counts.review).toBe(1)
     expect(gameSvc?.command_count).toBe(9)
     expect(gameSvc?.group_counts.policy).toBe(2)
     expect(gameSvc?.group_counts.ads).toBe(1)
@@ -218,15 +218,14 @@ describe('AISaaS CLI v0.2.3 Concurrency-Safe App × Env Model & Bidirectional --
     expect(consoleSvc?.command_count).toBe(40)
     expect(consoleSvc?.group_counts.ai).toBe(15)
     expect(consoleSvc?.group_counts.workspace).toBe(6)
-    expect(opsSvc?.command_count).toBe(34)
+    expect(opsSvc?.command_count).toBe(40)
     expect(opsSvc?.group_counts.cluster).toBe(12)
     expect(opsSvc?.group_counts.ticket).toBe(9)
     expect(opsSvc?.group_counts.lock).toBe(2)
     expect(opsSvc?.group_counts.meta).toBe(2)
     expect(skillSvc?.command_count).toBe(8)
     expect(pluginSvc?.command_count).toBe(2)
-    expect(mcpSvc?.command_count).toBe(2)
-    expect(data.commands.length).toBe(241)
+    expect(data.commands.length).toBe(273)
 
     for (const policyId of [
       'console.policy.show',
@@ -243,7 +242,7 @@ describe('AISaaS CLI v0.2.3 Concurrency-Safe App × Env Model & Bidirectional --
     process.env.AISAAS_HOME_DIR = fakeHome
 
     const reposRoot = makeTempDir('aisaas-apps-repos-')
-    const marbleDir = join(reposRoot, 'marble-alchemy')
+    const marbleDir = join(reposRoot, 'example-app')
     const ccDir = join(reposRoot, 'challengecontract')
     mkdirSync(marbleDir, { recursive: true })
     mkdirSync(ccDir, { recursive: true })
@@ -369,7 +368,7 @@ describe('AISaaS CLI v0.2.3 Concurrency-Safe App × Env Model & Bidirectional --
       expect(envListRes.exitCode).toBe(EXIT_CODES.OK)
       expect(JSON.parse(envListRes.stdout).data.config_path).toContain('wrangler.toml')
 
-      // 4. Direction B: Inside `marble-alchemy` directory, running `growth diagnose` with ZERO `--project` flag infers `chaos`!
+      // 4. Direction B: Inside `example-app` directory, running `growth diagnose` with ZERO `--project` flag infers `chaos`!
       const diagFromCwd = await runCli(['growth', 'diagnose', '--url', mockUrl, '--token', 'test-token', '--json'], {
         cwd: marbleDir,
       })

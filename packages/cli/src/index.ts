@@ -49,7 +49,6 @@ import { registerOpenSeoInitCommands } from './services/growth/openseo-init.js'
 import { registerOpenSeoRunCommands } from './services/growth/openseo-run.js'
 import { registerInboxService } from './services/ops/inbox.js'
 import { registerMailService } from './services/growth/mail.js'
-import { registerMcpService } from './services/essentials/mcp/server.js'
 import { registerMetaService } from './services/ops/meta.js'
 import { registerMlService } from './services/ml/index.js'
 import { registerPluginService } from './services/essentials/plugin.js'
@@ -58,6 +57,7 @@ import { registerProjectAssetsCommands } from './services/project/assets.js'
 import { registerQaService } from './services/project/qa/index.js'
 import { registerQaBillingCommands } from './services/project/qa-billing.js'
 import { registerOpsCronCommands } from './services/ops/cron.js'
+import { registerOpsDualFlywheelCommands } from './services/ops/index.js'
 import { registerOpsLockCommands } from './services/ops/lock.js'
 import { registerProjectRuntimeCommand } from './services/project/runtime.js'
 import { registerSandboxVerifyService } from './services/console/ai/sandbox-verify.js'
@@ -107,6 +107,7 @@ export function createCliRuntime(opts?: {
   registerClusterCommands(registry)
   registerOpsCronCommands(registry)
   registerOpsLockCommands(registry)
+  registerOpsDualFlywheelCommands(registry)
   registerProjectRuntimeCommand(registry)
   registerInboxService(registry)
   registerGrowthService(registry)
@@ -120,7 +121,6 @@ export function createCliRuntime(opts?: {
   registerMlService(registry)
   registerSkillService(registry)
   registerMetaService(registry)
-  registerMcpService(registry)
 
   const pluginStatuses = loadPluginsIntoRegistry(registry, cwd, opts?.pluginDirs ?? [])
   return { registry, pluginStatuses }
@@ -935,24 +935,51 @@ export {
   type ExtensionArchiveVerificationResult,
 } from './services/project/capabilities/index.js'
 export {
-  MCP_PROTOCOL_VERSION,
-  MCP_READONLY_TOOLS,
-  buildCliArgvForMcpTool,
-  buildMcpClientConfig,
-  handleMcpRpcMessage,
-  runMcpStdioServer,
-} from './services/essentials/mcp/server.js'
-export {
   CURATED_PROMOTE_DIRECTORY,
+  MACOS_GOOGLE_CHROME_PATH,
+  PROMOTE_MEDIA_BEFORE_AFTER_DIMENSIONS,
+  PROMOTE_MEDIA_VIEWPORTS,
+  QA_ISOLATION_HEADERS,
   analyzePromotionGap,
+  buildContentFunnelRoiReport,
+  buildPromoteMediaFfmpegCommands,
+  buildPromoteMediaPlan,
+  buildQaIsolatedCaptureUrl,
   buildTrackedUrl,
+  classifyRadarPostType,
   computePromotionRoi,
+  executePromoteMedia,
   generatePromotionKit,
+  isPre2024Timestamp,
+  renderOgCardSvg,
   resolvePromoteAppContext,
+  resolvePromoteMediaChromePath,
   runPromoteRadar,
+  scanMediaArtifactLeaks,
   scoreAndDraftRadarOpportunity,
+  type BeforeAfterCapturePlan,
+  type CapturedMediaAsset,
+  type ContentFunnelRoiRow,
+  type ExecutePromoteMediaDeps,
+  type MediaLeakFinding,
+  type MediaLeakScanResult,
   type PromoteAppContext,
+  type PromoteMediaFfmpegPlan,
+  type PromoteMediaPlan,
+  type PromoteMediaPlaywrightChromiumLike,
+  type PromoteMediaPlaywrightPageLike,
 } from './services/growth/promote.js'
+export {
+  HUMAN_APPROVAL_PLATFORMS,
+  OFFICIAL_API_PLATFORMS,
+  PUBLISH_PLATFORMS,
+  derivePublishDedupKey,
+  isValidPublishPlatform,
+  resolvePublishPlatformPolicy,
+  type PublishAutonomyLevel,
+  type PublishPlatform,
+  type PublishPlatformPolicy,
+} from './services/growth/publish.js'
 export {
   OFFICIAL_MCP_REGISTRY_URL,
   MCP_REGISTRY_SERVER_SCHEMA_2025_12_11,
@@ -1000,7 +1027,9 @@ export {
 export {
   extractOutreachTargetsFromSeoPayload,
   generateOutreachEmail,
+  listOutreachEntriesFromConsole,
   renderLifecycleEmailTemplate,
+  syncOutreachEntryToConsole,
 } from './services/growth/email-growth.js'
 export {
   buildExpansionTicketFingerprint,

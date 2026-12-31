@@ -517,7 +517,7 @@ export const APP_GRAPH_PUSH_SPEC: CommandSpec = {
   avoidWhen: [],
   examples: [
     'aisaaskit project graph push --project my-app --env sandbox --json',
-    'aisaaskit project graph push --project chaos --env production --dir ~/repos/marble-alchemy --json',
+    'aisaaskit project graph push --project my-app --env production --dir ~/repos/example-app --json',
   ],
 }
 
@@ -785,7 +785,7 @@ export const APP_LIST_SPEC: CommandSpec = {
     },
   },
   effects: { local: 'read', remote: 'read' },
-  auth: 'required',
+  auth: 'optional',
   risk: 'low',
   permissions: ['workspace.read', 'dashboard.read'],
   confirmation: 'none',
@@ -833,7 +833,7 @@ export const APP_LINK_SPEC: CommandSpec = {
     },
   },
   effects: { local: 'write', remote: 'read' },
-  auth: 'required',
+  auth: 'optional',
   risk: 'low',
   permissions: ['workspace.write'],
   confirmation: 'none',
@@ -844,8 +844,8 @@ export const APP_LINK_SPEC: CommandSpec = {
   avoidWhen: [],
   examples: [
     'aisaaskit project link --scan ~/repos --json',
-    'aisaaskit project link --project chaos --dir ~/repos/marble-alchemy --json',
-    'aisaaskit project link --project chaos --unlink --json',
+    'aisaaskit project link --project my-app --dir ~/repos/example-app --json',
+    'aisaaskit project link --project my-app --unlink --json',
   ],
 }
 
@@ -1013,7 +1013,7 @@ export const APP_LOGS_SPEC: CommandSpec = {
     },
   },
   effects: { local: 'read', remote: 'read' },
-  auth: 'required',
+  auth: 'optional',
   risk: 'low',
   permissions: ['logs.read'],
   confirmation: 'none',

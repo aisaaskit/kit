@@ -149,7 +149,7 @@ describe('Built-in game & ml domains, official ops patrol plugin registry, help 
     expect(withoutPlugins.stdout).toMatch(/^\s{2}growth mail\s+6\s+/m)
     expect(withoutPlugins.stdout).toMatch(/^\s{2}skill\s+8\s+/m)
     expect(withoutPlugins.stdout).toMatch(/^\s{2}plugin\s+2\s+/m)
-    expect(withoutPlugins.stdout).toMatch(/^\s{2}mcp\s+2\s+/m)
+    expect(withoutPlugins.stdout).not.toMatch(/^\s{2}mcp\s+/m)
 
     for (const cols of [80, 160] as const) {
       const renderedAll = formatHuman(withoutPlugins.result, { color: false, maxWidth: cols })

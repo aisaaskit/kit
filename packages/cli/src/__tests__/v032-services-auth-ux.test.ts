@@ -79,6 +79,9 @@ describe('v0.3.2 CommandSpec.auth declarations across owned services', () => {
       'project.inspect',
       'project.verify',
       'project.upgrade',
+      'project.list',
+      'project.link',
+      'project.logs',
       'project.graph.export',
       'project.graph.diff',
       'project.graph.query',
@@ -86,11 +89,8 @@ describe('v0.3.2 CommandSpec.auth declarations across owned services', () => {
       expect(byId.get(id), id).toBe('optional')
     }
     for (const id of [
-      'project.list',
-      'project.link',
       'project.register',
       'project.freeze',
-      'project.logs',
       'project.graph.push',
     ]) {
       expect(byId.get(id), id).toBe('required')
@@ -184,9 +184,15 @@ describe('v0.3.2 CommandSpec.auth declarations across owned services', () => {
       expect(byId.get(id), id).toBe('required')
     }
 
-    // Wrangler & local/public commands never blocked by Console auth; discover.wiki.* and growth.mail.* call Control Plane APIs
+    // Wrangler & local/public commands never blocked by Console auth; discover.{wiki,lead,smoke_test,keyword_lock}.* and growth.mail.* call Control Plane APIs
     for (const [id, auth] of byId.entries()) {
-      if (id.startsWith('discover.wiki.') || id.startsWith('growth.mail.')) {
+      if (
+        id.startsWith('discover.wiki.') ||
+        id.startsWith('discover.lead.') ||
+        id.startsWith('discover.smoke_test.') ||
+        id.startsWith('discover.keyword_lock.') ||
+        id.startsWith('growth.mail.')
+      ) {
         expect(auth, id).toBe('required')
       } else if (
         id.startsWith('project.db.') ||

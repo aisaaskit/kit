@@ -16,7 +16,8 @@ describe('human-readable default CLI output', () => {
     expect(res.stdout).toMatch(/^\s{2}game\s+(?:plugin|\d+)\s+/m)
     expect(res.stdout).toMatch(/^\s{2}ml\s+(?:plugin|\d+)\s+/m)
     expect(res.stdout).toContain('ESSENTIALS & CLI TOOLS')
-    expect(res.stdout).toContain('CLI tools: skill (8), plugin (2), mcp (2)')
+    expect(res.stdout).toContain('CLI tools: skill (8), plugin (2)')
+    expect(res.stdout).not.toContain('mcp (2)')
     expect(res.stdout).toContain(
       'More: `aisaaskit --help --all` (expand sub-resources under all 7 domains)',
     )
@@ -92,7 +93,7 @@ describe('human-readable default CLI output', () => {
     expect(res.stdout).toMatch(/^\s{2}growth mail\s+6\s+/m)
     expect(res.stdout).toMatch(/^\s{2}skill\s+8\s+/m)
     expect(res.stdout).toMatch(/^\s{2}plugin\s+2\s+/m)
-    expect(res.stdout).toMatch(/^\s{2}mcp\s+2\s+/m)
+    expect(res.stdout).not.toMatch(/^\s{2}mcp\s+/m)
     // Folded/retired top-level domains are completely removed
     expect(res.stdout).not.toMatch(/^\s{2}platform\s+\d+\s+/m)
     expect(res.stdout).not.toMatch(/^\s{2}db\s+\d+\s+/m)

@@ -54,7 +54,7 @@ describe('@aisaaskit/kit/jobs runManagedCron & reportCronRun', () => {
     const strOut = await runManagedCron(
       {
         jobName: 'custom-job',
-        source: 'host:netcup-01',
+        source: 'host:runner-01',
         consoleUrl: 'https://console.aisaaskit.app',
         controlToken: 'secret-token-123',
         fetchImpl: fetchMock as unknown as typeof fetch,
@@ -62,7 +62,7 @@ describe('@aisaaskit/kit/jobs runManagedCron & reportCronRun', () => {
       async () => 'cleaned 4 stale rows',
     )
     expect(strOut).toBe('cleaned 4 stale rows')
-    expect(calls[1]!.body.source).toBe('host:netcup-01')
+    expect(calls[1]!.body.source).toBe('host:runner-01')
     expect(calls[1]!.body.summary).toBe('cleaned 4 stale rows')
   })
 

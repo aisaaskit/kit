@@ -50,7 +50,7 @@ describe('growth keyword-expand core algorithms', () => {
 
     const seoPayload = {
       top_queries: [
-        { query: '"convee"', impressions: 100, clicks: 0, position: 2 },
+        { query: '"acme"', impressions: 100, clicks: 0, position: 2 },
         { query: 'dtcshield', impressions: 90, clicks: 10, position: 1 },
         { query: '21 cfr 101.36', impressions: 42, clicks: 3, position: 12 },
         { query: 'supplement facts label', impressions: 25, clicks: 1, position: 18 },
@@ -84,7 +84,7 @@ describe('growth keyword-expand core algorithms', () => {
     })
 
     expect(seeds.length).toBe(6)
-    expect(seeds.map((s) => s.seed)).not.toContain('convee')
+    expect(seeds.map((s) => s.seed)).not.toContain('acme')
     expect(seeds.map((s) => s.seed)).not.toContain('dtcshield')
     expect(seeds.filter((s) => s.source === 'gsc_top_query').length).toBe(3)
     expect(seeds.filter((s) => s.source === 'openseo_zero_hit_prompt').length).toBe(2)

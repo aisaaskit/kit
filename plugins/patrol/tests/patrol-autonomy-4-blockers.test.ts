@@ -374,7 +374,7 @@ describe('Patrol Autonomy 4-Blocker Fixes', () => {
         const client = new DashboardHttpClient({ baseUrl: mock.baseUrl, token: 'tok', retryDelaysMs: [] })
         const summary = await runDaemonTick({
           client,
-          runnerId: 'netcup-01',
+          runnerId: 'runner-01',
           env: 'production',
           autonomy: 'A2',
           executor: 'agy',
@@ -444,7 +444,7 @@ describe('Patrol Autonomy 4-Blocker Fixes', () => {
         const client = new DashboardHttpClient({ baseUrl: mock.baseUrl, token: 'tok', retryDelaysMs: [] })
         const summary = await runDaemonTick({
           client,
-          runnerId: 'netcup-01',
+          runnerId: 'runner-01',
           env: 'production',
           autonomy: 'A2',
           executor: 'agy',
@@ -505,7 +505,7 @@ describe('Patrol Autonomy 4-Blocker Fixes', () => {
         const client = new DashboardHttpClient({ baseUrl: mock.baseUrl, token: 'tok', retryDelaysMs: [] })
         const summary = await runDaemonTick({
           client,
-          runnerId: 'netcup-01',
+          runnerId: 'runner-01',
           env: 'production',
           autonomy: 'A2',
           executor: 'agy',
@@ -574,7 +574,7 @@ describe('Patrol Autonomy 4-Blocker Fixes', () => {
         const client = new DashboardHttpClient({ baseUrl: mock.baseUrl, token: 'tok', retryDelaysMs: [] })
         const summary = await runDaemonTick({
           client,
-          runnerId: 'netcup-01',
+          runnerId: 'runner-01',
           env: 'production',
           autonomy: 'A2',
           executor: 'agy',
@@ -609,10 +609,15 @@ describe('Patrol Autonomy 4-Blocker Fixes', () => {
 
       try {
         const client = new DashboardHttpClient({ baseUrl: mock.baseUrl, token: 'tok', retryDelaysMs: [] })
+        const testKeyFile = join(repoDir, '.test-host-2pc.key')
         const runner = createControlledHostDeployRunner({
           client,
-          runnerId: 'netcup-01',
-          envVars: { AISAAS_PATROL_POST_DEPLOY_WALKTHROUGH: '0' },
+          runnerId: 'runner-01',
+          host2pcKeyFilePath: testKeyFile,
+          envVars: {
+            AISAAS_PATROL_POST_DEPLOY_WALKTHROUGH: '0',
+            AISAAS_APPROVAL_SIGNING_SECRET: 'must-be-stripped-from-child-env',
+          },
           execBuild: async (p) => {
             callOrder.push(`build:${p.command} ${p.args.join(' ')}`)
             return { ok: true, exitCode: 0, stdout: 'built ok', stderr: '', command: 'pnpm run build' }
@@ -646,13 +651,27 @@ describe('Patrol Autonomy 4-Blocker Fixes', () => {
           },
         })
 
+        // P0-3: A2 MUST NOT auto-deploy to production without an explicit approval token
+        const blockedA2Res = await runner({
+          workdir: repoDir,
+          projectId: 'demo-site',
+          env: 'production',
+          ticketId: 'TK-auto-build-prod-a2',
+          headCommit: 'abc1234',
+          autonomyLevel: 'A2',
+        })
+        expect(blockedA2Res.ok).toBe(false)
+        expect(blockedA2Res.skipped).toBe(true)
+        expect(blockedA2Res.reason).toContain('autonomy_A2_forbids_production_auto_deploy')
+
+        // A3 non-protected site is authorized with HMAC-signed Host 2PC context
         const deployRes = await runner({
           workdir: repoDir,
           projectId: 'demo-site',
           env: 'production',
           ticketId: 'TK-auto-build-prod',
           headCommit: 'abc1234',
-          autonomyLevel: 'A2',
+          autonomyLevel: 'A3',
         })
 
         expect(deployRes.ok).toBe(true)
@@ -661,20 +680,24 @@ describe('Patrol Autonomy 4-Blocker Fixes', () => {
           'cli:project deploy plan',
           'cli:project deploy push',
         ])
-        // Controlled Host 2PC prod context injected cleanly without forging AISAAS_DEPLOY_APPROVAL_TOKEN
+        // Controlled Host 2PC prod context injected cleanly with HMAC signature without forging AISAAS_DEPLOY_APPROVAL_TOKEN
         const pushEnv = capturedEnvs[1]!
         expect(pushEnv.AISAAS_DEPLOY_APPROVAL_TOKEN).toBeUndefined()
+        expect(pushEnv.AISAAS_APPROVAL_SIGNING_SECRET).toBeUndefined()
         expect(pushEnv.AISAAS_HOST_2PC_CONTROLLED_DEPLOY).toBe('1')
-        expect(pushEnv.AISAAS_HOST_2PC_AUTONOMY).toBe('A2')
+        expect(pushEnv.AISAAS_HOST_2PC_AUTONOMY).toBe('A3')
         expect(pushEnv.AISAAS_HOST_2PC_PROJECT_ID).toBe('demo-site')
         expect(pushEnv.AISAAS_HOST_2PC_TICKET_ID).toBe('TK-auto-build-prod')
         expect(pushEnv.AISAAS_DEPLOY_LOCK_KEY).toBe('deploy:demo-site:production')
+        expect(pushEnv.AISAAS_HOST_2PC_SIGNATURE).toMatch(/^[0-9a-f]{64}$/)
+        expect(pushEnv.AISAAS_HOST_2PC_ISSUED_AT).toMatch(/^\d+$/)
 
         // Failure case: pre-deploy build fails -> abort before `deploy plan`
         const failCallOrder: string[] = []
         const failRunner = createControlledHostDeployRunner({
           client,
-          runnerId: 'netcup-01',
+          runnerId: 'runner-01',
+          host2pcKeyFilePath: testKeyFile,
           envVars: { AISAAS_PATROL_POST_DEPLOY_WALKTHROUGH: '0' },
           execBuild: async () => {
             failCallOrder.push('build')
@@ -691,7 +714,7 @@ describe('Patrol Autonomy 4-Blocker Fixes', () => {
           env: 'production',
           ticketId: 'TK-build-fail',
           headCommit: 'abc1234',
-          autonomyLevel: 'A2',
+          autonomyLevel: 'A3',
         })
         expect(failRes.ok).toBe(false)
         expect(failRes.error).toContain('pre-deploy build failed')
@@ -841,7 +864,7 @@ describe('Patrol Autonomy 4-Blocker Fixes', () => {
             '--interval',
             '30',
             '--runner-id',
-            'netcup-backoff-test',
+            'runner-backoff-test',
             '--url',
             mock.baseUrl,
             '--token',

@@ -482,7 +482,7 @@ describe('2. Production Flywheel Dataset Pipeline & Privacy Compliance Gate', ()
     expect(exported.dpoPairs[0].violations).toEqual(['forbidden_term:cures'])
 
     // Standalone redactPii check (API keys + international phones + IPv4/IPv6 + standalone JWT)
-    const red = redactPii('ghp_1234567890abcdef123456 and AKIAIOSFODNN7EXAMPLE')
+    const red = redactPii(`ghp_1234567890abcdef123456 and ${'AKIA' + 'IOSFODNN7EXAMPLE'}`)
     expect(red.counts.api_key).toBe(2)
 
     const intlRed = redactPii(

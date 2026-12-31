@@ -21,7 +21,6 @@ describe('CLI 4-level progressive schema discovery & envelope contract', () => {
       'discover',
       'game',
       'growth',
-      'mcp',
       'ml',
       'ops',
       'plugin',
@@ -96,13 +95,16 @@ describe('CLI 4-level progressive schema discovery & envelope contract', () => {
     expect(d2Ops.level).toBe('service')
     expect(d2Ops.service).toBe('ops')
     expect(d2Ops.groups.map((g) => g.group)).toEqual([
+      'brief',
       'cluster',
       'cron',
+      'delay-queue',
       'inbox',
       'lock',
       'loops',
       'memory',
       'meta',
+      'skill-metrics',
       'ticket',
     ])
 

@@ -350,12 +350,29 @@ function wrapTicketError(err: unknown): never {
     }
     const exitCode =
       err.status === 409 ? EXIT_CODES.CONTRACT_CONFLICT : EXIT_CODES.EXECUTION_FAILED
+    const bodyObj =
+      err.body && typeof err.body === 'object' && !Array.isArray(err.body)
+        ? (err.body as Record<string, unknown>)
+        : null
+    const errCodeLower = String(bodyObj?.error ?? bodyObj?.code ?? '').toLowerCase()
+    const isStaleFencing = err.status === 409 && errCodeLower === 'stale_fencing_token'
+    const isHumanOwnerProtected = err.status === 409 && errCodeLower === 'human_owner_protected'
+    const currentFencing =
+      typeof bodyObj?.current_fencing_token === 'number' ? bodyObj.current_fencing_token : undefined
+    const hint = isStaleFencing
+      ? currentFencing !== undefined
+        ? `Ticket has an active lease (fencing_token=${currentFencing}). Pass --fencing-token ${currentFencing} (or let patrol-daemon finalize the ticket after handoff).`
+        : 'Ticket has an active lease. Pass --fencing-token <n> matching the active claim lease, or let patrol-daemon finalize the ticket.'
+      : isHumanOwnerProtected
+        ? 'Ticket is assigned to human-owner. Re-run with --human-takeover (requires owner/admin/maintainer token) or close/update it from Console UI.'
+        : undefined
     throw new CliExecutionError({
       code: `HTTP_${err.status}`,
       category: 'dashboard_api',
       reason: err.message,
       exitCode,
       retryable: resolveConsoleErrorRetryable(err.status, err.body),
+      ...(hint ? { hint } : {}),
       data: redactConsoleErrorBody(err.body),
     })
   }
@@ -397,6 +414,43 @@ function parseOptionalInt(val: unknown): number | undefined {
   if (val === undefined || val === null || val === '' || typeof val === 'boolean') return undefined
   const n = Number.parseInt(String(val).trim(), 10)
   return Number.isFinite(n) ? n : undefined
+}
+
+function resolveTicketFencingToken(rawVal: unknown, targetTicketId?: string): number | undefined {
+  const explicit = parseOptionalInt(rawVal)
+  if (explicit !== undefined) return explicit
+  const envToken = parseOptionalInt(process.env.AISAAS_TICKET_FENCING_TOKEN)
+  if (envToken === undefined || envToken <= 0) return undefined
+  const envTicketId = process.env.AISAAS_TICKET_ID?.trim()
+  if (envTicketId && targetTicketId && envTicketId !== targetTicketId) {
+    return undefined
+  }
+  return envToken
+}
+
+const CLOSE_REASON_ALIASES: Record<string, (typeof CLOSE_REASONS)[number]> = {
+  resolved: 'fixed',
+  completed: 'fixed',
+  done: 'fixed',
+  success: 'fixed',
+  fixed_verified: 'fixed',
+  canceled: 'dismissed',
+  cancelled: 'dismissed',
+  invalid: 'dismissed',
+  obsolete: 'dismissed',
+  superseded: 'dismissed',
+  noop: 'dismissed',
+  ignored: 'dismissed',
+  dup: 'duplicate',
+  duplicated: 'duplicate',
+  wont_fix: 'wontfix',
+  "won't_fix": 'wontfix',
+  "won't fix": 'wontfix',
+}
+
+function normalizeCloseReasonAlias(raw: string): string {
+  const key = raw.trim().toLowerCase()
+  return CLOSE_REASON_ALIASES[key] ?? raw.trim()
 }
 
 function parseOptionalFloat(val: unknown): number | undefined {
@@ -821,17 +875,20 @@ const TICKET_CLOSE_SPEC: CommandSpec = {
       env: { type: 'string', enum: ['local', 'sandbox', 'production'], description: 'Target environment' },
       reason: {
         type: 'string',
-        enum: [...CLOSE_REASONS],
-        description: 'Closure reason (default: fixed)',
+        description:
+          'Closure reason: fixed | dismissed | wontfix | duplicate (default: fixed; common aliases like resolved/done/canceled are normalized)',
       },
       resolution: {
         type: 'string',
-        enum: [...CLOSE_REASONS],
-        description: 'Alias for --reason',
+        description: 'Alias for --reason (fixed | dismissed | wontfix | duplicate)',
       },
       note: { type: 'string', description: 'Optional closure or dismissal note' },
       summary: { type: 'string', description: 'Alias for --note' },
       author: { type: 'string', description: 'Optional actor closing the ticket' },
+      'human-takeover': {
+        type: 'boolean',
+        description: 'Explicit human operator takeover to close a human-owner protected ticket (requires owner/admin/maintainer token)',
+      },
       'fencing-token': {
         type: 'integer',
         minimum: 1,
@@ -932,6 +989,10 @@ const TICKET_UPDATE_SPEC: CommandSpec = {
         type: 'integer',
         minimum: 1,
         description: 'Optional lease fencing token for optimistic concurrency control',
+      },
+      'human-takeover': {
+        type: 'boolean',
+        description: 'Explicit human operator takeover to update a human-owner protected ticket (requires owner/admin/maintainer token)',
       },
       env: { type: 'string', enum: ['local', 'sandbox', 'production'], description: 'Target environment' },
       'console-env': {
@@ -1634,8 +1695,9 @@ export function registerTicketService(registry: CommandRegistry): void {
         fromRole ??
         'cli-agent'
       ).trim()
-      const fencingToken = parseOptionalInt(
+      const fencingToken = resolveTicketFencingToken(
         ctx.flags['fencing-token'] ?? fileData.fencing_token,
+        ticketId,
       )
       const expectedVersion = parseOptionalInt(
         ctx.flags['expected-version'] ?? fileData.expected_version,
@@ -1770,7 +1832,7 @@ export function registerTicketService(registry: CommandRegistry): void {
             ? 'agent'
             : 'human'
 
-      const fencingToken = parseOptionalInt(ctx.flags['fencing-token'])
+      const fencingToken = resolveTicketFencingToken(ctx.flags['fencing-token'], ticketId)
       const payload = {
         author_id: author,
         author,
@@ -1864,17 +1926,19 @@ export function registerTicketService(registry: CommandRegistry): void {
     async (ctx) => {
       const targetId = requireEntityId(ctx, 'MISSING_TICKET_ID', 'ticket or action-center ID')
       const rawEnv = getStringFlag(ctx.flags, 'env') ?? ctx.env ?? 'production'
-      const rawReason = (getStringFlag(ctx.flags, 'reason') ?? getStringFlag(ctx.flags, 'resolution') ?? 'fixed').trim()
+      const rawReasonInput = (getStringFlag(ctx.flags, 'reason') ?? getStringFlag(ctx.flags, 'resolution') ?? 'fixed').trim()
+      const rawReason = normalizeCloseReasonAlias(rawReasonInput)
       const reason = assertEnumValue(
         'reason',
         rawReason,
         CLOSE_REASONS,
         'INVALID_CLOSE_REASON',
-        `Use --reason fixed (or one of: ${CLOSE_REASONS.join(', ')}) and pass free-text explanations via --note <text>, e.g.: --reason fixed --note ${JSON.stringify(rawReason || 'details')}`,
+        `Use --reason fixed (or one of: ${CLOSE_REASONS.join(', ')}) and pass free-text explanations via --note <text>, e.g.: --reason fixed --note ${JSON.stringify(rawReasonInput || 'details')}`,
       )
       const note = (getStringFlag(ctx.flags, 'note') ?? getStringFlag(ctx.flags, 'summary'))?.trim()
       const author = getStringFlag(ctx.flags, 'author')?.trim()
-      const fencingToken = parseOptionalInt(ctx.flags['fencing-token'])
+      const humanTakeover = getBooleanFlag(ctx.flags, 'human-takeover')
+      const fencingToken = resolveTicketFencingToken(ctx.flags['fencing-token'], targetId)
       const dir = resolve(ctx.cwd, getStringFlag(ctx.flags, 'dir') ?? ctx.projectDir ?? '.')
 
       if (rawEnv === 'local') {
@@ -1958,6 +2022,9 @@ export function registerTicketService(registry: CommandRegistry): void {
           reason,
           ...(note ? { note } : {}),
           ...(author ? { author } : {}),
+          ...(humanTakeover
+            ? { human_takeover: true, author_role: 'human', caller_role: 'human' }
+            : {}),
           ...(fencingToken !== undefined ? { fencing_token: fencingToken } : {}),
         }
 
@@ -2073,7 +2140,7 @@ export function registerTicketService(registry: CommandRegistry): void {
       const rawEnv = getStringFlag(ctx.flags, 'env') ?? ctx.env ?? 'production'
       const author = getStringFlag(ctx.flags, 'author')?.trim()
       const reason = getStringFlag(ctx.flags, 'reason')?.trim()
-      const fencingToken = parseOptionalInt(ctx.flags['fencing-token'])
+      const fencingToken = resolveTicketFencingToken(ctx.flags['fencing-token'], ticketId)
 
       if (rawEnv === 'local') {
         const dir = resolve(ctx.cwd, getStringFlag(ctx.flags, 'dir') ?? ctx.projectDir ?? '.')
@@ -2173,7 +2240,8 @@ export function registerTicketService(registry: CommandRegistry): void {
       const priority = rawPriority
         ? assertEnumValue('priority', rawPriority, PRIORITIES, 'INVALID_PRIORITY')
         : undefined
-      const fencingToken = parseOptionalInt(ctx.flags['fencing-token'])
+      const humanTakeover = getBooleanFlag(ctx.flags, 'human-takeover')
+      const fencingToken = resolveTicketFencingToken(ctx.flags['fencing-token'], ticketId)
 
       if (!status && !note && !reason && !assignee && !priority) {
         throw new CliExecutionError({
@@ -2254,6 +2322,9 @@ export function registerTicketService(registry: CommandRegistry): void {
         ...(reason ? { reason } : {}),
         ...(assignee ? { assignee_agent_id: assignee } : {}),
         ...(priority ? { priority } : {}),
+        ...(humanTakeover
+          ? { human_takeover: true, author_role: 'human', caller_role: 'human' }
+          : {}),
         ...(fencingToken !== undefined ? { fencing_token: fencingToken } : {}),
       }
 

@@ -11,6 +11,11 @@ import {
   resolveConsoleConnection,
   type ConsoleConnection,
 } from '../../core/console-client.js'
+import {
+  buildWikiEvalCreditPreflight,
+  probeConsoleWalletBalance,
+  unavailableWallet,
+} from '../../core/credit-preflight.js'
 import { CliExecutionError, okResult } from '../../core/envelope.js'
 import type { CommandContext, CommandRegistry } from '../../core/registry.js'
 
@@ -1134,30 +1139,48 @@ const DISCOVER_KB_WIKI_EVAL_QUESTIONS_SPEC: CommandSpec = {
 const DISCOVER_KB_WIKI_EVAL_RUN_SPEC: CommandSpec = {
   id: 'discover.wiki.eval.run',
   path: ['discover', 'wiki', 'eval', 'run'],
-  summary: 'Run Opportunity Wiki Train/Holdout evaluation and optionally dispatch Agent Cluster Judge review',
+  summary:
+    'Run Opportunity Wiki Train/Holdout evaluation (deterministic: 0 cr; --dispatch-judge: 2 cr Platform-Managed; supports --dry-run preview)',
   inputSchema: {
     type: 'object',
     properties: {
       split: { type: 'string', enum: ['all', 'train', 'holdout'], default: 'all', description: 'Split scope' },
       baseline: { type: 'string', description: 'Optional baseline run_id for delta calculation' },
       trigger: { type: 'string', default: 'cli', description: 'Trigger label (e.g. cli, post_optimize)' },
-      'dispatch-judge': { type: 'boolean', default: false, description: 'Dispatch Agent Cluster Judge ticket' },
+      'dispatch-judge': {
+        type: 'boolean',
+        default: false,
+        description: 'Dispatch Agent Cluster Judge ticket (Platform-Managed: 2 cr; omit for 0 cr deterministic eval)',
+      },
+      'dry-run': {
+        type: 'boolean',
+        description: 'Zero-credit cost preview showing estimated credits (0 cr deterministic vs 2 cr Judge) and current wallet balance',
+      },
       ...COMMON_CONTROL_FLAGS,
     },
   },
-  outputSchema: { type: 'object', properties: { ok: { type: 'boolean' }, run: { type: 'object' } } },
+  outputSchema: {
+    type: 'object',
+    properties: {
+      ok: { type: 'boolean' },
+      dry_run: { type: 'boolean' },
+      cost_estimate: { type: 'object' },
+      run: { type: 'object' },
+    },
+  },
   effects: { local: 'none', remote: 'write' },
   auth: 'required',
   risk: 'low',
   permissions: ['dashboard.write'],
   confirmation: 'none',
   mayIncurCost: true,
-  supports: { dryRun: false, async: false, resume: false },
+  supports: { dryRun: true, async: false, resume: false },
   outputMode: 'json',
   useWhen: ['Running Wiki evaluation after edits or on schedule to measure Train, Holdout delta, and Overfit Gap'],
   avoidWhen: [],
   examples: [
     'aisaaskit discover wiki eval run --split all --json',
+    'aisaaskit discover wiki eval run --split all --dispatch-judge --dry-run --json',
     'aisaaskit discover wiki eval run --baseline wer-xxx --trigger post_optimize --json',
   ],
 }
@@ -1238,7 +1261,7 @@ const DISCOVER_KB_WIKI_EVAL_REVIEW_SPEC: CommandSpec = {
   outputMode: 'json',
   useWhen: ['Submitting read-only Judge scores and optimization actions from the Agent Cluster back to the Control Plane'],
   avoidWhen: [],
-  examples: ['aisaaskit discover wiki eval review wer-xxx --file reviews.json --judged-by netcup-agy-judge-neon-01 --auto-optimize --json'],
+  examples: ['aisaaskit discover wiki eval review wer-xxx --file reviews.json --judged-by judge-agent-01 --auto-optimize --json'],
 }
 
 const DISCOVER_KB_WIKI_EVAL_OPTIMIZE_SPEC: CommandSpec = {
@@ -2019,8 +2042,42 @@ export function registerWikiService(registry: CommandRegistry): void {
       const baseline = getStringFlag(ctx.flags, 'baseline')?.trim() || undefined
       const trigger = getStringFlag(ctx.flags, 'trigger')?.trim() || 'cli'
       const dispatchJudge = getBooleanFlag(ctx.flags, 'dispatch-judge')
-      const conn = resolveKbConnection(ctx, env)
-      const data = await requestKbApi(conn, 'POST', controlApiPath('/opportunities/kb/wiki/eval/run'), {
+      const dryRun = Boolean(ctx.dryRun || getBooleanFlag(ctx.flags, 'dry-run'))
+
+      let conn: ConsoleConnection | null = null
+      try {
+        conn = resolveKbConnection(ctx, env)
+      } catch (err) {
+        if (!dryRun) throw err
+      }
+
+      const wallet =
+        dispatchJudge && conn
+          ? await probeConsoleWalletBalance(conn)
+          : unavailableWallet(dispatchJudge ? 'not_configured' : 'deterministic_zero_cost')
+      const costEstimate = buildWikiEvalCreditPreflight({
+        dispatchJudge,
+        wallet,
+        dryRun,
+      })
+
+      if (dryRun) {
+        return okResult(
+          DISCOVER_KB_WIKI_EVAL_RUN_SPEC.id,
+          {
+            ok: true,
+            dry_run: true,
+            split,
+            trigger,
+            ...(baseline ? { baseline_run_id: baseline } : {}),
+            dispatch_judge: dispatchJudge,
+            cost_estimate: costEstimate,
+          },
+          { notices: [costEstimate.summary] },
+        )
+      }
+
+      const data = await requestKbApi(conn!, 'POST', controlApiPath('/opportunities/kb/wiki/eval/run'), {
         body: {
           split,
           trigger,
@@ -2029,7 +2086,13 @@ export function registerWikiService(registry: CommandRegistry): void {
         },
         timeoutMs: 60_000,
       })
-      return okResult(DISCOVER_KB_WIKI_EVAL_RUN_SPEC.id, data)
+      return okResult(
+        DISCOVER_KB_WIKI_EVAL_RUN_SPEC.id,
+        data && typeof data === 'object' && !Array.isArray(data)
+          ? { ...(data as Record<string, unknown>), cost_estimate: costEstimate }
+          : data,
+        { notices: [costEstimate.summary] },
+      )
     },
     { service: 'discover', owner: 'builtin' },
   )

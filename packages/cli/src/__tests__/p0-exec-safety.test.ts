@@ -426,7 +426,7 @@ describe('R2 Review Fixes: A02 unlinked/symlink conflict, A03 local dispatchable
     }
   })
 
-  it('P1 A01: bin.js normalizes repeated --dry-run on mcp serve and rejects conflicting --env in bootstrap', async () => {
+  it('P1 A01: bin.js rejects removed mcp serve and rejects conflicting --env in bootstrap', async () => {
     const { spawnSync } = await import('node:child_process')
     const { resolve } = await import('node:path')
     const binPath = resolve(import.meta.dirname, '..', '..', 'dist', 'bin.js')
@@ -439,16 +439,13 @@ describe('R2 Review Fixes: A02 unlinked/symlink conflict, A03 local dispatchable
       AISAAS_NO_TELEMETRY: '1',
       CI: '1',
     }
-    // Repeated --dry-run=true must preview mcp serve and exit 0 immediately (never hang on stdio)
+    // B-4A: built-in mcp serve is decoupled from @aisaaskit/cli
     const mcpPreview = spawnSync(
       process.execPath,
       [binPath, 'mcp', 'serve', '--dry-run=true', '--dry-run=true', '--json'],
       { cwd: root, env, encoding: 'utf8', timeout: 8000 },
     )
-    expect(mcpPreview.status).toBe(0)
-    const mcpEnv = JSON.parse(mcpPreview.stdout)
-    expect(mcpEnv.ok).toBe(true)
-    expect(mcpEnv.data.read_only_enforced).toBe(true)
+    expect(mcpPreview.status).not.toBe(0)
 
     // Conflicting --env values fail fast in bootstrapGlobalCliEnv with exit 2
     const envConflict = spawnSync(

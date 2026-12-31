@@ -58,7 +58,17 @@ export interface VisitorCookieOptions {
 }
 
 export interface ExtractClientIpOptions {
+  /**
+   * Whether to parse `X-Forwarded-For` when `CF-Connecting-IP` is absent.
+   * Defaults to `false` (fail-closed against client-forged `X-Forwarded-For` headers).
+   */
   trustForwardedHeaders?: boolean
+  /**
+   * Number of trusted reverse proxies appending to `X-Forwarded-For` (default: `1`).
+   * Selects the client IP from the right (`hops[hops.length - trustedProxyCount]`)
+   * rather than trusting the client-spoofable leftmost hop.
+   */
+  trustedProxyCount?: number
 }
 
 export interface ResolveActorOptions extends VisitorCookieOptions, ExtractClientIpOptions {
@@ -260,12 +270,25 @@ export function extractClientIp(
   if (cfIp) {
     return isValidIpLiteral(cfIp) ? cfIp : '0.0.0.0'
   }
-  if (options.trustForwardedHeaders !== false) {
+  if (options.trustForwardedHeaders === true) {
     const xff = request.headers.get('x-forwarded-for')
     if (xff) {
-      const firstHop = xff.split(',')[0]?.trim() ?? ''
-      if (firstHop && isValidIpLiteral(firstHop)) {
-        return firstHop
+      const hops = xff
+        .split(',')
+        .map((part) => part.trim())
+        .filter(Boolean)
+      if (hops.length > 0) {
+        const proxyCount =
+          typeof options.trustedProxyCount === 'number' &&
+          Number.isFinite(options.trustedProxyCount) &&
+          options.trustedProxyCount >= 1
+            ? Math.floor(options.trustedProxyCount)
+            : 1
+        const targetIdx = Math.max(0, hops.length - proxyCount)
+        const selectedHop = hops[targetIdx] ?? ''
+        if (selectedHop && isValidIpLiteral(selectedHop)) {
+          return selectedHop
+        }
       }
     }
   }
@@ -280,7 +303,10 @@ export async function resolveActor(
   const cookies = parseCookies(request.headers.get('cookie'))
   const rawCookie = cookies[cookieName]
   const ipPrefix = normalizeIpPrefix(
-    extractClientIp(request, { trustForwardedHeaders: options.trustForwardedHeaders }),
+    extractClientIp(request, {
+      trustForwardedHeaders: options.trustForwardedHeaders,
+      trustedProxyCount: options.trustedProxyCount,
+    }),
   )
 
   let verifiedVisitorId: string | undefined

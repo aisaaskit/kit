@@ -369,6 +369,361 @@ export function resolveAttributionChannel(
   return 'direct'
 }
 
+export const ACQUISITION_TYPES = [
+  'seo',
+  'geo',
+  'directory',
+  'social',
+  'community_reply',
+  'outreach',
+  'user_share',
+  'hub_referral',
+  'mcp',
+  'chrome_extension',
+  'email',
+  'paid',
+  'direct',
+  'other',
+] as const
+
+export type AcquisitionType = (typeof ACQUISITION_TYPES)[number]
+
+export interface AcquisitionTypeSignals extends AttributionChannelSignals {
+  acquisitionType?: string | null
+  utmContent?: string | null
+  placement?: string | null
+  firstTouchContentId?: string | null
+  refShareId?: string | null
+  utmCampaign?: string | null
+}
+
+const ACQUISITION_TYPE_ALIASES: Readonly<Record<string, AcquisitionType>> = {
+  seo: 'seo',
+  organic: 'seo',
+  organic_search: 'seo',
+  search: 'seo',
+  geo: 'geo',
+  ai: 'geo',
+  ai_referral: 'geo',
+  ai_search: 'geo',
+  directory: 'directory',
+  listing: 'directory',
+  launch_directory: 'directory',
+  social: 'social',
+  community_reply: 'community_reply',
+  'community-reply': 'community_reply',
+  reply: 'community_reply',
+  outreach: 'outreach',
+  cold_outreach: 'outreach',
+  cold_email: 'outreach',
+  cold_dm: 'outreach',
+  outbound: 'outreach',
+  user_share: 'user_share',
+  'user-share': 'user_share',
+  peer_share: 'user_share',
+  share_artifact: 'user_share',
+  hub_referral: 'hub_referral',
+  'hub-referral': 'hub_referral',
+  aisaaskit_hub: 'hub_referral',
+  aisaas_hub: 'hub_referral',
+  persona_hub: 'hub_referral',
+  mcp: 'mcp',
+  mcp_server: 'mcp',
+  'mcp-server': 'mcp',
+  chrome_extension: 'chrome_extension',
+  'chrome-extension': 'chrome_extension',
+  cws: 'chrome_extension',
+  email: 'email',
+  newsletter: 'email',
+  paid: 'paid',
+  cpc: 'paid',
+  ppc: 'paid',
+  direct: 'direct',
+  none: 'direct',
+  other: 'other',
+}
+
+const USER_SHARE_SOURCES = new Set([
+  'share_artifact',
+  'user_share',
+  'peer_share',
+  'share',
+])
+
+const USER_SHARE_MEDIUMS = new Set([
+  'viral_footer',
+  'share',
+  'user_share',
+  'peer_share',
+])
+
+const HUB_REFERRAL_SOURCES = new Set([
+  'aisaaskit_hub',
+  'hub_referral',
+  'aisaas_hub',
+  'persona_hub',
+  'hub',
+])
+
+const HUB_REFERRAL_MEDIUMS = new Set([
+  'hub_referral',
+  'hub_handoff',
+  'hub_card',
+  'hub',
+])
+
+const COMMUNITY_REPLY_MEDIUMS = new Set([
+  'community_reply',
+  'reply',
+  'comment',
+  'thread_reply',
+])
+
+const OUTREACH_SOURCES = new Set([
+  'outreach',
+  'cold_outreach',
+  'cold_email',
+  'dm_outreach',
+  'outbound',
+])
+
+const OUTREACH_MEDIUMS = new Set([
+  'outreach',
+  'cold_email',
+  'cold_dm',
+  'outbound',
+  'dm',
+])
+
+const DIRECTORY_SOURCES = new Set([
+  'directory',
+  'toolify',
+  'theresanaiforthat',
+  'taaft',
+  'futurepedia',
+  'futuretools',
+  'aitoolsdirectory',
+  'topai',
+  'alternativeto',
+  'g2',
+  'capterra',
+  'getapp',
+  'trustpilot',
+  'saasworthy',
+  'saashub',
+  'betalist',
+  'uneed',
+  'microlaunch',
+  'tinylaunch',
+  'fazier',
+  'launchingnext',
+  'startupstash',
+  'crunchbase',
+  'producthunt',
+  'product_hunt',
+  'appsumo',
+  'indiepage',
+  'openalternative',
+  'devhunt',
+  'aitoolnet',
+  'aixploria',
+  'insidr',
+])
+
+const DIRECTORY_MEDIUMS = new Set(['directory', 'listing', 'launch_directory', 'catalog'])
+
+const DIRECTORY_REFERRER_DOMAINS = [
+  'toolify.ai',
+  'theresanaiforthat.com',
+  'futurepedia.io',
+  'futuretools.io',
+  'alternativeto.net',
+  'g2.com',
+  'capterra.com',
+  'getapp.com',
+  'saashub.com',
+  'betalist.com',
+  'uneed.best',
+  'microlaunch.net',
+  'fazier.com',
+  'producthunt.com',
+  'devhunt.org',
+  'aixploria.com',
+  'openalternative.co',
+  'topai.tools',
+] as const
+
+export function normalizeAcquisitionType(raw?: string | null): AcquisitionType | null {
+  if (typeof raw !== 'string') return null
+  const normalized = raw.trim().toLowerCase()
+  if (!normalized) return null
+  return ACQUISITION_TYPE_ALIASES[normalized] ?? null
+}
+
+function readSignalString(
+  primary: string | null | undefined,
+  props: Record<string, unknown> | undefined,
+  ...propKeys: string[]
+): string | undefined {
+  if (typeof primary === 'string' && primary.trim().length > 0) {
+    return primary.trim()
+  }
+  if (!props) return undefined
+  for (const key of propKeys) {
+    const val = props[key]
+    if (typeof val === 'string' && val.trim().length > 0) {
+      return val.trim()
+    }
+  }
+  return undefined
+}
+
+function classifyReferrerForAcquisitionType(
+  rawReferrer: string,
+): 'hub_referral' | 'directory' | null {
+  const trimmed = rawReferrer.trim()
+  if (!trimmed) return null
+  try {
+    const parsed = new URL(trimmed)
+    const host = parsed.hostname.toLowerCase()
+    if (matchesHost(host, 'aisaaskit.app')) {
+      return 'hub_referral'
+    }
+    for (const domain of DIRECTORY_REFERRER_DOMAINS) {
+      if (matchesHost(host, domain)) {
+        return 'directory'
+      }
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Resolve a dual-flywheel `AcquisitionType` from UTM, placement (`ak_pl`), share attribution
+ * (`ref_share_id`), referrer, headers, and fallback `resolveAttributionChannel` signals.
+ * Keeps `FIRST_CLASS_ATTRIBUTION_CHANNELS` & `resolveAttributionChannel` 100% unchanged.
+ */
+export function resolveAcquisitionType(signals: AcquisitionTypeSignals): AcquisitionType {
+  const props = signals.props
+
+  // 0. Explicit canonical acquisition_type
+  const rawExplicit = readSignalString(signals.acquisitionType, props, 'acquisition_type')
+  const explicit = normalizeAcquisitionType(rawExplicit)
+  if (explicit && explicit !== 'other') {
+    return explicit
+  }
+
+  const utmSource = readSignalString(signals.utmSource, props, 'utm_source')?.toLowerCase()
+  const firstTouchUtmSource = readSignalString(
+    signals.firstTouchUtmSource,
+    props,
+    'first_touch_utm_source',
+  )?.toLowerCase()
+  const utmMedium = readSignalString(signals.utmMedium, props, 'utm_medium')?.toLowerCase()
+  const utmCampaign = readSignalString(signals.utmCampaign, props, 'utm_campaign')?.toLowerCase()
+  const utmContent = readSignalString(signals.utmContent, props, 'utm_content')?.toLowerCase()
+  const placement = readSignalString(signals.placement, props, 'placement', 'ak_pl')?.toLowerCase()
+  const refShareId = readSignalString(signals.refShareId, props, 'ref_share_id', 'share_id')
+  const referrer = readSignalString(signals.referrer, props, 'referrer')
+
+  const sourceTokens = [utmSource, firstTouchUtmSource].filter((v): v is string => Boolean(v))
+
+  // 1. User viral share (`ref_share_id`, `share_artifact`, `viral_footer`, `share_*` placement)
+  if (
+    refShareId ||
+    sourceTokens.some((s) => USER_SHARE_SOURCES.has(s)) ||
+    (utmMedium && USER_SHARE_MEDIUMS.has(utmMedium)) ||
+    (placement && (placement.startsWith('share_') || placement.startsWith('viral_')))
+  ) {
+    return 'user_share'
+  }
+
+  // 2. Hub referral (`aisaaskit_hub`, `hub_referral`, `hub_*` placement, `aisaaskit.app` referrer)
+  if (
+    sourceTokens.some((s) => HUB_REFERRAL_SOURCES.has(s)) ||
+    (utmMedium && HUB_REFERRAL_MEDIUMS.has(utmMedium)) ||
+    (placement && placement.startsWith('hub_'))
+  ) {
+    return 'hub_referral'
+  }
+
+  // 3. Paid acquisition medium (`cpc`, `ppc`, `paid`, etc.)
+  if (utmMedium && PAID_MEDIUMS.has(utmMedium)) {
+    return 'paid'
+  }
+
+  // 4. Community reply (`reply_*` placement / content or reply medium — checked BEFORE generic social)
+  if (
+    (placement &&
+      (placement.startsWith('reply_') || placement === 'reply' || placement === 'community_reply')) ||
+    (utmMedium && COMMUNITY_REPLY_MEDIUMS.has(utmMedium)) ||
+    sourceTokens.includes('community_reply') ||
+    (utmContent && utmContent.startsWith('reply_'))
+  ) {
+    return 'community_reply'
+  }
+
+  // 5. Outbound outreach (cold email / cold DM / flagship snapshot outreach — BEFORE generic email/social)
+  if (
+    sourceTokens.some((s) => OUTREACH_SOURCES.has(s)) ||
+    (utmMedium && OUTREACH_MEDIUMS.has(utmMedium)) ||
+    (placement &&
+      (placement.startsWith('outreach_') ||
+        placement.startsWith('dm_') ||
+        placement.startsWith('cold_'))) ||
+    (utmCampaign && (utmCampaign.startsWith('outreach_') || utmCampaign.startsWith('cold_')))
+  ) {
+    return 'outreach'
+  }
+
+  // 6. AI & SaaS directories / launch listings (checked BEFORE generic social/referral)
+  if (
+    sourceTokens.some((s) => DIRECTORY_SOURCES.has(s)) ||
+    (utmMedium && DIRECTORY_MEDIUMS.has(utmMedium)) ||
+    (placement && (placement.startsWith('directory_') || placement.startsWith('listing_')))
+  ) {
+    return 'directory'
+  }
+
+  // 7. Direct `seo` / `geo` source tags
+  if (sourceTokens.includes('geo')) return 'geo'
+  if (sourceTokens.includes('seo')) return 'seo'
+
+  // 8. Referrer host check for hub / directory domains
+  if (referrer) {
+    const refSpecial = classifyReferrerForAcquisitionType(referrer)
+    if (refSpecial) return refSpecial
+  }
+
+  // 9. Delegate to canonical attribution channel mapping
+  const channel = resolveAttributionChannel(signals)
+  switch (channel) {
+    case 'organic_search':
+      return 'seo'
+    case 'ai_referral':
+      return 'geo'
+    case 'mcp':
+      return 'mcp'
+    case 'chrome_extension':
+      return 'chrome_extension'
+    case 'social':
+      return 'social'
+    case 'email':
+      return 'email'
+    case 'paid':
+      return 'paid'
+    case 'direct':
+      return 'direct'
+    case 'referral':
+    case 'internal':
+    case 'other':
+    default:
+      return 'other'
+  }
+}
+
 const DEFAULT_BOT_AS_ORG_PATTERNS: readonly RegExp[] = [
   /amazon/i,
   /aws/i,
@@ -863,11 +1218,35 @@ export function createAnalyticsIngestHandler(options: AnalyticsIngestOptions) {
       const isInternal =
         evt.is_internal || classification.is_internal || resolvedChannel === 'internal'
       const traffic = isInternal ? 'internal' : classification.traffic
+      const rawAcquisitionType = evt.acquisition_type?.trim() || undefined
+      const resolvedAcquisitionType =
+        (rawAcquisitionType
+          ? normalizeAcquisitionType(rawAcquisitionType) ?? rawAcquisitionType
+          : undefined) ??
+        resolveAcquisitionType({
+          utmSource: effectiveUtmSource,
+          firstTouchUtmSource: evt.first_touch_utm_source,
+          utmContent: evt.utm_content,
+          placement: evt.placement,
+          firstTouchContentId: evt.first_touch_content_id,
+          refShareId: evt.ref_share_id,
+          referrer:
+            typeof validatedProps.referrer === 'string'
+              ? validatedProps.referrer
+              : request.headers.get('referer'),
+          path: evt.path,
+          eventName: evt.event_name,
+          origin: request.headers.get('origin'),
+          clientHeader: request.headers.get('x-aisaas-client'),
+          isInternal,
+          props: validatedProps,
+        })
 
       const enriched: FirstPartyEvent = FirstPartyEventSchema.parse({
         ...evt,
         env: authoritativeEnv,
         utm_source: effectiveUtmSource,
+        acquisition_type: resolvedAcquisitionType,
         props: validatedProps,
         is_internal: isInternal,
         traffic,

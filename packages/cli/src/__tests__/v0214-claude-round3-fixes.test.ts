@@ -434,7 +434,7 @@ describe('v0.2.14 Claude Opus 5 Round 3 fixes', () => {
       expect(trackerMod.detectBrowserEnv('[::1]')).toBe('local')
       expect(trackerMod.detectBrowserEnv('myapp.local')).toBe('local')
       expect(trackerMod.detectBrowserEnv('demo-sandbox.workers.dev')).toBe('sandbox')
-      expect(trackerMod.detectBrowserEnv('demo.convee-cn.workers.dev')).toBe('sandbox')
+      expect(trackerMod.detectBrowserEnv('demo.example-account.workers.dev')).toBe('sandbox')
       expect(trackerMod.detectBrowserEnv('sandbox.returnflow.app')).toBe('sandbox')
       expect(trackerMod.detectBrowserEnv('returnflow-sandbox.example.com')).toBe('sandbox')
       expect(trackerMod.detectBrowserEnv('returnflow.app')).toBe('production')

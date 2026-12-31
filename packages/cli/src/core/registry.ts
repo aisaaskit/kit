@@ -128,7 +128,6 @@ const SERVICE_SUMMARIES: Record<string, string> = {
   ops: 'Tickets, agent cluster, cron jobs, locks, logs, loops, inbox, memory, meta self-evolution, and patrol plugin',
   skill: 'Multi-agent skill listing, install, resolution, knowhow, sync, history, rollback, and publish',
   plugin: 'Official CLI plugin inspection and installation (game, ml, patrol)',
-  mcp: 'Read-only MCP stdio server and coding-agent client configuration',
 }
 
 const NON_PLUGIN_SUBNAMESPACE_ROOTS = new Set<string>([
@@ -136,7 +135,6 @@ const NON_PLUGIN_SUBNAMESPACE_ROOTS = new Set<string>([
   'schema',
   'skill',
   'plugin',
-  'mcp',
   'next',
   'login',
   'logout',
@@ -1050,9 +1048,26 @@ function enforcePreDispatchAuthGate(
       return
     }
 
+    let authFlags = ctx.flags
+    if (spec.id === 'growth.distribution.reconcile' || spec.id === 'discover.lead.add') {
+      const explicitConsoleUrl = getStringFlag(ctx.flags, 'console-url')?.trim()
+      const explicitContentUrl =
+        getStringFlag(ctx.flags, 'live-url')?.trim() ||
+        getStringFlag(ctx.flags, 'lead-url')?.trim()
+      const hasUrlFlag = Boolean(getStringFlag(ctx.flags, 'url')?.trim())
+      const hasTokenFlag = Boolean(getStringFlag(ctx.flags, 'token')?.trim())
+      if (explicitConsoleUrl) {
+        authFlags = { ...ctx.flags, url: explicitConsoleUrl }
+      } else if (!explicitContentUrl && hasUrlFlag && !hasTokenFlag) {
+        const copy = { ...ctx.flags }
+        delete copy.url
+        authFlags = copy
+      }
+    }
+
     const conn = resolveConsoleConnection({
       targetEnv: explicitTargetEnv,
-      flags: ctx.flags,
+      flags: authFlags,
       cwd: ctx.cwd,
       processEnv: process.env,
       allowMissing: true,

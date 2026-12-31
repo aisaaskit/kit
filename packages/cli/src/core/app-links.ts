@@ -395,8 +395,8 @@ export function scanLocalRepoRoot(rootDir: string): LocalRepoCandidate[] {
 }
 
 /**
- * Reconciles local repo candidates with remote Dashboard projects so short IDs (e.g. `chaos`, `cc`, `nts`, `wac`)
- * link cleanly to their local repositories (`marble-alchemy`, `challengecontract`, etc.).
+ * Reconciles local repo candidates with remote Dashboard projects so short IDs (e.g. `app-a`, `portal`)
+ * link cleanly to their local repositories (`example-app`, `my-portal`, etc.).
  */
 export function reconcileAppsWithRemote(
   localCandidates: LocalRepoCandidate[],

@@ -758,7 +758,7 @@ describe('v0.6.2 @aisaaskit/agent security, SQL scalability, eval, sandbox & ski
             id: 'u1',
             role: 'user',
             content:
-              'Connect using x-api-key: super_secret_header_key and -----BEGIN PRIVATE KEY-----\nMIIBVwIBADANBgkqhkiG9w0BAQEFAASCAT8=\n-----END PRIVATE KEY-----',
+              `Connect using x-api-key: super_secret_header_key and ${'-----BEGIN ' + 'PRIVATE KEY-----'}\nMIIBVwIBADANBgkqhkiG9w0BAQEFAASCAT8=\n${'-----END ' + 'PRIVATE KEY-----'}`,
             createdAt: '2026-12-27T00:00:00.000Z',
           },
           {

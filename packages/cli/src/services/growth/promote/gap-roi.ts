@@ -30,7 +30,12 @@ import {
   handlePromoteMcpRegistryCommand,
   PROMOTE_MCP_REGISTRY_SPEC,
 } from '../mcp-registry.js'
-import { createConsoleAuthHttpError } from '../../../core/console-client.js'
+import {
+  ConsoleHttpError,
+  consoleFetchJson,
+  createConsoleAuthHttpError,
+  resolveConsoleConnection,
+} from '../../../core/console-client.js'
 
 export type { PromoteSiteType, PromoteAppContext } from '../types.js'
 import type { PromoteSiteType, PromoteAppContext } from '../types.js'
@@ -473,6 +478,8 @@ export async function analyzePromotionGap(opts: {
   }
 }
 
+export const MIN_PROMOTE_ROI_SAMPLE_VISITORS = 30
+
 export interface PromoteRoiChannelRow {
   channel: string
   visitors: number
@@ -482,6 +489,200 @@ export interface PromoteRoiChannelRow {
   estimated_revenue_usd: number
   rpv_usd: number | null
   recommendation: 'SCALE' | 'OPTIMIZE' | 'PRUNE' | 'NO_TRAFFIC_YET' | 'COLLECT_MORE_DATA'
+}
+
+export interface ContentFunnelRoiRow {
+  asset_id: string
+  title: string
+  channel: string
+  kind: string
+  status: string
+  utm_content: string | null
+  placement: string | null
+  direct_visitors: number
+  reply_visitors: number
+  total_visitors: number
+  sample_viewed_2a: number
+  own_input_2b: number
+  paid_orders: number
+  net_revenue_usd: number
+  platform_clicks: number | null
+  rpv_usd: number | null
+  sample_size_sufficient: boolean
+  recommendation: 'SCALE' | 'OPTIMIZE' | 'PRUNE' | 'NO_TRAFFIC_YET' | 'COLLECT_MORE_DATA'
+}
+
+function readOptionalFiniteNumber(raw: unknown): number | null {
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw
+  if (typeof raw === 'string' && raw.trim() !== '') {
+    const parsed = Number(raw)
+    if (Number.isFinite(parsed)) return parsed
+  }
+  return null
+}
+
+function readNonNegInt(raw: unknown): number {
+  const n = readOptionalFiniteNumber(raw)
+  return n !== null && n > 0 ? Math.trunc(n) : 0
+}
+
+export function buildContentFunnelRoiReport(input: {
+  appId: string
+  windowDays: number
+  rawPayload: Record<string, unknown>
+}) {
+  const rawItems = Array.isArray(input.rawPayload.items)
+    ? input.rawPayload.items
+    : Array.isArray(input.rawPayload.contents)
+      ? input.rawPayload.contents
+      : Array.isArray(input.rawPayload.rows)
+        ? input.rawPayload.rows
+        : Array.isArray(input.rawPayload.assets)
+          ? input.rawPayload.assets
+          : []
+
+  const contents: ContentFunnelRoiRow[] = []
+  let totalDirect = 0
+  let totalReply = 0
+  let totalVisitors = 0
+  let totalSample2a = 0
+  let totalOwn2b = 0
+  let totalPaidOrders = 0
+  let totalNetRev = 0
+  let missingPlatformClicksCount = 0
+  let lowSampleAssetsCount = 0
+
+  for (const item of rawItems) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const rec = item as Record<string, unknown>
+    const directVisitors = readNonNegInt(rec.direct_visitors ?? rec.direct_uv)
+    const replyVisitors = readNonNegInt(rec.reply_visitors ?? rec.reply_uv)
+    const explicitTotal = readOptionalFiniteNumber(rec.total_visitors ?? rec.visitors)
+    const rowVisitors =
+      explicitTotal !== null && explicitTotal >= 0
+        ? Math.max(Math.trunc(explicitTotal), directVisitors + replyVisitors)
+        : directVisitors + replyVisitors
+    const sample2a = readNonNegInt(
+      rec.sample_viewed_2a ?? rec.sample_viewed ?? rec.sample_viewed_visitors,
+    )
+    const own2b = readNonNegInt(
+      rec.own_input_2b ?? rec.own_input_preview_done ?? rec.own_input_preview_visitors,
+    )
+    const paidOrders = readNonNegInt(rec.paid_orders ?? rec.paid_conversions ?? rec.orders)
+    const netRevenueUsd = Number(
+      Math.max(0, readOptionalFiniteNumber(rec.net_revenue_usd ?? rec.revenue_usd) ?? 0).toFixed(2),
+    )
+    const platformClicks = readOptionalFiniteNumber(rec.platform_clicks ?? rec.clicks)
+    if (platformClicks === null) missingPlatformClicksCount += 1
+
+    const rpvUsd = rowVisitors > 0 ? Number((netRevenueUsd / rowVisitors).toFixed(4)) : null
+    const sampleSufficient = rowVisitors >= MIN_PROMOTE_ROI_SAMPLE_VISITORS
+    if (rowVisitors > 0 && !sampleSufficient) lowSampleAssetsCount += 1
+
+    const own2bRate = rowVisitors > 0 ? own2b / rowVisitors : 0
+    let recommendation: ContentFunnelRoiRow['recommendation'] = 'OPTIMIZE'
+    if (rowVisitors === 0) {
+      recommendation = 'NO_TRAFFIC_YET'
+    } else if (rowVisitors < MIN_PROMOTE_ROI_SAMPLE_VISITORS) {
+      // Strict low-sample guard: NEVER recommend PRUNE when visitors < 30
+      recommendation = 'COLLECT_MORE_DATA'
+    } else if (paidOrders > 0 || (own2b >= 3 && own2bRate >= 0.15)) {
+      recommendation = 'SCALE'
+    } else if (rowVisitors >= 50 && own2b === 0 && paidOrders === 0) {
+      recommendation = 'PRUNE'
+    }
+
+    totalDirect += directVisitors
+    totalReply += replyVisitors
+    totalVisitors += rowVisitors
+    totalSample2a += sample2a
+    totalOwn2b += own2b
+    totalPaidOrders += paidOrders
+    totalNetRev += netRevenueUsd
+
+    contents.push({
+      asset_id: String(rec.asset_id ?? rec.id ?? 'unknown'),
+      title: String(rec.title ?? rec.target_name ?? rec.asset_id ?? 'untitled'),
+      channel: String(rec.channel ?? 'other'),
+      kind: String(rec.kind ?? 'other'),
+      status: String(rec.status ?? 'live'),
+      utm_content:
+        typeof rec.utm_content === 'string' && rec.utm_content.trim()
+          ? rec.utm_content.trim()
+          : null,
+      placement:
+        typeof rec.placement === 'string' && rec.placement.trim() ? rec.placement.trim() : null,
+      direct_visitors: directVisitors,
+      reply_visitors: replyVisitors,
+      total_visitors: rowVisitors,
+      sample_viewed_2a: sample2a,
+      own_input_2b: own2b,
+      paid_orders: paidOrders,
+      net_revenue_usd: netRevenueUsd,
+      platform_clicks: platformClicks !== null ? Math.max(0, Math.trunc(platformClicks)) : null,
+      rpv_usd: rpvUsd,
+      sample_size_sufficient: sampleSufficient,
+      recommendation,
+    })
+  }
+
+  contents.sort(
+    (a, b) =>
+      b.net_revenue_usd - a.net_revenue_usd ||
+      b.own_input_2b - a.own_input_2b ||
+      b.total_visitors - a.total_visitors,
+  )
+
+  const blindSpots: string[] = []
+  if (missingPlatformClicksCount > 0) {
+    blindSpots.push(
+      `platform_clicks is unavailable (reported honestly as null) for ${missingPlatformClicksCount}/${contents.length} content asset(s); first-party landing visitors are used instead.`,
+    )
+  }
+  if (lowSampleAssetsCount > 0) {
+    blindSpots.push(
+      `${lowSampleAssetsCount} content asset(s) have < ${MIN_PROMOTE_ROI_SAMPLE_VISITORS} visitors and are guarded as COLLECT_MORE_DATA (never PRUNE).`,
+    )
+  }
+
+  const effectiveWindowDays =
+    readOptionalFiniteNumber(input.rawPayload.window_days ?? input.rawPayload.days) ??
+    input.windowDays
+
+  return {
+    app_id: input.appId,
+    window_days: Math.trunc(effectiveWindowDays),
+    source: 'content_funnel' as const,
+    min_sample_visitors: MIN_PROMOTE_ROI_SAMPLE_VISITORS,
+    summary: {
+      total_assets: contents.length,
+      total_visitors: totalVisitors,
+      direct_visitors: totalDirect,
+      reply_visitors: totalReply,
+      sample_viewed_2a: totalSample2a,
+      own_input_2b: totalOwn2b,
+      paid_orders: totalPaidOrders,
+      net_revenue_usd: Number(totalNetRev.toFixed(2)),
+      total_revenue_usd: Number(totalNetRev.toFixed(2)),
+      portfolio_rpv_usd:
+        totalVisitors > 0 ? Number((totalNetRev / totalVisitors).toFixed(4)) : null,
+      low_sample_assets_count: lowSampleAssetsCount,
+    },
+    contents,
+    channels: contents.map((c) => ({
+      channel: c.channel,
+      asset_id: c.asset_id,
+      visitors: c.total_visitors,
+      conversions: c.own_input_2b,
+      conversion_pct:
+        c.total_visitors > 0 ? Number(((c.own_input_2b / c.total_visitors) * 100).toFixed(2)) : 0,
+      tracked_assets: 1,
+      estimated_revenue_usd: c.net_revenue_usd,
+      rpv_usd: c.rpv_usd,
+      recommendation: c.recommendation,
+    })),
+    blind_spots: blindSpots,
+  }
 }
 
 export function computePromotionRoi(input: {
@@ -525,12 +726,15 @@ export function computePromotionRoi(input: {
     let recommendation: PromoteRoiChannelRow['recommendation'] = 'OPTIMIZE'
     if (vis === 0) {
       recommendation = 'NO_TRAFFIC_YET'
-    } else if (vis >= 20 && conv >= 3 && (convPct >= 15 || (rpv !== null && rpv >= 0.05))) {
-      recommendation = 'SCALE'
+    } else if (vis < MIN_PROMOTE_ROI_SAMPLE_VISITORS) {
+      recommendation = 'COLLECT_MORE_DATA'
     } else if (
-      vis < 20 ||
-      (conv < 3 && (convPct >= 15 || (rpv !== null && rpv >= 0.05)))
+      vis >= MIN_PROMOTE_ROI_SAMPLE_VISITORS &&
+      conv >= 3 &&
+      (convPct >= 15 || (rpv !== null && rpv >= 0.05))
     ) {
+      recommendation = 'SCALE'
+    } else if (conv < 3 && (convPct >= 15 || (rpv !== null && rpv >= 0.05))) {
       recommendation = 'COLLECT_MORE_DATA'
     } else if (vis >= 50 && conv === 0) {
       recommendation = 'PRUNE'
@@ -622,6 +826,7 @@ export async function fetchDashboardJsonOptional<T>(
   path: string,
   method: 'GET' | 'POST' = 'GET',
   body?: unknown,
+  opts?: { timeoutMs?: number },
 ): Promise<{ ok: true; data: T } | { ok: false; reason: string; status?: number }> {
   const creds = resolveControlPlaneCredentials(env)
   const flagUrl = getStringFlag(ctx.flags, 'url')?.trim()
@@ -641,36 +846,59 @@ export async function fetchDashboardJsonOptional<T>(
     return { ok: false, reason: 'auth_token_not_configured' }
   }
 
-  const activeWorkspace = resolveActiveWorkspaceId(getStringFlag(ctx.flags, 'workspace'), {
-    contextName: getStringFlag(ctx.flags, 'context'),
+  const resolvedConn = resolveConsoleConnection({
+    targetEnv: env,
+    flags: ctx.flags,
+    cwd: ctx.cwd,
+    allowMissing: true,
   })
-  const headers: Record<string, string> = {
-    Accept: 'application/json',
-    Authorization: `Bearer ${token}`,
-    'User-Agent': `aisaaskit-cli/${CLI_VERSION}`,
-    ...(activeWorkspace ? { 'X-Workspace-Id': activeWorkspace } : {}),
-  }
-  if (body !== undefined) headers['Content-Type'] = 'application/json'
+  const activeWorkspace =
+    resolvedConn.workspaceId ??
+    resolveActiveWorkspaceId(getStringFlag(ctx.flags, 'workspace'), {
+      contextName: getStringFlag(ctx.flags, 'context'),
+    })
 
   try {
-    const res = await fetch(`${baseUrl}${path}`, {
-      method,
-      headers,
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-      redirect: 'error',
-      signal: AbortSignal.timeout(15_000),
-    })
-    if (!res.ok) {
-      return { ok: false, reason: `HTTP ${res.status}`, status: res.status }
-    }
-    const text = await res.text()
-    try {
-      const json = (text ? JSON.parse(text) : {}) as T
-      return { ok: true, data: json }
-    } catch {
-      return { ok: false, reason: 'invalid_json_response', status: res.status }
-    }
+    const data = await consoleFetchJson<T>(
+      {
+        ...resolvedConn,
+        baseUrl,
+        token,
+        ...(activeWorkspace ? { workspaceId: activeWorkspace } : {}),
+        allowInsecureHttp: getBooleanFlag(ctx.flags, 'allow-insecure-http'),
+      },
+      path,
+      {
+        method,
+        ...(body !== undefined ? { body } : {}),
+        timeoutMs: opts?.timeoutMs ?? 15_000,
+        maxRetries: 0,
+      },
+    )
+    return { ok: true, data }
   } catch (err) {
+    if (err instanceof ConsoleHttpError) {
+      return { ok: false, reason: `HTTP ${err.status}`, status: err.status }
+    }
+    if (err instanceof CliExecutionError) {
+      const errData =
+        err.data && typeof err.data === 'object' && !Array.isArray(err.data)
+          ? (err.data as Record<string, unknown>)
+          : null
+      const status =
+        typeof errData?.http_status === 'number'
+          ? errData.http_status
+          : typeof errData?.status === 'number'
+            ? errData.status
+            : err.code === 'AUTH_TOKEN_EXPIRED' || err.code === 'AUTH_REQUIRED' || err.code === 'AUTH_INVALID_TOKEN'
+              ? 401
+              : err.code === 'FORBIDDEN' || err.code === 'PLAN_UPGRADE_REQUIRED' || err.code === 'PLAN_QUOTA_EXCEEDED'
+                ? 403
+                : err.code === 'INSUFFICIENT_PATROL_CREDITS' || err.code === 'INSUFFICIENT_CREDITS'
+                  ? 402
+                  : undefined
+      return { ok: false, reason: err.reason || err.code, ...(status !== undefined ? { status } : {}) }
+    }
     return { ok: false, reason: (err as Error)?.message ?? String(err) }
   }
 }

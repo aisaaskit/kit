@@ -8,6 +8,13 @@ import {
 } from '@aisaaskit/contracts'
 import { loadAppLinksState } from '../../core/app-links.js'
 import { getBooleanFlag, getStringFlag, type FlagValue } from '../../core/argv.js'
+import {
+  buildGeoEvolveCreditPreflight,
+  buildGeoSweepCreditPreflight,
+  parseGeoSweepEngines,
+  probeConsoleWalletBalance,
+  unavailableWallet,
+} from '../../core/credit-preflight.js'
 import { CliExecutionError, okResult, type CommandResult } from '../../core/envelope.js'
 import type { CommandContext } from '../../core/registry.js'
 import {
@@ -145,7 +152,8 @@ export const GROWTH_INDEXNOW_SPEC: CommandSpec = {
 export const GROWTH_SEO_VERIFY_SPEC: CommandSpec = {
   id: 'growth.seo.verify',
   path: ['growth', 'seo-verify'],
-  summary: 'Issue verification tokens or execute automated Google Search Console + Bing Webmaster site verification, sitemap submission, and collector onboarding',
+  summary:
+    'Issue verification tokens or execute automated Google Search Console + Bing Webmaster site verification, sitemap submission, and collector onboarding (0 cr · BYO GSC/Bing, included in Pro)',
   inputSchema: {
     type: 'object',
     properties: {
@@ -168,7 +176,7 @@ export const GROWTH_SEO_VERIFY_SPEC: CommandSpec = {
   mayIncurCost: false,
   supports: { dryRun: false, async: false, resume: false },
   outputMode: 'json',
-  useWhen: ['Onboarding a newly deployed production domain into Google Search Console and Bing Webmaster Tools via API'],
+  useWhen: ['Onboarding a newly deployed production domain into Google Search Console and Bing Webmaster Tools via API (0 cr · BYO GSC/Bing, included in Pro)'],
   avoidWhen: [],
   examples: [
     'aisaaskit growth seo-verify --project aisaaskit --action token --json',
@@ -227,30 +235,108 @@ export const GROWTH_UPTIME_SPEC: CommandSpec = {
   examples: ['aisaaskit growth uptime --project my-app --env production --json'],
 }
 
-export const GROWTH_GEO_EVOLVE_SPEC: CommandSpec = {
-  id: 'growth.geo.evolve',
-  path: ['growth', 'geo-evolve'],
-  summary: 'Run autonomous GEO evaluation + deduplicated SEO/GEO evolution ticket loop in Control Plane',
+export const GROWTH_GEO_SWEEP_SPEC: CommandSpec = {
+  id: 'growth.geo.sweep',
+  path: ['growth', 'geo', 'sweep'],
+  summary:
+    'Dispatch a multi-engine GEO visibility prompt sweep in Control Plane (Platform-Managed: Perplexity 1 cr, ChatGPT/Gemini/Claude 2 cr each; 7 cr full 4-engine/prompt; BYOK: 0 cr)',
   inputSchema: {
     type: 'object',
     properties: {
-      project: { type: 'string', description: 'Optional project ID (omit for all active sites)' },
-      env: { type: 'string', enum: ['sandbox', 'production'], default: 'production', description: 'Target environment' },
-      'dry-run': { type: 'boolean', description: 'Preview candidate GEO evolution tickets without creating them' },
+      project: { type: 'string', description: 'Target project ID' },
+      env: { type: 'string', enum: ['sandbox', 'production'], default: 'production', description: 'Target environment (default: production)' },
+      engines: {
+        type: 'string',
+        description:
+          'Comma-separated AI engines: perplexity (1 cr), chatgpt (2 cr), gemini/google_aio (2 cr), claude (2 cr). Defaults to all 4 engines (7 cr / prompt).',
+      },
+      'prompt-ids': {
+        type: 'string',
+        description: 'Optional comma-separated GEO prompt IDs to sweep',
+      },
+      prompts: {
+        type: 'number',
+        description: 'Estimated number of prompts for pre-flight credit calculation (defaults to prompt-ids count or 1)',
+      },
+      'max-prompts': { type: 'number', description: 'Optional max prompts cap per run' },
+      'max-credits': { type: 'number', description: 'Optional max credits cap per run' },
+      inline: { type: 'boolean', description: 'Execute sweep inline instead of queuing asynchronously' },
+      byok: {
+        type: 'boolean',
+        description: 'Indicate BYOK AI engine credentials (0 platform credits)',
+      },
+      'dry-run': {
+        type: 'boolean',
+        description: 'Zero-credit preview returning per-engine credit breakdown and current Console wallet balance',
+      },
+    },
+    required: ['project'],
+  },
+  outputSchema: {
+    type: 'object',
+    properties: {
+      ok: { type: 'boolean' },
+      dry_run: { type: 'boolean' },
+      engines: { type: 'array' },
+      cost_estimate: { type: 'object' },
     },
   },
-  outputSchema: { type: 'object', properties: { ok: { type: 'boolean' }, evaluated: { type: 'number' }, tickets_created: { type: 'number' } } },
   effects: { local: 'none', remote: 'write' },
   auth: 'required',
   risk: 'low',
   permissions: ['dashboard.write'],
   confirmation: 'none',
-  mayIncurCost: false,
+  mayIncurCost: true,
   supports: { dryRun: true, async: false, resume: false },
   outputMode: 'json',
-  useWhen: ['Evaluating live GEO scores across prod sites and emitting deduplicated optimization tickets'],
+  useWhen: [
+    'Running or previewing multi-engine AI citation sweeps (Perplexity 1 cr, ChatGPT/Gemini/Claude 2 cr each; use --dry-run first for 0 cr estimate)',
+  ],
   avoidWhen: [],
-  examples: ['aisaaskit growth geo-evolve --env production --json'],
+  examples: [
+    'aisaaskit growth geo sweep --project my-app --engines perplexity,chatgpt,gemini,claude --dry-run --json',
+    'aisaaskit growth geo sweep --project my-app --engines perplexity,claude --prompts 5 --dry-run --json',
+    'aisaaskit growth geo sweep --project my-app --env production --json',
+  ],
+}
+
+export const GROWTH_GEO_EVOLVE_SPEC: CommandSpec = {
+  id: 'growth.geo.evolve',
+  path: ['growth', 'geo-evolve'],
+  summary:
+    'Run autonomous GEO evaluation + deduplicated SEO/GEO evolution ticket loop in Control Plane (Platform-Managed: 1 cr / run; --dry-run is 0 cr)',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      project: { type: 'string', description: 'Optional project ID (omit for all active sites)' },
+      env: { type: 'string', enum: ['sandbox', 'production'], default: 'production', description: 'Target environment' },
+      'dry-run': { type: 'boolean', description: 'Zero-credit preview returning estimated credits (1 cr) and current wallet balance without charging or creating tickets' },
+    },
+  },
+  outputSchema: {
+    type: 'object',
+    properties: {
+      ok: { type: 'boolean' },
+      dry_run: { type: 'boolean' },
+      cost_estimate: { type: 'object' },
+      evaluated: { type: 'number' },
+      tickets_created: { type: 'number' },
+    },
+  },
+  effects: { local: 'none', remote: 'write' },
+  auth: 'required',
+  risk: 'low',
+  permissions: ['dashboard.write'],
+  confirmation: 'none',
+  mayIncurCost: true,
+  supports: { dryRun: true, async: false, resume: false },
+  outputMode: 'json',
+  useWhen: ['Evaluating live GEO scores across prod sites and emitting deduplicated optimization tickets (1 cr / run; 0 cr with --dry-run)'],
+  avoidWhen: [],
+  examples: [
+    'aisaaskit growth geo-evolve --env production --dry-run --json',
+    'aisaaskit growth geo-evolve --env production --json',
+  ],
 }
 
 export const GROWTH_SEO_MATRIX_SPEC: CommandSpec = {
@@ -353,8 +439,13 @@ const executeGrowthIndexNowCommand = async (
     ? [resolve(ctx.cwd, explicitPublicDir)]
     : [
         resolve(baseDir, 'public'),
+        resolve(baseDir, 'site', 'public'),
         resolve(baseDir, 'worker', 'public'),
         resolve(baseDir, 'web', 'public'),
+        resolve(baseDir, 'apps', 'web', 'public'),
+        resolve(baseDir, 'dist'),
+        resolve(baseDir, 'dist', 'client'),
+        resolve(baseDir, 'site', 'dist'),
         baseDir,
       ]
 
@@ -573,18 +664,137 @@ export async function handleGrowthUptime(ctx: CommandContext): Promise<CommandRe
   }
 }
 
+export async function handleGrowthGeoSweep(ctx: CommandContext): Promise<CommandResult> {
+  const projectId = requireAppId(ctx, { allowPositional: true })
+  const env = resolveRemoteEnv(ctx, 'production')
+  const dryRun = Boolean(ctx.dryRun || getBooleanFlag(ctx.flags, 'dry-run'))
+  const isByok = getBooleanFlag(ctx.flags, 'byok')
+  const rawEngines = getStringFlag(ctx.flags, 'engines')
+  const engines = parseGeoSweepEngines(rawEngines)
+  if (rawEngines && engines.length === 0) {
+    throw new CliExecutionError({
+      code: 'INVALID_GEO_ENGINES',
+      category: 'args',
+      reason: `Invalid --engines "${rawEngines}". Allowed engines: perplexity, chatgpt, gemini (google_aio), claude.`,
+      exitCode: EXIT_CODES.INVALID_ARGS,
+    })
+  }
+
+  const promptIds = parseStringList(getStringFlag(ctx.flags, 'prompt-ids') ?? '')
+  const explicitPromptCount = ctx.flags.prompts !== undefined ? parsePositiveInt(ctx.flags.prompts, 1) : undefined
+  const maxPrompts =
+    ctx.flags['max-prompts'] !== undefined ? parsePositiveInt(ctx.flags['max-prompts'], 0) : undefined
+  const maxCredits =
+    ctx.flags['max-credits'] !== undefined ? parsePositiveInt(ctx.flags['max-credits'], 0) : undefined
+  const executeInline = getBooleanFlag(ctx.flags, 'inline')
+
+  const estimatedPromptCount =
+    explicitPromptCount ?? (promptIds.length > 0 ? promptIds.length : maxPrompts && maxPrompts > 0 ? maxPrompts : 1)
+
+  let conn = null
+  try {
+    conn = resolveDashboardConnection(ctx, env)
+  } catch (err) {
+    if (!dryRun) throw err
+  }
+
+  const wallet =
+    !isByok && conn
+      ? await probeConsoleWalletBalance(conn)
+      : unavailableWallet(isByok ? 'byok_mode' : 'not_configured')
+
+  const costEstimate = buildGeoSweepCreditPreflight({
+    engines,
+    promptCount: estimatedPromptCount,
+    billingMode: isByok ? 'byok' : 'platform_managed',
+    wallet,
+    dryRun,
+  })
+
+  if (dryRun) {
+    return okResult(
+      GROWTH_GEO_SWEEP_SPEC.id,
+      {
+        ok: true,
+        dry_run: true,
+        project_id: projectId,
+        env,
+        engines,
+        prompt_count: estimatedPromptCount,
+        ...(promptIds.length > 0 ? { prompt_ids: promptIds } : {}),
+        billing_mode: costEstimate.billing_mode,
+        cost_estimate: costEstimate,
+      },
+      { notices: [costEstimate.summary] },
+    )
+  }
+
+  try {
+    const data = await requestDashboard(conn!, 'POST', controlApiPath('/geo/sweeps/dispatch'), {
+      project_id: projectId,
+      env,
+      engines,
+      ...(promptIds.length > 0 ? { prompt_ids: promptIds } : {}),
+      ...(maxPrompts && maxPrompts > 0 ? { max_prompts_per_run: maxPrompts } : {}),
+      ...(maxCredits && maxCredits > 0 ? { max_credits_per_run: maxCredits } : {}),
+      ...(executeInline ? { execute_inline: true } : {}),
+      dry_run: false,
+    })
+    return okResult(
+      GROWTH_GEO_SWEEP_SPEC.id,
+      data && typeof data === 'object' && !Array.isArray(data)
+        ? { ...(data as Record<string, unknown>), cost_estimate: costEstimate }
+        : data,
+      { notices: [costEstimate.summary] },
+    )
+  } catch (err) {
+    wrapDashboardError(err)
+  }
+}
+
 export async function handleGrowthGeoEvolve(ctx: CommandContext): Promise<CommandResult> {
   const env = resolveRemoteEnv(ctx, 'production')
   const projectId = getStringFlag(ctx.flags, 'project')?.trim() || undefined
   const dryRun = Boolean(ctx.dryRun || getBooleanFlag(ctx.flags, 'dry-run'))
-  const conn = resolveDashboardConnection(ctx, env)!
+
+  let conn = null
   try {
-    const data = await requestDashboard(conn, 'POST', controlApiPath('/geo/evolve'), {
+    conn = resolveDashboardConnection(ctx, env)
+  } catch (err) {
+    if (!dryRun) throw err
+  }
+
+  const wallet = conn ? await probeConsoleWalletBalance(conn) : unavailableWallet('not_configured')
+  const costEstimate = buildGeoEvolveCreditPreflight({ wallet, dryRun })
+
+  if (dryRun) {
+    return okResult(
+      GROWTH_GEO_EVOLVE_SPEC.id,
+      {
+        ok: true,
+        dry_run: true,
+        env,
+        ...(projectId ? { project_id: projectId } : {}),
+        evaluated: 0,
+        tickets_created: 0,
+        cost_estimate: costEstimate,
+      },
+      { notices: [costEstimate.summary] },
+    )
+  }
+
+  try {
+    const data = await requestDashboard(conn!, 'POST', controlApiPath('/geo/evolve'), {
       env,
       ...(projectId ? { project_id: projectId } : {}),
-      ...(dryRun ? { dry_run: true } : {}),
     })
-    return okResult(GROWTH_GEO_EVOLVE_SPEC.id, data)
+    return okResult(
+      GROWTH_GEO_EVOLVE_SPEC.id,
+      data && typeof data === 'object' && !Array.isArray(data)
+        ? { ...(data as Record<string, unknown>), cost_estimate: costEstimate }
+        : data,
+      { notices: [costEstimate.summary] },
+    )
   } catch (err) {
     wrapDashboardError(err)
   }

@@ -927,7 +927,7 @@ describe('aisaas project sdk-policy show|set|sync-npm|report & non-blocking SDK 
     mkdirSync(legacyDir, { recursive: true })
     writeFileSync(
       join(legacyDir, 'package.json'),
-      JSON.stringify({ name: '@convee/dtcshield-web', dependencies: { astro: '^5.0.0' } }),
+      JSON.stringify({ name: '@example/dtcshield-web', dependencies: { astro: '^5.0.0' } }),
       'utf8',
     )
     writeFileSync(

@@ -15,13 +15,23 @@ import {
 } from './audit-diagnose.js'
 import {
   GROWTH_DISTRIBUTION_ADD_SPEC,
+  GROWTH_DISTRIBUTION_CONTENT_FUNNEL_SPEC,
   GROWTH_DISTRIBUTION_DELETE_SPEC,
   GROWTH_DISTRIBUTION_LIST_SPEC,
+  GROWTH_DISTRIBUTION_RECONCILE_SPEC,
+  GROWTH_DISTRIBUTION_RETIRE_SPEC,
   GROWTH_DISTRIBUTION_SYNC_PRS_SPEC,
+  GROWTH_DISTRIBUTION_VERIFY_DIRECTORIES_SPEC,
+  GROWTH_DISTRIBUTION_WAKE_LEADS_SPEC,
   handleGrowthDistributionAdd,
+  handleGrowthDistributionContentFunnel,
   handleGrowthDistributionDelete,
   handleGrowthDistributionList,
+  handleGrowthDistributionReconcile,
+  handleGrowthDistributionRetire,
   handleGrowthDistributionSyncPrs,
+  handleGrowthDistributionVerifyDirectories,
+  handleGrowthDistributionWakeLeads,
 } from './distribution.js'
 import { GROWTH_ECONOMICS_SPEC, handleGrowthEconomics } from './economics.js'
 import {
@@ -39,8 +49,25 @@ import {
   handleGrowthExperimentStop,
 } from './experiments.js'
 import {
+  GROWTH_PUBLISH_ADAPTERS_SPEC,
+  GROWTH_PUBLISH_APPROVE_SPEC,
+  GROWTH_PUBLISH_CANCEL_SPEC,
+  GROWTH_PUBLISH_LIST_SPEC,
+  GROWTH_PUBLISH_RUN_DUE_SPEC,
+  GROWTH_PUBLISH_SCHEDULE_SPEC,
+  GROWTH_REVIEW_WEEKLY_SPEC,
+  handleGrowthPublishAdapters,
+  handleGrowthPublishApprove,
+  handleGrowthPublishCancel,
+  handleGrowthPublishList,
+  handleGrowthPublishRunDue,
+  handleGrowthPublishSchedule,
+  handleGrowthReviewWeekly,
+} from './publish.js'
+import {
   GROWTH_EVAL_SPEC,
   GROWTH_GEO_EVOLVE_SPEC,
+  GROWTH_GEO_SWEEP_SPEC,
   GROWTH_INDEXNOW_SPEC,
   GROWTH_SEO_MATRIX_SPEC,
   GROWTH_SEO_SPEC,
@@ -48,6 +75,7 @@ import {
   GROWTH_UPTIME_SPEC,
   handleGrowthEval,
   handleGrowthGeoEvolve,
+  handleGrowthGeoSweep,
   handleGrowthIndexNow,
   handleGrowthSeo,
   handleGrowthSeoMatrix,
@@ -109,6 +137,21 @@ export function registerGrowthService(registry: CommandRegistry): void {
   // 15b. growth.distribution.sync_prs
   registry.register(GROWTH_DISTRIBUTION_SYNC_PRS_SPEC, handleGrowthDistributionSyncPrs, { service: 'growth', owner: 'builtin' })
 
+  // 15c. growth.distribution.retire
+  registry.register(GROWTH_DISTRIBUTION_RETIRE_SPEC, handleGrowthDistributionRetire, { service: 'growth', owner: 'builtin' })
+
+  // 15d. growth.distribution.reconcile
+  registry.register(GROWTH_DISTRIBUTION_RECONCILE_SPEC, handleGrowthDistributionReconcile, { service: 'growth', owner: 'builtin' })
+
+  // 15e. growth.distribution.content_funnel
+  registry.register(GROWTH_DISTRIBUTION_CONTENT_FUNNEL_SPEC, handleGrowthDistributionContentFunnel, { service: 'growth', owner: 'builtin' })
+
+  // 15f. growth.distribution.verify_directories
+  registry.register(GROWTH_DISTRIBUTION_VERIFY_DIRECTORIES_SPEC, handleGrowthDistributionVerifyDirectories, { service: 'growth', owner: 'builtin' })
+
+  // 15g. growth.distribution.wake_leads
+  registry.register(GROWTH_DISTRIBUTION_WAKE_LEADS_SPEC, handleGrowthDistributionWakeLeads, { service: 'growth', owner: 'builtin' })
+
   // 16. growth.sync.status
   registry.register(GROWTH_SYNC_STATUS_SPEC, handleGrowthSyncStatus, { service: 'growth', owner: 'builtin' })
 
@@ -124,9 +167,21 @@ export function registerGrowthService(registry: CommandRegistry): void {
   // 23. growth.uptime
   registry.register(GROWTH_UPTIME_SPEC, handleGrowthUptime, { service: 'growth', owner: 'builtin' })
 
-  // 24. growth.geo.evolve
+  // 24. growth.geo.evolve & growth.geo.sweep
   registry.register(GROWTH_GEO_EVOLVE_SPEC, handleGrowthGeoEvolve, { service: 'growth', owner: 'builtin' })
+  registry.register(GROWTH_GEO_SWEEP_SPEC, handleGrowthGeoSweep, { service: 'growth', owner: 'builtin' })
 
   // 30. growth.seo.matrix (path: growth seo-matrix)
   registry.register(GROWTH_SEO_MATRIX_SPEC, handleGrowthSeoMatrix, { service: 'growth', owner: 'builtin' })
+
+  // 31. growth.publish.* (Phase 2 multi-platform publishing orchestration)
+  registry.register(GROWTH_PUBLISH_ADAPTERS_SPEC, handleGrowthPublishAdapters, { service: 'growth', owner: 'builtin' })
+  registry.register(GROWTH_PUBLISH_SCHEDULE_SPEC, handleGrowthPublishSchedule, { service: 'growth', owner: 'builtin' })
+  registry.register(GROWTH_PUBLISH_LIST_SPEC, handleGrowthPublishList, { service: 'growth', owner: 'builtin' })
+  registry.register(GROWTH_PUBLISH_APPROVE_SPEC, handleGrowthPublishApprove, { service: 'growth', owner: 'builtin' })
+  registry.register(GROWTH_PUBLISH_CANCEL_SPEC, handleGrowthPublishCancel, { service: 'growth', owner: 'builtin' })
+  registry.register(GROWTH_PUBLISH_RUN_DUE_SPEC, handleGrowthPublishRunDue, { service: 'growth', owner: 'builtin' })
+
+  // 32. growth.review.weekly (Phase 3 Console weekly growth review)
+  registry.register(GROWTH_REVIEW_WEEKLY_SPEC, handleGrowthReviewWeekly, { service: 'growth', owner: 'builtin' })
 }

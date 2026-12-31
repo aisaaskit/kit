@@ -5,7 +5,6 @@ import type { CommandSpec } from '@aisaaskit/contracts'
 import { resolveMonorepoRoot } from '../core/constants.js'
 import { EXPLICIT_ENV_COMMANDS, requiresExplicitEnvFlag } from '../core/registry.js'
 import { createCliRuntime } from '../index.js'
-import { MCP_READONLY_TOOLS } from '../services/essentials/mcp/server.js'
 
 const GLOBAL_FLAGS = new Set<string>([
   'json',
@@ -198,15 +197,8 @@ describe('CLI & bundled plugin contract parity', () => {
       expect(required, `${cmdId} must require env in schema`).toContain('env')
     }
 
-    // Verify every MCP read-only tool binds to an actual registered CLI command
-    const mcpMismatches: string[] = []
-    for (const tool of MCP_READONLY_TOOLS) {
-      const matched = registry.matchCommand(tool.commandPath)
-      if (!matched.command) {
-        mcpMismatches.push(`${tool.name}: commandPath "${tool.commandPath.join(' ')}" not registered`)
-      }
-    }
-    expect(mcpMismatches).toEqual([])
+    // Architectural boundary (B-4A): built-in MCP server must not be integrated into @aisaaskit/cli
+    expect(registry.getById('mcp.serve')).toBeUndefined()
 
     // Verify schema --all exposes runtime capability metadata
     const schemaAll = registry.getSchemaForQuery(undefined, { all: true }) as {

@@ -127,17 +127,17 @@ describe('v0.4.0 package boundary: @aisaaskit/core vs @aisaaskit/contracts', () 
     expect(orchestrationSubpath.AutonomyPolicySchema).toBe(AutonomyPolicySchema)
     expect(versionPolicySubpath.DEFAULT_SDK_VERSION_POLICY).toBe(DEFAULT_SDK_VERSION_POLICY)
 
-    // Version policy matches contracts package version (0.7.11) across all 7 governed SDK packages
+    // Version policy matches contracts package version (0.7.14) across all 7 governed SDK packages
     const contractsPkg = JSON.parse(
       readFileSync(resolve(__dirname, '..', '..', 'package.json'), 'utf8'),
     ) as { version: string }
-    expect(contractsPkg.version).toBe('0.7.11')
+    expect(contractsPkg.version).toBe('0.7.14')
     expect(Number.isFinite(Date.parse(DEFAULT_SDK_VERSION_POLICY.updated_at))).toBe(true)
     for (const pkgName of versionPolicySubpath.SDK_GOVERNED_PACKAGES) {
       const line = DEFAULT_SDK_VERSION_POLICY.packages[pkgName]
       expect(line, `missing policy line for ${pkgName}`).toBeDefined()
-      expect(line?.latest).toBe('0.7.11')
-      expect(line?.recommended).toBe('0.7.11')
+      expect(line?.latest).toBe('0.7.14')
+      expect(line?.recommended).toBe('0.7.14')
       expect(line?.min_required).toBe('0.1.0')
     }
 
@@ -166,7 +166,7 @@ describe('v0.4.0 package boundary: @aisaaskit/core vs @aisaaskit/contracts', () 
         repository?: { type?: string; url?: string; directory?: string }
         bugs?: { url?: string }
       }
-      expect(pkgJson.version, `${entry.relDir}/package.json version`).toBe('0.7.11')
+      expect(pkgJson.version, `${entry.relDir}/package.json version`).toBe('0.7.14')
       expect(typeof pkgJson.description).toBe('string')
       expect(pkgJson.description!.trim().length).toBeGreaterThan(20)
       expect(pkgJson.description).not.toMatch(/Temporary package placeholder/i)

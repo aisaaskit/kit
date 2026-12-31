@@ -34,7 +34,7 @@ import {
   WorkOrderTypeSchema,
 } from '@aisaaskit/contracts'
 
-export const DAEMON_USER_AGENT = 'aisaaskit-patrol-daemon/0.7.11'
+export const DAEMON_USER_AGENT = 'aisaaskit-patrol-daemon/0.7.14'
 export const DEFAULT_HTTP_RETRY_DELAYS_MS: readonly number[] = [500, 1500, 3000]
 const RETRYABLE_HTTP_STATUSES = new Set<number>([500, 502, 503, 504])
 export const DEFAULT_SANDBOX_ENV_PATH = join(homedir(), '.config', 'aisaas', 'sandbox.env')
@@ -566,6 +566,7 @@ export interface ControlActionItem {
   claimed_run_id?: string | null
   claim_idempotency_key?: string | null
   ticket_id?: string | null
+  ticket_status?: string | null
   source_ref?: string | null
   payload: Record<string, unknown>
   created_at?: string
@@ -1237,6 +1238,10 @@ export class DashboardHttpClient {
         claimed_run_id: r.claimed_run_id ? String(r.claimed_run_id) : null,
         claim_idempotency_key: r.claim_idempotency_key ? String(r.claim_idempotency_key) : null,
         ticket_id: r.ticket_id ? String(r.ticket_id) : null,
+        ticket_status:
+          typeof r.ticket_status === 'string' && r.ticket_status.trim()
+            ? r.ticket_status.trim()
+            : null,
         source_ref: r.source_ref ? String(r.source_ref) : null,
         payload:
           r.payload && typeof r.payload === 'object' && !Array.isArray(r.payload)
@@ -2266,11 +2271,14 @@ export class DashboardHttpClient {
     query: string
     limit?: number
     timeoutMs?: number
+    projectId?: string
+    project_id?: string
   }): Promise<OpportunityWikiQueryResult> {
     const cleanQuery = params.query.trim()
     if (!cleanQuery) {
       return { pages: [], timedOut: false, latencyMs: 0, ok: true }
     }
+    const cleanProjectId = (params.projectId ?? params.project_id ?? '').trim()
     const limit = Math.min(Math.max(1, params.limit ?? 4), 10)
     const timeoutMs = Math.max(50, params.timeoutMs ?? 3000)
     const path = controlApiPath('/opportunities/kb/wiki/query')
@@ -2280,7 +2288,11 @@ export class DashboardHttpClient {
       const res = await this.fetchFn(url, {
         method: 'POST',
         headers: this.headers(),
-        body: JSON.stringify({ query: cleanQuery, limit }),
+        body: JSON.stringify({
+          query: cleanQuery,
+          limit,
+          ...(cleanProjectId ? { project_id: cleanProjectId } : {}),
+        }),
         redirect: 'error',
         signal: AbortSignal.timeout(timeoutMs),
       })
@@ -2330,9 +2342,54 @@ export class DashboardHttpClient {
     query: string
     limit?: number
     timeoutMs?: number
+    projectId?: string
+    project_id?: string
   }): Promise<OpportunityWikiQueryPage[]> {
     const result = await this.queryOpportunityWikiWithMeta(params)
     return result.pages
+  }
+
+  /**
+   * Best-effort readback of project experiments from Console API for deterministic
+   * remote verification of zero-diff experiment launch tickets.
+   * Returns `null` if the endpoint is unavailable/unreachable so callers can degrade gracefully.
+   */
+  public async listProjectExperiments(
+    projectId: string,
+    env: TargetEnv = 'production',
+    opts?: { timeoutMs?: number },
+  ): Promise<Array<{ experiment_id: string; status: string; raw: Record<string, unknown> }> | null> {
+    const cleanProjectId = projectId.trim()
+    if (!cleanProjectId) return null
+    const timeoutMs = Math.max(100, opts?.timeoutMs ?? 4000)
+    const params = new URLSearchParams()
+    params.set('env', env)
+    const url = `${this.baseUrl}/v1/projects/${encodeURIComponent(cleanProjectId)}/experiments?${params.toString()}`
+    try {
+      const res = await this.fetchFn(url, {
+        method: 'GET',
+        headers: this.headers(),
+        redirect: 'error',
+        signal: AbortSignal.timeout(timeoutMs),
+      })
+      if (!res.ok) return null
+      const data = await this.readJsonSafe(res)
+      const rawList = Array.isArray(data.experiments)
+        ? data.experiments
+        : Array.isArray(data.items)
+          ? data.items
+          : []
+      return rawList
+        .filter((e): e is Record<string, unknown> => Boolean(e) && typeof e === 'object')
+        .map((e) => ({
+          experiment_id: String(e.experiment_id ?? e.id ?? '').trim(),
+          status: String(e.status ?? '').trim(),
+          raw: e,
+        }))
+        .filter((e) => e.experiment_id.length > 0)
+    } catch {
+      return null
+    }
   }
 
   public async getWikiEvalRun(

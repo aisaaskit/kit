@@ -24,6 +24,13 @@ export const MCP_CORS_EXPOSE_HEADERS =
 
 const textEncoder = new TextEncoder()
 
+const MCP_PRO_PLAN_SLUGS = new Set(['pro', 'pro_monthly', 'pro_annual', 'lifetime'])
+
+function isMcpProPlan(plan: string | undefined | null): boolean {
+  if (!plan) return false
+  return MCP_PRO_PLAN_SLUGS.has(plan.trim().toLowerCase())
+}
+
 // ============================================================================
 // B2A Paid MCP Server Billing & x402 Metadata Types
 // ============================================================================
@@ -1705,7 +1712,7 @@ export function createMcpServerHandler<TRuntime = unknown>(
       const isAuthenticated = authUser !== null
       const isPro =
         authUser !== null &&
-        (authUser.isPro ?? authUser.plan?.trim().toLowerCase() === 'pro')
+        (authUser.isPro ?? isMcpProPlan(authUser.plan))
       const keyPrefix = authUser?.keyPrefix ?? extractedCred?.keyPrefix
       const authIdentity = {
         ...(keyPrefix ? { keyPrefix } : {}),
@@ -1925,7 +1932,7 @@ export function createMcpServerHandler<TRuntime = unknown>(
       }
 
       let requiredCredits = 0
-      if (tool.creditsCost !== undefined && config.billing) {
+      if (tool.creditsCost !== undefined) {
         const rawCost =
           typeof tool.creditsCost === 'function'
             ? tool.creditsCost(validatedArgs, baseToolCtx)
@@ -1933,6 +1940,39 @@ export function createMcpServerHandler<TRuntime = unknown>(
         if (typeof rawCost === 'number' && Number.isFinite(rawCost) && rawCost > 0) {
           requiredCredits = Math.ceil(rawCost)
         }
+      }
+      if (requiredCredits > 0 && !config.billing) {
+        scheduleTelemetry(
+          config,
+          {
+            kind: 'tool_call',
+            method: 'tools/call',
+            tool: tool.name,
+            authMode,
+            ok: false,
+            isError: true,
+            status: 503,
+            latencyMs: Date.now() - startedAt,
+            ...authIdentity,
+            errorCode: 'billing_not_configured',
+            requestId,
+          },
+          telemetryCtx,
+        )
+        return jsonRpcError(
+          rpcId,
+          -32603,
+          `Paid tool "${tool.name}" requires ${requiredCredits} credits, but MCP server billing is not configured.`,
+          baseCors,
+          503,
+          {
+            code: 'BILLING_NOT_CONFIGURED',
+            error_code: 'billing_not_configured',
+            tool: tool.name,
+            required_credits: requiredCredits,
+          },
+          { error_code: 'billing_not_configured' },
+        )
       }
 
       let activeBillingLedger: McpCreditsLedgerLike | null = null
@@ -2788,7 +2828,7 @@ export function wrapMcpToolWithGuard<TArgs = Record<string, unknown>, TRuntime =
       if (guard.requirePro) {
         const isPro =
           ctx.auth.status === 'authenticated' &&
-          (ctx.auth.isPro ?? ctx.auth.plan?.trim().toLowerCase() === 'pro')
+          (ctx.auth.isPro ?? isMcpProPlan(ctx.auth.plan))
         if (!isPro) {
           ctx.billing?.setActualCredits?.(0)
           return buildMcpQuotaError({

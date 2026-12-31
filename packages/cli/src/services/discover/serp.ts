@@ -1,7 +1,19 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { existsSync, readFileSync, mkdirSync, writeFileSync, renameSync, unlinkSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import type { ResolveConsoleConnectionOptions } from '../../core/console-client.js'
+import { controlApiPath } from '@aisaaskit/contracts'
+import {
+  consoleFetchJson,
+  resolveConsoleConnection,
+  type ResolveConsoleConnectionOptions,
+} from '../../core/console-client.js'
+import {
+  buildDiscoverKeywordsCreditPreflight,
+  MANAGED_KEYWORD_METRICS_BATCH_SIZE,
+  probeConsoleWalletBalance,
+  unavailableWallet,
+  type CreditPreflightEstimate,
+} from '../../core/credit-preflight.js'
 import { resolveVaultCredentials } from '../../core/credential-vault.js'
 import type {
   SerpResultItem,
@@ -1195,6 +1207,106 @@ async function fetchOpenSeoMcpKeywordMetricsBatch(
   }
 }
 
+async function fetchConsoleManagedKeywordMetricsBatch(
+  keywords: string[],
+  opts: {
+    locationCode: number
+    languageCode: string
+    timeoutMs: number
+    fetchImpl: FetchLike
+    consoleOpts?: ResolveConsoleConnectionOptions
+  },
+): Promise<{
+  ok: boolean
+  byKeyword: Map<string, KeywordMetrics>
+  batches: number
+  creditsCharged?: number
+  creditsRemaining?: number
+  reason?: string
+}> {
+  const byKeyword = new Map<string, KeywordMetrics>()
+  if (keywords.length === 0) {
+    return { ok: true, byKeyword, batches: 0 }
+  }
+
+  let conn
+  try {
+    conn = resolveConsoleConnection(opts.consoleOpts ?? {})
+  } catch {
+    return { ok: false, byKeyword, batches: 0, reason: 'missing_console_credentials' }
+  }
+  if (!conn.token) {
+    return { ok: false, byKeyword, batches: 0, reason: 'missing_console_credentials' }
+  }
+
+  let batches = 0
+  let creditsChargedTotal = 0
+  let hasCreditsCharged = false
+  let creditsRemaining: number | undefined
+
+  for (let i = 0; i < keywords.length; i += MANAGED_KEYWORD_METRICS_BATCH_SIZE) {
+    const batch = keywords.slice(i, i + MANAGED_KEYWORD_METRICS_BATCH_SIZE)
+    batches += 1
+    try {
+      const payload = await consoleFetchJson<Record<string, unknown>>(
+        conn,
+        controlApiPath('/discover/keyword-metrics'),
+        {
+          method: 'POST',
+          timeoutMs: opts.timeoutMs,
+          fetchImpl: opts.fetchImpl,
+          body: {
+            keywords: batch,
+            location_code: opts.locationCode,
+            language_code: opts.languageCode,
+          },
+        },
+      )
+      const rows = Array.isArray(payload.metrics)
+        ? payload.metrics
+        : Array.isArray(payload.keywords)
+          ? payload.keywords
+          : []
+      for (const row of rows) {
+        if (!row || typeof row !== 'object') continue
+        const rec = row as Record<string, unknown>
+        const kw = typeof rec.keyword === 'string' ? rec.keyword.trim().toLowerCase() : ''
+        if (!kw) continue
+        const extracted = extractOptionalMetrics(rec)
+        if (extracted) {
+          byKeyword.set(kw, extracted)
+        }
+      }
+      const charged = parseStrictFiniteNumber(payload.credits_charged ?? payload.creditsCharged)
+      if (charged !== undefined) {
+        creditsChargedTotal += charged
+        hasCreditsCharged = true
+      }
+      const remaining = parseStrictFiniteNumber(payload.credits_remaining ?? payload.creditsRemaining)
+      if (remaining !== undefined) {
+        creditsRemaining = remaining
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        byKeyword,
+        batches,
+        ...(hasCreditsCharged ? { creditsCharged: creditsChargedTotal } : {}),
+        ...(creditsRemaining !== undefined ? { creditsRemaining } : {}),
+        reason: `console_managed_keyword_metrics_error:${err instanceof Error ? err.message : String(err)}`,
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    byKeyword,
+    batches,
+    ...(hasCreditsCharged ? { creditsCharged: creditsChargedTotal } : {}),
+    ...(creditsRemaining !== undefined ? { creditsRemaining } : {}),
+  }
+}
+
 export async function lookupKeywordsWithCache(opts: {
   keywords: string[]
   locationCode?: number
@@ -1205,6 +1317,7 @@ export async function lookupKeywordsWithCache(opts: {
   offline?: boolean
   noCache?: boolean
   dryRun?: boolean
+  managed?: boolean
   fetchImpl?: FetchLike
   consoleOpts?: ResolveConsoleConnectionOptions
 }): Promise<DiscoverKeywordsReport> {
@@ -1287,20 +1400,104 @@ export async function lookupKeywordsWithCache(opts: {
   let mcpCalls = 0
   let degraded = false
   let degradeReason: string | undefined
-  let provider: 'openseo' | undefined = cachedByKey.size > 0 ? 'openseo' : undefined
+  const billingMode: 'byok' | 'platform_managed' = opts.managed ? 'platform_managed' : 'byok'
+  let provider: 'openseo' | 'console_managed' | undefined =
+    opts.managed ? 'console_managed' : cachedByKey.size > 0 ? 'openseo' : undefined
   let creditsCharged: number | undefined
   let creditsRemaining: number | undefined
+  let costEstimate: CreditPreflightEstimate | undefined
+
+  const resolveWalletForPreflight = async () => {
+    if (opts.offline || !opts.managed) {
+      return unavailableWallet(opts.offline ? 'offline_mode' : 'byok_mode')
+    }
+    try {
+      const conn = resolveConsoleConnection(opts.consoleOpts ?? {})
+      if (!conn.token) return unavailableWallet('not_configured')
+      return await probeConsoleWalletBalance(conn, {
+        fetchImpl,
+        timeoutMs: Math.min(timeoutMs, 2500),
+      })
+    } catch {
+      return unavailableWallet('not_configured')
+    }
+  }
 
   if (uncached.length > 0) {
     if (opts.offline) {
       degraded = true
       degradeReason = 'offline_mode_cache_miss'
+      costEstimate = buildDiscoverKeywordsCreditPreflight({
+        uncachedCount: uncached.length,
+        billingMode,
+        wallet: unavailableWallet('offline_mode'),
+        dryRun: Boolean(opts.dryRun),
+      })
     } else if (opts.dryRun) {
-      // Dry-run never spends OpenSEO credits: report the cache miss instead of fetching.
-      const batchCalls = Math.ceil(uncached.length / OPENSEO_KEYWORDS_BATCH_LIMIT)
+      const wallet = opts.managed ? await resolveWalletForPreflight() : unavailableWallet('byok_mode')
+      costEstimate = buildDiscoverKeywordsCreditPreflight({
+        uncachedCount: uncached.length,
+        billingMode,
+        wallet,
+        dryRun: true,
+      })
       degraded = true
-      degradeReason = `dry_run_cache_miss: ${uncached.length} keyword(s) would need ${batchCalls} OpenSEO get_keyword_metrics call${batchCalls === 1 ? '' : 's'} (cost not estimated)`
+      if (opts.managed) {
+        const batches = Math.ceil(uncached.length / MANAGED_KEYWORD_METRICS_BATCH_SIZE)
+        degradeReason = `dry_run_cache_miss: ${uncached.length} keyword(s) would require ${batches} Platform-Managed keyword-metrics batch${batches === 1 ? '' : 'es'} (${costEstimate.estimated_credits} cr @ 1 cr / batch <= ${MANAGED_KEYWORD_METRICS_BATCH_SIZE} keywords)`
+      } else {
+        // Dry-run never spends OpenSEO credits: report the cache miss + BYOK 0 cr vs Managed comparison.
+        const batchCalls = Math.ceil(uncached.length / OPENSEO_KEYWORDS_BATCH_LIMIT)
+        const managedBatches = Math.ceil(uncached.length / MANAGED_KEYWORD_METRICS_BATCH_SIZE)
+        degradeReason = `dry_run_cache_miss: ${uncached.length} keyword(s) would need ${batchCalls} OpenSEO get_keyword_metrics call${batchCalls === 1 ? '' : 's'} (BYOK: 0 cr; Platform-Managed --managed: ${managedBatches} cr @ 1 cr / batch <= ${MANAGED_KEYWORD_METRICS_BATCH_SIZE} keywords)`
+      }
+    } else if (opts.managed) {
+      provider = 'console_managed'
+      const wallet = await resolveWalletForPreflight()
+      costEstimate = buildDiscoverKeywordsCreditPreflight({
+        uncachedCount: uncached.length,
+        billingMode: 'platform_managed',
+        wallet,
+        dryRun: false,
+      })
+      const batchRes = await fetchConsoleManagedKeywordMetricsBatch(uncached, {
+        locationCode,
+        languageCode,
+        timeoutMs,
+        fetchImpl,
+        consoleOpts: opts.consoleOpts,
+      })
+      mcpCalls = batchRes.batches
+      fetchedByKey = batchRes.byKeyword
+      creditsCharged = batchRes.creditsCharged
+      creditsRemaining = batchRes.creditsRemaining
+      if (!batchRes.ok) {
+        degraded = true
+        degradeReason = batchRes.reason ?? 'console_managed_keyword_metrics_failed'
+      }
+      if (fetchedByKey.size > 0) {
+        const now = Date.now()
+        for (const kw of uncached) {
+          const metrics = fetchedByKey.get(kw.trim().toLowerCase())
+          if (!metrics) continue
+          const cacheFile = cacheFileFor(kw)
+          writeCacheFileSafely(cacheDir, cacheFile, {
+            keyword: kw,
+            location_code: locationCode,
+            language_code: languageCode,
+            provider: 'console_managed',
+            cached_at: now,
+            metrics,
+          })
+        }
+      }
     } else {
+      costEstimate = buildDiscoverKeywordsCreditPreflight({
+        uncachedCount: uncached.length,
+        billingMode: 'byok',
+        wallet: unavailableWallet('byok_mode'),
+        dryRun: false,
+      })
       const quantConfig = await resolveQuantitativeSeoConfig(fetchImpl, opts.consoleOpts)
       if (!quantConfig || quantConfig.provider !== 'openseo') {
         degraded = true
@@ -1344,6 +1541,13 @@ export async function lookupKeywordsWithCache(opts: {
         }
       }
     }
+  } else {
+    costEstimate = buildDiscoverKeywordsCreditPreflight({
+      uncachedCount: 0,
+      billingMode,
+      wallet: unavailableWallet('cache_hit'),
+      dryRun: Boolean(opts.dryRun),
+    })
   }
 
   let cacheHitCount = 0
@@ -1380,6 +1584,7 @@ export async function lookupKeywordsWithCache(opts: {
 
   return {
     ...(provider ? { provider } : {}),
+    billing_mode: billingMode,
     location_code: locationCode,
     language_code: languageCode,
     total: rows.length,
@@ -1392,6 +1597,7 @@ export async function lookupKeywordsWithCache(opts: {
     ...(degradeReason ? { degrade_reason: degradeReason } : {}),
     ...(creditsCharged !== undefined ? { credits_charged: creditsCharged } : {}),
     ...(creditsRemaining !== undefined ? { credits_remaining: creditsRemaining } : {}),
+    ...(costEstimate ? { cost_estimate: costEstimate } : {}),
     keywords: rows,
   }
 }

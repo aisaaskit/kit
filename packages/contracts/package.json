@@ -1,6 +1,6 @@
 {
   "name": "@aisaaskit/contracts",
-  "version": "0.7.11",
+  "version": "0.7.14",
   "description": "Typed platform contracts for AISaaS Kit — CLI envelopes, exit codes, Dashboard API paths, LoopLog telemetry, A4 autonomy guardrails, and dual-line SDK version policy",
   "type": "module",
   "sideEffects": false,

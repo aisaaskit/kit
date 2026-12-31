@@ -177,7 +177,7 @@ const FIRST_CLASS_DOMAINS = [
   'ops',
 ] as const
 
-const CLI_TOOL_DOMAINS = ['skill', 'plugin', 'mcp'] as const
+const CLI_TOOL_DOMAINS = ['skill', 'plugin'] as const
 
 const ESSENTIALS_LIST =
   'next, login, logout, whoami, doctor, update, config, version, schema'
@@ -202,7 +202,6 @@ const WIDE_DOMAIN_SUMMARIES: Record<string, string> = {
   ops: 'Cloud ops (tickets, cluster, cron, locks, loops, inbox, memory, meta) & local patrol',
   skill: 'Multi-agent skill listing, install, resolution, knowhow, sync & publish',
   plugin: 'Official CLI plugin inspection & installation (ops patrol & custom plugins)',
-  mcp: 'Read-only MCP stdio server & coding-agent client config generator',
 }
 
 const FRIENDLY_SERVICE_SUMMARIES: Record<string, string> = {
@@ -311,6 +310,7 @@ const RESOURCE_GROUP_SUMMARIES: Record<string, string> = {
   'growth.distribution': 'Distribution channel & PR tracking',
   'growth.email': 'Lifecycle email campaigns & subscribers',
   'growth.experiment': '14-day growth experiments',
+  'growth.geo': 'GEO visibility sweeps & autonomous evolution',
   'growth.mail': 'Zero-secret Gmail operations backed by Console Encrypted Vault',
   'growth.openseo': 'OpenSEO rank & AI visibility tracking',
   'growth.outreach': 'GEO citation outreach pipeline',

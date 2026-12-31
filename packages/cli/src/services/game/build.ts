@@ -482,7 +482,7 @@ export function resolveGameProjectDir(
     engine === 'cocos'
       ? [
           join(projectDir, 'games', slug),
-          resolve(projectDir, '..', 'chaoschemy-cocos', 'games', slug),
+          resolve(projectDir, '..', 'cocos-games', 'games', slug),
           join(projectDir, 'site', 'games', slug, 'play'),
         ]
       : [

@@ -86,22 +86,67 @@ export function normalizeGitHubRepoSlug(raw: string): NormalizedGitHubRepo | nul
   }
 }
 
+function normalizedRepoKeyForComparison(raw: string): string {
+  const slug = normalizeGitHubRepoSlug(raw)
+  return slug ? slug.fullName.toLowerCase() : raw.trim().toLowerCase()
+}
+
 export function resolveTenantRepoUrl(opts: {
   payload?: Record<string, unknown> | null
   projectSummary?: ControlProjectSummary | null
+  /**
+   * When true (multi-tenant mode), ONLY Console's authoritative `projectSummary.repo_url` /
+   * `projectSummary.github_repo` is trusted; untrusted `payload.repo_url` without a matching
+   * authoritative project repo is rejected.
+   */
+  requireAuthoritative?: boolean
 }): string | null {
-  const candidates = [
-    opts.payload?.repo_url,
-    opts.payload?.github_repo,
+  const authoritativeCandidates = [
     opts.projectSummary?.repo_url,
     opts.projectSummary?.github_repo,
   ]
-  for (const val of candidates) {
+  let authoritative: string | null = null
+  for (const val of authoritativeCandidates) {
     if (typeof val === 'string' && val.trim()) {
-      return val.trim()
+      authoritative = val.trim()
+      break
     }
   }
-  return null
+
+  const payloadCandidates = [
+    opts.payload?.repo_url,
+    opts.payload?.github_repo,
+  ]
+  let payloadRepo: string | null = null
+  for (const val of payloadCandidates) {
+    if (typeof val === 'string' && val.trim()) {
+      payloadRepo = val.trim()
+      break
+    }
+  }
+
+  if (authoritative && payloadRepo) {
+    if (normalizedRepoKeyForComparison(authoritative) !== normalizedRepoKeyForComparison(payloadRepo)) {
+      throw new Error(
+        `TENANT_REPO_URL_MISMATCH: payload repo_url (${redactGitHubTokens(payloadRepo)}) does not match authoritative Console project repo_url (${redactGitHubTokens(authoritative)})`,
+      )
+    }
+  }
+
+  if (authoritative) {
+    return authoritative
+  }
+
+  if (opts.requireAuthoritative) {
+    if (payloadRepo) {
+      throw new Error(
+        `TENANT_REPO_URL_UNVERIFIED: multi-tenant mode requires authoritative Console project repo_url; rejecting unverified payload repo_url (${redactGitHubTokens(payloadRepo)})`,
+      )
+    }
+    return null
+  }
+
+  return payloadRepo
 }
 
 export function buildTenantFixBranchName(ticketId: string): string {
@@ -658,14 +703,27 @@ export type ResolveGitHubDeliveryTokenResult =
 
 const GITHUB_FALLBACK_ELIGIBLE_ERRORS = new Set([
   'github_app_not_configured',
-  'github_repo_not_authorized',
 ])
 
-function isFallbackEligibleMintError(minted: { status?: number; error: string }): boolean {
+function isFallbackEligibleMintError(
+  minted: { status?: number; error: string },
+  envVars: NodeJS.ProcessEnv,
+): boolean {
+  // Security invariant (P0-2): 403 / authorization denials MUST ALWAYS fail-closed.
+  // Local host token fallback is permitted ONLY when explicitly opted-in via
+  // AISAAS_PATROL_ALLOW_HOST_GH_FALLBACK=1 AND Console reports 503 github_app_not_configured.
+  if (envVars.AISAAS_PATROL_ALLOW_HOST_GH_FALLBACK !== '1') {
+    return false
+  }
+  if (minted.status === 403) {
+    return false
+  }
   const errCode = minted.error.trim().toLowerCase()
+  if (errCode === 'forbidden' || errCode === 'github_repo_not_authorized') {
+    return false
+  }
   if (GITHUB_FALLBACK_ELIGIBLE_ERRORS.has(errCode)) return true
   if (minted.status === 503 && errCode === 'http_503') return true
-  if (minted.status === 403 && errCode === 'forbidden') return true
   return false
 }
 
@@ -686,8 +744,9 @@ async function readLocalGhAuthToken(env: NodeJS.ProcessEnv): Promise<string | nu
 /**
  * Resolves a GitHub credential for Scoped Repair PR delivery:
  * 1. Primary: Console-minted 1-hour GitHub App installation token (`POST /v1/control/github/token`).
- * 2. Fallback (only on 503 `github_app_not_configured` or 403 `github_repo_not_authorized`):
- *    `process.env.GITHUB_TOKEN` / `GH_TOKEN`, then local `gh auth token` for BYO external runners.
+ * 2. Fail-closed on any 403 / `github_repo_not_authorized` / `forbidden` denial.
+ * 3. Opt-in Fallback ONLY when `AISAAS_PATROL_ALLOW_HOST_GH_FALLBACK=1` AND Console returns
+ *    503 `github_app_not_configured`: `GITHUB_TOKEN` / `GH_TOKEN`, then local `gh auth token`.
  */
 export async function resolveGitHubDeliveryToken(
   input: ResolveGitHubDeliveryTokenInput,
@@ -709,8 +768,8 @@ export async function resolveGitHubDeliveryToken(
     }
   }
 
-  if (isFallbackEligibleMintError(minted)) {
-    const envVars = input.env ?? process.env
+  const envVars = input.env ?? process.env
+  if (isFallbackEligibleMintError(minted, envVars)) {
     const envToken = envVars.GITHUB_TOKEN?.trim() || envVars.GH_TOKEN?.trim() || ''
     if (envToken) {
       return {

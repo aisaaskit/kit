@@ -1,10 +1,12 @@
 import { EXIT_CODES, projectApiPath, type CommandSpec } from '@aisaaskit/contracts'
 import { getBooleanFlag, getStringFlag } from '../../core/argv.js'
+import { resolveConsoleConnection } from '../../core/console-client.js'
 import { CliExecutionError, okResult, type CommandResult } from '../../core/envelope.js'
 import type { CommandContext } from '../../core/registry.js'
 import {
   loadJsonFileInput,
   parseOptionalFloat,
+  parsePositiveInt,
   requestDashboard,
   requireAppId,
   resolveDashboardConnection,
@@ -12,6 +14,41 @@ import {
   wrapDashboardError,
 } from './client.js'
 import { DISTRIBUTION_CHANNEL_ALIASES } from './types.js'
+
+export const DISTRIBUTION_ASSET_KINDS = [
+  'directory',
+  'social_post',
+  'community_reply',
+  'blog_syndication',
+  'short_video',
+  'github_rules_repo',
+  'github_pr',
+  'outreach',
+  'store_extension',
+  'newsletter',
+  'other',
+] as const
+
+export type DistributionAssetKind = (typeof DISTRIBUTION_ASSET_KINDS)[number]
+
+export const DISTRIBUTION_ASSET_STATUSES = [
+  'draft',
+  'pending_approval',
+  'scheduled',
+  'reconciling',
+  'planned',
+  'submitted',
+  'approved',
+  'live',
+  'rejected',
+  'needs_update',
+  'deferred',
+  'retired',
+] as const
+
+export type DistributionAssetStatus = (typeof DISTRIBUTION_ASSET_STATUSES)[number]
+
+const VALID_DISTRIBUTION_KINDS = new Set<string>(DISTRIBUTION_ASSET_KINDS)
 
 export function normalizeDistributionChannel(raw: string): string {
   const trimmed = raw.trim().toLowerCase()
@@ -21,35 +58,30 @@ export function normalizeDistributionChannel(raw: string): string {
 function inferDistributionKind(
   explicitKind: string | undefined,
   channel: string,
-): 'directory' | 'outreach' | 'store_extension' | 'github_pr' | 'newsletter' | 'other' {
-  const validKinds = new Set([
-    'directory',
-    'outreach',
-    'store_extension',
-    'github_pr',
-    'newsletter',
-    'other',
-  ])
-  if (explicitKind && validKinds.has(explicitKind)) {
-    return explicitKind as
-      | 'directory'
-      | 'outreach'
-      | 'store_extension'
-      | 'github_pr'
-      | 'newsletter'
-      | 'other'
+): DistributionAssetKind {
+  if (explicitKind && VALID_DISTRIBUTION_KINDS.has(explicitKind)) {
+    return explicitKind as DistributionAssetKind
   }
   const low = channel.toLowerCase()
+  if (low === 'github_rules_repo' || low.includes('rules_repo') || low.includes('rules-repo')) {
+    return 'github_rules_repo'
+  }
   if (low.includes('github') || low === 'pr') return 'github_pr'
   if (low.includes('chrome') || low.includes('cws') || low.includes('extension') || low.includes('store')) {
     return 'store_extension'
   }
   if (low.includes('newsletter') || low.includes('substack')) return 'newsletter'
+  if (low.includes('video') || low.includes('youtube') || low.includes('tiktok') || low.includes('reels')) {
+    return 'short_video'
+  }
+  if (low.includes('devto') || low.includes('hashnode') || low.includes('medium') || low.includes('blog')) {
+    return 'blog_syndication'
+  }
   if (low.includes('outreach') || low.includes('reddit') || low === 'x' || low.includes('twitter')) {
     return 'outreach'
   }
-  if (validKinds.has(low)) {
-    return low as 'directory' | 'outreach' | 'store_extension' | 'github_pr' | 'newsletter' | 'other'
+  if (VALID_DISTRIBUTION_KINDS.has(low)) {
+    return low as DistributionAssetKind
   }
   return 'directory'
 }
@@ -74,15 +106,25 @@ export const GROWTH_DISTRIBUTION_ADD_SPEC: CommandSpec = {
       'submitted-url': { type: 'string', description: 'Live listing or submitted campaign URL' },
       status: {
         type: 'string',
-        enum: ['planned', 'submitted', 'approved', 'live', 'rejected', 'needs_update'],
+        enum: [...DISTRIBUTION_ASSET_STATUSES],
         description: 'Submission lifecycle status (default: submitted)',
       },
       'cost-usd': { type: 'number', description: 'Optional listing or sponsorship cost in USD' },
       notes: { type: 'string', description: 'Optional submission notes or follow-up details' },
       kind: {
         type: 'string',
-        enum: ['directory', 'outreach', 'store_extension', 'github_pr', 'newsletter', 'other'],
+        enum: [...DISTRIBUTION_ASSET_KINDS],
         description: 'Optional asset kind override',
+      },
+      'parent-asset-id': { type: 'string', description: 'Optional parent asset_id (e.g. reply or derivative linked to a main asset)' },
+      'superseded-by': { type: 'string', description: 'Optional replacement asset_id if superseding a retired asset' },
+      'retire-reason': { type: 'string', description: 'Optional retirement/deferral rationale' },
+      placement: { type: 'string', description: 'Optional attribution placement tag (ak_pl, e.g. reply_x_1, bio_link)' },
+      'external-post-id': { type: 'string', description: 'Optional external platform post/thread/PR ID' },
+      'remote-applied': {
+        type: 'string',
+        enum: ['yes', 'no', 'unknown'],
+        description: 'Whether the remote publication side effect was confirmed applied (yes | no | unknown)',
       },
       'utm-campaign': { type: 'string', description: 'Optional UTM campaign tag' },
       'local-version': { type: 'string', description: 'Optional local package/extension version' },
@@ -125,6 +167,11 @@ export const GROWTH_DISTRIBUTION_LIST_SPEC: CommandSpec = {
       env: { type: 'string', enum: ['sandbox', 'production'], default: 'production', description: 'Target environment (default: production)' },
       channel: { type: 'string', description: 'Optional channel filter' },
       status: { type: 'string', description: 'Optional status filter' },
+      'include-retired': {
+        type: 'boolean',
+        default: false,
+        description: 'Include retired and deferred distribution assets in the listing',
+      },
     },
   },
   outputSchema: {
@@ -299,6 +346,36 @@ export async function handleGrowthDistributionAdd(ctx: CommandContext): Promise<
     (typeof fileData.asset_id === 'string' ? fileData.asset_id : undefined) ??
     ''
   ).trim() || undefined
+  const parentAssetId = (
+    getStringFlag(ctx.flags, 'parent-asset-id') ??
+    (typeof fileData.parent_asset_id === 'string' ? fileData.parent_asset_id : undefined) ??
+    ''
+  ).trim() || undefined
+  const supersededBy = (
+    getStringFlag(ctx.flags, 'superseded-by') ??
+    (typeof fileData.superseded_by === 'string' ? fileData.superseded_by : undefined) ??
+    ''
+  ).trim() || undefined
+  const retireReason = (
+    getStringFlag(ctx.flags, 'retire-reason') ??
+    (typeof fileData.retire_reason === 'string' ? fileData.retire_reason : undefined) ??
+    ''
+  ).trim() || undefined
+  const placement = (
+    getStringFlag(ctx.flags, 'placement') ??
+    (typeof fileData.placement === 'string' ? fileData.placement : undefined) ??
+    ''
+  ).trim() || undefined
+  const externalPostId = (
+    getStringFlag(ctx.flags, 'external-post-id') ??
+    (typeof fileData.external_post_id === 'string' ? fileData.external_post_id : undefined) ??
+    ''
+  ).trim() || undefined
+  const remoteApplied = (
+    getStringFlag(ctx.flags, 'remote-applied') ??
+    (typeof fileData.remote_applied === 'string' ? fileData.remote_applied : undefined) ??
+    ''
+  ).trim() || undefined
   const effectiveUrl = submittedUrl ?? targetUrl
 
   const payload: Record<string, unknown> = {
@@ -314,6 +391,12 @@ export async function handleGrowthDistributionAdd(ctx: CommandContext): Promise<
     ...(submittedUrl ? { submitted_url: submittedUrl } : {}),
     ...(costUsd !== undefined ? { cost_usd: costUsd } : {}),
     ...(notes ? { notes } : {}),
+    ...(parentAssetId ? { parent_asset_id: parentAssetId } : {}),
+    ...(supersededBy ? { superseded_by: supersededBy } : {}),
+    ...(retireReason ? { retire_reason: retireReason } : {}),
+    ...(placement ? { placement } : {}),
+    ...(externalPostId ? { external_post_id: externalPostId } : {}),
+    ...(remoteApplied ? { remote_applied: remoteApplied } : {}),
     ...(utmCampaign ? { utm_campaign: utmCampaign } : {}),
     ...(localVersion ? { local_version: localVersion } : {}),
     ...(liveVersion ? { live_version: liveVersion } : {}),
@@ -348,12 +431,14 @@ export async function handleGrowthDistributionList(ctx: CommandContext): Promise
   const rawChannel = getStringFlag(ctx.flags, 'channel')?.trim()
   const channel = rawChannel ? normalizeDistributionChannel(rawChannel) : undefined
   const status = getStringFlag(ctx.flags, 'status')?.trim()
+  const includeRetired = getBooleanFlag(ctx.flags, 'include-retired')
   const conn = resolveDashboardConnection(ctx, env)!
 
   try {
     const qs = new URLSearchParams()
     if (channel) qs.set('channel', channel)
     if (status) qs.set('status', status)
+    if (includeRetired) qs.set('include_retired', 'true')
     const suffix = qs.toString() ? `/distributions?${qs.toString()}` : '/distributions'
     const data = await requestDashboard<Record<string, unknown>>(
       conn,
@@ -667,6 +752,432 @@ export async function handleGrowthDistributionSyncPrs(ctx: CommandContext): Prom
       dry_run: ctx.dryRun || !apply,
       prs,
     })
+  } catch (err) {
+    wrapDashboardError(err)
+  }
+}
+
+export const GROWTH_DISTRIBUTION_RETIRE_SPEC: CommandSpec = {
+  id: 'growth.distribution.retire',
+  path: ['growth', 'distribution', 'retire'],
+  summary: 'Retire or defer a tracked distribution asset with optional superseding asset_id and rationale',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      project: { type: 'string', description: 'Target project ID' },
+      env: { type: 'string', enum: ['sandbox', 'production'], default: 'production', description: 'Target environment (default: production)' },
+      'asset-id': { type: 'string', description: 'Distribution asset ID to retire (or pass as positional argument)' },
+      'superseded-by': { type: 'string', description: 'Optional replacement asset_id superseding this asset' },
+      reason: { type: 'string', description: 'Optional retirement or deferral rationale (mapped to retire_reason)' },
+      status: {
+        type: 'string',
+        enum: ['retired', 'deferred'],
+        default: 'retired',
+        description: 'Target lifecycle state: retired or deferred (default: retired)',
+      },
+    },
+  },
+  outputSchema: {
+    type: 'object',
+    properties: {
+      asset_id: { type: 'string' },
+      status: { type: 'string' },
+      superseded_by: { type: ['string', 'null'] },
+      retire_reason: { type: ['string', 'null'] },
+    },
+  },
+  effects: { local: 'none', remote: 'write' },
+  auth: 'required',
+  risk: 'low',
+  permissions: ['dashboard.write'],
+  confirmation: 'none',
+  mayIncurCost: false,
+  supports: { dryRun: true, async: false, resume: false },
+  outputMode: 'json',
+  useWhen: ['Retiring obsolete, replaced, or deferred distribution assets while preserving historical attribution'],
+  avoidWhen: ['Permanently deleting duplicate/accidental rows (use `aisaaskit growth distribution delete`)'],
+  examples: [
+    'aisaaskit growth distribution retire dist-abc123 --project my-app --reason "Replaced by v2 launch thread" --superseded-by dist-def456 --json',
+    'aisaaskit growth distribution retire dist-abc123 --project my-app --status deferred --reason "Wait for Pro launch" --json',
+  ],
+}
+
+export const GROWTH_DISTRIBUTION_RECONCILE_SPEC: CommandSpec = {
+  id: 'growth.distribution.reconcile',
+  path: ['growth', 'distribution', 'reconcile'],
+  summary: 'Reconcile an unconfirmed/reconciling distribution asset by recording whether the remote publish succeeded',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      project: { type: 'string', description: 'Target project ID' },
+      env: { type: 'string', enum: ['sandbox', 'production'], default: 'production', description: 'Target environment (default: production)' },
+      'asset-id': { type: 'string', description: 'Distribution asset ID to reconcile (or pass as positional argument)' },
+      'remote-applied': {
+        type: 'string',
+        enum: ['yes', 'no', 'unknown'],
+        description: 'Reconciliation verdict: yes (confirmed live), no (confirmed not published), or unknown (still investigating)',
+      },
+      'live-url': { type: 'string', description: 'Confirmed live post/listing URL' },
+      'console-url': { type: 'string', description: 'Optional Console base URL override when passing --url as the live post URL' },
+      'external-post-id': { type: 'string', description: 'Confirmed external platform post/thread/PR ID' },
+      notes: { type: 'string', description: 'Optional reconciliation verification notes' },
+    },
+    required: ['remote-applied'],
+  },
+  outputSchema: {
+    type: 'object',
+    properties: {
+      asset_id: { type: 'string' },
+      remote_applied: { type: 'string' },
+      status: { type: 'string' },
+      live_url: { type: ['string', 'null'] },
+      external_post_id: { type: ['string', 'null'] },
+    },
+  },
+  effects: { local: 'none', remote: 'write' },
+  auth: 'required',
+  risk: 'low',
+  permissions: ['dashboard.write'],
+  confirmation: 'none',
+  mayIncurCost: false,
+  supports: { dryRun: true, async: false, resume: false },
+  outputMode: 'json',
+  useWhen: ['Resolving a reconciling distribution asset after a post-dispatch network timeout or manual verification'],
+  avoidWhen: ['Registering a brand-new distribution asset (use `aisaaskit growth distribution add`)'],
+  examples: [
+    'aisaaskit growth distribution reconcile dist-abc123 --project my-app --remote-applied yes --live-url https://x.com/user/status/123 --external-post-id 123 --json',
+    'aisaaskit growth distribution reconcile dist-abc123 --project my-app --remote-applied no --notes "Verified not posted" --json',
+  ],
+}
+
+export const GROWTH_DISTRIBUTION_CONTENT_FUNNEL_SPEC: CommandSpec = {
+  id: 'growth.distribution.content_funnel',
+  path: ['growth', 'distribution', 'content-funnel'],
+  summary: 'Fetch per-content dual-flywheel attribution funnel (direct vs reply visitors, 2a sample vs 2b own-input, paid orders, net revenue)',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      project: { type: 'string', description: 'Target project ID' },
+      env: { type: 'string', enum: ['sandbox', 'production'], default: 'production', description: 'Target environment (default: production)' },
+      days: { type: 'integer', minimum: 1, maximum: 365, default: 28, description: 'Lookback window in days (default: 28)' },
+      'include-retired': {
+        type: 'boolean',
+        default: false,
+        description: 'Include retired and deferred content assets in the attribution funnel',
+      },
+    },
+  },
+  outputSchema: {
+    type: 'object',
+    properties: {
+      project_id: { type: 'string' },
+      env: { type: 'string' },
+      window_days: { type: 'integer' },
+      include_retired: { type: 'boolean' },
+      items: { type: 'array' },
+    },
+  },
+  effects: { local: 'none', remote: 'read' },
+  auth: 'required',
+  risk: 'low',
+  permissions: ['dashboard.read'],
+  confirmation: 'none',
+  mayIncurCost: false,
+  supports: { dryRun: false, async: false, resume: false },
+  outputMode: 'json',
+  useWhen: ['Evaluating per-content asset ROI across 2a sample views, 2b own-input activations, and settled revenue'],
+  avoidWhen: [],
+  examples: [
+    'aisaaskit growth distribution content-funnel --project my-app --days 28 --json',
+    'aisaaskit growth distribution content-funnel --project my-app --days 28 --include-retired --json',
+  ],
+}
+
+export const GROWTH_DISTRIBUTION_VERIFY_DIRECTORIES_SPEC: CommandSpec = {
+  id: 'growth.distribution.verify_directories',
+  path: ['growth', 'distribution', 'verify-directories'],
+  summary: 'Trigger Console verification of tracked directory listings and backlink liveness for a project',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      project: { type: 'string', description: 'Target project ID' },
+      env: { type: 'string', enum: ['sandbox', 'production'], default: 'production', description: 'Target environment (default: production)' },
+    },
+  },
+  outputSchema: {
+    type: 'object',
+    properties: {
+      project_id: { type: 'string' },
+      env: { type: 'string' },
+      verified_count: { type: 'integer' },
+      results: { type: 'array' },
+    },
+  },
+  effects: { local: 'none', remote: 'write' },
+  auth: 'required',
+  risk: 'low',
+  permissions: ['dashboard.write'],
+  confirmation: 'none',
+  mayIncurCost: false,
+  supports: { dryRun: true, async: false, resume: false },
+  outputMode: 'json',
+  useWhen: ['Verifying directory submissions and updating live/broken status in Console'],
+  avoidWhen: [],
+  examples: [
+    'aisaaskit growth distribution verify-directories --project my-app --env production --json',
+  ],
+}
+
+export const GROWTH_DISTRIBUTION_WAKE_LEADS_SPEC: CommandSpec = {
+  id: 'growth.distribution.wake_leads',
+  path: ['growth', 'distribution', 'wake-leads'],
+  summary: 'Fetch dormant or due-for-followup leads eligible to be re-engaged for a project',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      project: { type: 'string', description: 'Target project ID' },
+      env: { type: 'string', enum: ['sandbox', 'production'], default: 'production', description: 'Target environment (default: production)' },
+    },
+  },
+  outputSchema: {
+    type: 'object',
+    properties: {
+      project_id: { type: 'string' },
+      env: { type: 'string' },
+      leads: { type: 'array' },
+    },
+  },
+  effects: { local: 'none', remote: 'read' },
+  auth: 'required',
+  risk: 'low',
+  permissions: ['dashboard.read'],
+  confirmation: 'none',
+  mayIncurCost: false,
+  supports: { dryRun: false, async: false, resume: false },
+  outputMode: 'json',
+  useWhen: ['Identifying high-intent or previously touched leads ready for a wake-up follow-up after shipping a new capability or fix'],
+  avoidWhen: [],
+  examples: [
+    'aisaaskit growth distribution wake-leads --project my-app --env production --json',
+  ],
+}
+
+export async function handleGrowthDistributionRetire(ctx: CommandContext): Promise<CommandResult> {
+  const assetId = (getStringFlag(ctx.flags, 'asset-id') ?? ctx.positionals[0] ?? '').trim()
+  if (!assetId) {
+    throw new CliExecutionError({
+      code: 'MISSING_ASSET_ID',
+      category: 'args',
+      reason: 'Required distribution <asset_id> (or --asset-id <id>) is missing.',
+      exitCode: EXIT_CODES.INVALID_ARGS,
+      hint: 'Run `aisaaskit growth distribution list --project <id> --env production --json` to inspect asset IDs.',
+    })
+  }
+  const appId = requireAppId(ctx)
+  const env = resolveRemoteEnv(ctx, 'production')
+  const supersededBy = getStringFlag(ctx.flags, 'superseded-by')?.trim() || undefined
+  const retireReason = getStringFlag(ctx.flags, 'reason')?.trim() || undefined
+  const status = (getStringFlag(ctx.flags, 'status')?.trim() || 'retired') as 'retired' | 'deferred'
+
+  const payload: Record<string, unknown> = {
+    status,
+    ...(supersededBy ? { superseded_by: supersededBy } : {}),
+    ...(retireReason ? { retire_reason: retireReason } : {}),
+  }
+
+  if (ctx.dryRun) {
+    return okResult(GROWTH_DISTRIBUTION_RETIRE_SPEC.id, {
+      dry_run: true,
+      app_id: appId,
+      env,
+      asset_id: assetId,
+      payload,
+    })
+  }
+
+  const conn = resolveDashboardConnection(ctx, env)!
+  try {
+    const data = await requestDashboard(
+      conn,
+      'POST',
+      projectApiPath(appId, env, `/distributions/${encodeURIComponent(assetId)}/retire`),
+      payload,
+    )
+    return okResult(GROWTH_DISTRIBUTION_RETIRE_SPEC.id, data)
+  } catch (err) {
+    wrapDashboardError(err)
+  }
+}
+
+export async function handleGrowthDistributionReconcile(ctx: CommandContext): Promise<CommandResult> {
+  const assetId = (getStringFlag(ctx.flags, 'asset-id') ?? ctx.positionals[0] ?? '').trim()
+  if (!assetId) {
+    throw new CliExecutionError({
+      code: 'MISSING_ASSET_ID',
+      category: 'args',
+      reason: 'Required distribution <asset_id> (or --asset-id <id>) is missing.',
+      exitCode: EXIT_CODES.INVALID_ARGS,
+      hint: 'Run `aisaaskit growth distribution list --project <id> --env production --json` to inspect asset IDs.',
+    })
+  }
+  const appId = requireAppId(ctx)
+  const env = resolveRemoteEnv(ctx, 'production')
+  const remoteApplied = getStringFlag(ctx.flags, 'remote-applied')?.trim() as
+    | 'yes'
+    | 'no'
+    | 'unknown'
+    | undefined
+  if (!remoteApplied || !['yes', 'no', 'unknown'].includes(remoteApplied)) {
+    throw new CliExecutionError({
+      code: 'MISSING_REMOTE_APPLIED',
+      category: 'args',
+      reason: 'Required --remote-applied <yes|no|unknown> is missing or invalid.',
+      exitCode: EXIT_CODES.INVALID_ARGS,
+    })
+  }
+
+  const explicitLiveUrl = getStringFlag(ctx.flags, 'live-url')?.trim() || undefined
+  const explicitConsoleUrl = getStringFlag(ctx.flags, 'console-url')?.trim() || undefined
+  const rawUrlFlag = getStringFlag(ctx.flags, 'url')?.trim() || undefined
+  const hasTokenFlag = Boolean(getStringFlag(ctx.flags, 'token')?.trim())
+
+  let liveUrl = explicitLiveUrl
+  let effectiveCtxForConn = ctx
+
+  if (!liveUrl && explicitConsoleUrl && rawUrlFlag) {
+    liveUrl = rawUrlFlag
+    effectiveCtxForConn = {
+      ...ctx,
+      flags: { ...ctx.flags, url: explicitConsoleUrl },
+    }
+  } else if (!liveUrl && rawUrlFlag && !hasTokenFlag) {
+    const flagsWithoutUrl = { ...ctx.flags }
+    delete flagsWithoutUrl.url
+    const configuredConn = resolveConsoleConnection({
+      flags: flagsWithoutUrl,
+      cwd: ctx.cwd,
+      targetEnv: env,
+      allowInsecureHttp: getBooleanFlag(ctx.flags, 'allow-insecure-http'),
+      allowMissing: true,
+    })
+    if (configuredConn.baseUrl && configuredConn.baseUrl !== rawUrlFlag) {
+      liveUrl = rawUrlFlag
+      effectiveCtxForConn = { ...ctx, flags: flagsWithoutUrl }
+    }
+  } else if (explicitConsoleUrl) {
+    effectiveCtxForConn = {
+      ...ctx,
+      flags: { ...ctx.flags, url: explicitConsoleUrl },
+    }
+  }
+
+  const externalPostId = getStringFlag(ctx.flags, 'external-post-id')?.trim() || undefined
+  const notes = getStringFlag(ctx.flags, 'notes')?.trim() || undefined
+
+  const payload: Record<string, unknown> = {
+    remote_applied: remoteApplied,
+    ...(externalPostId ? { external_post_id: externalPostId } : {}),
+    ...(liveUrl ? { live_url: liveUrl } : {}),
+    ...(notes ? { notes } : {}),
+  }
+
+  if (ctx.dryRun) {
+    return okResult(GROWTH_DISTRIBUTION_RECONCILE_SPEC.id, {
+      dry_run: true,
+      app_id: appId,
+      env,
+      asset_id: assetId,
+      payload,
+    })
+  }
+
+  const conn = resolveDashboardConnection(effectiveCtxForConn, env)!
+  try {
+    const data = await requestDashboard(
+      conn,
+      'POST',
+      projectApiPath(appId, env, `/distributions/${encodeURIComponent(assetId)}/reconcile`),
+      payload,
+    )
+    const res = okResult(GROWTH_DISTRIBUTION_RECONCILE_SPEC.id, data)
+    res.envelope.execution = {
+      mode: 'apply',
+      remote_applied: remoteApplied === 'yes' ? true : remoteApplied === 'no' ? false : null,
+    }
+    return res
+  } catch (err) {
+    wrapDashboardError(err)
+  }
+}
+
+export async function handleGrowthDistributionContentFunnel(
+  ctx: CommandContext,
+): Promise<CommandResult> {
+  const appId = requireAppId(ctx, { allowPositional: true })
+  const env = resolveRemoteEnv(ctx, 'production')
+  const days = Math.min(365, parsePositiveInt(ctx.flags.days, 28))
+  const includeRetired = getBooleanFlag(ctx.flags, 'include-retired')
+  const conn = resolveDashboardConnection(ctx, env)!
+
+  try {
+    const qs = new URLSearchParams({
+      days: String(days),
+      include_retired: includeRetired ? 'true' : 'false',
+    })
+    const data = await requestDashboard(
+      conn,
+      'GET',
+      projectApiPath(appId, env, `/content-funnel?${qs.toString()}`),
+    )
+    return okResult(GROWTH_DISTRIBUTION_CONTENT_FUNNEL_SPEC.id, data)
+  } catch (err) {
+    wrapDashboardError(err)
+  }
+}
+
+export async function handleGrowthDistributionVerifyDirectories(
+  ctx: CommandContext,
+): Promise<CommandResult> {
+  const appId = requireAppId(ctx, { allowPositional: true })
+  const env = resolveRemoteEnv(ctx, 'production')
+
+  if (ctx.dryRun) {
+    return okResult(GROWTH_DISTRIBUTION_VERIFY_DIRECTORIES_SPEC.id, {
+      dry_run: true,
+      project_id: appId,
+      env,
+      endpoint: projectApiPath(appId, env, '/distributions/verify-directories'),
+    })
+  }
+
+  const conn = resolveDashboardConnection(ctx, env)!
+  try {
+    const data = await requestDashboard(
+      conn,
+      'POST',
+      projectApiPath(appId, env, '/distributions/verify-directories'),
+      {},
+    )
+    return okResult(GROWTH_DISTRIBUTION_VERIFY_DIRECTORIES_SPEC.id, data)
+  } catch (err) {
+    wrapDashboardError(err)
+  }
+}
+
+export async function handleGrowthDistributionWakeLeads(
+  ctx: CommandContext,
+): Promise<CommandResult> {
+  const appId = requireAppId(ctx, { allowPositional: true })
+  const env = resolveRemoteEnv(ctx, 'production')
+  const conn = resolveDashboardConnection(ctx, env)!
+
+  try {
+    const data = await requestDashboard(
+      conn,
+      'GET',
+      projectApiPath(appId, env, '/wake-leads'),
+    )
+    return okResult(GROWTH_DISTRIBUTION_WAKE_LEADS_SPEC.id, data)
   } catch (err) {
     wrapDashboardError(err)
   }

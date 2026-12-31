@@ -16,6 +16,25 @@ export interface AuditLogRecord {
   occurred_at: string
 }
 
+export interface TicketModelEscalationRecord {
+  ticket_id: string
+  from_model_profile_id: string
+  to_model_profile_id: string
+  created_at: string
+}
+
+export function parseAutoEscalateReason(
+  reason?: string | null,
+): { fromModelProfileId: string; toModelProfileId: string } | null {
+  if (!reason) return null
+  const match = /^auto_escalate:([^\s]+?)->([^\s]+)$/.exec(reason.trim())
+  if (!match) return null
+  const fromModelProfileId = match[1]?.trim() ?? ''
+  const toModelProfileId = match[2]?.trim() ?? ''
+  if (!fromModelProfileId || !toModelProfileId) return null
+  return { fromModelProfileId, toModelProfileId }
+}
+
 export class OrchestratorStore {
   public readonly db: DatabaseSync
   private inTransaction = false
@@ -307,6 +326,13 @@ export class OrchestratorStore {
         updated_at TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS ticket_model_escalations (
+        ticket_id TEXT PRIMARY KEY,
+        from_model_profile_id TEXT NOT NULL,
+        to_model_profile_id TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS experiment_windows (
         experiment_id TEXT PRIMARY KEY,
         project_id TEXT NOT NULL,
@@ -498,6 +524,78 @@ export class OrchestratorStore {
            updated_at = excluded.updated_at`,
       )
       .run(cleanId, Math.trunc(cooldownUntilMs), reason ?? null, updatedAt)
+
+    const parsedEsc = parseAutoEscalateReason(reason)
+    if (parsedEsc) {
+      this.setTicketModelEscalation(
+        cleanId,
+        parsedEsc.fromModelProfileId,
+        parsedEsc.toModelProfileId,
+        nowMs,
+      )
+    }
+  }
+
+  public setTicketModelEscalation(
+    ticketId: string,
+    fromModelProfileId: string,
+    toModelProfileId: string,
+    nowMs = Date.now(),
+  ): void {
+    const cleanId = ticketId.trim()
+    const cleanFrom = fromModelProfileId.trim()
+    const cleanTo = toModelProfileId.trim()
+    if (!cleanId || !cleanFrom || !cleanTo) return
+    const createdAt = new Date(nowMs).toISOString()
+    this.db
+      .prepare(
+        `INSERT INTO ticket_model_escalations (ticket_id, from_model_profile_id, to_model_profile_id, created_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(ticket_id) DO UPDATE SET
+           from_model_profile_id = excluded.from_model_profile_id,
+           to_model_profile_id = excluded.to_model_profile_id,
+           created_at = excluded.created_at`,
+      )
+      .run(cleanId, cleanFrom, cleanTo, createdAt)
+  }
+
+  public getTicketModelEscalation(ticketId: string): TicketModelEscalationRecord | null {
+    const cleanId = ticketId.trim()
+    if (!cleanId) return null
+    const row = this.db
+      .prepare(
+        `SELECT ticket_id, from_model_profile_id, to_model_profile_id, created_at
+         FROM ticket_model_escalations WHERE ticket_id = ?`,
+      )
+      .get(cleanId) as TicketModelEscalationRecord | undefined
+    if (row && row.to_model_profile_id) {
+      return {
+        ticket_id: String(row.ticket_id),
+        from_model_profile_id: String(row.from_model_profile_id),
+        to_model_profile_id: String(row.to_model_profile_id),
+        created_at: String(row.created_at),
+      }
+    }
+    // Backward compatibility: read legacy auto_escalate:* stored only in ticket_failure_cooldowns
+    const legacyRow = this.db
+      .prepare(`SELECT reason, updated_at FROM ticket_failure_cooldowns WHERE ticket_id = ?`)
+      .get(cleanId) as { reason?: string | null; updated_at?: string } | undefined
+    const parsed = parseAutoEscalateReason(legacyRow?.reason)
+    if (parsed) {
+      return {
+        ticket_id: cleanId,
+        from_model_profile_id: parsed.fromModelProfileId,
+        to_model_profile_id: parsed.toModelProfileId,
+        created_at: String(legacyRow?.updated_at ?? new Date().toISOString()),
+      }
+    }
+    return null
+  }
+
+  public clearTicketModelEscalation(ticketId: string): void {
+    const cleanId = ticketId.trim()
+    if (!cleanId) return
+    this.db.prepare(`DELETE FROM ticket_model_escalations WHERE ticket_id = ?`).run(cleanId)
   }
 
   public getTicketFailureCooldown(ticketId: string, nowMs = Date.now()): number | null {

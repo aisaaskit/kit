@@ -179,7 +179,7 @@ describe('game P1: previewUploader adapters for wx / tt / xhs / itch', () => {
     mkdirSync(join(dir, '.aisaas'), { recursive: true })
     writeFileSync(
       join(dir, '.aisaas', 'game-upload.json'),
-      JSON.stringify({ itch: { user: 'convee', channel: 'html5' } }),
+      JSON.stringify({ itch: { user: 'my-studio', channel: 'html5' } }),
     )
 
     const calls: Array<{ bin: string; args: string[] }> = []
@@ -209,7 +209,7 @@ describe('game P1: previewUploader adapters for wx / tt / xhs / itch', () => {
     expect(previewData.publishStage).toBe('uploaded')
     expect(calls).toHaveLength(1)
     expect(calls[0].args[0]).toBe('push')
-    expect(calls[0].args[2]).toBe('convee/water-sort:html5')
+    expect(calls[0].args[2]).toBe('my-studio/water-sort:html5')
 
     // official_submit STILL blocks behind A4 without calling uploader again
     const officialRes = await execute('game.publish', {

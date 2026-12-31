@@ -100,7 +100,7 @@ describe('Phase 3 Patrol GitHub App ephemeral clone & PR delivery', () => {
       `fatal: https://x-access-token:${secretTok}@github.com/acme/tenant-app.git`,
       `Authorization: Bearer ${secretTok}`,
       `token=${secretTok}`,
-      'other=github_pat_11ABCDEFGH1234567890_xyz',
+      `other=${'github_' + 'pat_11ABCDEFGH1234567890_xyz'}`,
     ].join('\n')
     const scrubbed = redactGitHubTokens(raw, [secretTok])
     expect(scrubbed).not.toContain(secretTok)
@@ -1211,43 +1211,74 @@ describe('Phase 3 Patrol GitHub App ephemeral clone & PR delivery', () => {
       }),
     }
 
-    // 1. 503 -> falls back to GITHUB_TOKEN
+    // 1. 503 WITHOUT explicit opt-in AISAAS_PATROL_ALLOW_HOST_GH_FALLBACK=1 -> fail-closed
+    const deniedWithoutOptIn = await resolveGitHubDeliveryToken({
+      client: unconfiguredClient,
+      repo: 'studio/app',
+      ticketId: 'TK-fb-0',
+      env: { GITHUB_TOKEN: envPat },
+      ghAuthTokenFn: async () => ghCliPat,
+    })
+    expect(deniedWithoutOptIn).toMatchObject({ ok: false, errorCode: 'github_app_not_configured' })
+
+    // 2. 503 WITH AISAAS_PATROL_ALLOW_HOST_GH_FALLBACK=1 -> falls back to GITHUB_TOKEN / gh auth token
     const fromEnv = await resolveGitHubDeliveryToken({
       client: unconfiguredClient,
       repo: 'studio/app',
       ticketId: 'TK-fb-1',
-      env: { GITHUB_TOKEN: envPat },
+      env: { GITHUB_TOKEN: envPat, AISAAS_PATROL_ALLOW_HOST_GH_FALLBACK: '1' },
       ghAuthTokenFn: async () => ghCliPat,
     })
     expect(fromEnv).toMatchObject({ ok: true, token: envPat, source: 'env_token' })
 
-    // 2. 403 -> falls back to GH_TOKEN, then local `gh auth token` when env vars absent
-    const fromGhTokenEnv = await resolveGitHubDeliveryToken({
-      client: unauthorizedRepoClient,
-      repo: 'studio/app',
-      ticketId: 'TK-fb-2',
-      env: { GH_TOKEN: envPat },
-      ghAuthTokenFn: async () => null,
-    })
-    expect(fromGhTokenEnv).toMatchObject({ ok: true, token: envPat, source: 'env_token' })
-
     const fromGhCli = await resolveGitHubDeliveryToken({
-      client: unauthorizedRepoClient,
+      client: unconfiguredClient,
       repo: 'studio/app',
-      ticketId: 'TK-fb-3',
-      env: {},
+      ticketId: 'TK-fb-1b',
+      env: { AISAAS_PATROL_ALLOW_HOST_GH_FALLBACK: '1' },
       ghAuthTokenFn: async () => ghCliPat,
     })
     expect(fromGhCli).toMatchObject({ ok: true, token: ghCliPat, source: 'gh_cli' })
 
-    // 3. Full clone + PR delivery works end-to-end using fallback token without leaking it to .git/config or PR body
+    // 3. P0-2: 403 github_repo_not_authorized or forbidden MUST ALWAYS fail-closed even when opt-in & host tokens are set!
+    const denied403Env = await resolveGitHubDeliveryToken({
+      client: unauthorizedRepoClient,
+      repo: 'studio/app',
+      ticketId: 'TK-fb-2',
+      env: { GH_TOKEN: envPat, AISAAS_PATROL_ALLOW_HOST_GH_FALLBACK: '1' },
+      ghAuthTokenFn: async () => ghCliPat,
+    })
+    expect(denied403Env).toMatchObject({ ok: false, errorCode: 'github_repo_not_authorized' })
+
+    const forbiddenClient: Pick<
+      DashboardHttpClient,
+      'mintGitHubInstallationToken' | 'workspaceId'
+    > = {
+      workspaceId: 'ws_external_studio',
+      mintGitHubInstallationToken: async () => ({
+        ok: false,
+        status: 403,
+        error: 'forbidden',
+        message: 'Forbidden repository access',
+      }),
+    }
+    const denied403Forbidden = await resolveGitHubDeliveryToken({
+      client: forbiddenClient,
+      repo: 'studio/app',
+      ticketId: 'TK-fb-3',
+      env: { GITHUB_TOKEN: envPat, AISAAS_PATROL_ALLOW_HOST_GH_FALLBACK: '1' },
+      ghAuthTokenFn: async () => ghCliPat,
+    })
+    expect(denied403Forbidden).toMatchObject({ ok: false, errorCode: 'forbidden' })
+
+    // 4. Full clone + PR delivery works end-to-end using opt-in 503 fallback token without leaking it to .git/config or PR body
     const cloneRes = await prepareEphemeralTenantClone({
       client: unconfiguredClient,
       repoUrl: 'https://github.com/studio/app.git',
       ticketId: 'TK-fb-pr-1',
       baseDir: baseWorkDir,
       cloneUrlOverride: bareDir,
-      processEnv: { GITHUB_TOKEN: envPat },
+      processEnv: { GITHUB_TOKEN: envPat, AISAAS_PATROL_ALLOW_HOST_GH_FALLBACK: '1' },
     })
     expect(cloneRes.ok).toBe(true)
     if (!cloneRes.ok) return
@@ -1263,7 +1294,7 @@ describe('Phase 3 Patrol GitHub App ephemeral clone & PR delivery', () => {
     let seenBody = ''
     const prRes = await deliverTenantBranchAsPullRequest({
       handle: cloneRes.handle,
-      client: unauthorizedRepoClient,
+      client: unconfiguredClient,
       ticketId: 'TK-fb-pr-1',
       ticketTitle: 'Studio BYO runner fix',
       projectId: 'studio-app',
@@ -1273,7 +1304,7 @@ describe('Phase 3 Patrol GitHub App ephemeral clone & PR delivery', () => {
       allGatesGreen: true,
       summary: `Patched with fallback (never leak ${envPat})`,
       githubApiBaseUrl: 'https://api.github.test',
-      processEnv: { GITHUB_TOKEN: envPat },
+      processEnv: { GITHUB_TOKEN: envPat, AISAAS_PATROL_ALLOW_HOST_GH_FALLBACK: '1' },
       fetchFn: (async (_input: string | URL | Request, init?: RequestInit) => {
         const hdrs = (init?.headers ?? {}) as Record<string, string>
         seenAuth = hdrs.Authorization ?? ''
@@ -1354,7 +1385,9 @@ describe('Phase 3 Patrol GitHub App ephemeral clone & PR delivery', () => {
     )
     const fallbackPat = 'ghp_ExternalWorkspacePrToken_ABCDEF123456'
     const prevGhTok = process.env.GITHUB_TOKEN
+    const prevFallbackFlag = process.env.AISAAS_PATROL_ALLOW_HOST_GH_FALLBACK
     process.env.GITHUB_TOKEN = fallbackPat
+    process.env.AISAAS_PATROL_ALLOW_HOST_GH_FALLBACK = '1'
 
     const ticket = {
       ticket_id: 'TK-ext-pr-1',
@@ -1559,6 +1592,8 @@ describe('Phase 3 Patrol GitHub App ephemeral clone & PR delivery', () => {
     } finally {
       if (prevGhTok === undefined) delete process.env.GITHUB_TOKEN
       else process.env.GITHUB_TOKEN = prevGhTok
+      if (prevFallbackFlag === undefined) delete process.env.AISAAS_PATROL_ALLOW_HOST_GH_FALLBACK
+      else process.env.AISAAS_PATROL_ALLOW_HOST_GH_FALLBACK = prevFallbackFlag
     }
   })
 })

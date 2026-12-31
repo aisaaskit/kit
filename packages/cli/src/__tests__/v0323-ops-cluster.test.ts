@@ -340,7 +340,7 @@ describe('v0.3.23 ops cluster CLI command suite', () => {
           '--project',
           'chaos',
           '--runner',
-          'netcup-01',
+          'runner-01',
           '--mark-running',
           '--dry-run',
           '--json',
@@ -357,7 +357,7 @@ describe('v0.3.23 ops cluster CLI command suite', () => {
           env: 'production',
           ticket_id: 'TK-404',
           project_id: 'chaos',
-          runner_id: 'netcup-01',
+          runner_id: 'runner-01',
           mark_running: true,
         },
       })
@@ -579,7 +579,7 @@ describe('v0.3.23 ops cluster CLI command suite', () => {
           '--agent-id',
           'coder-01',
           '--runner',
-          'netcup-01',
+          'runner-01',
           '--role',
           'coder',
           '--model',
@@ -614,7 +614,7 @@ describe('v0.3.23 ops cluster CLI command suite', () => {
       expect(JSON.parse(resumeRes.stdout).data).toMatchObject({ agent_id: 'coder-01', status: 'online' })
 
       // remove
-      const removeRes = await runCli(['ops', 'cluster', 'remove', '--env', 'production', 'coder-01', ...authArgs], { cwd })
+      const removeRes = await runCli(['ops', 'cluster', 'remove', '--env', 'production', '--yes', 'coder-01', ...authArgs], { cwd })
       expect(removeRes.exitCode).toBe(EXIT_CODES.OK)
       expect(JSON.parse(removeRes.stdout).data).toMatchObject({ deleted: true, agent_id: 'coder-01' })
 
@@ -668,7 +668,7 @@ describe('v0.3.23 ops cluster CLI command suite', () => {
           '--project',
           'anglecue',
           '--runner',
-          'netcup-01',
+          'runner-01',
           '--mark-running',
           ...authArgs,
         ],
@@ -714,7 +714,7 @@ describe('v0.3.23 ops cluster CLI command suite', () => {
       expect(requests[0].url).toBe('/v1/control/cluster/overview?env=production')
       expect(requests[1].body).toMatchObject({
         agent_id: 'coder-01',
-        runner_id: 'netcup-01',
+        runner_id: 'runner-01',
         role: 'coder',
         model_profile: 'gemini-carbon-high',
         categories: ['bug', 'feature'],
@@ -741,7 +741,7 @@ describe('v0.3.23 ops cluster CLI command suite', () => {
         env: 'production',
         ticket_id: 'TK-900',
         project_id: 'anglecue',
-        runner_id: 'netcup-01',
+        runner_id: 'runner-01',
         mark_running: true,
       })
       expect(requests[9].method).toBe('PATCH')
@@ -855,7 +855,7 @@ describe('ops.cluster.intake CLI command', () => {
         '--project-hint',
         'anglecue',
         '--runner',
-        'netcup-01',
+        'runner-01',
         '--env',
         'sandbox',
         '--dry-run',
@@ -875,7 +875,7 @@ describe('ops.cluster.intake CLI command', () => {
         env: 'sandbox',
         auto_dispatch: false,
         project_hint: 'anglecue',
-        runner_id: 'netcup-01',
+        runner_id: 'runner-01',
         force_dispatch: true,
         skip_if_chat: true,
         dry_run: true,
@@ -1008,7 +1008,7 @@ describe('ops.cluster.intake CLI command', () => {
         '--project-hint',
         'dtcshield',
         '--runner',
-        'netcup-01',
+        'runner-01',
         '--force-dispatch',
         ...authArgs,
       ],
@@ -1049,7 +1049,7 @@ describe('ops.cluster.intake CLI command', () => {
       env: 'production',
       auto_dispatch: true,
       project_hint: 'dtcshield',
-      runner_id: 'netcup-01',
+      runner_id: 'runner-01',
       force_dispatch: true,
     })
   })

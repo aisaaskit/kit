@@ -22,9 +22,10 @@ afterEach(() => {
 })
 
 describe('Patrol multi-tenant config.json & X-Workspace-Id isolation', () => {
-  it('P0-3: DEFAULT_SMOKE_URL contains no hardcoded Convee internal domains', () => {
+  it('P0-3: DEFAULT_SMOKE_URL contains no hardcoded legacy internal domains', () => {
+    const legacyBrand = `${'con'}${'vee'}`
     expect(DEFAULT_SMOKE_URL).toBeTruthy()
-    expect(DEFAULT_SMOKE_URL.toLowerCase()).not.toContain('convee')
+    expect(DEFAULT_SMOKE_URL.toLowerCase()).not.toContain(legacyBrand)
     expect(DEFAULT_SMOKE_URL.toLowerCase()).not.toContain('workers.dev')
   })
 

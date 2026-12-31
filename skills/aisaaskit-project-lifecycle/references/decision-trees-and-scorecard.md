@@ -2,14 +2,21 @@
 
 Load this reference during **S0.5 (Parasitic Validation)**, **S1 (Architecture & Scaffolding)**, **S3 (Sandbox Graduation)**, or **S5 (Growth Tier Selection)**.
 
-## 1. S0.5 Parasitic Validation & S1 Template Decision Matrix
+## 1. S0.5 Pre-Build Validation (Parasitic Incubation + Smoke-Test Gate) & S1 Template Matrix
 
-**Default to S0.5 Parasitic Validation before minting a standalone domain**: whenever a new tool overlaps an existing production site's audience or has unproven willingness-to-pay, ship it first as `/tools/<slug>` on an existing high-DR production site (`MERGE_INTO:<site>`) to inherit domain authority, analytics, and Paddle/Stripe checkout. Only graduate to standalone `project init` + custom domain after real organic clicks + `upgrade_intent` events (and only when fewer than 3 active commercial production sites sit at `$0` revenue).
+**Never jump straight from an idea to a standalone custom domain.** S0.5 runs two complementary zero-domain validation tracks before `project init`:
+
+1. **Track A — Parasitic Incubation (`MERGE_INTO:<site>`)**: Whenever a new tool overlaps an existing production site's audience or has unproven willingness-to-pay, ship it first as `/tools/<slug>` on an existing high-DR production site to inherit domain authority, analytics, and Paddle/Stripe checkout. Graduate to standalone `project init` + custom domain in S5 only after real organic clicks + `upgrade_intent` events (and `< 3` active `$0`-revenue commercial prod sites).
+2. **Track B — Pre-Build Smoke-Test Validation (`discover lead` + `discover smoke-test` + `discover keyword-lock`)**: For net-new niches without an existing hub, run the full S0.5 validation flow in `aisaaskit-site-discovery` before writing product code:
+   - **Capture Vetted Seed Leads**: inspect via `aisaaskit discover lead list --env production --json` (add/update leads in `aisaaskit-site-discovery`; reject `self_promo` and pre-2024 posts; write decline reasons to Wiki `pitfall/*`).
+   - **Run 10-Min Preheat Smoke Test (`aisaaskit.app/early-access/<slug>`)**: check via `aisaaskit discover smoke-test status --env production --json` (create/touch via `aisaaskit-site-discovery`). The 7-day countdown starts **only after `>= 10` real outreach touches**; pass requires **`>= 3–5` qualified sample submissions**; cold `< 10`-touch pages auto-extend instead of false-killing.
+   - **Acquire Dual-Track Keyword Lock**: check via `aisaaskit discover keyword-lock check --env production --json` (acquire/release via `aisaaskit-site-discovery`; `app_tool` for standalone apps vs `site_comparison` for hub/comparison pSEO to prevent fleet cannibalization).
 
 | Situation | Recommended Path | Command |
 |---|---|---|
-| **S0.5 · Overlapping audience or unproven WTP** | Parasitic incubation as `/tools/<slug>` on an existing production site (`MERGE_INTO:<site>`); zero new domain spend | `aisaaskit project list --env production --json` · ship route in existing repo and run `aisaaskit project verify --dir . --json` |
-| Net-new validated standalone utility, AI tool, or SaaS app (all S0 kill gates + WIP freeze passed) | `tool-first` template | `aisaaskit project init <slug> --template tool-first --json` |
+| **S0.5 Track A · Overlapping audience or unproven WTP** | Parasitic incubation as `/tools/<slug>` on an existing production site (`MERGE_INTO:<site>`); zero new domain spend | `aisaaskit project list --env production --json` · ship route in existing repo and run `aisaaskit project verify --dir . --json` |
+| **S0.5 Track B · Net-new niche pre-build proof** | 10-min `aisaaskit.app/early-access/<slug>` smoke test (`>=10` touches -> 7d clock -> `>=3–5` submissions) + dual-track keyword lock | `aisaaskit discover lead list --env production --json` · `aisaaskit discover lead harvest --env production --json` · `aisaaskit discover lead prune-noise --dry-run --env production --json` · `aisaaskit discover smoke-test lifecycle-tick --dry-run --env production --json` · `aisaaskit discover keyword-lock check --env production --json` |
+| Net-new validated standalone utility, AI tool, or SaaS app (S0 kill gates + S0.5 smoke test + WIP freeze passed) | `tool-first` template | `aisaaskit project init <slug> --template tool-first --json` |
 | Lightweight docs/marketing/content tool without billing boilerplate | `tool-first --minimal` | `aisaaskit project init <slug> --template tool-first --minimal --json` |
 | HTML5 browser game portal or CN mini-game hub | `game-portal` template | `aisaaskit project init <slug> --template game-portal --json` |
 | Existing Astro, Next, Vite, or Cloudflare Worker repo | Non-invasive adoption | `aisaaskit project adopt --dir . --json` |
@@ -42,14 +49,26 @@ Do **not** buy a custom domain or deploy to production until a valid **current-v
 - **Strict Version Binding**: Every release and QA evidence record must bind `project_id`, `env`, `release_id`, `commit_sha` (or `build_digest`), `executed_at`, and `verification_scope` (`preview` | `static` | `local_browser` | `local_miniflare` | `sandbox_deployed` | `payment_sandbox` | `production_readback`).
 - **Latest Result Wins**: Within the current version/release, a newer failure **always** overrides an older pass. Evidence from another project, an older commit/release, or missing required fields is rejected.
 - **No False Graduation Passes**: Never equate top-level `ok=true`, `verdict=inconclusive`, `required=0`, `can_proceed=false`, `runtime_verified=false`, `preview`/`static`-only checks, or 0-screenshot walkthroughs with `sandbox_qa_passed` or S4 production deployment readiness.
-- **S5 Entry Gate**: Entering S5 (`S5_GROWTH_LOOP`) requires a valid current-project successful production release **plus** `production_readback` verification (`aisaaskit project deploy verify --env production --dir . --json`). Local standalone (`solo_local`) development remains fully supported throughout S0–S5.
+- **S5 Entry Gate**: Entering S5 (`S5_GROWTH_LOOP`) requires a valid current-project successful production release **plus** `production_readback` verification (`aisaaskit project deploy verify --env production --dir . --json`) **plus** the S4 Exit Launch Checklist below. Local standalone (`solo_local`) development remains fully supported throughout S0–S5.
+
+### S4 · Prod Launch Exit Checklist (Mandatory Before Closing S4)
+In addition to live custom domain, `/api/health`, 1P `/e` telemetry, scheduled crons, and IndexNow submission, complete all **3 launch reverse-feed & activation handoffs**:
+1. **Expose `/reports/index.json` (Desensitized Flagship Sample Index)**:
+   - Publish a static/edge JSON manifest at `https://<domain>/reports/index.json` indexing 3–5 real, PII-desensitized flagship sample reports (title, summary metrics, sample link, updated timestamp — keep raw tokenized `/s/:token` & `/r/:token` routes `noindex, nofollow`).
+   - Feeds `aisaaskit.app/apps` automatically with live proof cards and gives cold-start outreach concrete icebreakers.
+2. **Wake S0.5 Seed Leads & Early-Access Submitters**:
+   - Trigger targeted wake-up outreach to the S0.5 seed leads / smoke-test submitters who expressed interest:
+     - `aisaaskit growth distribution wake-leads --project <id> --env production --json`
+     - Or send a lifecycle launch batch via `aisaaskit growth email campaign --project <id> --kind welcome --to <emails> --env production --dry-run --json` (remove `--dry-run` after preview/approval).
+3. **Register Live App in `aisaaskit.app/apps` Showcase Directory (`public_listed=1`)**:
+   - Ensure the production project record is marked **`public_listed=1`** with clean category, tagline, live URL, and `/reports/index.json` endpoint so the hub showcase immediately links and cross-distributes the new app.
 
 ## 4. S5 Growth Tier Action Routing
 
 | Traffic / Revenue Tier | Primary Bottleneck | First Commands to Run |
 |---|---|---|
-| **0–100 UV (Cold Start)** | Zero authority / `InLinks = 0` / unindexed URLs | `aisaaskit growth promote kit --dir . --json` · `aisaaskit growth promote gap --project <id> --env production --json` · `aisaaskit growth promote radar --dir . --json` · `aisaaskit growth outreach targets --project <id> --env production --json` |
-| **100–1000 UV (Conversion)** | Landing-to-activation or activation-to-checkout drop-off | `aisaaskit growth diagnose --project <id> --env production --json` · `aisaaskit growth experiment create --project <id> --hypothesis '<single-variable hypothesis>' --env production --json` |
+| **0–100 UV (Cold Start)** | Zero authority / `InLinks = 0` / unindexed URLs | `aisaaskit growth promote kit --dir . --schedule --json` · `aisaaskit growth publish adapters --env production --json` · `aisaaskit growth publish list --env production --json` · `aisaaskit growth promote gap --project <id> --env production --json` · `aisaaskit growth promote radar --dir . --json` · `aisaaskit growth outreach targets --project <id> --env production --json` |
+| **100–1000 UV (Conversion)** | Landing-to-activation or activation-to-checkout drop-off | `aisaaskit growth review weekly --dry-run --env production --json` · `aisaaskit growth diagnose --project <id> --env production --json` · `aisaaskit growth experiment create --project <id> --hypothesis '<single-variable hypothesis>' --env production --json` |
 | **1000+ UV / Revenue (Compounding)** | Margin efficiency, long-tail expansion, retention | `aisaaskit growth economics --project <id> --env production --json` · `aisaaskit growth keyword-expand --project <id> --env production --json` · `aisaaskit growth email campaign --project <id> --kind newsletter --to <emails> --env production --dry-run --json` |
 
 ### Cold-Start Week 1 Flagship Snapshots & Persona Hub Graduation
