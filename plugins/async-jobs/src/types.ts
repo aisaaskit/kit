@@ -201,6 +201,7 @@ export interface RunJobWithCreditsResult<TResult = unknown> {
   creditsCommitted: boolean
   creditsRefunded: boolean
   emailNotified: boolean
+  leaseLost?: boolean
   error?: string
 }
 

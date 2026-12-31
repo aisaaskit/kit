@@ -1,7 +1,10 @@
 export {
   buildAsyncJobsSchemaStatements,
   ASYNC_JOBS_SCHEMA_SQL,
+  JobLeaseLostError,
+  isJobLeaseLostError,
   SqlResumableJobStore,
+  type JobLeaseLostErrorDetails,
 } from './store.js'
 export {
   createJobRunnerWithCredits,

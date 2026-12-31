@@ -1,6 +1,6 @@
 {
   "name": "@aisaaskit/extractors",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "description": "Edge-compatible content, web, transcript, comment, DNS-over-HTTPS, PDF, and technical SEO site-audit extractors for AISaaS Kit",
   "type": "module",
   "sideEffects": false,

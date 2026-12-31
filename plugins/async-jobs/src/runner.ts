@@ -1,4 +1,5 @@
 import { AisaasError } from '@aisaaskit/core'
+import { isJobLeaseLostError } from './store.js'
 import type {
   AsyncJobRecord,
   JobRunnerWithCreditsOptions,
@@ -198,63 +199,8 @@ export function createJobRunnerWithCredits(
 
         if (timerId !== undefined) clearTimeout(timerId)
 
-        // Verify the DB row still belongs to this exact attempt (guards against zombie attempts)
-        const latestBeforeCommit = await options.store.getJob(runningJob.jobId)
-        if (!isCurrentAttemptRecord(latestBeforeCommit)) {
-          const refunded = await releaseReservedCreditsSafe(
-            creditOperationId,
-            'stale_attempt_superseded',
-          )
-          return {
-            job: (latestBeforeCommit ?? runningJob) as AsyncJobRecord<TResult>,
-            replayed: false,
-            creditsCommitted: false,
-            creditsRefunded: refunded,
-            emailNotified: false,
-            error: `Stale attempt ${runningJob.attempts} superseded`,
-          }
-        }
-
-        // Check if job was canceled concurrently while running
-        if (latestBeforeCommit?.status === 'canceled') {
-          const refunded = await releaseReservedCreditsSafe(
-            creditOperationId,
-            'job_canceled_during_execution',
-          )
-          if (refunded) {
-            await options.store.markCreditsRefunded(runningJob.jobId, now(), attemptFence)
-          }
-          const finalCanceled =
-            (await options.store.getJob<TResult>(runningJob.jobId)) ??
-            (latestBeforeCommit as AsyncJobRecord<TResult>)
-          return {
-            job: finalCanceled,
-            replayed: false,
-            creditsCommitted: false,
-            creditsRefunded: refunded,
-            emailNotified: false,
-          }
-        }
-
-        if (latestBeforeCommit?.status !== 'running') {
-          const refunded = await releaseReservedCreditsSafe(
-            creditOperationId,
-            `job_status_changed:${latestBeforeCommit?.status ?? 'missing'}`,
-          )
-          if (refunded) {
-            await options.store.markCreditsRefunded(runningJob.jobId, now(), attemptFence)
-          }
-          return {
-            job: (latestBeforeCommit ?? runningJob) as AsyncJobRecord<TResult>,
-            replayed: false,
-            creditsCommitted: false,
-            creditsRefunded: refunded,
-            emailNotified: false,
-            error: `Job attempt ${runningJob.attempts} is no longer running (status: ${latestBeforeCommit?.status ?? 'missing'})`,
-          }
-        }
-
-        // 4. Commit credits (supports optional partial settle <= creditsCost)
+        // 4. Atomically win the fenced completion CAS BEFORE committing credits or sending completion emails.
+        //    Prevents double-charging & spurious completion emails when lease reclamation / cancellation races.
         const resolvedActual = input.resolveActualCredits?.(result)
         const settledAmount =
           typeof resolvedActual === 'number' &&
@@ -264,6 +210,60 @@ export function createJobRunnerWithCredits(
             ? resolvedActual
             : input.creditsCost
 
+        const handleLeaseLost = async (
+          latest: AsyncJobRecord<TResult> | null,
+          errorMessage: string,
+        ): Promise<RunJobWithCreditsResult<TResult>> => {
+          const refundReason =
+            latest?.status === 'canceled'
+              ? 'job_canceled_during_execution'
+              : !isCurrentAttemptRecord(latest)
+                ? 'stale_attempt_superseded'
+                : `job_lease_lost:${latest?.status ?? 'missing'}`
+          const refunded = await releaseReservedCreditsSafe(creditOperationId, refundReason)
+          if (refunded && isCurrentAttemptRecord(latest)) {
+            await options.store.markCreditsRefunded(runningJob.jobId, now(), attemptFence)
+          }
+          const finalRecord =
+            (await options.store.getJob<TResult>(runningJob.jobId)) ??
+            latest ??
+            (runningJob as AsyncJobRecord<TResult>)
+          return {
+            job: finalRecord,
+            replayed: false,
+            creditsCommitted: false,
+            creditsRefunded: refunded,
+            emailNotified: false,
+            leaseLost: true,
+            ...(latest?.status === 'canceled' ? {} : { error: errorMessage }),
+          }
+        }
+
+        let completedJob: AsyncJobRecord<TResult>
+        try {
+          completedJob = await options.store.completeJob<TResult>(runningJob.jobId, {
+            result,
+            creditsSettled: settledAmount,
+            nowMs: now(),
+            ...attemptFence,
+          })
+        } catch (completeErr) {
+          if (isJobLeaseLostError(completeErr)) {
+            const latest = await options.store.getJob<TResult>(runningJob.jobId)
+            return handleLeaseLost(latest, completeErr.message)
+          }
+          throw completeErr
+        }
+
+        // Defensive guard for custom AsyncJobStore implementations that don't throw JobLeaseLostError
+        if (completedJob.status !== 'completed' || !isCurrentAttemptRecord(completedJob)) {
+          return handleLeaseLost(
+            completedJob,
+            `Job attempt ${runningJob.attempts} lost lease before completion (status: ${completedJob.status})`,
+          )
+        }
+
+        // 5. Commit credits ONLY after winning the atomic completion CAS
         await options.credits.commit(creditOperationId, {
           actualAmount: settledAmount,
           modelId: input.modelId ?? null,
@@ -275,14 +275,7 @@ export function createJobRunnerWithCredits(
           },
         })
 
-        const completedJob = await options.store.completeJob<TResult>(runningJob.jobId, {
-          result,
-          creditsSettled: settledAmount,
-          nowMs: now(),
-          ...attemptFence,
-        })
-
-        // 5. Best-effort completion email hook
+        // 6. Best-effort completion email hook (only after completion CAS + credit commit)
         let emailNotified = false
         if (options.onCompleteEmail) {
           try {

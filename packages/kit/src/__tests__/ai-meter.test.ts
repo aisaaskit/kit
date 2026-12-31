@@ -365,6 +365,68 @@ describe('@aisaaskit/kit/ai-meter', () => {
       }
       expect((await breaker.getSpend({ actorId: 'user:cas' })).globalDailyUsd).toBeCloseTo(0.8, 6)
     })
+
+    it('v0.8.2 regression: replaying an active reservationId never pollutes spend buckets (pending_apply -> reserved atomic 3-step)', async () => {
+      d1Setup = await createMockD1()
+      const adapter = createCloudflareD1Adapter(d1Setup.d1)
+      const breaker = new DistributedCostBreaker({
+        db: adapter,
+        globalDailyCapUsd: 10,
+        now: () => new Date('2027-01-01T03:00:00.000Z'),
+      })
+      await breaker.init()
+
+      // 1. Reserve r1 ($1) successfully
+      const r1 = await breaker.checkAndReserve({
+        actorId: 'user:replay',
+        reservationId: 'r1',
+        estimatedCostUsd: 1,
+      })
+      expect((await breaker.getSpend({ actorId: 'user:replay' })).globalDailyUsd).toBeCloseTo(1, 6)
+
+      // 2. Replay active r1 with huge cost ($100 > $10 cap) BEFORE release:
+      //    must reject with BUDGET_EXCEEDED and leave globalDaily strictly at $1 (NOT $101!)
+      await expect(
+        breaker.checkAndReserve({
+          actorId: 'user:replay',
+          reservationId: 'r1',
+          estimatedCostUsd: 100,
+        }),
+      ).rejects.toMatchObject({
+        code: 'BUDGET_EXCEEDED',
+        scope: 'global',
+        window: 'daily',
+      })
+      const afterAttackReplay = await breaker.getSpend({ actorId: 'user:replay' })
+      expect(afterAttackReplay.globalDailyUsd).toBeCloseTo(1, 6)
+      expect(afterAttackReplay.globalHourlyUsd).toBeCloseTo(1, 6)
+      expect(afterAttackReplay.userDailyUsd).toBeCloseTo(1, 6)
+
+      // 3. Normal retry with same active r1 ($1 <= $10 cap) BEFORE release:
+      //    must reject with IDEMPOTENCY_CONFLICT and still leave globalDaily strictly at $1 (NOT $2!)
+      await expect(
+        breaker.checkAndReserve({
+          actorId: 'user:replay',
+          reservationId: 'r1',
+          estimatedCostUsd: 1,
+        }),
+      ).rejects.toMatchObject({
+        code: 'IDEMPOTENCY_CONFLICT',
+      })
+      const afterNormalRetry = await breaker.getSpend({ actorId: 'user:replay' })
+      expect(afterNormalRetry.globalDailyUsd).toBeCloseTo(1, 6)
+      expect(afterNormalRetry.globalHourlyUsd).toBeCloseTo(1, 6)
+      expect(afterNormalRetry.userDailyUsd).toBeCloseTo(1, 6)
+
+      // 4. Release r1 -> spend cleanly drops back to $0
+      const released = await r1.release()
+      expect(released.released).toBe(true)
+      expect(released.refundedUsd).toBeCloseTo(1, 6)
+      const afterRelease = await breaker.getSpend({ actorId: 'user:replay' })
+      expect(afterRelease.globalDailyUsd).toBeCloseTo(0, 6)
+      expect(afterRelease.globalHourlyUsd).toBeCloseTo(0, 6)
+      expect(afterRelease.userDailyUsd).toBeCloseTo(0, 6)
+    })
   })
 
   describe('wrapOpenAIClient', () => {

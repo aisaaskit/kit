@@ -640,11 +640,14 @@ function createSqlCostPersistence(
 
         const anchorBucketKey = buckets[0]!.bucketKey
         const insertIdx = stmts.length
+        // Step 1: Insert reservation in intermediate 'pending_apply' state only if new & within caps.
+        // Replaying an existing reservationId ('reserved'/'settled'/'released') is ignored (changes = 0)
+        // and never enters 'pending_apply', preventing spend-bucket pollution.
         stmts.push({
           sql: `${insertHead} (
             reservation_id, actor_id, reserved_cost_usd, daily_window_key, hourly_window_key, status, created_at_ms, updated_at_ms
           )
-          SELECT ?, ?, ?, ?, ?, 'reserved', ?, ?
+          SELECT ?, ?, ?, ?, ?, 'pending_apply', ?, ?
           FROM ${windowsTable}
           WHERE bucket_key = ?${capPredicateSql}${insertTail}`,
           params: [
@@ -660,6 +663,7 @@ function createSqlCostPersistence(
           ],
         })
 
+        // Step 2: Increment spend buckets ONLY when Step 1 actually inserted a 'pending_apply' row.
         if (reservation.reservedCostUsd > 0) {
           for (const b of buckets) {
             stmts.push({
@@ -669,7 +673,7 @@ function createSqlCostPersistence(
                WHERE bucket_key = ?
                  AND EXISTS (
                    SELECT 1 FROM ${reservationsTable}
-                   WHERE reservation_id = ? AND status = 'reserved'
+                   WHERE reservation_id = ? AND status = 'pending_apply'
                  )`,
               params: [
                 reservation.reservedCostUsd,
@@ -680,6 +684,15 @@ function createSqlCostPersistence(
             })
           }
         }
+
+        // Step 3: Atomically promote 'pending_apply' -> 'reserved' within the same batch.
+        stmts.push({
+          sql: `UPDATE ${reservationsTable}
+           SET status = 'reserved',
+               updated_at_ms = ?
+           WHERE reservation_id = ? AND status = 'pending_apply'`,
+          params: [nowMs, reservation.reservationId],
+        })
 
         const results = await runBatchAtomic(stmts)
         return (results[insertIdx]?.changes ?? 0) === 1

@@ -5,7 +5,10 @@ import { createCreditsLedger } from '@aisaaskit/kit/credits'
 import {
   createJobRunnerWithCredits,
   createJobSseStreamResponse,
+  isJobLeaseLostError,
+  JobLeaseLostError,
   SqlResumableJobStore,
+  type AsyncJobStore,
 } from '../index.js'
 
 function createSqliteJobStore() {
@@ -458,5 +461,121 @@ describe('@aisaaskit/plugin-async-jobs', () => {
     expect(attempt2Result.job.result).toEqual({ winner: 2 })
     expect(emailSpy).toHaveBeenCalledTimes(1)
     expect((await ledger.getBalance('acct_retry')).available).toBe(80)
+  })
+
+  it('v0.8.2 regression: CAS-completes job before committing credits so lease reclaim before completeJob never double-charges or emails', async () => {
+    const baseStore = createSqliteJobStore()
+    await baseStore.init()
+    const ledger = createCreditsLedger()
+    await ledger.init()
+    await ledger.grant({ accountId: 'acct_cas', amount: 100, source: 'topup' })
+
+    let clock = 1_700_000_000_000
+    let injectedReclaim = false
+
+    // Intercept completeJob to simulate reclaimTimedOutJobs racing right AFTER Attempt 1's
+    // handler finishes and BEFORE completeJob's SQL CAS executes.
+    const racingStore: AsyncJobStore = {
+      init: () => baseStore.init(),
+      enqueueJob: (input) => baseStore.enqueueJob(input),
+      getJob: (jobId) => baseStore.getJob(jobId),
+      getJobByIdempotencyKey: (key) => baseStore.getJobByIdempotencyKey(key),
+      startJob: (jobId, opts) => baseStore.startJob(jobId, opts),
+      reportProgress: (jobId, progress, opts) => baseStore.reportProgress(jobId, progress, opts),
+      async completeJob(jobId, opts) {
+        if (!injectedReclaim) {
+          injectedReclaim = true
+          // Advance clock past lease expiry and reclaim job back to 'queued' right before CAS!
+          clock += 120_000
+          const reclaimed = await baseStore.reclaimTimedOutJobs(clock)
+          expect(reclaimed.requeued).toHaveLength(1)
+          expect(reclaimed.requeued[0]?.status).toBe('queued')
+        }
+        return baseStore.completeJob(jobId, opts)
+      },
+      failJob: (jobId, opts) => baseStore.failJob(jobId, opts),
+      cancelJob: (jobId, opts) => baseStore.cancelJob(jobId, opts),
+      markCreditsRefunded: (jobId, nowMs, fence) =>
+        baseStore.markCreditsRefunded(jobId, nowMs, fence),
+      reclaimTimedOutJobs: (nowMs) => baseStore.reclaimTimedOutJobs(nowMs),
+      listJobs: (opts) => baseStore.listJobs(opts),
+    }
+
+    // Also verify direct store.completeJob throws structured JOB_LEASE_LOST when changes === 0
+    const directJob = await baseStore.enqueueJob({
+      jobType: 'direct_cas_check',
+      accountId: 'acct_cas',
+      maxAttempts: 2,
+      timeoutMs: 5_000,
+      nowMs: clock,
+    })
+    await baseStore.startJob(directJob.job.jobId, { timeoutMs: 5_000, nowMs: clock })
+    await baseStore.reclaimTimedOutJobs(clock + 10_000)
+    await expect(
+      baseStore.completeJob(directJob.job.jobId, {
+        result: { stale: true },
+        expectedAttempts: 1,
+        nowMs: clock + 10_001,
+      }),
+    ).rejects.toSatisfy((err: unknown) => {
+      expect(err).toBeInstanceOf(JobLeaseLostError)
+      expect(isJobLeaseLostError(err)).toBe(true)
+      expect((err as JobLeaseLostError).code).toBe('JOB_LEASE_LOST')
+      expect((err as JobLeaseLostError).currentStatus).toBe('queued')
+      return true
+    })
+
+    const commitSpy = vi.spyOn(ledger, 'commit')
+    const emailSpy = vi.fn()
+    const runner = createJobRunnerWithCredits({
+      store: racingStore,
+      credits: ledger,
+      onCompleteEmail: emailSpy,
+      now: () => clock,
+    })
+
+    // 1. Attempt 1 runs handler to completion, then loses lease to reclaimTimedOutJobs right before completeJob
+    const attempt1Result = await runner.runJob({
+      jobType: 'race_render',
+      accountId: 'acct_cas',
+      idempotencyKey: 'race-cas-1',
+      creditsCost: 20,
+      maxAttempts: 2,
+      timeoutMs: 30_000,
+      run: async () => ({ attempt: 1 }),
+    })
+
+    expect(attempt1Result.creditsCommitted).toBe(false)
+    expect(attempt1Result.leaseLost).toBe(true)
+    expect(attempt1Result.creditsRefunded).toBe(true)
+    expect(attempt1Result.emailNotified).toBe(false)
+    expect(attempt1Result.job.status).toBe('queued')
+    expect(commitSpy).not.toHaveBeenCalled()
+    expect(emailSpy).not.toHaveBeenCalled()
+    expect((await ledger.getBalance('acct_cas')).available).toBe(100)
+    expect((await ledger.getBalance('acct_cas')).reserved).toBe(0)
+
+    // 2. Attempt 2 picks up the requeued job, completes cleanly, commits credits ONCE, and emails ONCE
+    const attempt2Result = await runner.runJob({
+      jobType: 'race_render',
+      accountId: 'acct_cas',
+      idempotencyKey: 'race-cas-1',
+      creditsCost: 20,
+      maxAttempts: 2,
+      timeoutMs: 30_000,
+      run: async () => ({ attempt: 2 }),
+    })
+
+    expect(attempt2Result.creditsCommitted).toBe(true)
+    expect(attempt2Result.leaseLost).toBeUndefined()
+    expect(attempt2Result.emailNotified).toBe(true)
+    expect(attempt2Result.job.status).toBe('completed')
+    expect(attempt2Result.job.attempts).toBe(2)
+    expect(attempt2Result.job.result).toEqual({ attempt: 2 })
+    expect(commitSpy).toHaveBeenCalledTimes(1)
+    expect(emailSpy).toHaveBeenCalledTimes(1)
+    // Total deduction is strictly 20 credits (100 -> 80), NOT 40!
+    expect((await ledger.getBalance('acct_cas')).available).toBe(80)
+    expect((await ledger.getBalance('acct_cas')).reserved).toBe(0)
   })
 })

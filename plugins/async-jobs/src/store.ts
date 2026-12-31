@@ -22,6 +22,64 @@ import type {
 const DEFAULT_TIMEOUT_MS = 60_000
 const DEFAULT_MAX_ATTEMPTS = 1
 
+const JOB_LEASE_LOST_BRAND = Symbol.for('@aisaaskit/plugin-async-jobs/JobLeaseLostError')
+
+export interface JobLeaseLostErrorDetails {
+  jobId: string
+  currentStatus?: AsyncJobStatus
+  currentAttempts?: number
+  expectedAttempts?: number
+  expectedCreditOperationId?: string | null
+}
+
+/**
+ * Structured error thrown when a fenced job mutation (e.g. `completeJob`) loses its
+ * atomic SQL compare-and-swap (`changes === 0`) due to lease reclamation, cancellation,
+ * or superseding by a newer attempt.
+ */
+export class JobLeaseLostError extends Error {
+  readonly [JOB_LEASE_LOST_BRAND] = true as const
+  readonly code = 'JOB_LEASE_LOST' as const
+  readonly status = 409 as const
+  readonly retryable = false as const
+  readonly jobId: string
+  readonly currentStatus?: AsyncJobStatus
+  readonly currentAttempts?: number
+  readonly expectedAttempts?: number
+  readonly expectedCreditOperationId?: string | null
+  readonly details: JobLeaseLostErrorDetails
+
+  constructor(message: string, details: JobLeaseLostErrorDetails) {
+    super(message)
+    this.name = 'JobLeaseLostError'
+    this.jobId = details.jobId
+    this.currentStatus = details.currentStatus
+    this.currentAttempts = details.currentAttempts
+    this.expectedAttempts = details.expectedAttempts
+    this.expectedCreditOperationId = details.expectedCreditOperationId
+    this.details = details
+  }
+
+  toJSON(): Record<string, unknown> {
+    return {
+      code: this.code,
+      message: this.message,
+      status: this.status,
+      details: this.details,
+    }
+  }
+}
+
+export function isJobLeaseLostError(err: unknown): err is JobLeaseLostError {
+  return (
+    err instanceof JobLeaseLostError ||
+    (typeof err === 'object' &&
+      err !== null &&
+      ((err as Record<symbol, unknown>)[JOB_LEASE_LOST_BRAND] === true ||
+        (err as { code?: unknown }).code === 'JOB_LEASE_LOST'))
+  )
+}
+
 function validateTablePrefix(tablePrefix: string): string {
   if (tablePrefix === '') return ''
   if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(tablePrefix)) {
@@ -530,7 +588,7 @@ export class SqlResumableJobStore implements AsyncJobStore {
       ],
       options,
     )
-    await this.sql.run(
+    const res = await this.sql.run(
       `UPDATE ${this.table}
        SET status = 'completed',
            progress = 100,
@@ -546,6 +604,18 @@ export class SqlResumableJobStore implements AsyncJobStore {
     const updated = await this.getJob<TResult>(jobId)
     if (!updated) {
       throw new AisaasError('NOT_FOUND', `Async job "${jobId}" not found`)
+    }
+    if (res.changes === 0) {
+      throw new JobLeaseLostError(
+        `Async job "${jobId}" lease was lost before completion (status: ${updated.status}, attempts: ${updated.attempts})`,
+        {
+          jobId,
+          currentStatus: updated.status,
+          currentAttempts: updated.attempts,
+          expectedAttempts: options.expectedAttempts,
+          expectedCreditOperationId: options.expectedCreditOperationId,
+        },
+      )
     }
     return updated
   }
