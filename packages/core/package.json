@@ -1,6 +1,6 @@
 {
   "name": "@aisaaskit/core",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "Edge-safe core primitives for AISaaS Kit — typed site config, secret-leakage guards, action contracts, AppGraph DAG verification, and first-party tracking schemas",
   "type": "module",
   "sideEffects": false,

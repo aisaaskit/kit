@@ -1,4 +1,5 @@
 import { isValidEmail, normalizeEmail } from '@aisaaskit/kit/email'
+import { canonicalizeEmailForAntiAbuse } from '@aisaaskit/kit/shield'
 import type {
   ConsoleTicketWebhookConfig,
   FeedbackCategory,
@@ -22,6 +23,14 @@ const ALLOWED_FEEDBACK_CATEGORIES: ReadonlySet<string> = new Set([
 const ALLOWED_REFERRAL_TRIGGERS: ReadonlySet<string> = new Set(['signup', 'first_purchase'])
 const DEFAULT_WEBHOOK_TIMEOUT_MS = 5_000
 const MAX_FEEDBACK_MESSAGE_LENGTH = 5_000
+const RESERVED_PUBLIC_METADATA_KEYS: ReadonlySet<string> = new Set([
+  'accountid',
+  'account_id',
+  'role',
+  'admin',
+  'isadmin',
+  'is_admin',
+])
 
 function workerdSafeFetch(customFetch?: typeof fetch): typeof fetch {
   if (typeof customFetch === 'function' && customFetch !== globalThis.fetch) {
@@ -74,6 +83,22 @@ function parseMetadata(value: unknown): Record<string, unknown> {
     return { ...(value as Record<string, unknown>) }
   }
   return {}
+}
+
+/**
+ * Strips privileged/reserved keys (`accountId`, `account_id`, `role`, `admin`, etc.)
+ * from untrusted public payloads before storing metadata.
+ */
+function sanitizePublicMetadata(value: unknown): Record<string, unknown> {
+  const raw = parseMetadata(value)
+  const clean: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(raw)) {
+    if (RESERVED_PUBLIC_METADATA_KEYS.has(k.trim().toLowerCase())) {
+      continue
+    }
+    clean[k] = v
+  }
+  return clean
 }
 
 function jsonResponse(
@@ -392,15 +417,19 @@ export function createGrowthWidgetsHandler(
     let referredByCode: string | null = null
     if (rawRef) {
       const normalizedRef = rawRef.toUpperCase()
+      const canonicalJoinEmail = canonicalizeEmailForAntiAbuse(email)
       const referrerEntry = await options.store.getWaitlistByReferralCode(normalizedRef)
-      if (referrerEntry && referrerEntry.email !== email) {
+      if (
+        referrerEntry &&
+        canonicalizeEmailForAntiAbuse(referrerEntry.email) !== canonicalJoinEmail
+      ) {
         referredByCode = referrerEntry.referralCode
       } else if (!referrerEntry && options.resolveReferrer) {
         const externalReferrer = await options.resolveReferrer(normalizedRef)
         if (
           externalReferrer &&
           (!externalReferrer.referrerEmail ||
-            normalizeEmail(externalReferrer.referrerEmail) !== email)
+            canonicalizeEmailForAntiAbuse(externalReferrer.referrerEmail) !== canonicalJoinEmail)
         ) {
           referredByCode = externalReferrer.referralCode.toUpperCase()
         }
@@ -424,7 +453,7 @@ export function createGrowthWidgetsHandler(
       utmCampaign:
         cleanString(payload.utm_campaign ?? payload.utmCampaign, 120) ??
         cleanString(url.searchParams.get('utm_campaign'), 120),
-      metadata: parseMetadata(payload.metadata),
+      metadata: sanitizePublicMetadata(payload.metadata),
       nowMs: now(),
       referralPositionBoost,
     })
@@ -459,6 +488,40 @@ export function createGrowthWidgetsHandler(
       )
     }
 
+    // Fail-closed authentication: require server-verified referee identity by default
+    let refereeAccountId: string | null = null
+    let refereeEmail: string | null = null
+
+    if (options.resolveAuthenticatedReferee) {
+      const authenticated = await options.resolveAuthenticatedReferee(req)
+      const verifiedAccountId = cleanString(authenticated?.refereeAccountId, 128)
+      if (!authenticated || !verifiedAccountId) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: 'unauthorized',
+            message: 'Authenticated referee session is required to claim a referral.',
+          },
+          401,
+          corsHeaders,
+        )
+      }
+      refereeAccountId = verifiedAccountId
+      const verifiedEmail = cleanString(authenticated.refereeEmail, 254)
+      refereeEmail = verifiedEmail && isValidEmail(verifiedEmail) ? normalizeEmail(verifiedEmail) : null
+    } else if (!options.trustUnauthenticatedReferralClaimPayload) {
+      return jsonResponse(
+        {
+          ok: false,
+          error: 'referral_auth_not_configured',
+          message:
+            'Referral claims require server-side authentication (configure resolveAuthenticatedReferee).',
+        },
+        403,
+        corsHeaders,
+      )
+    }
+
     const payload = await parseJsonOrFormBody(req)
     if (payload === null) {
       return jsonResponse(
@@ -472,12 +535,14 @@ export function createGrowthWidgetsHandler(
       payload.referralCode ?? payload.referral_code ?? payload.code,
       64,
     )
-    const refereeAccountId = cleanString(
-      payload.refereeAccountId ?? payload.referee_account_id ?? payload.accountId ?? payload.account_id,
-      128,
-    )
-    const rawRefereeEmail = cleanString(payload.refereeEmail ?? payload.referee_email ?? payload.email, 254)
-    const refereeEmail = rawRefereeEmail && isValidEmail(rawRefereeEmail) ? normalizeEmail(rawRefereeEmail) : null
+    if (!options.resolveAuthenticatedReferee) {
+      refereeAccountId = cleanString(
+        payload.refereeAccountId ?? payload.referee_account_id ?? payload.accountId ?? payload.account_id,
+        128,
+      )
+      const rawRefereeEmail = cleanString(payload.refereeEmail ?? payload.referee_email ?? payload.email, 254)
+      refereeEmail = rawRefereeEmail && isValidEmail(rawRefereeEmail) ? normalizeEmail(rawRefereeEmail) : null
+    }
 
     const rawTrigger = cleanString(payload.trigger, 32) ?? 'signup'
     if (!ALLOWED_REFERRAL_TRIGGERS.has(rawTrigger)) {
@@ -514,19 +579,19 @@ export function createGrowthWidgetsHandler(
 
     const referralCode = rawCode.toUpperCase()
     let referrer: ResolvedReferrer | null = null
-    const waitlistReferrer = await options.store.getWaitlistByReferralCode(referralCode)
-    if (waitlistReferrer) {
-      referrer = {
-        referrerId:
-          typeof waitlistReferrer.metadata.accountId === 'string' &&
-          waitlistReferrer.metadata.accountId.trim().length > 0
-            ? waitlistReferrer.metadata.accountId.trim()
-            : waitlistReferrer.id,
-        referrerEmail: waitlistReferrer.email,
-        referralCode: waitlistReferrer.referralCode,
-      }
-    } else if (options.resolveReferrer) {
+    if (options.resolveReferrer) {
       referrer = await options.resolveReferrer(referralCode)
+    }
+    if (!referrer) {
+      const waitlistReferrer = await options.store.getWaitlistByReferralCode(referralCode)
+      if (waitlistReferrer) {
+        // NEVER read accountId from public waitlist metadata to prevent credit-grant hijacking
+        referrer = {
+          referrerId: waitlistReferrer.id,
+          referrerEmail: waitlistReferrer.email,
+          referralCode: waitlistReferrer.referralCode,
+        }
+      }
     }
 
     if (!referrer) {
@@ -537,11 +602,18 @@ export function createGrowthWidgetsHandler(
       )
     }
 
+    const canonicalReferrerEmail = referrer.referrerEmail
+      ? canonicalizeEmailForAntiAbuse(referrer.referrerEmail)
+      : null
+    const canonicalRefereeEmail = refereeEmail
+      ? canonicalizeEmailForAntiAbuse(refereeEmail)
+      : null
+
     if (
       referrer.referrerId === refereeAccountId ||
-      (referrer.referrerEmail &&
-        refereeEmail &&
-        normalizeEmail(referrer.referrerEmail) === refereeEmail)
+      (canonicalReferrerEmail &&
+        canonicalRefereeEmail &&
+        canonicalReferrerEmail === canonicalRefereeEmail)
     ) {
       return jsonResponse(
         {

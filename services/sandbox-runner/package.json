@@ -1,6 +1,6 @@
 {
   "name": "@aisaaskit/sandbox-runner",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "Zero-dependency HTTP and SSE code-execution sandbox runner with Linux bubblewrap (bwrap) namespace isolation for @aisaaskit/agent",
   "type": "module",
   "bin": {

@@ -165,6 +165,15 @@ export function createJobRunnerWithCredits(
         }, timeoutMs)
       })
 
+      const attemptFence = {
+        expectedAttempts: runningJob.attempts,
+        expectedCreditOperationId: creditOperationId,
+      }
+      const isCurrentAttemptRecord = (record: AsyncJobRecord | null): boolean =>
+        record !== null &&
+        record.attempts === runningJob.attempts &&
+        record.creditOperationId === creditOperationId
+
       try {
         const result = await Promise.race([
           input.run({
@@ -176,6 +185,7 @@ export function createJobRunnerWithCredits(
                 previewPatch,
                 extendLeaseMs: timeoutMs,
                 nowMs: now(),
+                ...attemptFence,
               })
             },
             isCanceled: async () => {
@@ -188,15 +198,31 @@ export function createJobRunnerWithCredits(
 
         if (timerId !== undefined) clearTimeout(timerId)
 
-        // Check if job was canceled concurrently while running
+        // Verify the DB row still belongs to this exact attempt (guards against zombie attempts)
         const latestBeforeCommit = await options.store.getJob(runningJob.jobId)
+        if (!isCurrentAttemptRecord(latestBeforeCommit)) {
+          const refunded = await releaseReservedCreditsSafe(
+            creditOperationId,
+            'stale_attempt_superseded',
+          )
+          return {
+            job: (latestBeforeCommit ?? runningJob) as AsyncJobRecord<TResult>,
+            replayed: false,
+            creditsCommitted: false,
+            creditsRefunded: refunded,
+            emailNotified: false,
+            error: `Stale attempt ${runningJob.attempts} superseded`,
+          }
+        }
+
+        // Check if job was canceled concurrently while running
         if (latestBeforeCommit?.status === 'canceled') {
           const refunded = await releaseReservedCreditsSafe(
             creditOperationId,
             'job_canceled_during_execution',
           )
           if (refunded) {
-            await options.store.markCreditsRefunded(runningJob.jobId, now())
+            await options.store.markCreditsRefunded(runningJob.jobId, now(), attemptFence)
           }
           const finalCanceled =
             (await options.store.getJob<TResult>(runningJob.jobId)) ??
@@ -207,6 +233,24 @@ export function createJobRunnerWithCredits(
             creditsCommitted: false,
             creditsRefunded: refunded,
             emailNotified: false,
+          }
+        }
+
+        if (latestBeforeCommit?.status !== 'running') {
+          const refunded = await releaseReservedCreditsSafe(
+            creditOperationId,
+            `job_status_changed:${latestBeforeCommit?.status ?? 'missing'}`,
+          )
+          if (refunded) {
+            await options.store.markCreditsRefunded(runningJob.jobId, now(), attemptFence)
+          }
+          return {
+            job: (latestBeforeCommit ?? runningJob) as AsyncJobRecord<TResult>,
+            replayed: false,
+            creditsCommitted: false,
+            creditsRefunded: refunded,
+            emailNotified: false,
+            error: `Job attempt ${runningJob.attempts} is no longer running (status: ${latestBeforeCommit?.status ?? 'missing'})`,
           }
         }
 
@@ -235,6 +279,7 @@ export function createJobRunnerWithCredits(
           result,
           creditsSettled: settledAmount,
           nowMs: now(),
+          ...attemptFence,
         })
 
         // 5. Best-effort completion email hook
@@ -268,14 +313,17 @@ export function createJobRunnerWithCredits(
           ? `job_timeout:${runningJob.jobId}`
           : `job_failed:${runningJob.jobId}`
 
-        // Automatic 100% credit refund on ANY failure or timeout
+        // Automatic 100% credit refund on ANY failure or timeout (scoped to this attempt's creditOperationId)
         const refunded = await releaseReservedCreditsSafe(creditOperationId, refundReason)
 
         const latestState = await options.store.getJob(runningJob.jobId)
         let finalJob: AsyncJobRecord<TResult>
-        if (latestState?.status === 'canceled') {
+        if (!isCurrentAttemptRecord(latestState)) {
+          // Zombie attempt was already superseded by a newer attempt — never clobber or mark its credits refunded!
+          finalJob = (latestState ?? runningJob) as AsyncJobRecord<TResult>
+        } else if (latestState?.status === 'canceled') {
           if (refunded) {
-            await options.store.markCreditsRefunded(runningJob.jobId, now())
+            await options.store.markCreditsRefunded(runningJob.jobId, now(), attemptFence)
           }
           finalJob =
             (await options.store.getJob<TResult>(runningJob.jobId)) ??
@@ -286,6 +334,7 @@ export function createJobRunnerWithCredits(
             creditsRefunded: refunded,
             requeueIfRetriesLeft: runningJob.attempts < runningJob.maxAttempts,
             nowMs: now(),
+            ...attemptFence,
           })) as AsyncJobRecord<TResult>
         }
 
@@ -337,7 +386,10 @@ export function createJobRunnerWithCredits(
             `job_lease_reclaimed:${job.jobId}`,
           )
           if (ok) {
-            await options.store.markCreditsRefunded(job.jobId, nowMs)
+            await options.store.markCreditsRefunded(job.jobId, nowMs, {
+              expectedAttempts: job.attempts,
+              expectedCreditOperationId: job.creditOperationId,
+            })
             refundedJobIds.push(job.jobId)
           }
         }

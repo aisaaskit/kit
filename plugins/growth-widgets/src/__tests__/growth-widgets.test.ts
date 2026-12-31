@@ -125,37 +125,48 @@ describe('@aisaaskit/plugin-growth-widgets', () => {
     await ledger.init()
 
     const attributionEvents: ReferralAttributionEvent[] = []
+    let currentAuthReferee: { refereeAccountId: string; refereeEmail?: string | null } | null = null
+    let trustedReferralCode = ''
     const handler = createGrowthWidgetsHandler({
       store,
       creditsLedger: ledger,
       referrerCredits: 100,
       refereeCredits: 60,
+      resolveReferrer: (code) =>
+        code === trustedReferralCode
+          ? {
+              referrerId: 'acct_referrer',
+              referrerEmail: 'referrer@example.com',
+              referralCode: code,
+            }
+          : null,
+      resolveAuthenticatedReferee: () => currentAuthReferee,
       onAttributionEvent: (evt) => {
         attributionEvents.push(evt)
       },
     })
 
-    // Seed referrer on waitlist with linked accountId in metadata
+    // Seed referrer on waitlist
     const joinRes = await handler.handleWaitlist(
       new Request('https://app.example.com/waitlist', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           email: 'referrer@example.com',
-          metadata: { accountId: 'acct_referrer' },
         }),
       }),
     )
     const { referralCode } = (await joinRes.json()) as { referralCode: string }
+    trustedReferralCode = referralCode
 
     // Block self-referral by accountId
+    currentAuthReferee = { refereeAccountId: 'acct_referrer', refereeEmail: 'other@example.com' }
     const selfById = await handler.handleReferralClaim(
       new Request('https://app.example.com/referrals/claim', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           referralCode,
-          refereeAccountId: 'acct_referrer',
           trigger: 'signup',
         }),
       }),
@@ -163,14 +174,13 @@ describe('@aisaaskit/plugin-growth-widgets', () => {
     expect(selfById.status).toBe(400)
 
     // Block self-referral by email
+    currentAuthReferee = { refereeAccountId: 'acct_other', refereeEmail: 'REFERRER@example.com' }
     const selfByEmail = await handler.handleReferralClaim(
       new Request('https://app.example.com/referrals/claim', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           referralCode,
-          refereeAccountId: 'acct_other',
-          refereeEmail: 'REFERRER@example.com',
           trigger: 'signup',
         }),
       }),
@@ -178,14 +188,13 @@ describe('@aisaaskit/plugin-growth-widgets', () => {
     expect(selfByEmail.status).toBe(400)
 
     // Valid referral claim on first_purchase
+    currentAuthReferee = { refereeAccountId: 'acct_referee', refereeEmail: 'referee@example.com' }
     const claimRes = await handler.handleReferralClaim(
       new Request('https://app.example.com/referrals/claim', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           referralCode,
-          refereeAccountId: 'acct_referee',
-          refereeEmail: 'referee@example.com',
           trigger: 'first_purchase',
         }),
       }),
@@ -208,7 +217,6 @@ describe('@aisaaskit/plugin-growth-widgets', () => {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           referralCode,
-          refereeAccountId: 'acct_referee',
           trigger: 'first_purchase',
         }),
       }),
@@ -219,6 +227,162 @@ describe('@aisaaskit/plugin-growth-widgets', () => {
     expect((await ledger.getBalance('acct_referrer')).available).toBe(100)
     expect((await ledger.getBalance('acct_referee')).available).toBe(60)
     expect(attributionEvents).toHaveLength(1)
+  })
+
+  it('v0.8.1 security regressions: strips waitlist metadata poisoning, enforces fail-closed referral auth, and blocks Gmail/Outlook/Proton alias self-referrals', async () => {
+    const store = createSqliteStore()
+    await store.init()
+    const ledger = createCreditsLedger()
+    await ledger.init()
+
+    // 1. Default handler WITHOUT resolveAuthenticatedReferee fails closed (403)
+    const defaultHandler = createGrowthWidgetsHandler({
+      store,
+      creditsLedger: ledger,
+      referrerCredits: 50,
+      refereeCredits: 50,
+    })
+
+    // Attempt to poison waitlist metadata with reserved fields (accountId/account_id/role/admin)
+    const poisonedJoin = await defaultHandler.handleWaitlist(
+      new Request('https://app.example.com/waitlist', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          email: 'Alice.Smith+waitlist@gmail.com',
+          metadata: {
+            accountId: 'acct_attacker_hijack',
+            account_id: 'acct_attacker_hijack_2',
+            role: 'admin',
+            admin: true,
+            utmCohort: 'launch',
+          },
+        }),
+      }),
+    )
+    expect(poisonedJoin.status).toBe(201)
+    const { id: waitlistId, referralCode } = (await poisonedJoin.json()) as {
+      id: string
+      referralCode: string
+    }
+
+    // Stored waitlist entry must have stripped all reserved keys while keeping benign keys
+    const storedEntry = await store.getWaitlistByReferralCode(referralCode)
+    expect(storedEntry?.metadata).toEqual({ utmCohort: 'launch' })
+    expect(storedEntry?.metadata.accountId).toBeUndefined()
+    expect(storedEntry?.metadata.account_id).toBeUndefined()
+    expect(storedEntry?.metadata.role).toBeUndefined()
+    expect(storedEntry?.metadata.admin).toBeUndefined()
+
+    // Unconfigured referral claim fails closed with 403
+    const unconfiguredClaim = await defaultHandler.handleReferralClaim(
+      new Request('https://app.example.com/referrals/claim', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          referralCode,
+          refereeAccountId: 'acct_fake_farmer',
+          refereeEmail: 'fake@example.com',
+        }),
+      }),
+    )
+    expect(unconfiguredClaim.status).toBe(403)
+    expect((await ledger.getBalance('acct_attacker_hijack')).available).toBe(0)
+    expect((await ledger.getBalance('acct_fake_farmer')).available).toBe(0)
+
+    // 2. Handler with resolveAuthenticatedReferee fails closed (401) when unauthenticated
+    let authUser: { refereeAccountId: string; refereeEmail?: string | null } | null = null
+    const authedHandler = createGrowthWidgetsHandler({
+      store,
+      creditsLedger: ledger,
+      referrerCredits: 50,
+      refereeCredits: 50,
+      resolveAuthenticatedReferee: () => authUser,
+    })
+
+    const unauthRes = await authedHandler.handleReferralClaim(
+      new Request('https://app.example.com/referrals/claim', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          referralCode,
+          refereeAccountId: 'acct_spoofed',
+        }),
+      }),
+    )
+    expect(unauthRes.status).toBe(401)
+
+    // 3. Gmail dot + +alias + googlemail.com self-referral is blocked in BOTH waitlist and claim!
+    const aliasWaitlistRes = await authedHandler.handleWaitlist(
+      new Request('https://app.example.com/waitlist', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          email: 'alicesmith+alt2@googlemail.com',
+          referredByCode: referralCode,
+        }),
+      }),
+    )
+    expect(aliasWaitlistRes.status).toBe(201)
+    const aliasWaitlistJson = (await aliasWaitlistRes.json()) as Record<string, unknown>
+    expect(aliasWaitlistJson.referredByCode).toBeNull()
+
+    authUser = { refereeAccountId: 'acct_alt_alice', refereeEmail: 'a.l.i.c.e.smith+promo@googlemail.com' }
+    const gmailAliasClaim = await authedHandler.handleReferralClaim(
+      new Request('https://app.example.com/referrals/claim', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          referralCode,
+          // Even if body attempts to spoof a clean email/accountId, server auth wins
+          refereeAccountId: 'acct_spoofed_body',
+          refereeEmail: 'clean@other.org',
+        }),
+      }),
+    )
+    expect(gmailAliasClaim.status).toBe(400)
+    expect((await gmailAliasClaim.json()) as Record<string, unknown>).toMatchObject({
+      error: 'self_referral_not_allowed',
+    })
+
+    // 4. Outlook & Proton +alias self-referral blocked
+    const protonJoin = await authedHandler.handleWaitlist(
+      new Request('https://app.example.com/waitlist', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ email: 'founder+orig@proton.me' }),
+      }),
+    )
+    const { referralCode: protonCode } = (await protonJoin.json()) as { referralCode: string }
+    authUser = { refereeAccountId: 'acct_proton_alt', refereeEmail: 'founder+bonus@proton.me' }
+    const protonSelf = await authedHandler.handleReferralClaim(
+      new Request('https://app.example.com/referrals/claim', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ referralCode: protonCode }),
+      }),
+    )
+    expect(protonSelf.status).toBe(400)
+
+    // 5. Genuine third-party referee claim grants referrer credits to waitlistId (NEVER poisoned metadata.accountId!)
+    authUser = { refereeAccountId: 'acct_genuine_referee', refereeEmail: 'genuine@example.com' }
+    const genuineClaim = await authedHandler.handleReferralClaim(
+      new Request('https://app.example.com/referrals/claim', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          referralCode,
+          refereeAccountId: 'acct_spoofed_ignored',
+        }),
+      }),
+    )
+    expect(genuineClaim.status).toBe(201)
+    const genuineJson = (await genuineClaim.json()) as Record<string, unknown>
+    expect(genuineJson.referrerId).toBe(waitlistId)
+    expect(genuineJson.refereeAccountId).toBe('acct_genuine_referee')
+    expect((await ledger.getBalance('acct_attacker_hijack')).available).toBe(0)
+    expect((await ledger.getBalance(waitlistId)).available).toBe(50)
+    expect((await ledger.getBalance('acct_genuine_referee')).available).toBe(50)
   })
 
   it('persists feedback to SQL and forwards to Console ticket webhook with redirect:manual', async () => {

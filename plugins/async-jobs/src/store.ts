@@ -7,6 +7,7 @@ import {
 } from '@aisaaskit/kit/adapters'
 import type { ResumableJobState, ResumableJobStore } from '@aisaaskit/kit/jobs'
 import type {
+  AsyncJobAttemptFence,
   AsyncJobRecord,
   AsyncJobStatus,
   AsyncJobStore,
@@ -228,6 +229,47 @@ export class SqlResumableJobStore implements AsyncJobStore {
     return `${this.prefix}async_jobs`
   }
 
+  private matchesAttemptFence(
+    record: AsyncJobRecord,
+    fence?: AsyncJobAttemptFence,
+  ): boolean {
+    if (
+      fence?.expectedAttempts !== undefined &&
+      record.attempts !== Math.floor(fence.expectedAttempts)
+    ) {
+      return false
+    }
+    if (
+      fence?.expectedCreditOperationId !== undefined &&
+      record.creditOperationId !== fence.expectedCreditOperationId
+    ) {
+      return false
+    }
+    return true
+  }
+
+  private appendAttemptFence(
+    whereSql: string,
+    params: unknown[],
+    fence?: AsyncJobAttemptFence,
+  ): { whereSql: string; params: unknown[] } {
+    let sql = whereSql
+    const nextParams = [...params]
+    if (fence?.expectedAttempts !== undefined) {
+      sql += ' AND attempts = ?'
+      nextParams.push(Math.floor(fence.expectedAttempts))
+    }
+    if (fence?.expectedCreditOperationId !== undefined) {
+      if (fence.expectedCreditOperationId === null) {
+        sql += ' AND credit_operation_id IS NULL'
+      } else {
+        sql += ' AND credit_operation_id = ?'
+        nextParams.push(fence.expectedCreditOperationId)
+      }
+    }
+    return { whereSql: sql, params: nextParams }
+  }
+
   async init(): Promise<void> {
     const stmts = buildAsyncJobsSchemaStatements(this.prefix, this.dialect)
     for (const stmt of stmts) {
@@ -384,7 +426,10 @@ export class SqlResumableJobStore implements AsyncJobStore {
            lease_expires_at_ms = ?,
            credit_operation_id = ?,
            credits_reserved = ?,
+           credits_settled = NULL,
+           credits_refunded = 0,
            error_message = NULL,
+           completed_at_ms = NULL,
            started_at_ms = COALESCE(started_at_ms, ?),
            updated_at_ms = ?
        WHERE job_id = ? AND status IN ('queued', 'failed')`,
@@ -417,7 +462,7 @@ export class SqlResumableJobStore implements AsyncJobStore {
   async reportProgress(
     jobId: string,
     progress: number,
-    options: {
+    options: AsyncJobAttemptFence & {
       message?: string | null
       previewPatch?: Record<string, unknown>
       extendLeaseMs?: number
@@ -428,7 +473,7 @@ export class SqlResumableJobStore implements AsyncJobStore {
     if (!existing) {
       throw new AisaasError('NOT_FOUND', `Async job "${jobId}" not found`)
     }
-    if (existing.status !== 'running') {
+    if (existing.status !== 'running' || !this.matchesAttemptFence(existing, options)) {
       return existing
     }
 
@@ -444,6 +489,12 @@ export class SqlResumableJobStore implements AsyncJobStore {
         ? nowMs + Math.floor(options.extendLeaseMs)
         : existing.leaseExpiresAtMs
 
+    const fenced = this.appendAttemptFence(
+      `WHERE job_id = ? AND status = 'running'`,
+      [nextProgress, nextMessage, JSON.stringify(nextPreview), nextLease, nowMs, jobId],
+      options,
+    )
+
     await this.sql.run(
       `UPDATE ${this.table}
        SET progress = ?,
@@ -451,15 +502,8 @@ export class SqlResumableJobStore implements AsyncJobStore {
            preview_json = ?,
            lease_expires_at_ms = ?,
            updated_at_ms = ?
-       WHERE job_id = ? AND status = 'running'`,
-      [
-        nextProgress,
-        nextMessage,
-        JSON.stringify(nextPreview),
-        nextLease,
-        nowMs,
-        jobId,
-      ],
+       ${fenced.whereSql}`,
+      fenced.params,
     )
 
     const updated = await this.getJob(jobId)
@@ -468,13 +512,24 @@ export class SqlResumableJobStore implements AsyncJobStore {
 
   async completeJob<TResult = unknown>(
     jobId: string,
-    options: {
+    options: AsyncJobAttemptFence & {
       result: TResult
       creditsSettled?: number | null
       nowMs?: number
     },
   ): Promise<AsyncJobRecord<TResult>> {
     const nowMs = Math.floor(options.nowMs ?? Date.now())
+    const fenced = this.appendAttemptFence(
+      `WHERE job_id = ? AND status = 'running'`,
+      [
+        JSON.stringify(options.result ?? null),
+        options.creditsSettled ?? null,
+        nowMs,
+        nowMs,
+        jobId,
+      ],
+      options,
+    )
     await this.sql.run(
       `UPDATE ${this.table}
        SET status = 'completed',
@@ -485,14 +540,8 @@ export class SqlResumableJobStore implements AsyncJobStore {
            credits_settled = COALESCE(?, credits_settled),
            completed_at_ms = ?,
            updated_at_ms = ?
-       WHERE job_id = ? AND status = 'running'`,
-      [
-        JSON.stringify(options.result ?? null),
-        options.creditsSettled ?? null,
-        nowMs,
-        nowMs,
-        jobId,
-      ],
+       ${fenced.whereSql}`,
+      fenced.params,
     )
     const updated = await this.getJob<TResult>(jobId)
     if (!updated) {
@@ -503,7 +552,7 @@ export class SqlResumableJobStore implements AsyncJobStore {
 
   async failJob(
     jobId: string,
-    options: {
+    options: AsyncJobAttemptFence & {
       error: string
       creditsRefunded?: boolean
       requeueIfRetriesLeft?: boolean
@@ -514,7 +563,11 @@ export class SqlResumableJobStore implements AsyncJobStore {
     if (!existing) {
       throw new AisaasError('NOT_FOUND', `Async job "${jobId}" not found`)
     }
-    if (existing.status === 'completed' || existing.status === 'canceled') {
+    if (
+      existing.status === 'completed' ||
+      existing.status === 'canceled' ||
+      !this.matchesAttemptFence(existing, options)
+    ) {
       return existing
     }
 
@@ -524,15 +577,8 @@ export class SqlResumableJobStore implements AsyncJobStore {
     const nextStatus: AsyncJobStatus = shouldRequeue ? 'queued' : 'failed'
     const refundedInt = options.creditsRefunded ? 1 : existing.creditsRefunded ? 1 : 0
 
-    await this.sql.run(
-      `UPDATE ${this.table}
-       SET status = ?,
-           error_message = ?,
-           lease_expires_at_ms = NULL,
-           credits_refunded = ?,
-           completed_at_ms = ?,
-           updated_at_ms = ?
-       WHERE job_id = ? AND status NOT IN ('completed', 'canceled')`,
+    const fenced = this.appendAttemptFence(
+      `WHERE job_id = ? AND status NOT IN ('completed', 'canceled')`,
       [
         nextStatus,
         options.error.slice(0, 2000),
@@ -541,6 +587,19 @@ export class SqlResumableJobStore implements AsyncJobStore {
         nowMs,
         jobId,
       ],
+      options,
+    )
+
+    await this.sql.run(
+      `UPDATE ${this.table}
+       SET status = ?,
+           error_message = ?,
+           lease_expires_at_ms = NULL,
+           credits_refunded = ?,
+           completed_at_ms = ?,
+           updated_at_ms = ?
+       ${fenced.whereSql}`,
+      fenced.params,
     )
 
     const updated = await this.getJob(jobId)
@@ -588,13 +647,22 @@ export class SqlResumableJobStore implements AsyncJobStore {
     return updated
   }
 
-  async markCreditsRefunded(jobId: string, nowMs = Date.now()): Promise<void> {
+  async markCreditsRefunded(
+    jobId: string,
+    nowMs = Date.now(),
+    fence?: AsyncJobAttemptFence,
+  ): Promise<void> {
+    const fenced = this.appendAttemptFence(
+      `WHERE job_id = ?`,
+      [Math.floor(nowMs), jobId],
+      fence,
+    )
     await this.sql.run(
       `UPDATE ${this.table}
        SET credits_refunded = 1,
            updated_at_ms = ?
-       WHERE job_id = ?`,
-      [Math.floor(nowMs), jobId],
+       ${fenced.whereSql}`,
+      fenced.params,
     )
   }
 

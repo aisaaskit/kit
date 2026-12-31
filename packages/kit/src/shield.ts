@@ -732,11 +732,12 @@ function createSqlTrialPersistence(
           [identityKey, state.consumed, state.linkedUserId ?? null, state.updatedAtMs],
         )
       } else {
+        const maxFn = dialect === 'sqlite' ? 'MAX' : 'GREATEST'
         await adapter.run(
           `INSERT INTO ${table} (identity_key, consumed, linked_user_id, updated_at_ms)
            VALUES (?, ?, ?, ?)
            ON CONFLICT(identity_key) DO UPDATE SET
-             consumed = MAX(${table}.consumed, excluded.consumed),
+             consumed = ${maxFn}(${table}.consumed, excluded.consumed),
              linked_user_id = COALESCE(excluded.linked_user_id, ${table}.linked_user_id),
              updated_at_ms = excluded.updated_at_ms`,
           [identityKey, state.consumed, state.linkedUserId ?? null, state.updatedAtMs],

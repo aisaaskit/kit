@@ -280,6 +280,91 @@ describe('@aisaaskit/kit/ai-meter', () => {
         limitUsd: 1.5,
       })
     })
+
+    it('v0.8.1 regressions: uses GREATEST(...) on PostgreSQL, prevents concurrent double-release via SQL CAS, and enforces atomic SQL checkAndReserve under concurrency', async () => {
+      // 1. PostgreSQL dialect SQL uses GREATEST(...) instead of 2-arg MAX(...)
+      const pgExecuted: string[] = []
+      const pgAdapter = {
+        dialect: 'postgres' as const,
+        async query<T = Record<string, unknown>>() {
+          return [] as T[]
+        },
+        async first<T = Record<string, unknown>>() {
+          return null as T | null
+        },
+        async run(sql: string) {
+          pgExecuted.push(sql)
+          return { changes: 1 }
+        },
+        async batch(stmts: readonly { sql: string; params?: readonly unknown[] }[]) {
+          for (const s of stmts) pgExecuted.push(s.sql)
+          return stmts.map(() => ({ changes: 1 }))
+        },
+      }
+      const pgBreaker = new DistributedCostBreaker({
+        db: pgAdapter,
+        globalDailyCapUsd: 10,
+        now: () => new Date('2026-12-31T14:00:00.000Z'),
+      })
+      await pgBreaker.recordCost({ actorId: 'user:pg', costUsd: 0.5 })
+      await pgBreaker.checkAndReserve({ actorId: 'user:pg', estimatedCostUsd: 0.2 })
+      const deltaSqls = pgExecuted.filter((s) => s.includes('spend_usd =') && s.includes('spend_usd + ?'))
+      expect(deltaSqls.length).toBeGreaterThan(0)
+      for (const s of deltaSqls) {
+        expect(s).toContain('GREATEST(0,')
+        expect(s).not.toMatch(/\bMAX\s*\(/i)
+      }
+
+      // 2. Concurrent releaseReservation on SQLite/D1 only refunds ONCE (atomic CAS changes === 1)
+      d1Setup = await createMockD1()
+      const adapter = createCloudflareD1Adapter(d1Setup.d1)
+      const breaker = new DistributedCostBreaker({
+        db: adapter,
+        globalDailyCapUsd: 1.0,
+        userDailyCapUsd: 1.0,
+        now: () => new Date('2026-12-31T14:00:00.000Z'),
+      })
+      await breaker.init()
+
+      // Seed $0.40 existing spend + $0.30 reservation => total $0.70
+      await breaker.recordCost({ actorId: 'user:cas', costUsd: 0.4, dedupKey: 'seed-1' })
+      const resv = await breaker.checkAndReserve({
+        actorId: 'user:cas',
+        estimatedCostUsd: 0.3,
+        reservationId: 'res_cas_1',
+      })
+      expect((await breaker.getSpend({ actorId: 'user:cas' })).globalDailyUsd).toBeCloseTo(0.7, 6)
+
+      // Fire 5 concurrent release calls on the same reservationId
+      const releases = await Promise.all([
+        resv.release(),
+        resv.release(),
+        resv.release(),
+        breaker.releaseReservation('res_cas_1'),
+        breaker.releaseReservation('res_cas_1'),
+      ])
+      expect(releases.filter((r) => r.released)).toHaveLength(1)
+      expect(releases.filter((r) => !r.released)).toHaveLength(4)
+      // Spend must drop from $0.70 -> $0.40 (refunded ONCE, NOT double-decremented to $0.10 or $0.00!)
+      const afterRelease = await breaker.getSpend({ actorId: 'user:cas' })
+      expect(afterRelease.globalDailyUsd).toBeCloseTo(0.4, 6)
+      expect(afterRelease.userDailyUsd).toBeCloseTo(0.4, 6)
+
+      // 3. Concurrent checkAndReserve racing against remaining $0.60 budget ($0.40 each -> max 1 succeeds!)
+      const raceResults = await Promise.allSettled([
+        breaker.checkAndReserve({ actorId: 'user:cas', estimatedCostUsd: 0.4, reservationId: 'race_1' }),
+        breaker.checkAndReserve({ actorId: 'user:cas', estimatedCostUsd: 0.4, reservationId: 'race_2' }),
+        breaker.checkAndReserve({ actorId: 'user:cas', estimatedCostUsd: 0.4, reservationId: 'race_3' }),
+      ])
+      const fulfilled = raceResults.filter((r) => r.status === 'fulfilled')
+      const rejected = raceResults.filter((r) => r.status === 'rejected') as PromiseRejectedResult[]
+      expect(fulfilled).toHaveLength(1)
+      expect(rejected).toHaveLength(2)
+      for (const r of rejected) {
+        expect(isBudgetExceededError(r.reason)).toBe(true)
+      }
+      expect((await breaker.getSpend({ actorId: 'user:cas' })).globalDailyUsd).toBeCloseTo(0.8, 6)
+    })
   })
 
   describe('wrapOpenAIClient', () => {

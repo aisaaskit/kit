@@ -33,6 +33,7 @@ export type {
   GrowthWidgetsStore,
   SqlGrowthWidgetsStoreOptions,
   ResolvedReferrer,
+  AuthenticatedReferee,
   ReferralCreditGrantInput,
   ReferralAttributionEvent,
   ConsoleTicketWebhookConfig,

@@ -927,7 +927,7 @@ describe('ops audit fixes 1227', () => {
       mkdirSync(join(verRepo, 'packages', 'extra-sdk'), { recursive: true })
       writeFileSync(
         join(verRepo, 'packages', 'extra-sdk', 'package.json'),
-        JSON.stringify({ name: '@aisaaskit/extra-sdk', version: '0.8.0' }),
+        JSON.stringify({ name: '@aisaaskit/extra-sdk', version: '0.8.1' }),
       )
       mkdirSync(join(verRepo, 'templates', 'saas-starter'), { recursive: true })
       writeFileSync(

@@ -514,6 +514,18 @@ export function createApiKeyStore(
       throw new AisaasError('NOT_FOUND', `API key "${keyId}" not found`)
     }
     const nowMs = rotateOpts.nowMs ?? now()
+    if (existing.revokedAtMs !== null) {
+      throw new AisaasError('VALIDATION_ERROR', `Cannot rotate revoked API key "${keyId}"`, {
+        status: 400,
+        details: { reason: 'revoked', keyId: existing.id },
+      })
+    }
+    if (existing.expiresAtMs !== null && existing.expiresAtMs <= nowMs) {
+      throw new AisaasError('VALIDATION_ERROR', `Cannot rotate expired API key "${keyId}"`, {
+        status: 400,
+        details: { reason: 'expired', keyId: existing.id },
+      })
+    }
     const inferredEnv: ApiKeyEnvironment =
       rotateOpts.environment ??
       (existing.keyPrefix.startsWith('sk_test_') ? 'test' : 'live')
@@ -940,12 +952,14 @@ export function createApiKeyMeteredMiddleware(
       return withAppendedHeaders(response, headersToAdd)
     }
 
-    // Metered credits path via atomic withCreditReservation
+    // Metered credits path via atomic withCreditReservation.
+    // Namespace operationId by accountId to isolate Idempotency-Key across tenants.
+    const scopedOperationId = `${apiKey.accountId}:${operationId}`
     try {
       const metered = await withCreditReservation<Response>(
         opts.ledger,
         {
-          operationId,
+          operationId: scopedOperationId,
           accountId: apiKey.accountId,
           feature: opts.feature,
           amount: creditCost,
@@ -1065,6 +1079,44 @@ export function createApiKeyMeteredMiddleware(
           {
             required: creditCost,
             available: balance.available,
+          },
+        )
+      }
+
+      // 2b. Idempotency conflict -> return structured 409 without falsely reporting refundedCredits
+      if (code === 'IDEMPOTENCY_CONFLICT' || code === 'idempotency_conflict') {
+        const balance = await opts.ledger.getBalance(apiKey.accountId, now())
+        await emitUsage({
+          channel: 'api',
+          accountId: apiKey.accountId,
+          keyId: apiKey.id,
+          keyPrefix: apiKey.keyPrefix,
+          feature: opts.feature,
+          operationId,
+          status: 409,
+          ok: false,
+          reservedCredits: 0,
+          settledCredits: 0,
+          refundedCredits: 0,
+          creditsRemaining: balance.available,
+          rateLimitLimit,
+          rateLimitRemaining,
+          latencyMs: Math.max(0, now() - startedAt),
+          errorCode: 'idempotency_conflict',
+        })
+        return jsonErrorResponse(
+          409,
+          'idempotency_conflict',
+          err instanceof Error && err.message
+            ? err.message
+            : 'Idempotency key conflict: operation already exists with different parameters',
+          {
+            'X-RateLimit-Limit': String(rateLimitLimit),
+            'X-RateLimit-Remaining': String(rateLimitRemaining),
+            'X-Credits-Remaining': String(balance.available),
+          },
+          {
+            operation_id: operationId,
           },
         )
       }

@@ -1,6 +1,6 @@
 {
   "name": "@aisaaskit/plugin-patrol",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "Autonomous L1-L4 closed-loop patrol orchestrator, 2PC release daemon, and CLI plugin for AISaaS Kit",
   "type": "module",
   "bin": {

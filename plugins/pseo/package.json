@@ -1,6 +1,6 @@
 {
   "name": "@aisaaskit/plugin-pseo",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "Declarative Programmatic SEO & GEO manifest validator, artifact generator (Sitemap XML, llms.txt, JSON-LD, Astro/MDX), and CLI plugin for AISaaS Kit",
   "type": "module",
   "sideEffects": false,

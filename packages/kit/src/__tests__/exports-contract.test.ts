@@ -35,7 +35,7 @@ describe('@aisaaskit/kit subpath exports & packaging contract', () => {
 
   it('declares clean v0.4.0 SaaS-only subpaths (including ./credits, ./email, ./ssrf) and omits all 7 @aisaaskit/agent subpaths', () => {
     expect(pkg.name).toBe('@aisaaskit/kit')
-    expect(pkg.version).toBe('0.8.0')
+    expect(pkg.version).toBe('0.8.1')
     expect(pkg.files).toContain('dist')
     expect(pkg.exports['./credits']).toEqual({
       types: './dist/credits.d.ts',

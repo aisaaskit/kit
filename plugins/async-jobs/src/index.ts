@@ -17,6 +17,7 @@ export type {
   ReclaimTimedOutResult,
   ListAsyncJobsOptions,
   SqlResumableJobStoreOptions,
+  AsyncJobAttemptFence,
   AsyncJobStore,
   AsyncJobCreditsAdapter,
   JobCompletionEmailPayload,

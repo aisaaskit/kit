@@ -68,6 +68,13 @@ export interface SqlResumableJobStoreOptions {
   defaultMaxAttempts?: number
 }
 
+export interface AsyncJobAttemptFence {
+  /** Guard mutation to only succeed when `attempts = expectedAttempts`. */
+  expectedAttempts?: number
+  /** Guard mutation to only succeed when `credit_operation_id = expectedCreditOperationId`. */
+  expectedCreditOperationId?: string | null
+}
+
 export interface AsyncJobStore {
   init(): Promise<void>
   enqueueJob<TResult = unknown>(input: EnqueueAsyncJobInput): Promise<EnqueueAsyncJobResult<TResult>>
@@ -87,7 +94,7 @@ export interface AsyncJobStore {
   reportProgress(
     jobId: string,
     progress: number,
-    options?: {
+    options?: AsyncJobAttemptFence & {
       message?: string | null
       previewPatch?: Record<string, unknown>
       extendLeaseMs?: number
@@ -96,7 +103,7 @@ export interface AsyncJobStore {
   ): Promise<AsyncJobRecord>
   completeJob<TResult = unknown>(
     jobId: string,
-    options: {
+    options: AsyncJobAttemptFence & {
       result: TResult
       creditsSettled?: number | null
       nowMs?: number
@@ -104,7 +111,7 @@ export interface AsyncJobStore {
   ): Promise<AsyncJobRecord<TResult>>
   failJob(
     jobId: string,
-    options: {
+    options: AsyncJobAttemptFence & {
       error: string
       creditsRefunded?: boolean
       requeueIfRetriesLeft?: boolean
@@ -119,7 +126,11 @@ export interface AsyncJobStore {
       nowMs?: number
     },
   ): Promise<AsyncJobRecord>
-  markCreditsRefunded(jobId: string, nowMs?: number): Promise<void>
+  markCreditsRefunded(
+    jobId: string,
+    nowMs?: number,
+    fence?: AsyncJobAttemptFence,
+  ): Promise<void>
   reclaimTimedOutJobs(nowMs?: number): Promise<ReclaimTimedOutResult>
   listJobs(options?: ListAsyncJobsOptions): Promise<AsyncJobRecord[]>
 }

@@ -9,7 +9,9 @@ import { execute as executePatrol } from '../entry.mjs'
 import {
   AgentRegistry,
   buildAgentsSnapshotFromYaml,
+  buildHostingSnippets,
   loadDashboardConfig,
+  normalizeRunnerIdInput,
   OrchestratorStore,
   parseDaemonCliArgs,
   probePatrolEnvironment,
@@ -117,7 +119,7 @@ describe('patrol init wizard & external developer DX fixes', () => {
 
     // Hosting snippets and next commands never hardcode /root
     expect(res.next_commands.some((c) => c.includes(`aisaaskit patrol daemon`) && c.includes(`--config ${expectedConfigPath}`))).toBe(true)
-    expect(res.hosting_snippets.systemd_unit).toContain(`--config ${expectedConfigPath}`)
+    expect(res.hosting_snippets.systemd_unit).toContain(`--config "${expectedConfigPath}"`)
     expect(res.hosting_snippets.systemd_unit).not.toContain('/root')
     expect(res.hosting_snippets.docker_compose).toContain('.claude:/home/runner/.claude:ro')
     expect(res.hosting_snippets.docker_compose).not.toContain('/root')
@@ -404,5 +406,38 @@ describe('patrol init wizard & external developer DX fixes', () => {
       worktreeRoot: '/tmp',
     })
     expect(yaml).not.toContain('/root')
+  })
+
+  it('8. v0.8.1 P2 hardening: validates --runner-id against ^[a-zA-Z0-9._-]{1,64}$ and quotes systemd ExecStart --config path', async () => {
+    expect(normalizeRunnerIdInput('runner_prod-01.eu')).toBe('runner_prod-01.eu')
+    expect(() => normalizeRunnerIdInput('bad; rm -rf /')).toThrow(/Invalid --runner-id/)
+    expect(() => normalizeRunnerIdInput('bad\nnewline')).toThrow(/Invalid --runner-id/)
+    expect(() => normalizeRunnerIdInput('$(whoami)')).toThrow(/Invalid --runner-id/)
+    expect(() => normalizeRunnerIdInput('a'.repeat(65))).toThrow(/Invalid --runner-id/)
+
+    const fakeHome = makeTempDir('patrol-runnerid-')
+    await expect(
+      runPatrolInit({
+        envVars: { HOME: fakeHome },
+        yes: true,
+        dryRun: true,
+        skipPing: true,
+        runnerId: 'evil; echo pwned',
+        binaryExistsFn: (bin) => bin === 'claude' || bin === 'git' || bin === 'node',
+        nodeVersion: 'v22.14.0',
+      }),
+    ).rejects.toThrow(/Invalid --runner-id/)
+
+    const snippets = buildHostingSnippets({
+      configPath: '/Users/Jane Doe/.config/aisaas/agents.yaml',
+      harness: 'claude',
+      autonomy: 'A2',
+      env: 'production',
+      runnerId: 'runner_mac.01',
+    })
+    expect(snippets.systemd_unit).toContain(
+      '--config "/Users/Jane Doe/.config/aisaas/agents.yaml"',
+    )
+    expect(snippets.systemd_unit).toContain('--runner-id runner_mac.01')
   })
 })

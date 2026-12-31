@@ -271,4 +271,192 @@ describe('@aisaaskit/plugin-async-jobs', () => {
     expect(missingText).toContain('event: error')
     expect(missingText).toContain('job_not_found')
   })
+
+  it('v0.8.1 regressions: resets credits_refunded on Attempt 2+ retry for full refund on cancel/timeout and fences out zombie Attempt 1', async () => {
+    const store = createSqliteJobStore()
+    await store.init()
+    const ledger = createCreditsLedger()
+    await ledger.init()
+    await ledger.grant({ accountId: 'acct_retry', amount: 100, source: 'topup' })
+
+    let clock = 1_700_000_000_000
+    const runner = createJobRunnerWithCredits({
+      store,
+      credits: ledger,
+      now: () => clock,
+    })
+
+    // 1. Attempt 1 fails & refunds -> job is requeued with creditsRefunded=true
+    const attempt1Fail = await runner.runJob({
+      jobType: 'retryable_render',
+      accountId: 'acct_retry',
+      idempotencyKey: 'retry-refund-1',
+      creditsCost: 25,
+      maxAttempts: 3,
+      timeoutMs: 5_000,
+      run: async () => {
+        throw new Error('transient_network_error')
+      },
+    })
+    expect(attempt1Fail.job.status).toBe('queued')
+    expect(attempt1Fail.job.attempts).toBe(1)
+    expect(attempt1Fail.job.creditsRefunded).toBe(true)
+    expect((await ledger.getBalance('acct_retry')).available).toBe(100)
+
+    // 2. Attempt 2 starts (must reset creditsRefunded=false, creditsSettled=null), then times out & is reclaimed -> full refund!
+    const op2 = `asyncjob:${attempt1Fail.job.jobId}:attempt:2`
+    await ledger.reserve({
+      operationId: op2,
+      accountId: 'acct_retry',
+      feature: 'retryable_render',
+      amount: 25,
+    })
+    const started2 = await store.startJob(attempt1Fail.job.jobId, {
+      timeoutMs: 5_000,
+      creditOperationId: op2,
+      creditsReserved: 25,
+      nowMs: clock,
+    })
+    expect(started2.attempts).toBe(2)
+    expect(started2.creditsRefunded).toBe(false)
+    expect(started2.creditsSettled).toBeNull()
+    expect((await ledger.getBalance('acct_retry')).available).toBe(75)
+
+    // Reclaim Attempt 2 after timeout -> MUST refund Attempt 2's 25 credits!
+    clock += 10_000
+    const reclaimed2 = await runner.reclaimTimedOutAndRefund(clock)
+    expect(reclaimed2.requeued).toHaveLength(1)
+    expect(reclaimed2.refundedJobIds).toContain(attempt1Fail.job.jobId)
+    expect((await ledger.getBalance('acct_retry')).available).toBe(100)
+
+    // Attempt 3 starts and is canceled via cancelAndRefund -> MUST also refund Attempt 3's 25 credits!
+    const op3 = `asyncjob:${attempt1Fail.job.jobId}:attempt:3`
+    await ledger.reserve({
+      operationId: op3,
+      accountId: 'acct_retry',
+      feature: 'retryable_render',
+      amount: 25,
+    })
+    const started3 = await store.startJob(attempt1Fail.job.jobId, {
+      timeoutMs: 5_000,
+      creditOperationId: op3,
+      creditsReserved: 25,
+      nowMs: clock,
+    })
+    expect(started3.creditsRefunded).toBe(false)
+    expect((await ledger.getBalance('acct_retry')).available).toBe(75)
+
+    const canceled3 = await runner.cancelAndRefund(attempt1Fail.job.jobId, 'user_aborted')
+    expect(canceled3.status).toBe('canceled')
+    expect(canceled3.creditsRefunded).toBe(true)
+    expect((await ledger.getBalance('acct_retry')).available).toBe(100)
+
+    // 3. Zombie Attempt 1 fencing: Attempt 1 stalls, lease is reclaimed, Attempt 2 starts;
+    //    Zombie Attempt 1 wakes up (progress + completion OR error) and MUST NOT clobber Attempt 2!
+    let releaseZombieAttempt1!: (value: { zombie: true }) => void
+    const zombiePromise = new Promise<{ zombie: true }>((resolve) => {
+      releaseZombieAttempt1 = resolve
+    })
+    let zombieAttempt1UpdateProgress!: (p: number, m?: string) => Promise<void>
+    let attempt1StartedResolve!: () => void
+    const attempt1Started = new Promise<void>((r) => {
+      attempt1StartedResolve = r
+    })
+
+    const emailSpy = vi.fn()
+    const fencedRunner = createJobRunnerWithCredits({
+      store,
+      credits: ledger,
+      onCompleteEmail: emailSpy,
+      now: () => clock,
+    })
+
+    const attempt1RunPromise = fencedRunner.runJob({
+      jobType: 'zombie_test',
+      accountId: 'acct_retry',
+      idempotencyKey: 'zombie-fence-1',
+      creditsCost: 20,
+      maxAttempts: 2,
+      timeoutMs: 60_000,
+      run: async (ctx) => {
+        zombieAttempt1UpdateProgress = ctx.updateProgress
+        attempt1StartedResolve()
+        return zombiePromise
+      },
+    })
+
+    await attempt1Started
+    const jobAfterStart1 = (await store.getJobByIdempotencyKey('zombie-fence-1'))!
+    expect(jobAfterStart1.attempts).toBe(1)
+    expect((await ledger.getBalance('acct_retry')).available).toBe(80)
+
+    // Reclaim Attempt 1's expired lease and start Attempt 2 concurrently
+    clock += 120_000
+    const reclaimedZombie = await fencedRunner.reclaimTimedOutAndRefund(clock)
+    expect(reclaimedZombie.requeued).toHaveLength(1)
+    expect((await ledger.getBalance('acct_retry')).available).toBe(100)
+
+    let releaseAttempt2!: (value: { winner: 2 }) => void
+    const attempt2Promise = new Promise<{ winner: 2 }>((resolve) => {
+      releaseAttempt2 = resolve
+    })
+    let attempt2StartedResolve!: () => void
+    const attempt2Started = new Promise<void>((r) => {
+      attempt2StartedResolve = r
+    })
+
+    const attempt2RunPromise = fencedRunner.runJob({
+      jobType: 'zombie_test',
+      accountId: 'acct_retry',
+      idempotencyKey: 'zombie-fence-1',
+      creditsCost: 20,
+      maxAttempts: 2,
+      timeoutMs: 60_000,
+      run: async (ctx) => {
+        await ctx.updateProgress(55, 'Attempt 2 active')
+        attempt2StartedResolve()
+        return attempt2Promise
+      },
+    })
+
+    await attempt2Started
+
+    // Zombie Attempt 1 tries to report progress and complete — MUST be fenced out!
+    await zombieAttempt1UpdateProgress(99, 'Zombie progress overwrite')
+    const stateAfterZombieProgress = (await store.getJob(jobAfterStart1.jobId))!
+    expect(stateAfterZombieProgress.attempts).toBe(2)
+    expect(stateAfterZombieProgress.progress).toBe(55)
+    expect(stateAfterZombieProgress.progressMessage).toBe('Attempt 2 active')
+
+    // Direct store-level fence check: zombie Attempt 1 calling failJob/completeJob is a no-op
+    await store.failJob(jobAfterStart1.jobId, {
+      error: 'zombie_attempt_1_error',
+      creditsRefunded: true,
+      expectedAttempts: 1,
+    })
+    const stateAfterZombieFail = (await store.getJob(jobAfterStart1.jobId))!
+    expect(stateAfterZombieFail.status).toBe('running')
+    expect(stateAfterZombieFail.attempts).toBe(2)
+    expect(stateAfterZombieFail.creditsRefunded).toBe(false)
+
+    // Zombie Attempt 1 resolves its handler -> runner sees stale attempt, does NOT commit or overwrite Attempt 2!
+    releaseZombieAttempt1({ zombie: true })
+    const zombieResult = await attempt1RunPromise
+    expect(zombieResult.creditsCommitted).toBe(false)
+    expect(zombieResult.emailNotified).toBe(false)
+    expect(emailSpy).not.toHaveBeenCalled()
+
+    const stateStillAttempt2 = (await store.getJob(jobAfterStart1.jobId))!
+    expect(stateStillAttempt2.status).toBe('running')
+    expect(stateStillAttempt2.attempts).toBe(2)
+
+    // Attempt 2 completes cleanly and settles 20 credits once
+    releaseAttempt2({ winner: 2 })
+    const attempt2Result = await attempt2RunPromise
+    expect(attempt2Result.creditsCommitted).toBe(true)
+    expect(attempt2Result.job.status).toBe('completed')
+    expect(attempt2Result.job.result).toEqual({ winner: 2 })
+    expect(emailSpy).toHaveBeenCalledTimes(1)
+    expect((await ledger.getBalance('acct_retry')).available).toBe(80)
+  })
 })

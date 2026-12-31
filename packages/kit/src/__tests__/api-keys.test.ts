@@ -285,4 +285,100 @@ describe('Customer API Keys & Metered Gateway (api-keys.ts)', () => {
     // Balance only deducted twice (21 - 6 = 15), NOT on the 429 call
     expect((await ledger.getBalance('acct_api', nowMs)).available).toBe(15)
   })
+
+  it('v0.8.1 regressions: namespaces Idempotency-Key per tenant, returns structured 409 on IDEMPOTENCY_CONFLICT without false refundedCredits, and rejects rotating revoked/expired keys', async () => {
+    let nowMs = 1_700_000_000_000
+    const { store } = createTestSqliteStore(() => nowMs)
+    await store.init()
+
+    const ledger = createCreditsLedger(new InMemoryCreditsLedgerStore(), { now: () => nowMs })
+    await ledger.grant({ grantId: 'g_a', accountId: 'acct_tenant_a', source: 'topup', amount: 20, nowMs })
+    await ledger.grant({ grantId: 'g_b', accountId: 'acct_tenant_b', source: 'topup', amount: 20, nowMs })
+
+    const keyA = await store.createKey({ accountId: 'acct_tenant_a', scopes: ['ai:run'], rateLimitRpm: 30 })
+    const keyB = await store.createKey({ accountId: 'acct_tenant_b', scopes: ['ai:run'], rateLimitRpm: 30 })
+
+    const usageEvents: ApiKeyMeteredUsageEvent[] = []
+    let dynamicCost = 4
+    const metered = createApiKeyMeteredMiddleware({
+      store,
+      ledger,
+      feature: 'ai.run',
+      requiredScopes: ['ai:run'],
+      creditCost: () => dynamicCost,
+      now: () => nowMs,
+      onUsage: (evt) => {
+        usageEvents.push(evt)
+      },
+    })
+
+    // 1. Cross-tenant Idempotency-Key isolation: both tenants use the exact same key without collision
+    const resA = await metered(
+      new Request('https://api.example.com/v1/run', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${keyA.plaintextKey}`, 'idempotency-key': 'shared-idem-1' },
+      }),
+      async () => new Response('ok-a', { status: 200 }),
+    )
+    expect(resA.status).toBe(200)
+
+    const resB = await metered(
+      new Request('https://api.example.com/v1/run', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${keyB.plaintextKey}`, 'idempotency-key': 'shared-idem-1' },
+      }),
+      async () => new Response('ok-b', { status: 200 }),
+    )
+    expect(resB.status).toBe(200)
+    expect((await ledger.getBalance('acct_tenant_a', nowMs)).available).toBe(16)
+    expect((await ledger.getBalance('acct_tenant_b', nowMs)).available).toBe(16)
+
+    // 2. Same-tenant Idempotency-Key reuse with conflicting parameters -> structured 409 and refundedCredits=0
+    dynamicCost = 7
+    const conflictRes = await metered(
+      new Request('https://api.example.com/v1/run', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${keyA.plaintextKey}`, 'idempotency-key': 'shared-idem-1' },
+      }),
+      async () => new Response('should-not-run', { status: 200 }),
+    )
+    expect(conflictRes.status).toBe(409)
+    const conflictJson = (await conflictRes.json()) as { error: { code: string; operation_id: string } }
+    expect(conflictJson.error.code).toBe('idempotency_conflict')
+    expect(conflictJson.error.operation_id).toBe('shared-idem-1')
+    expect(conflictRes.headers.get('X-Credits-Remaining')).toBe('16')
+    const conflictUsage = usageEvents[usageEvents.length - 1]
+    expect(conflictUsage).toMatchObject({
+      status: 409,
+      ok: false,
+      reservedCredits: 0,
+      settledCredits: 0,
+      refundedCredits: 0,
+      errorCode: 'idempotency_conflict',
+    })
+    expect((await ledger.getBalance('acct_tenant_a', nowMs)).available).toBe(16)
+
+    // 3. rotateKey rejects revoked keys
+    await store.revokeKey(keyA.key.id, { accountId: 'acct_tenant_a', nowMs })
+    await expect(
+      store.rotateKey(keyA.key.id, { accountId: 'acct_tenant_a', nowMs }),
+    ).rejects.toMatchObject({
+      code: 'VALIDATION_ERROR',
+      details: { reason: 'revoked' },
+    })
+
+    // 4. rotateKey rejects expired keys
+    const expKey = await store.createKey({
+      accountId: 'acct_tenant_b',
+      scopes: ['ai:run'],
+      expiresAtMs: nowMs + 1_000,
+    })
+    nowMs += 2_000
+    await expect(
+      store.rotateKey(expKey.key.id, { accountId: 'acct_tenant_b', nowMs }),
+    ).rejects.toMatchObject({
+      code: 'VALIDATION_ERROR',
+      details: { reason: 'expired' },
+    })
+  })
 })

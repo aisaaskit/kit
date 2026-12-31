@@ -151,6 +151,8 @@ export function resolveDefaultAgentsConfigPath(envVars: NodeJS.ProcessEnv = proc
   return join(resolvePatrolInitHomeDir(envVars), '.config', 'aisaas', 'agents.yaml')
 }
 
+export const RUNNER_ID_PATTERN = /^[a-zA-Z0-9._-]{1,64}$/
+
 export function buildDefaultRunnerId(hostName: string = hostname()): string {
   const cleaned = hostName
     .trim()
@@ -159,6 +161,22 @@ export function buildDefaultRunnerId(hostName: string = hostname()): string {
     .replace(/^-+|-+$/g, '')
     .slice(0, 24)
   return `patrol-${cleaned || 'local'}`
+}
+
+export function normalizeRunnerIdInput(
+  raw: string | undefined,
+  fallbackHostName: string = hostname(),
+): string {
+  if (raw === undefined || !raw.trim()) {
+    return buildDefaultRunnerId(fallbackHostName)
+  }
+  const trimmed = raw.trim()
+  if (!RUNNER_ID_PATTERN.test(trimmed)) {
+    throw new Error(
+      `Invalid --runner-id '${raw}'. Must match /^[a-zA-Z0-9._-]{1,64}$/ (alphanumeric, '.', '_', '-' only, max 64 chars).`,
+    )
+  }
+  return trimmed
 }
 
 function isNodeVersionSupported(rawVersion: string): boolean {
@@ -355,8 +373,9 @@ export function renderAgentsYaml(params: {
   host?: string
   worktreeRoot?: string
 }): string {
+  const runnerId = normalizeRunnerIdInput(params.runnerId)
   const model = defaultModelForHarness(params.harness)
-  const quotaGroupId = `qg-${params.runnerId}`
+  const quotaGroupId = `qg-${runnerId}`
   const agentId = `${params.harness}-worker-1`
   const host = (params.host ?? hostname()).trim() || 'localhost'
   const worktreeRoot = params.worktreeRoot ?? resolveWritableWorktreeBaseDir()
@@ -376,7 +395,7 @@ export function renderAgentsYaml(params: {
     })`,
     '# Docs: https://aisaaskit.app/docs/patrol',
     '',
-    `runner_id: ${params.runnerId}`,
+    `runner_id: ${runnerId}`,
     `host: ${host}`,
     'runtime: workspace-cli',
     `worktree_root: ${worktreeRoot}`,
@@ -464,6 +483,8 @@ export function buildHostingSnippets(params: {
   env: TargetEnv
   runnerId: string
 }): PatrolHostingSnippets {
+  const runnerId = normalizeRunnerIdInput(params.runnerId)
+  const quotedConfigPath = params.configPath.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
   const systemdUnit = [
     '# Save as ~/.config/systemd/user/aisaaskit-patrol.service',
     '# Then run: systemctl --user daemon-reload && systemctl --user enable --now aisaaskit-patrol',
@@ -474,7 +495,7 @@ export function buildHostingSnippets(params: {
     '',
     '[Service]',
     'Type=simple',
-    `ExecStart=/usr/bin/env aisaaskit patrol daemon --env ${params.env} --config ${params.configPath} --executor ${params.harness} --autonomy ${params.autonomy} --delivery-mode pull_request --runner-id ${params.runnerId} --interval 60`,
+    `ExecStart=/usr/bin/env aisaaskit patrol daemon --env ${params.env} --config "${quotedConfigPath}" --executor ${params.harness} --autonomy ${params.autonomy} --delivery-mode pull_request --runner-id ${runnerId} --interval 60`,
     'Restart=on-failure',
     'RestartSec=15',
     'Environment=NODE_ENV=production',
@@ -507,7 +528,7 @@ export function buildHostingSnippets(params: {
     '    command:',
     '      - sh',
     '      - -lc',
-    `      - npx -y aisaaskit patrol daemon --env ${params.env} --config /home/runner/.config/aisaas/agents.yaml --executor ${params.harness} --autonomy ${params.autonomy} --delivery-mode pull_request --runner-id ${params.runnerId} --interval 60`,
+    `      - npx -y aisaaskit patrol daemon --env ${params.env} --config /home/runner/.config/aisaas/agents.yaml --executor ${params.harness} --autonomy ${params.autonomy} --delivery-mode pull_request --runner-id ${runnerId} --interval 60`,
   ].join('\n')
 
   return {
@@ -714,7 +735,7 @@ export async function runPatrolInit(opts: PatrolInitOptions = {}): Promise<Patro
     ? resolve(cwd, expandHomeInPath(opts.configPath, envVars))
     : resolveDefaultAgentsConfigPath(envVars)
   const hostName = opts.hostnameFn ? opts.hostnameFn() : hostname()
-  const runnerId = opts.runnerId?.trim() || buildDefaultRunnerId(hostName)
+  const runnerId = normalizeRunnerIdInput(opts.runnerId, hostName)
   let allowOverwrite = force
 
   if (shouldPrompt) {

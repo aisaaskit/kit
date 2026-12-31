@@ -175,6 +175,52 @@ describe('Cross-Stack Adapters (@aisaaskit/kit/orm, /next, /astro)', () => {
       expect(seen[1].sql).toBe('UPDATE t SET a = $1 WHERE id = $2')
     })
 
+    it('builds lexical-aware Drizzle queryChunks without corrupting ? or $1 inside string literals, identifiers, or comments', async () => {
+      const capturedPg: Array<{ sql: string; params: unknown[]; queryChunks: unknown[] }> = []
+      const pgAdapter = createDrizzleSqlAdapter({
+        dialect: 'pg',
+        async execute(query: { sql: string; params: unknown[]; queryChunks: unknown[] }) {
+          capturedPg.push(query)
+          return { rows: [] }
+        },
+      })
+      await pgAdapter.query(
+        `SELECT '$100' AS price, "$2" -- comment $3\n/* block $4 */ FROM items WHERE id = ? AND tag = ?`,
+        ['item_1', 'sale'],
+      )
+      expect(capturedPg[0].sql).toBe(
+        `SELECT '$100' AS price, "$2" -- comment $3\n/* block $4 */ FROM items WHERE id = $1 AND tag = $2`,
+      )
+      expect(capturedPg[0].queryChunks).toEqual([
+        { value: [`SELECT '$100' AS price, "$2" -- comment $3\n/* block $4 */ FROM items WHERE id = `] },
+        'item_1',
+        { value: [' AND tag = '] },
+        'sale',
+        { value: [''] },
+      ])
+
+      const capturedSqlite: Array<{ sql: string; params: unknown[]; queryChunks: unknown[] }> = []
+      const sqliteAdapter = createDrizzleSqlAdapter({
+        dialect: 'sqlite',
+        async all(query: { sql: string; params: unknown[]; queryChunks: unknown[] }) {
+          capturedSqlite.push(query)
+          return []
+        },
+      })
+      await sqliteAdapter.query(
+        `SELECT 'ok?' AS status, "col?" -- comment ?\n/* block ? */ FROM items WHERE id = ?`,
+        ['item_2'],
+      )
+      expect(capturedSqlite[0].sql).toBe(
+        `SELECT 'ok?' AS status, "col?" -- comment ?\n/* block ? */ FROM items WHERE id = ?`,
+      )
+      expect(capturedSqlite[0].queryChunks).toEqual([
+        { value: [`SELECT 'ok?' AS status, "col?" -- comment ?\n/* block ? */ FROM items WHERE id = `] },
+        'item_2',
+        { value: [''] },
+      ])
+    })
+
     it('runs CreditsLedger and ApiKeyStore through createPrismaSqlAdapter with Postgres $1 translation & $transaction', async () => {
       const { executedSqls, runPgSql } = createSqliteBackedPgVerifier()
       let txCount = 0

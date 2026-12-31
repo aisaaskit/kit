@@ -3,6 +3,7 @@ import {
   createCloudflareD1Adapter,
   type D1DatabaseLike,
   type KeyValueStore,
+  type SqlBatchStatement,
   type SqlDatabaseAdapter,
   type SqlDialect,
 } from './adapters.js'
@@ -338,12 +339,38 @@ function createInMemoryKeyValueStore(): KeyValueStore {
   }
 }
 
+interface AtomicBucketCapCheck {
+  bucketKey: string
+  capUsd?: number
+  ttlSec: number
+}
+
 interface CostBreakerPersistence {
   init(): Promise<void>
   getBucket(bucketKey: string): Promise<number>
   addBucketDelta(bucketKey: string, deltaUsd: number, ttlSec: number, nowMs: number): Promise<number>
   getReservation(reservationId: string): Promise<StoredReservation | null>
   saveReservation(reservation: StoredReservation, ttlSec: number, nowMs: number): Promise<void>
+  /**
+   * Conditionally transitions a reservation status (CAS).
+   * On SQL backends, executes `UPDATE ... SET status = ? WHERE reservation_id = ? AND status = ?`
+   * and returns `true` ONLY when `changes === 1`.
+   */
+  transitionReservationStatus(
+    reservationId: string,
+    fromStatus: 'reserved',
+    toStatus: 'released' | 'settled',
+    nowMs: number,
+  ): Promise<boolean>
+  /**
+   * Optional SQL atomic cap-checked reservation: inserts the reservation and increments
+   * all spend buckets in a single transaction only if every capped bucket remains within budget.
+   */
+  atomicCheckAndReserve?(params: {
+    reservation: StoredReservation
+    buckets: readonly AtomicBucketCapCheck[]
+    nowMs: number
+  }): Promise<boolean>
   hasDedup(dedupKey: string): Promise<boolean>
   markDedup(dedupKey: string, costUsd: number, ttlSec: number, nowMs: number): Promise<boolean>
 }
@@ -381,6 +408,19 @@ function createKvCostPersistence(kv: KeyValueStore, keyPrefix: string): CostBrea
     async saveReservation(reservation: StoredReservation, ttlSec: number): Promise<void> {
       await kv.put(resKeyFor(reservation.reservationId), JSON.stringify(reservation), { ttlSec })
     },
+    async transitionReservationStatus(
+      reservationId: string,
+      fromStatus: 'reserved',
+      toStatus: 'released' | 'settled',
+    ): Promise<boolean> {
+      const current = await this.getReservation(reservationId)
+      if (!current || current.status !== fromStatus) return false
+      await kv.put(
+        resKeyFor(reservationId),
+        JSON.stringify({ ...current, status: toStatus }),
+      )
+      return true
+    },
     async hasDedup(dedupKey: string): Promise<boolean> {
       return (await kv.get(dedupKeyFor(dedupKey))) !== null
     },
@@ -401,6 +441,19 @@ function createSqlCostPersistence(
   const windowsTable = `${prefix}ai_cost_windows`
   const reservationsTable = `${prefix}ai_cost_reservations`
   const dedupTable = `${prefix}ai_cost_dedup`
+  const maxFn = dialect === 'sqlite' ? 'MAX' : 'GREATEST'
+  let reserveQueue: Promise<unknown> = Promise.resolve()
+
+  const runBatchAtomic = async (statements: readonly SqlBatchStatement[]) => {
+    if (typeof adapter.batch === 'function') {
+      return adapter.batch(statements)
+    }
+    const results = []
+    for (const stmt of statements) {
+      results.push(await adapter.run(stmt.sql, stmt.params ?? []))
+    }
+    return results
+  }
 
   return {
     async init(): Promise<void> {
@@ -439,7 +492,7 @@ function createSqlCostPersistence(
           `INSERT INTO ${windowsTable} (bucket_key, spend_usd, updated_at_ms)
            VALUES (?, ?, ?)
            ON CONFLICT(bucket_key) DO UPDATE SET
-             spend_usd = MAX(0, ${windowsTable}.spend_usd + ?),
+             spend_usd = ${maxFn}(0, ${windowsTable}.spend_usd + ?),
              updated_at_ms = excluded.updated_at_ms`,
           [bucketKey, safeInit, nowMs, deltaUsd],
         )
@@ -517,6 +570,128 @@ function createSqlCostPersistence(
         )
       }
     },
+    async transitionReservationStatus(
+      reservationId: string,
+      fromStatus: 'reserved',
+      toStatus: 'released' | 'settled',
+      nowMs: number,
+    ): Promise<boolean> {
+      const res = await adapter.run(
+        `UPDATE ${reservationsTable}
+         SET status = ?, updated_at_ms = ?
+         WHERE reservation_id = ? AND status = ?`,
+        [toStatus, nowMs, reservationId, fromStatus],
+      )
+      return res.changes === 1
+    },
+    async atomicCheckAndReserve(params: {
+      reservation: StoredReservation
+      buckets: readonly AtomicBucketCapCheck[]
+      nowMs: number
+    }): Promise<boolean> {
+      const exec = async (): Promise<boolean> => {
+        const { reservation, buckets, nowMs } = params
+        const eps = 1e-9
+        const stmts: SqlBatchStatement[] = []
+
+        const seedSql =
+          dialect === 'mysql'
+            ? `INSERT IGNORE INTO ${windowsTable} (bucket_key, spend_usd, updated_at_ms) VALUES (?, 0, ?)`
+            : dialect === 'postgres'
+              ? `INSERT INTO ${windowsTable} (bucket_key, spend_usd, updated_at_ms) VALUES (?, 0, ?) ON CONFLICT(bucket_key) DO NOTHING`
+              : `INSERT OR IGNORE INTO ${windowsTable} (bucket_key, spend_usd, updated_at_ms) VALUES (?, 0, ?)`
+
+        for (const b of buckets) {
+          stmts.push({ sql: seedSql, params: [b.bucketKey, nowMs] })
+        }
+
+        const capClauses: string[] = []
+        const capParams: unknown[] = []
+        for (const b of buckets) {
+          if (b.capUsd === undefined) continue
+          if (reservation.reservedCostUsd > 0) {
+            capClauses.push(
+              '(bucket_key = ? AND (spend_usd >= ? OR spend_usd + ? > ?))',
+            )
+            capParams.push(
+              b.bucketKey,
+              b.capUsd - eps,
+              reservation.reservedCostUsd,
+              b.capUsd + eps,
+            )
+          } else {
+            capClauses.push('(bucket_key = ? AND spend_usd >= ?)')
+            capParams.push(b.bucketKey, b.capUsd - eps)
+          }
+        }
+
+        const insertHead =
+          dialect === 'mysql'
+            ? `INSERT IGNORE INTO ${reservationsTable}`
+            : dialect === 'postgres'
+              ? `INSERT INTO ${reservationsTable}`
+              : `INSERT OR IGNORE INTO ${reservationsTable}`
+        const insertTail =
+          dialect === 'postgres' ? ' ON CONFLICT(reservation_id) DO NOTHING' : ''
+        const capPredicateSql =
+          capClauses.length > 0
+            ? ` AND NOT EXISTS (SELECT 1 FROM ${windowsTable} WHERE ${capClauses.join(' OR ')})`
+            : ''
+
+        const anchorBucketKey = buckets[0]!.bucketKey
+        const insertIdx = stmts.length
+        stmts.push({
+          sql: `${insertHead} (
+            reservation_id, actor_id, reserved_cost_usd, daily_window_key, hourly_window_key, status, created_at_ms, updated_at_ms
+          )
+          SELECT ?, ?, ?, ?, ?, 'reserved', ?, ?
+          FROM ${windowsTable}
+          WHERE bucket_key = ?${capPredicateSql}${insertTail}`,
+          params: [
+            reservation.reservationId,
+            reservation.actorId ?? null,
+            reservation.reservedCostUsd,
+            reservation.dailyWindowKey,
+            reservation.hourlyWindowKey,
+            reservation.createdAtMs,
+            nowMs,
+            anchorBucketKey,
+            ...capParams,
+          ],
+        })
+
+        if (reservation.reservedCostUsd > 0) {
+          for (const b of buckets) {
+            stmts.push({
+              sql: `UPDATE ${windowsTable}
+               SET spend_usd = ${maxFn}(0, spend_usd + ?),
+                   updated_at_ms = ?
+               WHERE bucket_key = ?
+                 AND EXISTS (
+                   SELECT 1 FROM ${reservationsTable}
+                   WHERE reservation_id = ? AND status = 'reserved'
+                 )`,
+              params: [
+                reservation.reservedCostUsd,
+                nowMs,
+                b.bucketKey,
+                reservation.reservationId,
+              ],
+            })
+          }
+        }
+
+        const results = await runBatchAtomic(stmts)
+        return (results[insertIdx]?.changes ?? 0) === 1
+      }
+
+      const task = reserveQueue.then(exec, exec)
+      reserveQueue = task.then(
+        () => undefined,
+        () => undefined,
+      )
+      return task
+    },
     async hasDedup(dedupKey: string): Promise<boolean> {
       const row = await adapter.first<{ dedup_key: string }>(
         `SELECT dedup_key FROM ${dedupTable} WHERE dedup_key = ?`,
@@ -589,6 +764,14 @@ const HOURLY_BUCKET_TTL_SEC = 3 * 3600
  * Persistent hourly & daily per-user and global AI cost circuit breaker backed by
  * `KeyValueStore` (Cloudflare KV / Redis) or `SqlDatabaseAdapter` / `D1DatabaseLike`.
  * Survives isolate cold starts and multi-region Edge deployments.
+ *
+ * Concurrency semantics:
+ * - **SQL / D1 backends**: `checkAndReserve` performs an atomic transactional cap check +
+ *   reservation + bucket increment (`batch` transaction), and `releaseReservation` / `recordCost`
+ *   guard status transitions with conditional SQL CAS (`WHERE reservation_id = ? AND status = 'reserved'`).
+ * - **KV backends (`KeyValueStore`)**: operates as an **eventually consistent soft circuit breaker**
+ *   (KV lacks multi-key atomic compare-and-swap transactions). Use a SQL/D1 backend when strict
+ *   hard-cap concurrency guarantees are required.
  */
 export class DistributedCostBreaker {
   private readonly persistence: CostBreakerPersistence
@@ -744,6 +927,13 @@ export class DistributedCostBreaker {
     return snapshot
   }
 
+  /**
+   * Checks configured hourly/daily global & per-user budgets and pre-reserves `estimatedCostUsd`.
+   *
+   * - On SQL/D1 backends, executes atomically in a single transaction with conditional cap predicates.
+   * - On KV backends (`KeyValueStore`), provides an eventually consistent soft circuit breaker;
+   *   concurrent isolates may briefly exceed caps by in-flight requests before KV converges.
+   */
   async checkAndReserve(input: CheckAndReserveCostInput): Promise<CostReservationHandle> {
     if (!Number.isFinite(input.estimatedCostUsd) || input.estimatedCostUsd < 0) {
       throw new AisaasError('VALIDATION_ERROR', 'estimatedCostUsd must be a non-negative number')
@@ -753,58 +943,102 @@ export class DistributedCostBreaker {
     const reservedCostUsd = roundUsd(input.estimatedCostUsd)
     const caps = this.resolveCaps(input.caps)
     const actorId = input.actorId?.trim() || undefined
-
-    const snapshot = await this.getSpend({ actorId, date })
-    this.assertWithinCaps(snapshot, reservedCostUsd, caps, date, actorId)
-
+    const dailyWindowKey = formatDailyWindowKey(date)
+    const hourlyWindowKey = formatHourlyWindowKey(date)
     const reservationId = input.reservationId?.trim() || this.generateId()
-    const keys = this.bucketKeys(snapshot.dailyWindowKey, snapshot.hourlyWindowKey, actorId)
+    const keys = this.bucketKeys(dailyWindowKey, hourlyWindowKey, actorId)
 
-    if (reservedCostUsd > 0) {
-      await Promise.all([
-        this.persistence.addBucketDelta(keys.globalDaily, reservedCostUsd, DAILY_BUCKET_TTL_SEC, nowMs),
-        this.persistence.addBucketDelta(
-          keys.globalHourly,
-          reservedCostUsd,
-          HOURLY_BUCKET_TTL_SEC,
-          nowMs,
-        ),
+    const reservationRecord: StoredReservation = {
+      reservationId,
+      actorId,
+      reservedCostUsd,
+      dailyWindowKey,
+      hourlyWindowKey,
+      status: 'reserved',
+      createdAtMs: nowMs,
+    }
+
+    if (this.persistence.atomicCheckAndReserve) {
+      const buckets: AtomicBucketCapCheck[] = [
+        { bucketKey: keys.globalDaily, capUsd: caps.globalDailyCapUsd, ttlSec: DAILY_BUCKET_TTL_SEC },
+        {
+          bucketKey: keys.globalHourly,
+          capUsd: caps.globalHourlyCapUsd,
+          ttlSec: HOURLY_BUCKET_TTL_SEC,
+        },
         ...(keys.userDaily
-          ? [this.persistence.addBucketDelta(keys.userDaily, reservedCostUsd, DAILY_BUCKET_TTL_SEC, nowMs)]
+          ? [{ bucketKey: keys.userDaily, capUsd: caps.userDailyCapUsd, ttlSec: DAILY_BUCKET_TTL_SEC }]
           : []),
         ...(keys.userHourly
           ? [
-              this.persistence.addBucketDelta(
-                keys.userHourly,
-                reservedCostUsd,
-                HOURLY_BUCKET_TTL_SEC,
-                nowMs,
-              ),
+              {
+                bucketKey: keys.userHourly,
+                capUsd: caps.userHourlyCapUsd,
+                ttlSec: HOURLY_BUCKET_TTL_SEC,
+              },
             ]
           : []),
-      ])
-    }
+      ]
+      const reserved = await this.persistence.atomicCheckAndReserve({
+        reservation: reservationRecord,
+        buckets,
+        nowMs,
+      })
+      if (!reserved) {
+        const snapshot = await this.getSpend({ actorId, date })
+        this.assertWithinCaps(snapshot, reservedCostUsd, caps, date, actorId)
+        throw new AisaasError(
+          'IDEMPOTENCY_CONFLICT',
+          `Cost reservation "${reservationId}" already exists`,
+          { details: { reservationId } },
+        )
+      }
+    } else {
+      // KV backend: eventually consistent soft circuit breaker (no cross-key atomic CAS in KV)
+      const snapshot = await this.getSpend({ actorId, date })
+      this.assertWithinCaps(snapshot, reservedCostUsd, caps, date, actorId)
 
-    await this.persistence.saveReservation(
-      {
-        reservationId,
-        actorId,
-        reservedCostUsd,
-        dailyWindowKey: snapshot.dailyWindowKey,
-        hourlyWindowKey: snapshot.hourlyWindowKey,
-        status: 'reserved',
-        createdAtMs: nowMs,
-      },
-      this.reservationTtlSec,
-      nowMs,
-    )
+      if (reservedCostUsd > 0) {
+        await Promise.all([
+          this.persistence.addBucketDelta(keys.globalDaily, reservedCostUsd, DAILY_BUCKET_TTL_SEC, nowMs),
+          this.persistence.addBucketDelta(
+            keys.globalHourly,
+            reservedCostUsd,
+            HOURLY_BUCKET_TTL_SEC,
+            nowMs,
+          ),
+          ...(keys.userDaily
+            ? [
+                this.persistence.addBucketDelta(
+                  keys.userDaily,
+                  reservedCostUsd,
+                  DAILY_BUCKET_TTL_SEC,
+                  nowMs,
+                ),
+              ]
+            : []),
+          ...(keys.userHourly
+            ? [
+                this.persistence.addBucketDelta(
+                  keys.userHourly,
+                  reservedCostUsd,
+                  HOURLY_BUCKET_TTL_SEC,
+                  nowMs,
+                ),
+              ]
+            : []),
+        ])
+      }
+
+      await this.persistence.saveReservation(reservationRecord, this.reservationTtlSec, nowMs)
+    }
 
     return {
       reservationId,
       actorId,
       reservedCostUsd,
-      dailyWindowKey: snapshot.dailyWindowKey,
-      hourlyWindowKey: snapshot.hourlyWindowKey,
+      dailyWindowKey,
+      hourlyWindowKey,
       settle: (actualCostUsd: number, dedupKey?: string) =>
         this.recordCost({
           actorId,
@@ -823,6 +1057,16 @@ export class DistributedCostBreaker {
       return { released: false, refundedUsd: 0 }
     }
     const nowMs = this.now().getTime()
+    // Atomic CAS: only the single winning caller (`changes === 1` on SQL) decrements spend buckets.
+    const transitioned = await this.persistence.transitionReservationStatus(
+      reservationId,
+      'reserved',
+      'released',
+      nowMs,
+    )
+    if (!transitioned) {
+      return { released: false, refundedUsd: 0 }
+    }
     const keys = this.bucketKeys(
       existing.dailyWindowKey,
       existing.hourlyWindowKey,
@@ -841,11 +1085,6 @@ export class DistributedCostBreaker {
           : []),
       ])
     }
-    await this.persistence.saveReservation(
-      { ...existing, status: 'released' },
-      this.reservationTtlSec,
-      nowMs,
-    )
     return { released: true, refundedUsd: existing.reservedCostUsd }
   }
 
@@ -895,6 +1134,24 @@ export class DistributedCostBreaker {
       this.assertWithinCaps(currentSnapshot, deltaUsd, caps, date, actorId)
     }
 
+    if (reservation && reservation.status === 'reserved') {
+      const claimed = await this.persistence.transitionReservationStatus(
+        reservation.reservationId,
+        'reserved',
+        'settled',
+        nowMs,
+      )
+      if (!claimed) {
+        const refreshed = await this.persistence.getReservation(reservation.reservationId)
+        if (refreshed?.status === 'settled') {
+          const snapshot = await this.getSpend({ actorId, date })
+          return { recorded: false, deduplicated: true, deltaUsd: 0, snapshot }
+        }
+        // Concurrently released before settle -> charge full actualCostUsd
+        deltaUsd = actualCostUsd
+      }
+    }
+
     if (input.dedupKey) {
       const marked = await this.persistence.markDedup(
         input.dedupKey,
@@ -932,14 +1189,6 @@ export class DistributedCostBreaker {
       globalHourlyUsd = snap.globalHourlyUsd
       userDailyUsd = snap.userDailyUsd
       userHourlyUsd = snap.userHourlyUsd
-    }
-
-    if (reservation && reservation.status === 'reserved') {
-      await this.persistence.saveReservation(
-        { ...reservation, status: 'settled' },
-        this.reservationTtlSec,
-        nowMs,
-      )
     }
 
     return {

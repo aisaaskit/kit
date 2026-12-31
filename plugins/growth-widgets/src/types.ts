@@ -132,6 +132,11 @@ export interface ResolvedReferrer {
   referralCode: string
 }
 
+export interface AuthenticatedReferee {
+  refereeAccountId: string
+  refereeEmail?: string | null
+}
+
 export interface ReferralCreditGrantInput {
   claim: ReferralClaimRecord
   referrerId: string
@@ -188,8 +193,23 @@ export interface GrowthWidgetsHandlerOptions {
   referrerCredits?: number
   /** Default credits awarded to referee on referral claim (default: 50). */
   refereeCredits?: number
-  /** Optional custom resolver for referral codes (checked after waitlist store). */
+  /** Optional custom resolver for referral codes (checked before falling back to waitlist entry id). */
   resolveReferrer?: (referralCode: string) => Promise<ResolvedReferrer | null> | ResolvedReferrer | null
+  /**
+   * Server-side trusted authentication hook for `POST /referrals/claim`.
+   * Must resolve the authenticated referee identity from server session / JWT; returning `null`
+   * fails closed with HTTP 401. Required by default (HTTP 403 if omitted) unless
+   * `trustUnauthenticatedReferralClaimPayload: true` is explicitly configured for trusted internal callers.
+   */
+  resolveAuthenticatedReferee?: (
+    req: Request,
+  ) => Promise<AuthenticatedReferee | null> | AuthenticatedReferee | null
+  /**
+   * Explicitly opt into trusting `refereeAccountId`/`refereeEmail` from the JSON body when
+   * `resolveAuthenticatedReferee` is not provided (e.g. trusted internal service-to-service routes or tests).
+   * Defaults to `false` (fail-closed).
+   */
+  trustUnauthenticatedReferralClaimPayload?: boolean
   /** Optional callback to grant credits to both parties on referral claim. */
   credits?: (input: ReferralCreditGrantInput) => Promise<void> | void
   /** Optional `@aisaaskit/kit/credits` CreditsLedger instance used if `credits` callback is omitted. */

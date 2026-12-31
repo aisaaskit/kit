@@ -307,6 +307,31 @@ describe('@aisaaskit/kit/shield', () => {
       expect(check.allowed).toBe(false)
       expect(check.consumed).toBe(2)
     })
+
+    it('uses GREATEST(...) instead of 2-arg MAX(...) on PostgreSQL dialect', async () => {
+      const executedSqls: string[] = []
+      const pgAdapter = {
+        dialect: 'postgres' as const,
+        async query<T = Record<string, unknown>>() {
+          return [] as T[]
+        },
+        async first<T = Record<string, unknown>>() {
+          return null as T | null
+        },
+        async run(sql: string) {
+          executedSqls.push(sql)
+          return { changes: 1 }
+        },
+      }
+
+      const guard = createTrialAbuseGuard(pgAdapter, { maxFreeTrials: 3 })
+      await guard.consumeTrial({ visitorId: 'v_pg', amount: 1 })
+
+      const upsertSql = executedSqls.find((s) => s.includes('ON CONFLICT(identity_key)'))
+      expect(upsertSql).toBeTruthy()
+      expect(upsertSql).toContain('GREATEST(aisaas_trial_usage.consumed, excluded.consumed)')
+      expect(upsertSql).not.toMatch(/\bMAX\s*\(/i)
+    })
   })
 
   describe('createAntiAbuseMiddleware', () => {

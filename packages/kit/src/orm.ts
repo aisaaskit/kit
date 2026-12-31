@@ -271,6 +271,104 @@ function extractDrizzleChanges(raw: DrizzleRawExecuteResult | unknown[] | null |
   return 0
 }
 
+interface SqlPlaceholderMatch {
+  start: number
+  end: number
+  /** 0-based index into params array */
+  paramIndex: number
+}
+
+/**
+ * Lexical scanner that locates real SQL parameter placeholders (`$1, $2, ...` for Postgres,
+ * `?` for SQLite/MySQL) while skipping single-quoted literals, double-quoted identifiers,
+ * `--` line comments, and `/* ... *\/` block comments.
+ */
+function findSqlPlaceholderOffsets(sql: string, dialect: SqlDialect): SqlPlaceholderMatch[] {
+  const matches: SqlPlaceholderMatch[] = []
+  let i = 0
+  let positionalIdx = 0
+  const len = sql.length
+
+  while (i < len) {
+    const ch = sql[i]
+    const next = i + 1 < len ? sql[i + 1] : ''
+
+    if (ch === "'") {
+      i++
+      while (i < len) {
+        const c = sql[i]
+        i++
+        if (c === "'") {
+          if (i < len && sql[i] === "'") {
+            i++
+          } else {
+            break
+          }
+        }
+      }
+      continue
+    }
+
+    if (ch === '"') {
+      i++
+      while (i < len) {
+        const c = sql[i]
+        i++
+        if (c === '"') {
+          if (i < len && sql[i] === '"') {
+            i++
+          } else {
+            break
+          }
+        }
+      }
+      continue
+    }
+
+    if (ch === '-' && next === '-') {
+      i += 2
+      while (i < len && sql[i] !== '\n') {
+        i++
+      }
+      continue
+    }
+
+    if (ch === '/' && next === '*') {
+      i += 2
+      while (i < len) {
+        if (sql[i] === '*' && i + 1 < len && sql[i + 1] === '/') {
+          i += 2
+          break
+        }
+        i++
+      }
+      continue
+    }
+
+    if (dialect === 'postgres') {
+      if (ch === '$' && i + 1 < len && sql[i + 1] >= '1' && sql[i + 1] <= '9') {
+        let j = i + 1
+        while (j < len && sql[j] >= '0' && sql[j] <= '9') {
+          j++
+        }
+        const pgNumber = Number.parseInt(sql.slice(i + 1, j), 10)
+        matches.push({ start: i, end: j, paramIndex: pgNumber - 1 })
+        i = j
+        continue
+      }
+    } else if (ch === '?') {
+      matches.push({ start: i, end: i + 1, paramIndex: positionalIdx })
+      positionalIdx += 1
+      i++
+      continue
+    }
+
+    i++
+  }
+
+  return matches
+}
+
 /**
  * Builds a Drizzle-compatible `SQL` object (`queryChunks` + `toQuery` + `sql`/`params`)
  * without importing `drizzle-orm` at runtime.
@@ -299,29 +397,20 @@ function buildDrizzleSqlPayload(
     },
   }
 
-  // Build Drizzle-compatible StringChunk/param chunks so Drizzle drivers that walk `queryChunks`
-  // work even without importing `sql.raw` from `drizzle-orm`.
-  if (dialect === 'postgres') {
-    const parts = translatedSql.split(/\$\d+/)
-    const chunks: unknown[] = []
-    for (let i = 0; i < parts.length; i++) {
-      chunks.push({ value: [parts[i]] })
-      if (i < mutableParams.length) {
-        chunks.push(mutableParams[i])
-      }
+  // Build Drizzle-compatible StringChunk/param chunks using lexical placeholder offsets
+  // so literals like `'ok?'` or `'$100'` and comments are never corrupted.
+  const matches = findSqlPlaceholderOffsets(translatedSql, dialect)
+  const chunks: unknown[] = []
+  let cursor = 0
+  for (const m of matches) {
+    chunks.push({ value: [translatedSql.slice(cursor, m.start)] })
+    if (m.paramIndex >= 0 && m.paramIndex < mutableParams.length) {
+      chunks.push(mutableParams[m.paramIndex])
     }
-    payload.queryChunks = chunks
-  } else {
-    const parts = translatedSql.split('?')
-    const chunks: unknown[] = []
-    for (let i = 0; i < parts.length; i++) {
-      chunks.push({ value: [parts[i]] })
-      if (i < mutableParams.length) {
-        chunks.push(mutableParams[i])
-      }
-    }
-    payload.queryChunks = chunks
+    cursor = m.end
   }
+  chunks.push({ value: [translatedSql.slice(cursor)] })
+  payload.queryChunks = chunks
 
   return payload
 }
