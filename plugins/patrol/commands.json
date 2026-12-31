@@ -1,5 +1,151 @@
 [
   {
+    "id": "ops.patrol.init",
+    "path": [
+      "ops",
+      "patrol",
+      "init"
+    ],
+    "summary": "2-minute interactive setup wizard: probe coding agent CLIs & toolchain, generate a safe A2 agents.yaml, and verify AISaaS Console connectivity",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "harness": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "claude",
+            "codex",
+            "agy"
+          ],
+          "description": "Coding agent CLI harness to configure (defaults to auto-detected claude/codex/agy)"
+        },
+        "autonomy": {
+          "type": "string",
+          "enum": [
+            "A1",
+            "A2",
+            "A3"
+          ],
+          "description": "Default autonomy ceiling (A1=read-only, A2=auto-PR [default], A3=controlled deploy)"
+        },
+        "config": {
+          "type": "string",
+          "description": "Target path for agents.yaml (defaults to $HOME/.config/aisaas/agents.yaml)"
+        },
+        "runner-id": {
+          "type": "string",
+          "description": "Custom runner identifier (defaults to patrol-<hostname>)"
+        },
+        "env": {
+          "type": "string",
+          "enum": [
+            "local",
+            "sandbox",
+            "production"
+          ],
+          "description": "Target Console environment for connectivity check and daemon snippets (defaults to production)"
+        },
+        "skip-ping": {
+          "type": "boolean",
+          "description": "Skip live Console connectivity ping (useful for offline setup and CI)"
+        },
+        "force": {
+          "type": "boolean",
+          "description": "Overwrite an existing agents.yaml if one already exists"
+        },
+        "url": {
+          "type": "string",
+          "description": "Override AISaaS Console base URL"
+        },
+        "dashboard-url": {
+          "type": "string",
+          "description": "Compatibility alias for --url"
+        },
+        "env-file": {
+          "type": "string",
+          "description": "Optional env file path for Console credentials"
+        },
+        "workspace": {
+          "type": "string",
+          "description": "Target Console workspace ID"
+        },
+        "context": {
+          "type": "string",
+          "description": "Named CLI config context profile"
+        },
+        "console-env": {
+          "type": "string",
+          "enum": [
+            "local",
+            "sandbox",
+            "production"
+          ],
+          "description": "Override Control Plane console environment"
+        },
+        "allow-insecure-http": {
+          "type": "boolean",
+          "description": "Allow plaintext HTTP Control Plane URLs (local/test only)"
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "runner_id": {
+          "type": "string"
+        },
+        "harness": {
+          "type": "string"
+        },
+        "autonomy": {
+          "type": "string"
+        },
+        "config_path": {
+          "type": "string"
+        },
+        "written": {
+          "type": "boolean"
+        },
+        "console": {
+          "type": "object"
+        },
+        "next_commands": {
+          "type": "array"
+        }
+      }
+    },
+    "effects": {
+      "local": "write",
+      "remote": "read"
+    },
+    "auth": "optional",
+    "risk": "low",
+    "permissions": [
+      "patrol.init"
+    ],
+    "confirmation": "none",
+    "mayIncurCost": false,
+    "supports": {
+      "dryRun": true,
+      "async": false,
+      "resume": false
+    },
+    "outputMode": "json",
+    "useWhen": [
+      "Setting up a BYO Patrol runner for the first time on macOS, Linux, or CI"
+    ],
+    "avoidWhen": [],
+    "examples": [
+      "aisaaskit ops patrol init",
+      "aisaaskit ops patrol init --yes --harness claude --autonomy A2 --json",
+      "aisaaskit ops patrol init --yes --dry-run --skip-ping --json"
+    ]
+  },
+  {
     "id": "ops.patrol.daemon",
     "path": [
       "ops",
@@ -59,15 +205,32 @@
           "type": "string",
           "enum": [
             "smoke",
+            "auto",
             "agy",
             "claude",
             "codex"
           ],
-          "description": "Execution runtime backend"
+          "description": "Execution runtime backend (use auto to detect claude/codex/agy on PATH)"
         },
         "agents-config": {
           "type": "string",
           "description": "Path to agents.yaml configuration"
+        },
+        "config": {
+          "type": "string",
+          "description": "Alias for --agents-config"
+        },
+        "delivery-mode": {
+          "type": "string",
+          "enum": [
+            "pull_request",
+            "direct_push"
+          ],
+          "description": "Code delivery mode (pull_request opens a GitHub PR; direct_push merges locally)"
+        },
+        "no-host-deploy": {
+          "type": "boolean",
+          "description": "Disable controlled host auto-deploy runner (A2/PR-only safety)"
         },
         "smoke-url": {
           "type": "string",

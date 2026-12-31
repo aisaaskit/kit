@@ -1,0 +1,48 @@
+{
+  "name": "@aisaaskit/plugin-billing-dodo",
+  "version": "0.8.0",
+  "description": "Dodo Payments Merchant-of-Record billing driver for AISaaS Kit — Standard Webhooks HMAC-SHA256 verification, CanonicalBillingEvent normalization, and Edge-safe Checkout Sessions API",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "prepublishOnly": "pnpm run build && node ../../scripts/assert-clean-publish.mjs"
+  },
+  "dependencies": {
+    "@aisaaskit/core": "workspace:*",
+    "@aisaaskit/kit": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.4",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1"
+  },
+  "files": [
+    "dist",
+    "!dist/**/*.map"
+  ],
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "homepage": "https://aisaaskit.app",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aisaaskit/kit.git",
+    "directory": "plugins/billing-dodo"
+  },
+  "bugs": {
+    "url": "https://github.com/aisaaskit/kit/issues"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  }
+}

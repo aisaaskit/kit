@@ -43,6 +43,13 @@ import type {
 } from './types.js'
 import { APP_VERIFY_SPEC } from './specs.js'
 import { auditSdkMainPathWiring } from './sdk-wiring.js'
+import {
+  auditIndexNowKeyPinned,
+  auditLocalSdkVersionDrift,
+  auditNoCfRedirectError,
+  auditNoUntrustedXff,
+  auditWranglerProdHygiene,
+} from './distill-gates.js'
 
 function levenshteinDistance(a: string, b: string): number {
   const m = a.length
@@ -1231,6 +1238,51 @@ export async function handleProjectVerify(ctx: CommandContext): Promise<CommandR
     },
   })
 
+  // 11. Pinned IndexNow key immutability guard
+  const allowIndexNowRotation = getBooleanFlag(ctx.flags, 'allow-indexnow-key-rotation')
+  const indexNowPin = auditIndexNowKeyPinned(dir, { allowRotation: allowIndexNowRotation })
+  checks.push({
+    id: indexNowPin.id,
+    passed: indexNowPin.passed,
+    message: indexNowPin.message,
+    details: indexNowPin,
+  })
+
+  // 12. Static Edge security & Wrangler production hygiene guards
+  const noCfRedirectError = auditNoCfRedirectError(dir)
+  checks.push({
+    id: noCfRedirectError.id,
+    passed: noCfRedirectError.passed,
+    message: noCfRedirectError.message,
+    details: noCfRedirectError,
+  })
+
+  const noUntrustedXff = auditNoUntrustedXff(dir)
+  checks.push({
+    id: noUntrustedXff.id,
+    passed: noUntrustedXff.passed,
+    message: noUntrustedXff.message,
+    details: noUntrustedXff,
+  })
+
+  const wranglerProdHygiene = auditWranglerProdHygiene(dir)
+  checks.push({
+    id: wranglerProdHygiene.id,
+    passed: wranglerProdHygiene.passed,
+    message: wranglerProdHygiene.message,
+    details: wranglerProdHygiene,
+  })
+
+  // 13. Local SDK version drift & --security patch enforcement
+  const securityMode = getBooleanFlag(ctx.flags, 'security')
+  const localSdkDrift = auditLocalSdkVersionDrift(dir, { security: securityMode })
+  checks.push({
+    id: localSdkDrift.id,
+    passed: localSdkDrift.passed,
+    message: localSdkDrift.message,
+    details: localSdkDrift,
+  })
+
   const effectiveTrackingParity = isTier1LegacyTracking
     ? {
         ...trackingParity,
@@ -1261,7 +1313,10 @@ export async function handleProjectVerify(ctx: CommandContext): Promise<CommandR
 
   if (!passed) {
     const isOnlySdkBlocked =
-      !sdkPolicy.report.passed && checks.filter((c) => !c.passed).every((c) => c.id === 'sdk.version_policy')
+      !sdkPolicy.report.passed &&
+      checks
+        .filter((c) => !c.passed)
+        .every((c) => c.id === 'sdk.version_policy' || c.id === 'sdk.local_version_drift')
     return gateFailedResult(
       APP_VERIFY_SPEC.id,
       payload,
@@ -1294,6 +1349,10 @@ export async function handleProjectVerify(ctx: CommandContext): Promise<CommandR
         ...capabilityWarnings,
         ...agentRoutingWarnings,
         ...(creditsCron.warnings ?? []),
+        ...(indexNowPin.overridden ? [indexNowPin.message] : []),
+        ...(localSdkDrift.passed && localSdkDrift.drift_findings.length > 0
+          ? [localSdkDrift.message]
+          : []),
       ]),
     ),
   })

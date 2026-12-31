@@ -437,6 +437,7 @@ const PUBLISHABLE_PACKAGE_JSONS = [
 
 const VERSIONED_PLUGIN_MANIFESTS = [
   'plugins/patrol/plugin.json',
+  'plugins/pseo/plugin.json',
 ] as const
 
 const TEMPLATE_TRACKED_SDK_DEPS = [
@@ -1298,8 +1299,16 @@ export function auditPackageArchitectureBoundaries(
     }
   }
 
-  // 3. Only plugins/patrol is permitted under plugins/; plugins/game and plugins/ml are migrated into CLI built-ins.
-  //    plugins/*/package.json must not export ./bridge or depend on @aisaaskit/kit or @aisaaskit/agent
+  // 3. Only plugins/patrol + official SDK runtime plugins are permitted under plugins/;
+  //    plugins/game and plugins/ml are migrated into CLI built-ins.
+  //    plugins/*/package.json must not export ./bridge or depend on @aisaaskit/agent or @aisaaskit/cli;
+  //    @aisaaskit/kit is only permitted for official SDK runtime plugins (never for CLI/daemon plugins like patrol).
+  const OFFICIAL_SDK_RUNTIME_PLUGINS = new Set([
+    'growth-widgets',
+    'pseo',
+    'async-jobs',
+    'billing-dodo',
+  ])
   if (existsSync(join(repoRoot, 'plugins', 'game'))) {
     violations.push(
       'plugins/game: forbidden legacy plugin directory exists (migrated into packages/cli/src/services/game)',
@@ -1329,7 +1338,7 @@ export function auditPackageArchitectureBoundaries(
           `${rel}: forbidden export "./bridge" (browser runtime moved to @aisaaskit/game-sdk)`,
         )
       }
-      if (hasDependency(pluginPkg, '@aisaaskit/kit')) {
+      if (!OFFICIAL_SDK_RUNTIME_PLUGINS.has(entry.name) && hasDependency(pluginPkg, '@aisaaskit/kit')) {
         violations.push(`${rel}: forbidden dependency "@aisaaskit/kit"`)
       }
       if (hasDependency(pluginPkg, '@aisaaskit/agent')) {

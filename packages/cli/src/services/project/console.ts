@@ -757,6 +757,11 @@ export async function handleProjectRegister(ctx: CommandContext): Promise<Comman
       ? fileDefaults.primary_funnel_id.trim()
       : undefined) ||
     inferredPrimaryFunnelId
+  const reportsIndexUrl =
+    getStringFlag(ctx.flags, 'reports-index-url')?.trim() ||
+    (typeof fileDefaults.reports_index_url === 'string'
+      ? fileDefaults.reports_index_url.trim()
+      : undefined)
 
   const hasExplicitFileJourney = 'journey' in fileDefaults && fileDefaults.journey !== undefined
   const hasExplicitFileFirstValue =
@@ -1041,6 +1046,7 @@ export async function handleProjectRegister(ctx: CommandContext): Promise<Comman
     site_type: siteType,
     autonomy_level: autonomyLevel,
     ...(primaryFunnelId ? { primary_funnel_id: primaryFunnelId } : {}),
+    ...(reportsIndexUrl ? { reports_index_url: reportsIndexUrl } : {}),
     env,
     ...(resolvedJourney.length > 0 || hasExplicitFileJourney ? { journey: resolvedJourney } : {}),
     ...(resolvedFirstValue !== null || hasExplicitFileFirstValue

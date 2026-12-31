@@ -536,6 +536,10 @@ export const SAFE_COMMAND_ALIASES: readonly SafeCommandAlias[] = [
     to: ['growth', 'mail'],
     notice: 'Alias `mail` forwarded to `growth mail`.',
   },
+  {
+    from: ['patrol'],
+    to: ['ops', 'patrol'],
+  },
 ]
 
 function levenshteinDistance(a: string, b: string): number {

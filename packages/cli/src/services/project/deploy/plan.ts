@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { basename, relative, resolve } from 'node:path'
 import { EXIT_CODES, TargetEnvSchema, type TargetEnv } from '@aisaaskit/contracts'
-import { getStringFlag } from '../../../core/argv.js'
+import { getBooleanFlag, getStringFlag } from '../../../core/argv.js'
 import { CliExecutionError, gateFailedResult, okResult, type CommandResult } from '../../../core/envelope.js'
 import { getGitHeadSha, isGitClean, listDirtyGitFiles } from '../../../core/git.js'
 import type { CommandContext } from '../../../core/registry.js'
@@ -17,6 +17,7 @@ import { compileAppGraph } from '../graph.js'
 import { inspectProjectSdkVersions } from '../version-policy.js'
 import type { DeployPlan, DeployPlanIssue, DeployPlanReadiness } from './types.js'
 import { DEPLOY_PLAN_SPEC } from './specs.js'
+import { evaluateActiveExperimentScopeGuard } from './experiment-guard.js'
 import { formatDirtyFilesHint, getGitLineage, readJsonFileSafe } from './shared.js'
 import {
   formatStaleStaticAssetsMessage,
@@ -348,6 +349,25 @@ export function handleDeployPlan(ctx: CommandContext): CommandResult {
     )
   }
 
+  // Scope-Aware active experiment guard (blocks frozen experiment routes; backend/infra zero-conflict passes with scope_safe: true)
+  const overrideExperimentGuard = getBooleanFlag(ctx.flags, 'override-experiment-guard')
+  const experimentGuard = evaluateActiveExperimentScopeGuard(dir, {
+    override: overrideExperimentGuard,
+  })
+  if (!experimentGuard.passed) {
+    return gateFailedResult(
+      DEPLOY_PLAN_SPEC.id,
+      {
+        env,
+        scope_safe: experimentGuard.scope_safe,
+        experiment_scope_guard: experimentGuard,
+      },
+      experimentGuard.message,
+      'ACTIVE_EXPERIMENT_SCOPE_CONFLICT',
+      experimentGuard.hint,
+    )
+  }
+
   const lineage = getGitLineage(dir)
   if (env === 'production' && lineage.behind_origin_count !== null && lineage.behind_origin_count > 0) {
     return gateFailedResult(
@@ -464,11 +484,14 @@ export function handleDeployPlan(ctx: CommandContext): CommandResult {
     notices.push(`DIRTY_GIT_HEAD: ${dirtyGitHint ?? formatDirtyFilesHint(lineage.dirty_files)}.`)
   }
   for (const w of sdkPolicy.report.warnings) notices.push(w)
+  if (experimentGuard.overridden) notices.push(experimentGuard.message)
 
   return okResult(
     DEPLOY_PLAN_SPEC.id,
     {
       ...plan,
+      scope_safe: experimentGuard.scope_safe,
+      experiment_scope_guard: experimentGuard,
       graph_refreshed: graphRefresh.refreshed,
       graph_refresh_reason: graphRefresh.reason,
       sdk_version_status: sdkPolicy.report.status,

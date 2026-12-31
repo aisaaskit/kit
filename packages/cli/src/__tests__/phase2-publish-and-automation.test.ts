@@ -132,6 +132,39 @@ describe('1. growth publish <subcommand> (Phase 2 multi-platform publishing orch
         if (url.pathname === '/v1/control/publish-schedules/run-due' && method === 'POST') {
           return Response.json({ processed: 1, results: [{ schedule_id: 'sched_devto_1', ok: true }] })
         }
+        if (url.pathname === '/v1/control/publish-schedules/auto-draft' && method === 'POST') {
+          return Response.json({
+            ok: true,
+            dry_run: Boolean(body.dry_run),
+            projects_scanned: 2,
+            reports_discovered: 6,
+            drafts_created: 2,
+            created: [{ schedule_id: 'psch_auto_1', platform: 'devto', status: 'awaiting_a4' }],
+          })
+        }
+        if (url.pathname === '/v1/control/social-metrics/sync' && method === 'POST') {
+          return Response.json({
+            ok: true,
+            assets_scanned: 2,
+            assets_updated: 2,
+            leads_created: 1,
+            errors: [],
+            results: [{ asset_id: 'dist-1', platform: 'devto', metrics: { views: 120 } }],
+          })
+        }
+        if (url.pathname === '/v1/control/publish-schedules/sched_devto_1' && method === 'GET') {
+          return Response.json({
+            ok: true,
+            schedule: {
+              schedule_id: 'sched_devto_1',
+              platform: 'devto',
+              title: 'Zero-Login CSV Validation Cuts Spend 60%',
+              body_markdown: 'Our browser-local CSV pre-cleaner cuts SMTP verification spend by 60% across 50,000 rows.',
+              tracked_url: 'https://payoutcheck.com/blog/csv?utm_source=devto&utm_content=dist-1&ak_pl=sched_devto',
+              media_urls: [],
+            },
+          })
+        }
         return new Response('not found', { status: 404 })
       }),
     )
@@ -271,6 +304,105 @@ describe('1. growth publish <subcommand> (Phase 2 multi-platform publishing orch
     })
     const runDueEnv = CliEnvelopeSchema.parse(JSON.parse(runDueRes.stdout))
     expect(runDueEnv.execution).toEqual({ mode: 'apply', remote_applied: true })
+
+    // 8. auto-draft (Phase 3B report-to-platform syndication auto-drafter)
+    const autoDraftRes = await runCli([
+      'growth', 'publish', 'auto-draft',
+      '--project', 'dtcshield', '--platforms', 'devto,reddit_draft',
+      '--max-per-project', '2', '--max-total', '4', '--dry-run',
+      '--env', 'production', '--url', CONSOLE_URL, '--token', CONSOLE_TOKEN, '--json',
+    ])
+    expect(autoDraftRes.exitCode).toBe(EXIT_CODES.OK)
+    expect(calls[7]).toEqual({
+      method: 'POST',
+      path: '/v1/control/publish-schedules/auto-draft',
+      body: {
+        dry_run: true,
+        project_id: 'dtcshield',
+        platforms: ['devto', 'reddit_draft'],
+        max_per_project: 2,
+        max_total: 4,
+      },
+    })
+    const autoDraftEnv = CliEnvelopeSchema.parse(JSON.parse(autoDraftRes.stdout))
+    expect(autoDraftEnv.execution).toEqual({ mode: 'preview', remote_applied: false })
+
+    // 9. sync-metrics (Phase 3B external social/blog metrics pull-back)
+    const syncMetricsRes = await runCli([
+      'growth', 'publish', 'sync-metrics',
+      '--project', 'aisaaskit',
+      '--env', 'production', '--url', CONSOLE_URL, '--token', CONSOLE_TOKEN, '--json',
+    ])
+    expect(syncMetricsRes.exitCode).toBe(EXIT_CODES.OK)
+    expect(calls[8]).toEqual({
+      method: 'POST',
+      path: '/v1/control/social-metrics/sync',
+      body: { env: 'production', project_id: 'aisaaskit' },
+    })
+    const syncMetricsEnv = CliEnvelopeSchema.parse(JSON.parse(syncMetricsRes.stdout))
+    expect(syncMetricsEnv.execution).toEqual({ mode: 'apply', remote_applied: true })
+
+    // 10. qa-check online by schedule_id + offline 3-state pass / needs_media / fail
+    const qaOnlineRes = await runCli([
+      'growth', 'publish', 'qa-check', 'sched_devto_1',
+      '--env', 'production', '--url', CONSOLE_URL, '--token', CONSOLE_TOKEN, '--json',
+    ])
+    expect(qaOnlineRes.exitCode).toBe(EXIT_CODES.OK)
+    expect(JSON.parse(qaOnlineRes.stdout).data.verdict).toBe('pass')
+
+    const qaFailRes = await runCli([
+      'growth', 'publish', 'qa-check',
+      '--platform', 'devto',
+      '--title', 'Save $19 and 60% today',
+      '--body', 'This post talks about a $29 plan saving 45% in benchmarks without mentioning the title numbers.',
+      '--json',
+    ])
+    expect(qaFailRes.exitCode).toBe(EXIT_CODES.GATE_FAILED)
+    expect(JSON.parse(qaFailRes.stdout).error.code).toBe('TITLE_BODY_NUMBER_MISMATCH')
+
+    const qaNeedsMediaRes = await runCli([
+      'growth', 'publish', 'qa-check',
+      '--platform', 'x_official',
+      '--title', 'Zero-login parser',
+      '--body', 'We built a browser-local CSV validator that runs zero server roundtrips on 50k rows.\n---\nBenchmark: https://example.com/bench?utm_content=dist-1',
+      '--require-media', '--stage', 'pre_publish', '--json',
+    ])
+    expect(qaNeedsMediaRes.exitCode).toBe(EXIT_CODES.GATE_FAILED)
+    expect(JSON.parse(qaNeedsMediaRes.stdout).error.code).toBe('CONTENT_QA_NEEDS_MEDIA')
+
+    // Signed negative mismatch must fail (P1-1 parity with Console)
+    const qaSignedRes = await runCli([
+      'growth', 'publish', 'qa-check',
+      '--platform', 'devto',
+      '--title', 'Reconciled -$19.15 payout delta',
+      '--body', 'Our test showed a +$19.15 credit rather than a shortfall.',
+      '--json',
+    ])
+    expect(qaSignedRes.exitCode).toBe(EXIT_CODES.GATE_FAILED)
+    expect(JSON.parse(qaSignedRes.stdout).error.code).toBe('TITLE_BODY_NUMBER_MISMATCH')
+
+    // Code block containing `undefined` / `NaN` must NOT trip Gate 3, and --file resolves via ctx.cwd
+    const qaFile = join(dir, 'code-safe.md')
+    writeFileSync(
+      qaFile,
+      '---\ntitle: Save $19 on 1,200 rows\n---\n\nWe saved $19 across 1,200 rows.\n\n```ts\nconst x = undefined\nconst y = Number.isNaN(NaN)\n```\n',
+      'utf8',
+    )
+    const qaFileRes = await runCli(
+      ['growth', 'publish', 'qa-check', '--platform', 'devto', '--file', 'code-safe.md', '--json'],
+      { cwd: dir },
+    )
+    expect(qaFileRes.exitCode).toBe(EXIT_CODES.OK)
+    expect(JSON.parse(qaFileRes.stdout).data.verdict).toBe('pass')
+
+    // Schedule --force forwards force: true to Console
+    const forceDryRes = await runCli([
+      'growth', 'publish', 'schedule',
+      '--project', 'demo', '--platform', 'devto', '--title', 'Force preview',
+      '--body', 'Content with --force', '--force', '--dry-run', '--json',
+    ])
+    expect(forceDryRes.exitCode).toBe(EXIT_CODES.OK)
+    expect(JSON.parse(forceDryRes.stdout).data.payload.force).toBe(true)
   })
 
   it('validates growth publish schedule inputs and supports offline --dry-run preview', async () => {
@@ -765,10 +897,13 @@ describe('5. Progressive CLI schema registration & contract validity for all 10 
     expect(pubIds).toEqual([
       'growth.publish.adapters',
       'growth.publish.approve',
+      'growth.publish.auto_draft',
       'growth.publish.cancel',
       'growth.publish.list',
+      'growth.publish.qa_check',
       'growth.publish.run_due',
       'growth.publish.schedule',
+      'growth.publish.sync_metrics',
     ])
 
     const revSchema = await runCli(['schema', 'growth review', '--json'])
@@ -806,6 +941,7 @@ describe('5. Progressive CLI schema registration & contract validity for all 10 
       'discover.smoke_test.list',
       'discover.smoke_test.status',
       'discover.smoke_test.touch',
+      'discover.smoke_test.verify',
     ])
   })
 })

@@ -104,11 +104,12 @@ describe('expanded coding agent skill targets & aisaaskit-site-discovery skill',
       'discover.smoke_test.list',
       'discover.smoke_test.status',
       'discover.smoke_test.touch',
+      'discover.smoke_test.verify',
       'discover.spy',
       'discover.suggest',
     ])
     expect(wikiIds).toHaveLength(23)
-    expect(cmdIds).toHaveLength(44)
+    expect(cmdIds).toHaveLength(45)
   })
 })
 

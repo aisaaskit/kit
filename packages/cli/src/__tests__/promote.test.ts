@@ -279,6 +279,8 @@ describe('aisaas growth promote (kit, radar, gap, roi) & MCP exposure', () => {
       'growth.promote.media',
       'growth.promote.radar',
       'growth.promote.roi',
+      'growth.promote.video',
+      'growth.promote.video_gate',
     ])
 
     const dir = makeTempApp({ project_id: 'demo-tool', name: 'DemoTool', domain: 'demotool.io' })

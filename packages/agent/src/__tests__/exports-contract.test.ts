@@ -35,7 +35,7 @@ describe('@aisaaskit/agent subpath exports & packaging contract', () => {
 
   it('declares clean v0.4.0 subpaths (no legacy agent-eval/agent-skills names) and exports every non-internal src module', () => {
     expect(pkg.name).toBe('@aisaaskit/agent')
-    expect(pkg.version).toBe('0.7.14')
+    expect(pkg.version).toBe('0.8.0')
     expect(pkg.files).toContain('dist')
     expect(Object.keys(pkg.exports).sort()).toEqual([...EXPECTED_SUBPATHS].sort())
     expect(pkg.exports['./agent-eval']).toBeUndefined()

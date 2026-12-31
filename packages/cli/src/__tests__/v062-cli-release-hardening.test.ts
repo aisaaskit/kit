@@ -862,7 +862,7 @@ describe('v0.6.2 CLI & Release Governance Hardening Regressions', () => {
       }
 
       expect(RELEASE_TOPOLOGY_TIERS.map((t) => t.tier)).toEqual([1, 2, 3, 4])
-      expect(RELEASE_PACKAGES_ORDERED).toHaveLength(11)
+      expect(RELEASE_PACKAGES_ORDERED).toHaveLength(15)
       expect(RELEASE_TOPOLOGY_TIERS[0]?.packages.map((p) => p.name)).toEqual(['@aisaaskit/core'])
       expect(RELEASE_TOPOLOGY_TIERS[1]?.packages.map((p) => p.name)).toEqual([
         '@aisaaskit/contracts',
@@ -875,6 +875,10 @@ describe('v0.6.2 CLI & Release Governance Hardening Regressions', () => {
         '@aisaaskit/cli',
         '@aisaaskit/sandbox-runner',
         '@aisaaskit/plugin-patrol',
+        '@aisaaskit/plugin-growth-widgets',
+        '@aisaaskit/plugin-pseo',
+        '@aisaaskit/plugin-async-jobs',
+        '@aisaaskit/plugin-billing-dodo',
       ])
       expect(RELEASE_TOPOLOGY_TIERS[3]?.packages.map((p) => p.name)).toEqual([
         'aisaaskit',

@@ -1,0 +1,294 @@
+import { spawnSync } from 'node:child_process'
+import { existsSync, readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { parseYaml } from '../../../core/yaml.js'
+
+export interface ActiveExperimentScope {
+  id: string
+  target_page: string
+  target_pages?: string[]
+  frozen_paths?: string[]
+  status?: string
+  ends_at?: string | null
+}
+
+export interface ExperimentScopeConflict {
+  experiment_id: string
+  target_page: string
+  matched_files: string[]
+}
+
+export interface ActiveExperimentScopeGuardResult {
+  id: 'deploy.active_experiment_scope_guard'
+  passed: boolean
+  scope_safe: boolean
+  overridden: boolean
+  active_experiments_count: number
+  changed_files: string[]
+  conflicts: ExperimentScopeConflict[]
+  code?: 'ACTIVE_EXPERIMENT_SCOPE_CONFLICT'
+  message: string
+  hint?: string
+}
+
+const BACKEND_OR_INFRA_PATH_RE =
+  /^(?:server\/|worker\/(?!public\/)|migrations\/|database\/|scripts\/|\.github\/|\.aisaas\/|wrangler\.[^/]+$|package\.json$|pnpm-lock\.yaml$|package-lock\.json$|aisaas\.lock$|tsconfig[^/]*\.json$)/i
+
+function isPureBackendOrInfraFile(relPath: string): boolean {
+  const norm = relPath.replace(/\\/g, '/').replace(/^\.\//, '')
+  return BACKEND_OR_INFRA_PATH_RE.test(norm)
+}
+
+function normalizeTargetPage(raw: string): string {
+  const trimmed = raw.trim().toLowerCase()
+  if (!trimmed || trimmed === '/') return '/'
+  const noOrigin = trimmed.replace(/^https?:\/\/[^/]+/, '')
+  const noQuery = noOrigin.split(/[?#]/)[0] ?? '/'
+  const withSlash = noQuery.startsWith('/') ? noQuery : `/${noQuery}`
+  return withSlash.length > 1 ? withSlash.replace(/\/+$/, '') : '/'
+}
+
+function fileTouchesTargetPage(
+  relPath: string,
+  targetPage: string,
+  frozenPaths?: readonly string[],
+): boolean {
+  const norm = relPath.replace(/\\/g, '/').replace(/^\.\//, '')
+  const lower = norm.toLowerCase()
+
+  if (frozenPaths && frozenPaths.length > 0) {
+    for (const pattern of frozenPaths) {
+      const p = pattern.trim().replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase()
+      if (!p) continue
+      if (p.endsWith('*')) {
+        if (lower.startsWith(p.slice(0, -1))) return true
+      } else if (lower === p || lower.startsWith(`${p}/`)) {
+        return true
+      }
+    }
+  }
+
+  // Pure backend/infra files never conflict with frontend experiment landing pages
+  if (isPureBackendOrInfraFile(norm)) {
+    return false
+  }
+
+  const page = normalizeTargetPage(targetPage)
+  if (page === '/') {
+    return (
+      /(?:^|\/)(?:index\.html|index\.[jt]sx?|index\.astro|home(?:page)?\.[jt]sx?|landing(?:page)?\.[jt]sx?|app\.[jt]sx?|hero[^/]*\.[jt]sx?)$/i.test(
+        lower,
+      ) ||
+      /^web\/src\/(?:pages\/index|pages\/home|app\.[jt]sx?)/i.test(lower) ||
+      /^site\/(?:index\.html|src\/pages\/index)/i.test(lower)
+    )
+  }
+
+  const segments = page.split('/').filter(Boolean)
+  const slug = segments[segments.length - 1] ?? ''
+  const compactSlug = slug.replace(/[-_]/g, '')
+  if (!slug) return false
+
+  return (
+    lower.includes(`/${slug}`) ||
+    lower.startsWith(`${slug}/`) ||
+    (compactSlug.length >= 4 && lower.replace(/[-_]/g, '').includes(compactSlug))
+  )
+}
+
+export function loadLocalActiveExperiments(
+  projectDir: string,
+  nowMs = Date.now(),
+): ActiveExperimentScope[] {
+  const dir = resolve(projectDir)
+  const out: ActiveExperimentScope[] = []
+  const seen = new Set<string>()
+
+  const pushIfActive = (raw: unknown) => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return
+    const rec = raw as Record<string, unknown>
+    const status = String(rec.status ?? 'running').trim().toLowerCase()
+    if (!['running', 'active', 'observing'].includes(status)) return
+    const endsAt = typeof rec.ends_at === 'string' ? rec.ends_at.trim() : null
+    if (endsAt) {
+      const endMs = Date.parse(endsAt)
+      if (Number.isFinite(endMs) && endMs <= nowMs) return
+    }
+    const id = String(rec.id ?? rec.experiment_id ?? '').trim()
+    const targetPage =
+      typeof rec.target_page === 'string' && rec.target_page.trim()
+        ? rec.target_page.trim()
+        : Array.isArray(rec.target_pages) && typeof rec.target_pages[0] === 'string'
+          ? String(rec.target_pages[0]).trim()
+          : ''
+    if (!id || !targetPage || seen.has(id)) return
+    seen.add(id)
+    out.push({
+      id,
+      target_page: targetPage,
+      ...(Array.isArray(rec.target_pages)
+        ? { target_pages: rec.target_pages.map((p) => String(p)).filter(Boolean) }
+        : {}),
+      ...(Array.isArray(rec.frozen_paths)
+        ? { frozen_paths: rec.frozen_paths.map((p) => String(p)).filter(Boolean) }
+        : {}),
+      status,
+      ends_at: endsAt,
+    })
+  }
+
+  for (const rel of ['.aisaas/experiments.json', '.aisaas/state/experiments.json']) {
+    const abs = resolve(dir, rel)
+    if (!existsSync(abs)) continue
+    try {
+      const parsed = JSON.parse(readFileSync(abs, 'utf8')) as unknown
+      const list = Array.isArray(parsed)
+        ? parsed
+        : parsed && typeof parsed === 'object' && Array.isArray((parsed as { experiments?: unknown[] }).experiments)
+          ? (parsed as { experiments: unknown[] }).experiments
+          : []
+      for (const item of list) pushIfActive(item)
+    } catch {
+      // ignore malformed experiments json
+    }
+  }
+
+  const profilePath = resolve(dir, '.aisaas', 'profile.yaml')
+  if (existsSync(profilePath)) {
+    try {
+      const prof = parseYaml(readFileSync(profilePath, 'utf8'))
+      const list = Array.isArray(prof.active_experiments)
+        ? prof.active_experiments
+        : Array.isArray(prof.experiments)
+          ? prof.experiments
+          : []
+      for (const item of list) pushIfActive(item)
+    } catch {
+      // ignore malformed profile yaml
+    }
+  }
+
+  return out
+}
+
+export function collectGitChangedFilesForScopeGuard(projectDir: string): string[] {
+  const dir = resolve(projectDir)
+  const runGit = (args: string[]): string[] => {
+    const res = spawnSync('git', args, { cwd: dir, encoding: 'utf8', stdio: 'pipe' })
+    if (res.error || res.status !== 0) return []
+    return (res.stdout ?? '')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean)
+  }
+
+  const files = new Set<string>()
+  for (const f of runGit(['diff', '--name-only', 'HEAD'])) files.add(f)
+  for (const f of runGit(['diff', '--cached', '--name-only'])) files.add(f)
+  if (files.size === 0) {
+    // Clean HEAD: inspect diff against origin/main (or fallback HEAD~1..HEAD)
+    const vsOrigin = runGit(['diff', '--name-only', 'origin/main...HEAD'])
+    if (vsOrigin.length > 0) {
+      for (const f of vsOrigin) files.add(f)
+    } else {
+      for (const f of runGit(['diff', '--name-only', 'HEAD~1..HEAD'])) files.add(f)
+    }
+  }
+  return Array.from(files).sort()
+}
+
+/**
+ * Scope-Aware active experiment deployment guard:
+ * - Compares `git diff --name-only` against active experiment `target_page` / `frozen_paths`.
+ * - Pure backend/infra changes with zero overlap with frozen routes pass with `scope_safe: true`.
+ * - Changes touching a frozen experiment route hard-block unless `--override-experiment-guard` is passed.
+ */
+export function evaluateActiveExperimentScopeGuard(
+  projectDir: string,
+  opts: {
+    override?: boolean
+    activeExperiments?: readonly ActiveExperimentScope[]
+    changedFiles?: readonly string[]
+    nowMs?: number
+  } = {},
+): ActiveExperimentScopeGuardResult {
+  const experiments = opts.activeExperiments
+    ? [...opts.activeExperiments]
+    : loadLocalActiveExperiments(projectDir, opts.nowMs)
+
+  if (experiments.length === 0) {
+    return {
+      id: 'deploy.active_experiment_scope_guard',
+      passed: true,
+      scope_safe: true,
+      overridden: false,
+      active_experiments_count: 0,
+      changed_files: opts.changedFiles ? [...opts.changedFiles] : [],
+      conflicts: [],
+      message: 'No active experiments declared; deploy scope is clear (scope_safe: true).',
+    }
+  }
+
+  const changedFiles = opts.changedFiles
+    ? [...opts.changedFiles]
+    : collectGitChangedFilesForScopeGuard(projectDir)
+
+  const conflicts: ExperimentScopeConflict[] = []
+  for (const exp of experiments) {
+    const pages = exp.target_pages?.length ? exp.target_pages : [exp.target_page]
+    const matched = changedFiles.filter((file) =>
+      pages.some((p) => fileTouchesTargetPage(file, p, exp.frozen_paths)),
+    )
+    if (matched.length > 0) {
+      conflicts.push({
+        experiment_id: exp.id,
+        target_page: pages.join(', '),
+        matched_files: matched,
+      })
+    }
+  }
+
+  if (conflicts.length === 0) {
+    return {
+      id: 'deploy.active_experiment_scope_guard',
+      passed: true,
+      scope_safe: true,
+      overridden: false,
+      active_experiments_count: experiments.length,
+      changed_files: changedFiles,
+      conflicts: [],
+      message: `Deploy touches zero frozen experiment routes across ${experiments.length} active experiment(s) (scope_safe: true).`,
+    }
+  }
+
+  const summary = conflicts
+    .map((c) => `${c.experiment_id} (${c.target_page}) <- [${c.matched_files.join(', ')}]`)
+    .join('; ')
+
+  if (opts.override) {
+    return {
+      id: 'deploy.active_experiment_scope_guard',
+      passed: true,
+      scope_safe: false,
+      overridden: true,
+      active_experiments_count: experiments.length,
+      changed_files: changedFiles,
+      conflicts,
+      code: 'ACTIVE_EXPERIMENT_SCOPE_CONFLICT',
+      message: `Warning (--override-experiment-guard): deploying changes that touch active experiment route(s): ${summary}.`,
+    }
+  }
+
+  return {
+    id: 'deploy.active_experiment_scope_guard',
+    passed: false,
+    scope_safe: false,
+    overridden: false,
+    active_experiments_count: experiments.length,
+    changed_files: changedFiles,
+    conflicts,
+    code: 'ACTIVE_EXPERIMENT_SCOPE_CONFLICT',
+    message: `Deploy blocked by active experiment scope guard: changes touch frozen experiment route(s): ${summary}.`,
+    hint: 'Keep changes within backend/non-experiment files (scope_safe: true), wait for the experiment window to finish, or pass --override-experiment-guard to intentionally override.',
+  }
+}

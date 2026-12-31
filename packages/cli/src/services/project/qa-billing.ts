@@ -28,6 +28,7 @@ import {
   type ExhaustedCreditsContractDiagnostic,
   type PricingLadderAuditResult,
 } from './credits-governance.js'
+import { auditByoVsManagedParity, type ByoManagedParityResult } from './distill-gates.js'
 import { persistProjectEvidenceReceipt } from './evidence-receipt.js'
 
 export { classifyExhaustedCreditsResponse }
@@ -76,6 +77,7 @@ export interface BillingAutoDetectResult {
   partial_refund_minor_cents: number
   expected_welcome_credits: number
   pricing_ladder: PricingLadderAuditResult
+  byo_vs_managed_parity?: ByoManagedParityResult
   exhausted_credits_contract: ExhaustedCreditsContractDiagnostic
 }
 
@@ -456,6 +458,7 @@ export function autoDetectBillingConfig(
   const partialRefundMinorCents = Math.max(100, Math.round(packCents / 2))
   const expectedWelcomeCredits = detectWelcomeCreditsFromSource(srcText)
   const pricingLadder = auditPricingLadderMonotonicity(root)
+  const byoVsManagedParity = auditByoVsManagedParity(root)
   const exhaustedCreditsContract = detectExhaustedCreditsContract(srcText)
 
   return {
@@ -481,6 +484,7 @@ export function autoDetectBillingConfig(
     partial_refund_minor_cents: partialRefundMinorCents,
     expected_welcome_credits: expectedWelcomeCredits,
     pricing_ladder: pricingLadder,
+    byo_vs_managed_parity: byoVsManagedParity,
     exhausted_credits_contract: exhaustedCreditsContract,
   }
 }
@@ -1011,6 +1015,14 @@ export async function runEntitlementBillingSuite(params: {
     fetchImpl = fetch,
   } = params
   const steps: BillingStepResult[] = []
+  if (detected.byo_vs_managed_parity?.applicable) {
+    steps.push({
+      id: 'billing.byo_vs_managed_parity',
+      name: 'BYO (0 cr) vs Platform-Managed & MIT/Roadmap billing copy parity',
+      passed: detected.byo_vs_managed_parity.passed,
+      detail: detected.byo_vs_managed_parity.message,
+    })
+  }
 
   const readAccount = async (): Promise<{
     status: number
@@ -1338,6 +1350,14 @@ export async function runCreditsLedgerBillingSuite(params: {
   } = params
   const steps: BillingStepResult[] = []
   const balanceProgression: number[] = []
+  if (detected.byo_vs_managed_parity?.applicable) {
+    steps.push({
+      id: 'billing.byo_vs_managed_parity',
+      name: 'BYO (0 cr) vs Platform-Managed & MIT/Roadmap billing copy parity',
+      passed: detected.byo_vs_managed_parity.passed,
+      detail: detected.byo_vs_managed_parity.message,
+    })
+  }
   if (detected.pricing_ladder.applicable) {
     steps.push({
       id: 'pricing_ladder_monotonic',
@@ -1865,6 +1885,16 @@ export async function runPaddleSandboxBillingSuite(
     }
   }
 
+  // Step 0: BYO vs Managed & MIT/Roadmap static parity check when applicable
+  if (detected.byo_vs_managed_parity?.applicable) {
+    steps.push({
+      id: 'billing.byo_vs_managed_parity',
+      name: 'BYO (0 cr) vs Platform-Managed & MIT/Roadmap billing copy parity',
+      passed: detected.byo_vs_managed_parity.passed,
+      detail: detected.byo_vs_managed_parity.message,
+    })
+  }
+
   // Step 1: Unauthenticated guard -> 401
   const guardPath = detected.credits_enabled ? detected.credits_path : detected.account_status_path
   const unauthRes = await fetchFn(`${targetOrigin}${guardPath}`, {
@@ -2363,6 +2393,7 @@ export function registerQaBillingCommands(registry: CommandRegistry): void {
               diagnostics: {
                 expected_welcome_credits: detected.expected_welcome_credits,
                 pricing_ladder: detected.pricing_ladder,
+                byo_vs_managed_parity: detected.byo_vs_managed_parity,
                 exhausted_credits_contract: detected.exhausted_credits_contract,
               },
               planned_steps: plannedSteps,

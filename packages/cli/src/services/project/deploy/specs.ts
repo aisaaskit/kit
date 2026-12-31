@@ -11,6 +11,11 @@ export const DEPLOY_PLAN_SPEC: CommandSpec = {
       env: { type: 'string', enum: ['local', 'sandbox', 'production'] },
       dir: { type: 'string', description: 'Project directory (defaults to cwd)' },
       config: { type: 'string', description: 'Optional wrangler config file path override' },
+      'override-experiment-guard': {
+        type: 'boolean',
+        description:
+          'Override deploy.active_experiment_scope_guard when intentionally deploying changes touching an active experiment route',
+      },
     },
     required: ['env'],
   },
@@ -65,6 +70,16 @@ export const DEPLOY_PUSH_SPEC: CommandSpec = {
       'allow-behind': {
         type: 'boolean',
         description: 'Bypass the production behind-origin/main git freshness check (use only when intentionally releasing an older commit)',
+      },
+      'allow-indexnow-key-rotation': {
+        type: 'boolean',
+        description:
+          'Allow deploying when a pinned IndexNow key file (public/<32hex>.txt) was intentionally rotated or deleted',
+      },
+      'override-experiment-guard': {
+        type: 'boolean',
+        description:
+          'Override deploy.active_experiment_scope_guard when intentionally deploying changes touching an active experiment route',
       },
       'console-env': {
         type: 'string',
@@ -151,6 +166,16 @@ export const DEPLOY_SHIP_SPEC: CommandSpec = {
       'allow-behind': {
         type: 'boolean',
         description: 'Bypass the production behind-origin/main git freshness check during project deploy push',
+      },
+      'allow-indexnow-key-rotation': {
+        type: 'boolean',
+        description:
+          'Allow deploying when a pinned IndexNow key file (public/<32hex>.txt) was intentionally rotated or deleted',
+      },
+      'override-experiment-guard': {
+        type: 'boolean',
+        description:
+          'Override deploy.active_experiment_scope_guard when intentionally deploying changes touching an active experiment route',
       },
       'all-pages': {
         type: 'boolean',

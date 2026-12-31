@@ -239,7 +239,7 @@ export const GROWTH_GEO_SWEEP_SPEC: CommandSpec = {
   id: 'growth.geo.sweep',
   path: ['growth', 'geo', 'sweep'],
   summary:
-    'Dispatch a multi-engine GEO visibility prompt sweep in Control Plane (Platform-Managed: Perplexity 1 cr, ChatGPT/Gemini/Claude 2 cr each; 7 cr full 4-engine/prompt; BYOK: 0 cr)',
+    'Dispatch a multi-engine GEO visibility prompt sweep in Control Plane (Platform-Managed only: Perplexity 1 cr, ChatGPT/Gemini/Claude 2 cr each; 7 cr full 4-engine/prompt; use --dry-run for 0 cr estimate)',
   inputSchema: {
     type: 'object',
     properties: {
@@ -263,7 +263,8 @@ export const GROWTH_GEO_SWEEP_SPEC: CommandSpec = {
       inline: { type: 'boolean', description: 'Execute sweep inline instead of queuing asynchronously' },
       byok: {
         type: 'boolean',
-        description: 'Indicate BYOK AI engine credentials (0 platform credits)',
+        description:
+          'Unsupported for Console-hosted GEO sweeps (fails closed with GEO_SWEEP_BYOK_NOT_SUPPORTED instead of silently charging platform credits; use BYOK with `discover keywords`)',
       },
       'dry-run': {
         type: 'boolean',
@@ -669,6 +670,16 @@ export async function handleGrowthGeoSweep(ctx: CommandContext): Promise<Command
   const env = resolveRemoteEnv(ctx, 'production')
   const dryRun = Boolean(ctx.dryRun || getBooleanFlag(ctx.flags, 'dry-run'))
   const isByok = getBooleanFlag(ctx.flags, 'byok')
+  if (isByok) {
+    throw new CliExecutionError({
+      code: 'GEO_SWEEP_BYOK_NOT_SUPPORTED',
+      category: 'validation',
+      reason:
+        'Console-hosted multi-engine GEO Sweep does not support --byok yet and runs strictly in Platform-Managed credits mode (Perplexity 1 cr, ChatGPT/Gemini/Claude 2 cr each; 7 cr full 4-engine/prompt). Refusing to dispatch so platform credits are never silently deducted.',
+      hint: 'Remove --byok and pass --dry-run to preview Platform-Managed credit cost, or use local BYOK (`0 cr`) with `aisaaskit discover keywords`.',
+      exitCode: EXIT_CODES.INVALID_ARGS,
+    })
+  }
   const rawEngines = getStringFlag(ctx.flags, 'engines')
   const engines = parseGeoSweepEngines(rawEngines)
   if (rawEngines && engines.length === 0) {

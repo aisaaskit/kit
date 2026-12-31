@@ -5,7 +5,7 @@ Load this reference when diagnosing search visibility, AI citations, indexing ga
 ## 1. Free-First Diagnostic Stack & Platform vs BYO Credit Rates
 - **Platform-Managed vs BYO Credit Transparency (always preview with `--dry-run` first)**:
   - **`0 cr` (BYO / Pro Included)**: `growth seo-verify` (`seo/verify`, BYO GSC/Bing, included in Pro), `growth sync run` (`seo/collectors` for BYO GSC/Bing, included in Pro), `growth indexnow`, `discover keywords` (BYOK OpenSEO), `discover wiki eval run` (deterministic mode), and `@aisaaskit/plugin-patrol` (Open-Source BYO Runner).
-  - **Platform-Managed (Console Credits, FIFO)**: `growth geo sweep` (`1 cr` Perplexity, `2 cr` each for ChatGPT / Gemini / Claude; `7 cr` full 4-engine prompt sweep; pass `--byok` for `0 cr`), `growth geo-evolve` (`1 cr / run`, `0 cr` on `--dry-run`), `discover keywords --managed` (`1 cr / batch <= 25 keywords`), and `discover wiki eval run --dispatch-judge` (`2 cr`).
+  - **Platform-Managed (Console Credits, FIFO)**: `growth geo sweep` (`1 cr` Perplexity, `2 cr` each for ChatGPT / Gemini / Claude; `7 cr` full 4-engine prompt sweep; Platform-Managed only, `--dry-run` is `0 cr` preview), `growth geo-evolve` (`1 cr / run`, `0 cr` on `--dry-run`), `discover keywords --managed` (`1 cr / batch <= 25 keywords`), and `discover wiki eval run --dispatch-judge` (`2 cr`).
   - Preview credit breakdown & wallet balance before any metered call:
     - `aisaaskit growth geo sweep --project <id> --env production --engines perplexity,chatgpt,gemini,claude --dry-run --json`
     - `aisaaskit growth geo-evolve --env production --dry-run --json`
@@ -58,7 +58,12 @@ Check budget and economics before any paid OpenSEO call (`research_keywords`, `g
 
 ## 5. Production Guardrails: Non-FAQ Disclosures, UTF-8 Assets & Active Experiment Windows
 - **Non-FAQ Collapsible `<details>` Ban (`smoke.faq_jsonld_parity`, Agent Copilot Exempted)**: Reserve `<details><summary>` exclusively for `FaqAccordion` items backed 1:1 by `FAQPage` JSON-LD — **exempting** `details.agent-tool` tool-call disclosure cards inside Agent Copilot containers (`[data-agent-chat]`). Using `<details>` for homepage menus, game/tool controls, or collapsible help panels outside `[data-agent-chat]` triggers a P1 `smoke.faq_jsonld_parity` failure; replace non-FAQ disclosures with `<button aria-expanded="false" aria-controls="...">` + `<div role="region">`.
-- **Textual Static Assets & Verification Files**: Emit `; charset=utf-8` on `/llms.txt`, `/robots.txt`, and `/sitemap.xml` (avoiding Cloudflare Static Assets mojibake), include `<image:image>` sitemap tags for key brand visuals, and pass `/google*.html` verification files through verbatim (never wrap in SPA HTML).
+- **Textual Static Assets, Bing Dual Verification & Immutable IndexNow Key**:
+  - Mount `createStaticSeoHeadersMiddleware()` from `@aisaaskit/kit/seo` so `/robots.txt`, `/llms*.txt`, `/sitemap*.xml`, and `/BingSiteAuth.xml` always declare `; charset=utf-8` (enforced by `geo.utf8_static_text_headers`).
+  - Ship **Bing Dual Permanent Verification** on production (`renderBingSiteAuthXml(code)` at `/BingSiteAuth.xml` + `bingSiteVerification` -> `<meta name="msvalidate.01">`, enforced by `seo.bing_permanent_verification`).
+  - **IndexNow Key Immutability**: Pin `indexnow_key_hash` (SHA-256 of the 32-hex key) in `aisaas.lock` or `.aisaas/profile.yaml`; `project verify` & `project deploy push` enforce `seo.indexnow_key_pinned` and hard-block deletion or drift unless `--allow-indexnow-key-rotation` is explicitly passed.
+  - **Main-Repo `dist/llms.txt` Rebuild**: Always edit source `public/llms.txt` in the primary repo and run a full build so `dist/llms.txt` stays byte-synced (`geo.llms_txt_sync`); never hand-edit only `dist/llms.txt` or deploy stale static output.
+  - **On-Site SEO Stop-Loss -> External Backlinks**: Once technical SEO (`qa seo`), SSR Answer Capsules, and GSC/Bing indexing are green and organic impressions plateau, stop diminishing-returns on-site copy churn and pivot execution to high-leverage external backlinks (directories, GitHub rules repos, comparative mentions, outreach).
 - **SEO War-Room, Keyword Expansion & IndexNow Commands**:
   - `aisaaskit growth seo-matrix --project <id> --env production --days 28 --json`
   - `aisaaskit growth seo-matrix --env production --days 28`

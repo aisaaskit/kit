@@ -49,6 +49,10 @@ import {
   classifyDeliveryFit,
   registerDiscoverDualFlywheelCommands,
 } from './dual-flywheel.js'
+import {
+  DISCOVER_SMOKE_TEST_VERIFY_SPEC,
+  handleDiscoverSmokeTestVerify,
+} from './preheat-verify.js'
 
 const MAX_BATCH_BRIEF_SEEDS = 10
 
@@ -1624,4 +1628,9 @@ export function registerDiscoverService(registry: CommandRegistry): void {
   )
 
   registerDiscoverDualFlywheelCommands(registry)
+  registry.register(
+    DISCOVER_SMOKE_TEST_VERIFY_SPEC,
+    (ctx) => handleDiscoverSmokeTestVerify(ctx),
+    { service: 'discover', owner: 'builtin' },
+  )
 }

@@ -189,7 +189,7 @@ describe('v0.3.2 CommandSpec.auth declarations across owned services', () => {
       if (
         id.startsWith('discover.wiki.') ||
         id.startsWith('discover.lead.') ||
-        id.startsWith('discover.smoke_test.') ||
+        (id.startsWith('discover.smoke_test.') && id !== 'discover.smoke_test.verify') ||
         id.startsWith('discover.keyword_lock.') ||
         id.startsWith('growth.mail.')
       ) {

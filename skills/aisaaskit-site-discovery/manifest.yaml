@@ -42,6 +42,7 @@ requires:
     - discover.smoke_test.touch
     - discover.smoke_test.status
     - discover.smoke_test.lifecycle_tick
+    - discover.smoke_test.verify
     - discover.keyword_lock.check
     - discover.keyword_lock.acquire
     - discover.keyword_lock.release
@@ -62,6 +63,7 @@ requires:
     discover.smoke_test.create: [dashboard.write]
     discover.smoke_test.touch: [dashboard.write]
     discover.smoke_test.lifecycle_tick: [dashboard.write]
+    discover.smoke_test.verify: [workspace.write]
     discover.keyword_lock.acquire: [dashboard.write]
     discover.keyword_lock.release: [dashboard.write]
     project.init: [workspace.write]

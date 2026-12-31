@@ -1,6 +1,6 @@
 {
   "name": "@aisaaskit/kit",
-  "version": "0.7.14",
+  "version": "0.8.0",
   "description": "Edge-first full-stack runtime SDK for Cloudflare Workers AI SaaS apps — auth, billing (Paddle/Stripe/Polar/Creem), credits ledger, D1/R2 adapters, AI routing, SSRF guards, and SEO/GEO helpers",
   "type": "module",
   "sideEffects": false,
@@ -132,6 +132,30 @@
     "./weekly-patrol": {
       "types": "./dist/weekly-patrol.d.ts",
       "default": "./dist/weekly-patrol.js"
+    },
+    "./ai-meter": {
+      "types": "./dist/ai-meter.d.ts",
+      "default": "./dist/ai-meter.js"
+    },
+    "./shield": {
+      "types": "./dist/shield.d.ts",
+      "default": "./dist/shield.js"
+    },
+    "./api-keys": {
+      "types": "./dist/api-keys.d.ts",
+      "default": "./dist/api-keys.js"
+    },
+    "./orm": {
+      "types": "./dist/orm.d.ts",
+      "default": "./dist/orm.js"
+    },
+    "./next": {
+      "types": "./dist/next.d.ts",
+      "default": "./dist/next.js"
+    },
+    "./astro": {
+      "types": "./dist/astro.d.ts",
+      "default": "./dist/astro.js"
     }
   },
   "scripts": {

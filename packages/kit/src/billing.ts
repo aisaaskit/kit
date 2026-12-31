@@ -1020,7 +1020,7 @@ function readWebhookHeader(
   return null
 }
 
-export async function verifyAndNormalizeBillingWebhook(params: {
+export interface VerifyAndNormalizeBillingWebhookParams {
   provider: BillingProvider
   projectId: string
   env: TargetEnv
@@ -1032,7 +1032,40 @@ export async function verifyAndNormalizeBillingWebhook(params: {
   webhookSecret: string
   toleranceSeconds?: number
   nowSeconds?: number
-}): Promise<CanonicalBillingEvent> {
+  /**
+   * By default, paid events (`checkout.completed` / `invoice.paid`) with an explicit
+   * non-positive total (`amount_cents <= 0`, such as Paddle negative Credit Memos)
+   * are rejected to prevent fraudulent credit grants. Set `true` only if explicitly intended.
+   */
+  allowNonPositiveAmount?: boolean
+}
+
+export function assertPositivePaidBillingAmount(event: CanonicalBillingEvent): void {
+  if (
+    (event.canonical_type === 'checkout.completed' || event.canonical_type === 'invoice.paid') &&
+    event.amount_cents !== undefined &&
+    event.amount_cents <= 0
+  ) {
+    throw new AisaasError(
+      'VALIDATION_ERROR',
+      `Rejected non-positive ${event.provider} payment event (${event.event_type}): amount_cents=${event.amount_cents} must be > 0 (credit memo / zero-value invoice guard)`,
+      {
+        details: {
+          code: 'NON_POSITIVE_PAYMENT_AMOUNT',
+          provider: event.provider,
+          event_id: event.event_id,
+          event_type: event.event_type,
+          canonical_type: event.canonical_type,
+          amount_cents: event.amount_cents,
+        },
+      },
+    )
+  }
+}
+
+export async function verifyAndNormalizeBillingWebhook(
+  params: VerifyAndNormalizeBillingWebhookParams,
+): Promise<CanonicalBillingEvent> {
   let sigResult: { ok: boolean; reason?: string; webhookId?: string }
 
   if (params.provider === 'stripe') {
@@ -1088,16 +1121,21 @@ export async function verifyAndNormalizeBillingWebhook(params: {
     throw new AisaasError('VALIDATION_ERROR', `Invalid JSON payload in ${params.provider} webhook`)
   }
 
+  let event: CanonicalBillingEvent
   if (params.provider === 'stripe') {
-    return normalizeStripeWebhookEvent(params.projectId, params.env, parsed)
+    event = normalizeStripeWebhookEvent(params.projectId, params.env, parsed)
+  } else if (params.provider === 'polar') {
+    event = normalizePolarWebhookEvent(params.projectId, params.env, parsed, sigResult.webhookId)
+  } else if (params.provider === 'creem') {
+    event = normalizeCreemWebhookEvent(params.projectId, params.env, parsed)
+  } else {
+    event = normalizePaddleWebhookEvent(params.projectId, params.env, parsed)
   }
-  if (params.provider === 'polar') {
-    return normalizePolarWebhookEvent(params.projectId, params.env, parsed, sigResult.webhookId)
+
+  if (!params.allowNonPositiveAmount) {
+    assertPositivePaidBillingAmount(event)
   }
-  if (params.provider === 'creem') {
-    return normalizeCreemWebhookEvent(params.projectId, params.env, parsed)
-  }
-  return normalizePaddleWebhookEvent(params.projectId, params.env, parsed)
+  return event
 }
 
 export interface BillingWebhookEvent {
@@ -1551,6 +1589,277 @@ export function maskForPlan<TItem>(
 export function createPaywallMasker<TItem>(options: PaywallMaskOptions<TItem>) {
   return (items: readonly TItem[], plan: string): MaskedPlanPayload<TItem> =>
     maskForPlan(items, plan, options)
+}
+
+// ---------------------------------------------------------------------------
+// Commercial Loss-Prevention Primitives (aligned with Console 72bb964)
+// ---------------------------------------------------------------------------
+
+function normalizePlanCyclePeriodStart(periodStart: string | number | Date): string {
+  if (periodStart instanceof Date) {
+    if (Number.isNaN(periodStart.getTime())) {
+      throw new AisaasError('VALIDATION_ERROR', 'periodStart Date is invalid')
+    }
+    return periodStart.toISOString()
+  }
+  if (typeof periodStart === 'number') {
+    if (!Number.isFinite(periodStart)) {
+      throw new AisaasError('VALIDATION_ERROR', 'periodStart timestamp must be finite')
+    }
+    const ms = periodStart > 1e12 ? periodStart : periodStart * 1000
+    return new Date(ms).toISOString()
+  }
+  const trimmed = typeof periodStart === 'string' ? periodStart.trim() : ''
+  if (!trimmed) {
+    throw new AisaasError('VALIDATION_ERROR', 'periodStart must be a non-empty string, number, or Date')
+  }
+  return trimmed
+}
+
+/**
+ * Builds the canonical subscription cycle idempotency key (`plan_cycle:${subId}:${periodStart}`)
+ * so renewal retries and same-cycle upgrades never double-grant full cycle credits.
+ */
+export function buildPlanCycleIdempotencyKey(
+  subscriptionId: string,
+  periodStart: string | number | Date,
+): string {
+  const subId = typeof subscriptionId === 'string' ? subscriptionId.trim() : ''
+  if (!subId) {
+    throw new AisaasError('VALIDATION_ERROR', 'subscriptionId must be a non-empty string')
+  }
+  const normalizedPeriod = normalizePlanCyclePeriodStart(periodStart)
+  return `plan_cycle:${subId}:${normalizedPeriod}`
+}
+
+export interface PlanUpgradeCreditDeltaInput {
+  /** Monthly/cycle credit allowance of the previous plan tier. */
+  previousPlanCredits: number
+  /** Monthly/cycle credit allowance of the upgraded target plan tier. */
+  nextPlanCredits: number
+  /** Optional credits already granted in this billing cycle (prevents double top-up on repeated upgrades). */
+  alreadyGrantedInCycle?: number
+}
+
+export interface PlanUpgradeCreditDeltaResult {
+  deltaCredits: number
+  shouldGrant: boolean
+  previousBaseline: number
+  nextPlanCredits: number
+}
+
+/**
+ * Computes the incremental credit top-up delta for a mid-cycle plan upgrade.
+ * Uses `max(previousPlanCredits, alreadyGrantedInCycle)` as baseline so repeated upgrade
+ * webhooks or downgrades never over-grant credits within the same billing cycle.
+ */
+export function computePlanUpgradeCreditDelta(
+  input: PlanUpgradeCreditDeltaInput,
+): PlanUpgradeCreditDeltaResult {
+  const prev =
+    typeof input.previousPlanCredits === 'number' && Number.isFinite(input.previousPlanCredits)
+      ? Math.max(0, Math.floor(input.previousPlanCredits))
+      : 0
+  const already =
+    typeof input.alreadyGrantedInCycle === 'number' && Number.isFinite(input.alreadyGrantedInCycle)
+      ? Math.max(0, Math.floor(input.alreadyGrantedInCycle))
+      : 0
+  const next =
+    typeof input.nextPlanCredits === 'number' && Number.isFinite(input.nextPlanCredits)
+      ? Math.max(0, Math.floor(input.nextPlanCredits))
+      : 0
+  const previousBaseline = Math.max(prev, already)
+  const deltaCredits = Math.max(0, next - previousBaseline)
+  return {
+    deltaCredits,
+    shouldGrant: deltaCredits > 0,
+    previousBaseline,
+    nextPlanCredits: next,
+  }
+}
+
+export interface SubscriptionEffectivePlanInput {
+  plan_id?: string | null
+  planId?: string | null
+  plan?: string | null
+  status?: string | null
+  freePlanId?: string
+}
+
+export interface EffectivePlanResolution {
+  /** Quota-bearing effective plan id (`free` when paused/unpaid/past_due/canceled/revoked). */
+  effective_plan_id: string
+  /** Underlying subscribed plan id preserved across `paused`/`unpaid`/`past_due` for `resumed` recovery. */
+  plan_id: string | null
+  status: string
+  is_paid_effective: boolean
+  downgraded_to_free: boolean
+  resumable: boolean
+}
+
+const RESUMABLE_DOWNGRADED_STATUSES = new Set(['paused', 'unpaid', 'past_due'])
+const ACTIVE_EFFECTIVE_STATUSES = new Set(['active', 'trialing', 'resumed'])
+
+/**
+ * Resolves the real-time quota-effective plan for a subscription:
+ * - `active` / `trialing` / `resumed` -> effective plan = underlying `plan_id`.
+ * - `paused` / `unpaid` / `past_due` -> immediately downgrades effective quota to `free`
+ *   while preserving the underlying `plan_id` (`resumable: true`) for instant `resumed` recovery.
+ * - `canceled` / `revoked` / `expired` / missing -> `free` (`resumable: false`).
+ */
+export function resolveEffectivePlan(
+  sub: SubscriptionEffectivePlanInput | null | undefined,
+): EffectivePlanResolution {
+  const freePlanId = sub?.freePlanId?.trim() || 'free'
+  const rawPlanId = (sub?.plan_id ?? sub?.planId ?? sub?.plan ?? '')?.trim() || null
+  const normalizedPlanLower = rawPlanId?.toLowerCase() ?? ''
+  const isUnderlyingPaid = Boolean(rawPlanId && normalizedPlanLower !== freePlanId.toLowerCase())
+  const status = (sub?.status ?? '').trim().toLowerCase() || 'none'
+
+  if (ACTIVE_EFFECTIVE_STATUSES.has(status) && isUnderlyingPaid && rawPlanId) {
+    return {
+      effective_plan_id: rawPlanId,
+      plan_id: rawPlanId,
+      status,
+      is_paid_effective: true,
+      downgraded_to_free: false,
+      resumable: false,
+    }
+  }
+
+  if (RESUMABLE_DOWNGRADED_STATUSES.has(status)) {
+    return {
+      effective_plan_id: freePlanId,
+      plan_id: rawPlanId,
+      status,
+      is_paid_effective: false,
+      downgraded_to_free: isUnderlyingPaid,
+      resumable: isUnderlyingPaid,
+    }
+  }
+
+  return {
+    effective_plan_id: freePlanId,
+    plan_id: rawPlanId,
+    status,
+    is_paid_effective: false,
+    downgraded_to_free: isUnderlyingPaid,
+    resumable: false,
+  }
+}
+
+export interface PaidCreditsLedgerGrantLike {
+  grantId: string
+  source: string
+  initialAmount: number
+  remainingAmount: number
+  reservedAmount: number
+  expiresAtMs: number | null
+  revokedAtMs: number | null
+}
+
+export interface PaidCreditsLedgerEntryLike {
+  grantId: string | null
+  entryType: string
+  delta: number
+}
+
+export interface PaidCreditsLedgerLike {
+  getBalance(
+    accountId: string,
+    nowMs?: number,
+  ): Promise<{ activeGrants: PaidCreditsLedgerGrantLike[] }>
+  listGrants?(
+    accountId: string,
+    options?: {
+      sources?: readonly string[]
+      includeRevoked?: boolean
+      includeExpired?: boolean
+      nowMs?: number
+    },
+  ): Promise<PaidCreditsLedgerGrantLike[]>
+  listLedger?(
+    accountId: string,
+    options?: { limit?: number },
+  ): Promise<PaidCreditsLedgerEntryLike[]>
+}
+
+export interface HasNetPaidCreditsOptions {
+  nowMs?: number
+  paidSources?: readonly string[]
+}
+
+const DEFAULT_PAID_CREDIT_SOURCES = ['subscription', 'topup', 'rollover'] as const
+
+/**
+ * Determines whether an account currently holds net positive, unexpired, unrevoked paid credits.
+ * Immediately returns `false` after a 100% refund or chargeback clawback (even if free/welcome
+ * credits remain in the account), preventing post-refund paid entitlement leakage.
+ */
+export async function hasNetPaidCredits(
+  ledger: PaidCreditsLedgerLike,
+  accountId: string,
+  options: HasNetPaidCreditsOptions = {},
+): Promise<boolean> {
+  const cleanAccountId = typeof accountId === 'string' ? accountId.trim() : ''
+  if (!cleanAccountId) return false
+  const nowMs = Math.floor(options.nowMs ?? Date.now())
+  const paidSources = new Set(options.paidSources ?? DEFAULT_PAID_CREDIT_SOURCES)
+
+  const balance = await ledger.getBalance(cleanAccountId, nowMs)
+  let activePaidAvailable = 0
+  for (const grant of balance.activeGrants) {
+    if (!paidSources.has(grant.source)) continue
+    if (grant.revokedAtMs !== null) continue
+    if (grant.expiresAtMs !== null && grant.expiresAtMs <= nowMs) continue
+    activePaidAvailable += Math.max(0, grant.remainingAmount - grant.reservedAmount)
+  }
+  if (activePaidAvailable <= 0) {
+    return false
+  }
+
+  // Reconcile net paid credits across all historical paid grants & clawbacks
+  if (typeof ledger.listGrants === 'function') {
+    const allPaidGrants = await ledger.listGrants(cleanAccountId, {
+      sources: [...paidSources],
+      includeRevoked: true,
+      includeExpired: true,
+      nowMs,
+    })
+    const paidGrantIds = new Set(allPaidGrants.map((g) => g.grantId))
+    const unrevokedActivePaid = allPaidGrants.filter(
+      (g) =>
+        g.revokedAtMs === null &&
+        (g.expiresAtMs === null || g.expiresAtMs > nowMs) &&
+        Math.max(0, g.remainingAmount - g.reservedAmount) > 0,
+    )
+    if (unrevokedActivePaid.length === 0) {
+      return false
+    }
+
+    if (typeof ledger.listLedger === 'function') {
+      const entries = await ledger.listLedger(cleanAccountId, { limit: 500 })
+      let paidGranted = 0
+      let paidClawedBack = 0
+      for (const entry of entries) {
+        if (entry.entryType === 'grant' && entry.grantId && paidGrantIds.has(entry.grantId)) {
+          paidGranted += Math.max(0, entry.delta)
+        } else if (
+          entry.entryType === 'clawback' ||
+          (entry.entryType === 'adjustment' &&
+            entry.delta < 0 &&
+            (entry.grantId === null || paidGrantIds.has(entry.grantId)))
+        ) {
+          paidClawedBack += Math.abs(entry.delta)
+        }
+      }
+      if (paidGranted > 0 && paidGranted - paidClawedBack <= 0) {
+        return false
+      }
+    }
+  }
+
+  return true
 }
 
 export { FOURTEEN_DAYS_MS }

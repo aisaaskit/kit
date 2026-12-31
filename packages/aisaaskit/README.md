@@ -65,7 +65,7 @@ All metered commands support `--dry-run` for zero-credit cost & balance previews
 | --- | --- | --- |
 | `growth seo-verify` (`seo/verify`) & `growth sync run` (`seo/collectors`) | **`0 cr`** (BYO GSC/Bing, included in Pro) | — |
 | `discover keywords` | **`0 cr`** (BYOK OpenSEO MCP) | **`1 cr / batch <= 25 keywords`** (`--managed`) |
-| `growth geo sweep` | **`0 cr`** (`--byok`) | Perplexity **`1 cr`**, ChatGPT / Gemini / Claude **`2 cr`** each (**`7 cr`** full 4-engine / prompt) |
+| `growth geo sweep` | — *(Platform-Managed only; `--dry-run` is `0 cr` preview)* | Perplexity **`1 cr`**, ChatGPT / Gemini / Claude **`2 cr`** each (**`7 cr`** full 4-engine / prompt) |
 | `growth geo-evolve` | **`0 cr`** (`--dry-run`) | **`1 cr / run`** |
 | `discover wiki eval run` | **`0 cr`** (deterministic) | **`2 cr`** (`--dispatch-judge`) |
 | `@aisaaskit/plugin-patrol` | **`0 cr`** (Open-Source BYO Runner) | Optional Console orchestration |

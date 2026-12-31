@@ -2302,6 +2302,18 @@ export function auditHtmlDocument(
     robotsTxtProbeError?: string | null
     llmsTxtProbeError?: string | null
     sitemapXmlProbeError?: string | null
+    bingSiteAuthXml?: string | null
+    bingSiteAuthStatus?: number | null
+    bingSiteAuthProbeError?: string | null
+    requireBingVerification?: boolean
+    /** When false (e.g. local loopback mock servers without --env production), missing charset=utf-8 is advisory warning instead of hard fail. Defaults to true. */
+    enforceUtf8StaticHeaders?: boolean
+    staticTextContentTypes?: {
+      robots?: string | null
+      llms?: string | null
+      sitemap?: string | null
+      bingSiteAuth?: string | null
+    }
   },
 ): HtmlSmokeReport {
   const checks: SeoCheckResult[] = []
@@ -2781,6 +2793,158 @@ export function auditHtmlDocument(
         },
       })
     }
+  }
+
+  // 12. Bing permanent verification (/BingSiteAuth.xml + <meta name="msvalidate.01">)
+  if (
+    opts.requireBingVerification !== undefined ||
+    opts.bingSiteAuthXml !== undefined ||
+    opts.bingSiteAuthProbeError
+  ) {
+    const msValidateMeta = extractMetaTagContent(html, 'msvalidate.01')
+    const bingXmlRaw = opts.bingSiteAuthXml ?? ''
+    const bingXmlUserMatch = /<users\b[^>]*>[\s\S]*?<user\b[^>]*>([^<]+)<\/user>[\s\S]*?<\/users>/i.exec(
+      bingXmlRaw,
+    )
+    const bingXmlCode = bingXmlUserMatch?.[1]?.trim() || null
+    const bingXmlOk =
+      Boolean(bingXmlCode) &&
+      (opts.bingSiteAuthStatus === undefined ||
+        opts.bingSiteAuthStatus === null ||
+        (opts.bingSiteAuthStatus >= 200 && opts.bingSiteAuthStatus < 300))
+    const codesConflict = Boolean(
+      msValidateMeta && bingXmlCode && msValidateMeta.toLowerCase() !== bingXmlCode.toLowerCase(),
+    )
+
+    if (!opts.requireBingVerification) {
+      checks.push({
+        id: 'seo.bing_permanent_verification',
+        passed: true,
+        severity: 'info',
+        message:
+          bingXmlOk && msValidateMeta && !codesConflict
+            ? 'Bing dual permanent verification detected (/BingSiteAuth.xml + msvalidate.01).'
+            : 'Info: non-production environment; Bing permanent verification (/BingSiteAuth.xml + msvalidate.01) is enforced on production.',
+        details: {
+          not_applicable: true,
+          bing_xml_ok: bingXmlOk,
+          msvalidate_present: Boolean(msValidateMeta),
+          codes_conflict: codesConflict,
+        },
+      })
+    } else if (opts.bingSiteAuthProbeError) {
+      checks.push({
+        id: 'seo.bing_permanent_verification',
+        passed: false,
+        severity: 'error',
+        message: `Bing permanent verification check failed: transient error probing /BingSiteAuth.xml (${opts.bingSiteAuthProbeError}).`,
+        details: {
+          transient_error: true,
+          error: opts.bingSiteAuthProbeError,
+          msvalidate_present: Boolean(msValidateMeta),
+        },
+      })
+    } else {
+      const reasons: string[] = []
+      if (!bingXmlOk) {
+        reasons.push(
+          `/BingSiteAuth.xml missing or invalid XML (status=${opts.bingSiteAuthStatus ?? 'unknown'})`,
+        )
+      }
+      if (!msValidateMeta) {
+        reasons.push('missing <meta name="msvalidate.01" content="..."> in HTML <head>')
+      }
+      if (codesConflict) {
+        reasons.push(
+          `Bing verification code mismatch between /BingSiteAuth.xml (${bingXmlCode}) and msvalidate.01 (${msValidateMeta})`,
+        )
+      }
+      const bingPassed = reasons.length === 0
+      checks.push({
+        id: 'seo.bing_permanent_verification',
+        passed: bingPassed,
+        severity: 'error',
+        message: bingPassed
+          ? `Bing dual permanent verification passed (/BingSiteAuth.xml + <meta name="msvalidate.01"> matched: ${bingXmlCode}).`
+          : `Bing permanent verification failed: ${reasons.join('; ')}.`,
+        details: {
+          bing_xml_ok: bingXmlOk,
+          bing_xml_status: opts.bingSiteAuthStatus ?? null,
+          bing_xml_code: bingXmlCode,
+          msvalidate_present: Boolean(msValidateMeta),
+          msvalidate_code: msValidateMeta,
+          codes_conflict: codesConflict,
+        },
+      })
+    }
+  }
+
+  // 13. UTF-8 charset enforcement on static SEO/GEO text & XML endpoints
+  if (opts.staticTextContentTypes) {
+    const utf8Re = /;\s*charset\s*=\s*utf-8\b/i
+    const inspected: Array<{ path: string; content_type: string | null; ok: boolean }> = []
+    const targets: Array<{
+      path: string
+      contentType: string | null | undefined
+      present: boolean
+      probeError: string | null | undefined
+    }> = [
+      {
+        path: '/robots.txt',
+        contentType: opts.staticTextContentTypes.robots,
+        present: opts.robotsTxt !== null && opts.robotsTxt !== undefined,
+        probeError: opts.robotsTxtProbeError,
+      },
+      {
+        path: '/llms.txt',
+        contentType: opts.staticTextContentTypes.llms,
+        present: opts.llmsTxt !== null && opts.llmsTxt !== undefined,
+        probeError: opts.llmsTxtProbeError,
+      },
+      {
+        path: '/sitemap.xml',
+        contentType: opts.staticTextContentTypes.sitemap,
+        present: opts.sitemapXml !== null && opts.sitemapXml !== undefined,
+        probeError: opts.sitemapXmlProbeError,
+      },
+    ]
+    if (opts.bingSiteAuthXml !== null && opts.bingSiteAuthXml !== undefined) {
+      targets.push({
+        path: '/BingSiteAuth.xml',
+        contentType: opts.staticTextContentTypes.bingSiteAuth,
+        present: true,
+        probeError: opts.bingSiteAuthProbeError,
+      })
+    }
+    const missingUtf8: Array<{ path: string; content_type: string | null }> = []
+    for (const t of targets) {
+      if (t.probeError || !t.present) continue
+      const ct = t.contentType?.trim() || null
+      const ok = Boolean(ct && utf8Re.test(ct))
+      inspected.push({ path: t.path, content_type: ct, ok })
+      if (!ok) {
+        missingUtf8.push({ path: t.path, content_type: ct })
+      }
+    }
+    const enforceUtf8 = opts.enforceUtf8StaticHeaders !== false
+    const utf8Passed = missingUtf8.length === 0 || !enforceUtf8
+    checks.push({
+      id: 'geo.utf8_static_text_headers',
+      passed: utf8Passed,
+      severity: missingUtf8.length === 0 ? 'error' : enforceUtf8 ? 'error' : 'warning',
+      message:
+        missingUtf8.length === 0
+          ? inspected.length > 0
+            ? `All ${inspected.length} static SEO/GEO text endpoint(s) declare charset=utf-8 (${inspected.map((i) => i.path).join(', ')}).`
+            : 'No reachable static SEO/GEO text endpoints to inspect for charset=utf-8.'
+          : `${enforceUtf8 ? '' : 'Warning (local loopback): '}Missing charset=utf-8 Content-Type header on: ${missingUtf8.map((m) => `${m.path} (${m.content_type ?? 'missing'})`).join(', ')}. Mount createStaticSeoHeadersMiddleware() from @aisaaskit/kit/seo or add public/_headers.`,
+      details: {
+        inspected,
+        missing_utf8: missingUtf8,
+        enforced: enforceUtf8,
+        ...(missingUtf8.length > 0 && !enforceUtf8 ? { warning: true } : {}),
+      },
+    })
   }
 
   const normalizedChecks = withNormalizedCheckStatus(checks, { treatPassedWarningAsWarn: true })

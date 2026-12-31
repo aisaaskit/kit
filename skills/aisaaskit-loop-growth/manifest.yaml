@@ -50,12 +50,17 @@ requires:
     - growth.promote.gap
     - growth.promote.roi
     - growth.promote.media
+    - growth.promote.video
+    - growth.promote.video_gate
     - growth.publish.adapters
     - growth.publish.schedule
     - growth.publish.list
     - growth.publish.approve
     - growth.publish.cancel
     - growth.publish.run_due
+    - growth.publish.auto_draft
+    - growth.publish.sync_metrics
+    - growth.publish.qa_check
     - growth.review.weekly
     - growth.mail.profile
     - growth.mail.list
@@ -94,6 +99,8 @@ requires:
     growth.publish.approve: [dashboard.write]
     growth.publish.cancel: [dashboard.write]
     growth.publish.run_due: [dashboard.write]
+    growth.publish.auto_draft: [dashboard.write]
+    growth.publish.sync_metrics: [dashboard.write]
     growth.review.weekly: [dashboard.write]
     growth.mail.draft: [mail.write]
     growth.mail.send: [mail.send]

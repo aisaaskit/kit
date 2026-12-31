@@ -1271,6 +1271,57 @@ export function renderOpsPatrolCommand(
     return lines
   }
 
+  if (commandId === 'ops.patrol.init') {
+    const envProbe = isPlainObject(data.environment) ? data.environment : {}
+    const consoleCheck = isPlainObject(data.console) ? data.console : {}
+    const codingClis = Array.isArray(envProbe.coding_clis)
+      ? envProbe.coding_clis.filter(isPlainObject)
+      : []
+    const toolchain = Array.isArray(envProbe.toolchain)
+      ? envProbe.toolchain.filter(isPlainObject)
+      : []
+    const nextCommands = Array.isArray(data.next_commands)
+      ? data.next_commands.map(String)
+      : []
+    const lines: string[] = [
+      `${p.bold('AISaaS Patrol Init')}  ${formatStatusCell(data.ok ? 'ready' : 'action_needed', p)}`,
+      `  Runner ID: ${p.cyan(String(data.runner_id ?? '-'))}  |  Harness: ${p.bold(String(data.harness ?? '-'))}  |  Autonomy: ${p.bold(String(data.autonomy ?? 'A2'))}`,
+      `  Config:    ${String(data.config_path ?? '-')} ${p.dim(`(${String(data.config_status ?? '-')})`)}`,
+    ]
+    if (codingClis.length > 0) {
+      lines.push('', `  ${p.bold('Coding Agent CLIs:')}`)
+      for (const cli of codingClis) {
+        const badge = cli.available ? p.green('✓') : p.dim('✗')
+        const hint = !cli.available && cli.install_hint ? `  ${p.dim(String(cli.install_hint))}` : ''
+        lines.push(`    ${badge} ${String(cli.binary ?? cli.harness)}${hint}`)
+      }
+    }
+    if (toolchain.length > 0) {
+      lines.push('', `  ${p.bold('Toolchain:')}`)
+      for (const tool of toolchain) {
+        const badge = tool.available ? p.green('✓') : tool.required ? p.red('✗') : p.yellow('○')
+        const ver = tool.version ? ` ${p.dim(String(tool.version))}` : ''
+        const hint = !tool.available && tool.install_hint ? `  ${p.dim(String(tool.install_hint))}` : ''
+        lines.push(`    ${badge} ${String(tool.name)}${ver}${hint}`)
+      }
+    }
+    lines.push(
+      '',
+      `  ${p.bold('Console Connection:')} ${formatStatusCell(String(consoleCheck.ping_status ?? 'unknown'), p)}`,
+      `    ${flattenLine(consoleCheck.message ?? '-', 120)}`,
+    )
+    if (consoleCheck.remediation) {
+      lines.push(`    ${p.yellow('Next:')} ${String(consoleCheck.remediation)}`)
+    }
+    if (nextCommands.length > 0) {
+      lines.push('', `  ${p.bold('Next Steps:')}`)
+      for (const cmd of nextCommands) {
+        lines.push(`    $ ${p.cyan(cmd)}`)
+      }
+    }
+    return lines
+  }
+
   if (
     commandId === 'ops.patrol.status' ||
     commandId === 'ops.patrol.evolve.gate' ||

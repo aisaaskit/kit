@@ -6,7 +6,13 @@ import {
   type SqlDatabaseAdapter,
   type SqlDialect,
 } from './adapters.js'
-import { evaluateRefundWindowQuota, type PaymentHistoryRecord } from './billing.js'
+import {
+  evaluateRefundWindowQuota,
+  hasNetPaidCredits,
+  type HasNetPaidCreditsOptions,
+  type PaymentHistoryRecord,
+} from './billing.js'
+export { hasNetPaidCredits, type HasNetPaidCreditsOptions }
 import type {
   CommerceAccountCreatedEvent,
   CommerceDb,
@@ -119,6 +125,46 @@ export interface CreditBalanceSnapshot {
   nextExpiresAtMs: number | null
   /** Active grants in FIFO consumption order (expiring soonest first, permanent last). */
   activeGrants: CreditGrant[]
+}
+
+export interface BucketedCreditBalance {
+  /** Spendable credits in expiring monthly/subscription/rollover buckets. */
+  monthly_credits: number
+  /** Spendable credits in permanent/one-time top-up buckets. */
+  topup_credits: number
+  /** Spendable credits in welcome/promo/manual bonus buckets. */
+  welcome_credits: number
+  /** Total immediately spendable credits across all active buckets. */
+  total_available: number
+  /** ISO-8601 timestamp of the soonest-expiring active monthly bucket, or `null`. */
+  next_monthly_expires_at: string | null
+}
+
+export interface RefundAllocationOptions {
+  /** Optional idempotency key (defaults to `refund_alloc:${reservationOrLedgerId}`). */
+  refundId?: string
+  /** Optional partial refund cap; when omitted, refunds all settled allocations of the target. */
+  amount?: number
+  reason?: string
+  metadata?: Record<string, unknown>
+  nowMs?: number
+}
+
+export interface RefundAllocationItem {
+  grantId: string
+  source: CreditGrantSource | 'unknown'
+  amount: number
+  reason?: 'expired' | 'revoked' | 'grant_missing'
+}
+
+export interface RefundAllocationResult {
+  alreadyRefunded: boolean
+  operationId: string | null
+  refundedAmount: number
+  discardedExpiredAmount: number
+  restoredAllocations: RefundAllocationItem[]
+  discardedAllocations: RefundAllocationItem[]
+  balanceAfter: number
 }
 
 export interface GrantCreditsInput {
@@ -304,6 +350,10 @@ export interface CreditsLedgerStore {
   reclaimExpiredReservations(nowMs: number): Promise<CreditReservation[]>
   expireGrants(options: ExpireGrantsOptions & { nowMs: number }): Promise<ExpireGrantsResult>
   clawbackBySourceRef(input: ClawbackCreditsInput & { nowMs: number }): Promise<ClawbackCreditsResult>
+  refundAllocationAtomic?(
+    reservationOrLedgerId: string,
+    options: RefundAllocationOptions & { nowMs: number },
+  ): Promise<RefundAllocationResult>
   listLedger(accountId: string, options?: ListCreditLedgerOptions): Promise<CreditLedgerEntry[]>
 }
 
@@ -551,6 +601,58 @@ function summarizeBalance(
     nextExpiresAtMs,
     activeGrants: active,
   }
+}
+
+function summarizeBucketedBalance(snapshot: CreditBalanceSnapshot): BucketedCreditBalance {
+  let monthlyCredits = 0
+  let topupCredits = 0
+  let welcomeCredits = 0
+  let nextMonthlyExpiresMs: number | null = null
+
+  for (const grant of snapshot.activeGrants) {
+    const spendable = Math.max(0, grant.remainingAmount - grant.reservedAmount)
+    if (spendable <= 0) continue
+    if (grant.source === 'subscription' || grant.source === 'rollover') {
+      monthlyCredits += spendable
+      if (grant.expiresAtMs !== null) {
+        if (nextMonthlyExpiresMs === null || grant.expiresAtMs < nextMonthlyExpiresMs) {
+          nextMonthlyExpiresMs = grant.expiresAtMs
+        }
+      }
+    } else if (grant.source === 'topup') {
+      topupCredits += spendable
+    } else {
+      welcomeCredits += spendable
+    }
+  }
+
+  return {
+    monthly_credits: monthlyCredits,
+    topup_credits: topupCredits,
+    welcome_credits: welcomeCredits,
+    total_available: snapshot.available,
+    next_monthly_expires_at:
+      nextMonthlyExpiresMs !== null ? new Date(nextMonthlyExpiresMs).toISOString() : null,
+  }
+}
+
+function selectReverseRefundAllocations(
+  consumed: readonly CreditAllocation[],
+  capAmount?: number,
+): CreditAllocation[] {
+  const reversed = [...consumed].reverse()
+  if (capAmount === undefined) return reversed
+  let remaining = Math.max(0, Math.floor(capAmount))
+  const selected: CreditAllocation[] = []
+  for (const item of reversed) {
+    if (remaining <= 0) break
+    const take = Math.min(item.amount, remaining)
+    if (take > 0) {
+      selected.push({ grantId: item.grantId, amount: take })
+      remaining -= take
+    }
+  }
+  return selected
 }
 
 /**
@@ -1899,6 +2001,223 @@ export class SqlCreditsLedgerStore implements CreditsLedgerStore {
     }
   }
 
+  async refundAllocationAtomic(
+    reservationOrLedgerId: string,
+    options: RefundAllocationOptions & { nowMs: number },
+  ): Promise<RefundAllocationResult> {
+    await this.init()
+    const targetId = assertNonEmptyString(reservationOrLedgerId, 'reservationOrLedgerId')
+    const nowMs = Math.floor(options.nowMs)
+    const refundKey = options.refundId?.trim() || `refund_alloc:${targetId}`
+    if (options.amount !== undefined) {
+      assertPositiveInt(options.amount, 'amount')
+    }
+
+    let accountId: string | null = null
+    let operationId: string | null = null
+    let consumedAllocations: CreditAllocation[] = []
+
+    const res = await this.getReservation(targetId)
+    if (res) {
+      if (res.status !== 'settled' || (res.settledAmount ?? 0) <= 0) {
+        throw new AisaasError(
+          'VALIDATION_ERROR',
+          `Reservation "${targetId}" is not settled with consumed credits (status=${res.status})`,
+        )
+      }
+      accountId = res.accountId
+      operationId = res.operationId
+      consumedAllocations = splitCommitAllocations(res.allocations, res.settledAmount ?? res.amount)
+        .filter((a) => a.settled > 0)
+        .map((a) => ({ grantId: a.grantId, amount: a.settled }))
+    } else {
+      const ledgerRow = await this.db.first<SqlLedgerRow>(
+        `SELECT * FROM ${this.ledgerTable} WHERE entry_id = ?`,
+        [targetId],
+      )
+      if (!ledgerRow) {
+        throw new AisaasError(
+          'NOT_FOUND',
+          `No credit reservation or consume ledger entry found for "${targetId}"`,
+        )
+      }
+      const entry = hydrateLedgerEntry(ledgerRow)
+      if (entry.entryType !== 'consume' || entry.delta >= 0) {
+        throw new AisaasError(
+          'VALIDATION_ERROR',
+          `Ledger entry "${targetId}" is not a consume debit (entryType=${entry.entryType})`,
+        )
+      }
+      accountId = entry.accountId
+      operationId = entry.operationId
+      if (entry.grantId) {
+        consumedAllocations = [{ grantId: entry.grantId, amount: Math.abs(entry.delta) }]
+      } else if (entry.operationId) {
+        const linkedRes = await this.getReservation(entry.operationId)
+        if (linkedRes && linkedRes.status === 'settled') {
+          consumedAllocations = splitCommitAllocations(
+            linkedRes.allocations,
+            linkedRes.settledAmount ?? linkedRes.amount,
+          )
+            .filter((a) => a.settled > 0)
+            .map((a) => ({ grantId: a.grantId, amount: a.settled }))
+        }
+      }
+    }
+
+    if (!accountId || consumedAllocations.length === 0) {
+      throw new AisaasError(
+        'VALIDATION_ERROR',
+        `Unable to resolve source bucket allocations for "${targetId}"`,
+      )
+    }
+
+    const priorEntry = await this.db.first<SqlLedgerRow>(
+      `SELECT * FROM ${this.ledgerTable} WHERE entry_id = ? OR entry_id = ? LIMIT 1`,
+      [`${refundKey}:0`, `${refundKey}:audit`],
+    )
+    if (priorEntry) {
+      const bal = await this.getBalance(accountId, nowMs)
+      return {
+        alreadyRefunded: true,
+        operationId,
+        refundedAmount: 0,
+        discardedExpiredAmount: 0,
+        restoredAllocations: [],
+        discardedAllocations: [],
+        balanceAfter: bal.available,
+      }
+    }
+
+    const targets = selectReverseRefundAllocations(consumedAllocations, options.amount)
+    const restoredAllocations: RefundAllocationItem[] = []
+    const discardedAllocations: RefundAllocationItem[] = []
+    let refundedAmount = 0
+    let discardedExpiredAmount = 0
+
+    for (let i = 0; i < targets.length; i += 1) {
+      const item = targets[i]!
+      const grant = await this.getGrant(item.grantId)
+      if (!grant) {
+        discardedAllocations.push({
+          grantId: item.grantId,
+          source: 'unknown',
+          amount: item.amount,
+          reason: 'grant_missing',
+        })
+        continue
+      }
+      if (grant.revokedAtMs !== null) {
+        discardedAllocations.push({
+          grantId: grant.grantId,
+          source: grant.source,
+          amount: item.amount,
+          reason: 'revoked',
+        })
+        continue
+      }
+      // Hard redline: expired buckets MUST be discarded, never laundered into permanent top-up credits.
+      if (grant.expiresAtMs !== null && grant.expiresAtMs <= nowMs) {
+        discardedExpiredAmount += item.amount
+        discardedAllocations.push({
+          grantId: grant.grantId,
+          source: grant.source,
+          amount: item.amount,
+          reason: 'expired',
+        })
+        continue
+      }
+
+      const maxRestorable = Math.max(0, grant.initialAmount - grant.remainingAmount)
+      const restorePart = Math.min(item.amount, maxRestorable)
+      if (restorePart <= 0) continue
+
+      await this.db.run(
+        `UPDATE ${this.grantsTable}
+         SET remaining_amount = remaining_amount + ?
+         WHERE grant_id = ?
+           AND revoked_at_ms IS NULL
+           AND (expires_at_ms IS NULL OR expires_at_ms > ?)`,
+        [restorePart, grant.grantId, nowMs],
+      )
+      refundedAmount += restorePart
+      restoredAllocations.push({
+        grantId: grant.grantId,
+        source: grant.source,
+        amount: restorePart,
+      })
+      const curBal = await this.getBalance(accountId, nowMs)
+      await this.db.run(
+        this.insertIgnoreSql(
+          this.ledgerTable,
+          'entry_id, account_id, grant_id, operation_id, entry_type, delta, balance_after, feature, model_id, cost_usd, metadata_json, created_at_ms',
+        ),
+        [
+          `${refundKey}:${i}`,
+          accountId,
+          grant.grantId,
+          operationId,
+          'adjustment',
+          restorePart,
+          curBal.available,
+          null,
+          null,
+          null,
+          JSON.stringify({
+            kind: 'refund_allocation',
+            refundKey,
+            targetId,
+            sourceBucket: grant.source,
+            ...(options.reason ? { reason: options.reason } : {}),
+            ...(options.metadata ? { metadata: options.metadata } : {}),
+          }),
+          nowMs,
+        ],
+      )
+    }
+
+    const finalBal = await this.getBalance(accountId, nowMs)
+    if (restoredAllocations.length === 0) {
+      await this.db.run(
+        this.insertIgnoreSql(
+          this.ledgerTable,
+          'entry_id, account_id, grant_id, operation_id, entry_type, delta, balance_after, feature, model_id, cost_usd, metadata_json, created_at_ms',
+        ),
+        [
+          `${refundKey}:audit`,
+          accountId,
+          discardedAllocations[0]?.grantId ?? null,
+          operationId,
+          'adjustment',
+          0,
+          finalBal.available,
+          null,
+          null,
+          null,
+          JSON.stringify({
+            kind: 'refund_allocation_discarded',
+            refundKey,
+            targetId,
+            discardedExpiredAmount,
+            discardedAllocations,
+            ...(options.reason ? { reason: options.reason } : {}),
+          }),
+          nowMs,
+        ],
+      )
+    }
+
+    return {
+      alreadyRefunded: false,
+      operationId,
+      refundedAmount,
+      discardedExpiredAmount,
+      restoredAllocations,
+      discardedAllocations,
+      balanceAfter: finalBal.available,
+    }
+  }
+
   async listLedger(
     accountId: string,
     options: ListCreditLedgerOptions = {},
@@ -2485,6 +2804,195 @@ export class InMemoryCreditsLedgerStore implements CreditsLedgerStore {
     }
   }
 
+  async refundAllocationAtomic(
+    reservationOrLedgerId: string,
+    options: RefundAllocationOptions & { nowMs: number },
+  ): Promise<RefundAllocationResult> {
+    const targetId = assertNonEmptyString(reservationOrLedgerId, 'reservationOrLedgerId')
+    const nowMs = Math.floor(options.nowMs)
+    const refundKey = options.refundId?.trim() || `refund_alloc:${targetId}`
+    if (options.amount !== undefined) {
+      assertPositiveInt(options.amount, 'amount')
+    }
+
+    let accountId: string | null = null
+    let operationId: string | null = null
+    let consumedAllocations: CreditAllocation[] = []
+
+    const res = this.reservations.get(targetId)
+    if (res) {
+      if (res.status !== 'settled' || (res.settledAmount ?? 0) <= 0) {
+        throw new AisaasError(
+          'VALIDATION_ERROR',
+          `Reservation "${targetId}" is not settled with consumed credits (status=${res.status})`,
+        )
+      }
+      accountId = res.accountId
+      operationId = res.operationId
+      consumedAllocations = splitCommitAllocations(res.allocations, res.settledAmount ?? res.amount)
+        .filter((a) => a.settled > 0)
+        .map((a) => ({ grantId: a.grantId, amount: a.settled }))
+    } else {
+      const entry = this.ledger.get(targetId)
+      if (!entry) {
+        throw new AisaasError(
+          'NOT_FOUND',
+          `No credit reservation or consume ledger entry found for "${targetId}"`,
+        )
+      }
+      if (entry.entryType !== 'consume' || entry.delta >= 0) {
+        throw new AisaasError(
+          'VALIDATION_ERROR',
+          `Ledger entry "${targetId}" is not a consume debit (entryType=${entry.entryType})`,
+        )
+      }
+      accountId = entry.accountId
+      operationId = entry.operationId
+      if (entry.grantId) {
+        consumedAllocations = [{ grantId: entry.grantId, amount: Math.abs(entry.delta) }]
+      } else if (entry.operationId) {
+        const linkedRes = this.reservations.get(entry.operationId)
+        if (linkedRes && linkedRes.status === 'settled') {
+          consumedAllocations = splitCommitAllocations(
+            linkedRes.allocations,
+            linkedRes.settledAmount ?? linkedRes.amount,
+          )
+            .filter((a) => a.settled > 0)
+            .map((a) => ({ grantId: a.grantId, amount: a.settled }))
+        }
+      }
+    }
+
+    if (!accountId || consumedAllocations.length === 0) {
+      throw new AisaasError(
+        'VALIDATION_ERROR',
+        `Unable to resolve source bucket allocations for "${targetId}"`,
+      )
+    }
+
+    if (this.ledger.has(`${refundKey}:0`) || this.ledger.has(`${refundKey}:audit`)) {
+      const bal = await this.getBalance(accountId, nowMs)
+      return {
+        alreadyRefunded: true,
+        operationId,
+        refundedAmount: 0,
+        discardedExpiredAmount: 0,
+        restoredAllocations: [],
+        discardedAllocations: [],
+        balanceAfter: bal.available,
+      }
+    }
+
+    const targets = selectReverseRefundAllocations(consumedAllocations, options.amount)
+    const restoredAllocations: RefundAllocationItem[] = []
+    const discardedAllocations: RefundAllocationItem[] = []
+    let refundedAmount = 0
+    let discardedExpiredAmount = 0
+
+    for (let i = 0; i < targets.length; i += 1) {
+      const item = targets[i]!
+      const grant = this.grants.get(item.grantId)
+      if (!grant) {
+        discardedAllocations.push({
+          grantId: item.grantId,
+          source: 'unknown',
+          amount: item.amount,
+          reason: 'grant_missing',
+        })
+        continue
+      }
+      if (grant.revokedAtMs !== null) {
+        discardedAllocations.push({
+          grantId: grant.grantId,
+          source: grant.source,
+          amount: item.amount,
+          reason: 'revoked',
+        })
+        continue
+      }
+      // Hard redline: expired buckets MUST be discarded, never laundered into permanent top-up credits.
+      if (grant.expiresAtMs !== null && grant.expiresAtMs <= nowMs) {
+        discardedExpiredAmount += item.amount
+        discardedAllocations.push({
+          grantId: grant.grantId,
+          source: grant.source,
+          amount: item.amount,
+          reason: 'expired',
+        })
+        continue
+      }
+
+      const maxRestorable = Math.max(0, grant.initialAmount - grant.remainingAmount)
+      const restorePart = Math.min(item.amount, maxRestorable)
+      if (restorePart <= 0) continue
+
+      grant.remainingAmount += restorePart
+      refundedAmount += restorePart
+      restoredAllocations.push({
+        grantId: grant.grantId,
+        source: grant.source,
+        amount: restorePart,
+      })
+      const curBal = await this.getBalance(accountId, nowMs)
+      this.ledger.set(`${refundKey}:${i}`, {
+        entryId: `${refundKey}:${i}`,
+        accountId,
+        grantId: grant.grantId,
+        operationId,
+        entryType: 'adjustment',
+        delta: restorePart,
+        balanceAfter: curBal.available,
+        feature: null,
+        modelId: null,
+        costUsd: null,
+        metadata: {
+          kind: 'refund_allocation',
+          refundKey,
+          targetId,
+          sourceBucket: grant.source,
+          ...(options.reason ? { reason: options.reason } : {}),
+          ...(options.metadata ? { metadata: options.metadata } : {}),
+        },
+        createdAtMs: nowMs,
+      })
+    }
+
+    const finalBal = await this.getBalance(accountId, nowMs)
+    if (restoredAllocations.length === 0) {
+      this.ledger.set(`${refundKey}:audit`, {
+        entryId: `${refundKey}:audit`,
+        accountId,
+        grantId: discardedAllocations[0]?.grantId ?? null,
+        operationId,
+        entryType: 'adjustment',
+        delta: 0,
+        balanceAfter: finalBal.available,
+        feature: null,
+        modelId: null,
+        costUsd: null,
+        metadata: {
+          kind: 'refund_allocation_discarded',
+          refundKey,
+          targetId,
+          discardedExpiredAmount,
+          discardedAllocations,
+          ...(options.reason ? { reason: options.reason } : {}),
+        },
+        createdAtMs: nowMs,
+      })
+    }
+
+    return {
+      alreadyRefunded: false,
+      operationId,
+      refundedAmount,
+      discardedExpiredAmount,
+      restoredAllocations,
+      discardedAllocations,
+      balanceAfter: finalBal.available,
+    }
+  }
+
   async listLedger(
     accountId: string,
     options: ListCreditLedgerOptions = {},
@@ -2563,6 +3071,30 @@ export class CreditsLedger {
 
   getBalance(accountId: string, nowMs = this.now()): Promise<CreditBalanceSnapshot> {
     return this.store.getBalance(assertNonEmptyString(accountId, 'accountId'), nowMs)
+  }
+
+  async getBucketedBalance(accountId: string, nowMs = this.now()): Promise<BucketedCreditBalance> {
+    const snapshot = await this.getBalance(accountId, nowMs)
+    return summarizeBucketedBalance(snapshot)
+  }
+
+  async refundAllocation(
+    reservationOrLedgerId: string,
+    options: RefundAllocationOptions = {},
+  ): Promise<RefundAllocationResult> {
+    if (typeof this.store.refundAllocationAtomic !== 'function') {
+      throw new AisaasError(
+        'VALIDATION_ERROR',
+        'Configured CreditsLedgerStore does not support refundAllocationAtomic',
+      )
+    }
+    return this.store.refundAllocationAtomic(
+      assertNonEmptyString(reservationOrLedgerId, 'reservationOrLedgerId'),
+      {
+        ...options,
+        nowMs: options.nowMs ?? this.now(),
+      },
+    )
   }
 
   getReservation(operationId: string): Promise<CreditReservation | null> {
@@ -2648,6 +3180,22 @@ export function createCreditsLedger(
     new SqlCreditsLedgerStore(backend as CreditsSqlBackend, options),
     options,
   )
+}
+
+export function getBucketedBalance(
+  ledger: CreditsLedger,
+  accountId: string,
+  nowMs?: number,
+): Promise<BucketedCreditBalance> {
+  return ledger.getBucketedBalance(accountId, nowMs)
+}
+
+export function refundAllocation(
+  ledger: CreditsLedger,
+  reservationOrLedgerId: string,
+  options?: RefundAllocationOptions,
+): Promise<RefundAllocationResult> {
+  return ledger.refundAllocation(reservationOrLedgerId, options)
 }
 
 // ---------------------------------------------------------------------------

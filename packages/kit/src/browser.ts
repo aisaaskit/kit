@@ -927,3 +927,360 @@ export function getTrackerRequestHeaders(
   if (isQaSession()) headers['X-AISaaS-QA'] = '1'
   return headers
 }
+
+// ---------------------------------------------------------------------------
+// Anti-Bounce Engagement Tracker (500ms dwell + 40px scroll) & SPA Landing Attribution
+// ---------------------------------------------------------------------------
+
+export interface LandingAttribution {
+  landing_path: string
+  utm_source?: string
+  utm_medium?: string
+  utm_campaign?: string
+  utm_content?: string
+  utm_term?: string
+  placement?: string
+  referrer?: string
+  ref_share_id?: string
+  cross_domain_vid?: string
+  /** True when the landing session originates from a sample/demo preset or `?sample=1`. */
+  is_sample: boolean
+  /** Optional sample preset slug (e.g. from `?sample=invoice-demo`). */
+  sample_key?: string
+  captured_at: string
+}
+
+export interface PersistLandingAttributionOptions {
+  locationHref?: string
+  referrer?: string
+  storage?: Pick<Storage, 'getItem' | 'setItem'> & Partial<Pick<Storage, 'removeItem'>>
+  storageKey?: string
+  /** Explicit sample flag override (merged with URL `?sample=` / `?demo=` detection). */
+  isSample?: boolean
+  /** Explicit sample key override. */
+  sampleKey?: string
+  /** When true, overwrites persisted attribution if the current URL carries fresh UTM or sample params. */
+  overwriteOnNewUtm?: boolean
+  now?: () => number
+}
+
+function resolveSessionOrFallbackStorage(
+  explicit?: Pick<Storage, 'getItem' | 'setItem'> & Partial<Pick<Storage, 'removeItem'>>,
+): StorageLike {
+  if (explicit) return explicit
+  try {
+    if (
+      typeof globalThis !== 'undefined' &&
+      'sessionStorage' in globalThis &&
+      globalThis.sessionStorage
+    ) {
+      const probe = '__aisaas_ss_probe__'
+      globalThis.sessionStorage.setItem(probe, '1')
+      globalThis.sessionStorage.removeItem(probe)
+      return globalThis.sessionStorage
+    }
+  } catch {
+    // ignore restricted sessionStorage
+  }
+  return resolveStorage()
+}
+
+function parseSampleParams(rawHref: string | undefined): { isSample: boolean; sampleKey?: string } {
+  if (!rawHref) return { isSample: false }
+  try {
+    const url = new URL(rawHref, 'https://example.invalid')
+    const sampleRaw = url.searchParams.get('sample')?.trim()
+    const demoRaw = url.searchParams.get('demo')?.trim()
+    const presetRaw = url.searchParams.get('preset')?.trim()
+    if (sampleRaw) {
+      const lower = sampleRaw.toLowerCase()
+      if (lower === '0' || lower === 'false') return { isSample: false }
+      return {
+        isSample: true,
+        ...(lower !== '1' && lower !== 'true' ? { sampleKey: sampleRaw } : {}),
+      }
+    }
+    if (demoRaw && demoRaw !== '0' && demoRaw.toLowerCase() !== 'false') {
+      return {
+        isSample: true,
+        ...(demoRaw !== '1' && demoRaw.toLowerCase() !== 'true' ? { sampleKey: demoRaw } : {}),
+      }
+    }
+    if (presetRaw) {
+      return { isSample: true, sampleKey: presetRaw }
+    }
+  } catch {
+    // ignore malformed URL
+  }
+  return { isSample: false }
+}
+
+/**
+ * Captures and persists first-touch landing attribution (UTM params, referrer, `ref_share_id`,
+ * `cross_domain_vid`, and `is_sample`/`sample_key` split tagging) across SPA route transitions.
+ */
+export function persistLandingAttribution(
+  options: PersistLandingAttributionOptions = {},
+): LandingAttribution {
+  const storage = resolveSessionOrFallbackStorage(options.storage)
+  const storageKey = options.storageKey?.trim() || 'aisaas_landing_attribution_v1'
+  const href = options.locationHref ?? currentHref()
+  const parsed = parseLocation(href)
+  const urlSample = parseSampleParams(href)
+  const nowMs = options.now ? options.now() : Date.now()
+  const referrer =
+    typeof options.referrer === 'string'
+      ? options.referrer.trim() || undefined
+      : typeof document !== 'undefined' && typeof document.referrer === 'string'
+        ? document.referrer.trim() || undefined
+        : undefined
+
+  let existing: LandingAttribution | null = null
+  const rawStored = safeRead(storage, storageKey)
+  if (rawStored) {
+    try {
+      const candidate = JSON.parse(rawStored) as Partial<LandingAttribution>
+      if (candidate && typeof candidate === 'object' && typeof candidate.landing_path === 'string') {
+        existing = {
+          landing_path: candidate.landing_path,
+          ...(candidate.utm_source ? { utm_source: candidate.utm_source } : {}),
+          ...(candidate.utm_medium ? { utm_medium: candidate.utm_medium } : {}),
+          ...(candidate.utm_campaign ? { utm_campaign: candidate.utm_campaign } : {}),
+          ...(candidate.utm_content ? { utm_content: candidate.utm_content } : {}),
+          ...(candidate.utm_term ? { utm_term: candidate.utm_term } : {}),
+          ...(candidate.placement ? { placement: candidate.placement } : {}),
+          ...(candidate.referrer ? { referrer: candidate.referrer } : {}),
+          ...(candidate.ref_share_id ? { ref_share_id: candidate.ref_share_id } : {}),
+          ...(candidate.cross_domain_vid ? { cross_domain_vid: candidate.cross_domain_vid } : {}),
+          is_sample: Boolean(candidate.is_sample),
+          ...(candidate.sample_key ? { sample_key: candidate.sample_key } : {}),
+          captured_at:
+            typeof candidate.captured_at === 'string'
+              ? candidate.captured_at
+              : new Date(nowMs).toISOString(),
+        }
+      }
+    } catch {
+      existing = null
+    }
+  }
+
+  const hasFreshUtm = Boolean(
+    parsed.utmSource || parsed.utmMedium || parsed.utmCampaign || parsed.utmContent || parsed.refShareId,
+  )
+  const effectiveSample = Boolean(options.isSample ?? (urlSample.isSample || existing?.is_sample))
+  const effectiveSampleKey = options.sampleKey ?? urlSample.sampleKey ?? existing?.sample_key
+
+  if (existing && !(options.overwriteOnNewUtm && hasFreshUtm)) {
+    const merged: LandingAttribution = {
+      ...existing,
+      is_sample: effectiveSample,
+      ...(effectiveSampleKey ? { sample_key: effectiveSampleKey } : {}),
+    }
+    if (merged.is_sample !== existing.is_sample || merged.sample_key !== existing.sample_key) {
+      safeWrite(storage, storageKey, JSON.stringify(merged))
+    }
+    return merged
+  }
+
+  const fresh: LandingAttribution = {
+    landing_path: parsed.path || '/',
+    ...(parsed.utmSource ? { utm_source: parsed.utmSource } : {}),
+    ...(parsed.utmMedium ? { utm_medium: parsed.utmMedium } : {}),
+    ...(parsed.utmCampaign ? { utm_campaign: parsed.utmCampaign } : {}),
+    ...(parsed.utmContent ? { utm_content: parsed.utmContent } : {}),
+    ...(parsed.utmTerm ? { utm_term: parsed.utmTerm } : {}),
+    ...(parsed.placement ? { placement: parsed.placement } : {}),
+    ...(referrer ? { referrer } : {}),
+    ...(parsed.refShareId ? { ref_share_id: parsed.refShareId } : {}),
+    ...(parsed.crossDomainVid ? { cross_domain_vid: parsed.crossDomainVid } : {}),
+    is_sample: Boolean(options.isSample ?? urlSample.isSample),
+    ...(options.sampleKey ?? urlSample.sampleKey
+      ? { sample_key: options.sampleKey ?? urlSample.sampleKey }
+      : {}),
+    captured_at: new Date(nowMs).toISOString(),
+  }
+  safeWrite(storage, storageKey, JSON.stringify(fresh))
+  return fresh
+}
+
+export interface EngagementEventPayload {
+  event_name: string
+  dwell_ms: number
+  max_scroll_y: number
+  is_sample: boolean
+  sample_key?: string
+  props: Record<string, unknown>
+}
+
+export interface EngagementTrackerOptions {
+  /** Minimum dwell duration in milliseconds before firing engagement (default: `500`). */
+  minDwellMs?: number
+  /** Minimum vertical scroll offset in pixels before firing engagement (default: `40`). */
+  minScrollY?: number
+  /** Event name emitted to `tracker.track(...)` (default: `'engaged_view'`). */
+  eventName?: string
+  /** Optional `BrowserTracker` instance to automatically report engagement into. */
+  tracker?: Pick<BrowserTracker, 'track'>
+  /** Optional callback invoked once when both dwell and scroll thresholds are satisfied. */
+  onEngage?: (payload: EngagementEventPayload) => void
+  /** Explicit sample/demo split tag attached to emitted engagement props. */
+  isSample?: boolean
+  /** Optional sample preset key attached when `isSample` is true. */
+  sampleKey?: string
+  /** Extra properties merged into the emitted engagement event. */
+  props?: Record<string, unknown>
+  /** Clock override for deterministic unit tests. */
+  now?: () => number
+  /** Whether to attach browser `window` scroll listener and timer automatically (default: true). */
+  autoAttach?: boolean
+}
+
+export interface EngagementTracker {
+  recordScroll(scrollY: number): boolean
+  checkNow(): boolean
+  getState(): {
+    engaged: boolean
+    dwellMs: number
+    maxScrollY: number
+    minDwellMs: number
+    minScrollY: number
+    isSample: boolean
+  }
+  destroy(): void
+}
+
+/**
+ * Anti-bounce first-party engagement tracker enforcing both minimum dwell time (`minDwellMs: 500`)
+ * and minimum vertical scroll (`minScrollY: 40`) before firing a single `engaged_view` signal,
+ * with built-in `is_sample` / `sample_key` split tagging so demo/sample runs never pollute organic funnels.
+ */
+export function createEngagementTracker(
+  options: EngagementTrackerOptions = {},
+): EngagementTracker {
+  const minDwellMs = Math.max(0, Math.floor(options.minDwellMs ?? 500))
+  const minScrollY = Math.max(0, Math.floor(options.minScrollY ?? 40))
+  const eventName = options.eventName?.trim() || 'engaged_view'
+  const now = options.now ?? (() => Date.now())
+  const startedAt = now()
+  const urlSample = parseSampleParams(currentHref())
+  const isSample = Boolean(options.isSample ?? urlSample.isSample)
+  const sampleKey = options.sampleKey ?? urlSample.sampleKey
+
+  let maxScrollY = 0
+  let engaged = false
+  let destroyed = false
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let attachedScroll = false
+
+  const readCurrentScrollY = (): number => {
+    try {
+      const win =
+        typeof globalThis !== 'undefined' && 'window' in globalThis
+          ? (globalThis as { window?: { scrollY?: number; pageYOffset?: number } }).window
+          : undefined
+      const y = win?.scrollY ?? win?.pageYOffset ?? 0
+      return typeof y === 'number' && Number.isFinite(y) ? Math.max(0, y) : 0
+    } catch {
+      return 0
+    }
+  }
+
+  function evaluateAndEmit(): boolean {
+    if (engaged || destroyed) return engaged
+    const dwellMs = Math.max(0, now() - startedAt)
+    if (dwellMs < minDwellMs || maxScrollY < minScrollY) {
+      return false
+    }
+    engaged = true
+    cleanup()
+
+    const mergedProps: Record<string, unknown> = {
+      ...(options.props ?? {}),
+      dwell_ms: dwellMs,
+      max_scroll_y: maxScrollY,
+      is_sample: isSample,
+      ...(sampleKey ? { sample_key: sampleKey } : {}),
+    }
+    const payload: EngagementEventPayload = {
+      event_name: eventName,
+      dwell_ms: dwellMs,
+      max_scroll_y: maxScrollY,
+      is_sample: isSample,
+      ...(sampleKey ? { sample_key: sampleKey } : {}),
+      props: mergedProps,
+    }
+    if (options.tracker) {
+      options.tracker.track(eventName, mergedProps)
+    }
+    if (options.onEngage) {
+      options.onEngage(payload)
+    }
+    return true
+  }
+
+  const onScroll = () => {
+    const y = readCurrentScrollY()
+    if (y > maxScrollY) maxScrollY = y
+    evaluateAndEmit()
+  }
+
+  function cleanup(): void {
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      timer = undefined
+    }
+    if (
+      attachedScroll &&
+      typeof window !== 'undefined' &&
+      typeof window.removeEventListener === 'function'
+    ) {
+      window.removeEventListener('scroll', onScroll)
+      attachedScroll = false
+    }
+  }
+
+  if (options.autoAttach !== false) {
+    maxScrollY = Math.max(maxScrollY, readCurrentScrollY())
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('scroll', onScroll, { passive: true })
+      attachedScroll = true
+    }
+    if (minDwellMs > 0) {
+      timer = setTimeout(() => {
+        timer = undefined
+        evaluateAndEmit()
+      }, minDwellMs)
+      if (typeof timer === 'object' && timer !== null && 'unref' in timer) {
+        ;(timer as { unref?: () => void }).unref?.()
+      }
+    }
+  }
+
+  return {
+    recordScroll(scrollY: number): boolean {
+      if (destroyed) return engaged
+      if (typeof scrollY === 'number' && Number.isFinite(scrollY) && scrollY > maxScrollY) {
+        maxScrollY = scrollY
+      }
+      return evaluateAndEmit()
+    },
+    checkNow(): boolean {
+      return evaluateAndEmit()
+    },
+    getState() {
+      return {
+        engaged,
+        dwellMs: Math.max(0, now() - startedAt),
+        maxScrollY,
+        minDwellMs,
+        minScrollY,
+        isSample,
+      }
+    },
+    destroy(): void {
+      destroyed = true
+      cleanup()
+    },
+  }
+}

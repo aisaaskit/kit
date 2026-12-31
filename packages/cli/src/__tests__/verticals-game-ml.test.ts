@@ -170,7 +170,7 @@ describe('Built-in game & ml domains, official ops patrol plugin registry, help 
     expect(withPlugins.stdout).not.toContain('VERTICALS (OPTIONAL PLUGINS)')
     expect(withPlugins.stdout).toMatch(/^\s{2}game\s+9\s+/m)
     expect(withPlugins.stdout).toMatch(/^\s{2}ml\s+15\s+/m)
-    expect(withPlugins.stdout).toMatch(/^\s{2}ops patrol\s+23\s+/m)
+    expect(withPlugins.stdout).toMatch(/^\s{2}ops patrol\s+24\s+/m)
     expect(withPlugins.stdout).not.toContain('@aisaaskit/plugin-game')
     expect(withPlugins.stdout).not.toContain('@aisaaskit/plugin-ml')
     expect(withPlugins.stdout).not.toContain('@aisaaskit/plugin-patrol')
@@ -293,17 +293,17 @@ describe('Built-in game & ml domains, official ops patrol plugin registry, help 
     expect(emptyHuman.stdout).not.toMatch(/\bgame\b/)
     expect(emptyHuman.stdout).not.toMatch(/\bml\b/)
 
-    // With bundled patrol plugin loaded: single unified table, 1/1 loaded, 23 commands, no install tip
+    // With bundled patrol plugin loaded: single unified table, 2/2 loaded (patrol + pseo), 24 patrol commands, no install tip
     const loadedHuman = await runCli(['plugin', 'list'], {
       cwd: '/tmp',
       pluginDirs: [PLUGINS_ROOT],
     })
     expect(loadedHuman.exitCode).toBe(EXIT_CODES.OK)
-    expect(loadedHuman.stdout).toContain('1/1 loaded')
+    expect(loadedHuman.stdout).toContain('2/2 loaded')
     expect(loadedHuman.stdout).toContain('ops patrol')
     expect(loadedHuman.stdout).toContain('@aisaaskit/plugin-patrol')
     expect(loadedHuman.stdout).toContain(CLI_VERSION)
-    expect(loadedHuman.stdout).toContain('23')
+    expect(loadedHuman.stdout).toContain('24')
     expect(loadedHuman.stdout).toContain('loaded')
     expect(loadedHuman.stdout).not.toContain('Tip:')
     expect(loadedHuman.stdout).not.toContain('@aisaaskit/plugin-game')
@@ -324,13 +324,13 @@ describe('Built-in game & ml domains, official ops patrol plugin registry, help 
       }>
     }
     expect(loadedData).not.toHaveProperty('verticals')
-    expect(loadedData.loaded_count).toBe(1)
+    expect(loadedData.loaded_count).toBe(2)
     expect(loadedData.platform_plugins).toEqual([
       expect.objectContaining({
         domain: 'ops patrol',
         installed: true,
         version: CLI_VERSION,
-        command_count: 23,
+        command_count: 24,
       }),
     ])
   })

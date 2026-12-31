@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { EXIT_CODES } from '@aisaaskit/contracts'
 import {
@@ -9,6 +9,7 @@ import {
   SAFE_COMMAND_ALIASES,
   suggestClosestCommands,
 } from '../index.js'
+import { resolveMonorepoRoot } from '../core/constants.js'
 import { shouldSkipGlobalLogAppend } from '../core/telemetry.js'
 import { loadAvailableSkills } from '../services/essentials/skill.js'
 
@@ -47,7 +48,10 @@ afterEach(() => {
 describe('v0.2.23 P1 UX, Skill Install, and Telemetry Guard fixes', () => {
   describe('1. Command Discovery ("Did you mean?") & Safe Aliases', () => {
     it('every SAFE_COMMAND_ALIASES target resolves to a real registered command or resource prefix', () => {
-      const { registry } = createCliRuntime()
+      const { registry } = createCliRuntime({
+        cwd: process.cwd(),
+        pluginDirs: [resolve(resolveMonorepoRoot(), 'plugins', 'patrol')],
+      })
       const allCommands = registry.listAll()
       for (const alias of SAFE_COMMAND_ALIASES) {
         const direct = registry.getByPath(alias.to)

@@ -506,7 +506,8 @@ function buildDaemonArgv(flags = {}, ctx = {}) {
     ['--smoke-url', getFlag(flags, 'smoke-url', 'smoke_url')],
     ['--autonomy', getFlag(flags, 'autonomy')],
     ['--executor', getFlag(flags, 'executor')],
-    ['--agents-config', getFlag(flags, 'agents-config', 'agents_config')],
+    ['--delivery-mode', getFlag(flags, 'delivery-mode', 'delivery_mode')],
+    ['--agents-config', getFlag(flags, 'agents-config', 'agents_config', 'config')],
     ['--app', getExplicitApp(flags)],
     ['--env', getFlag(flags, 'env') ?? ctx.env],
     ['--runner-id', getFlag(flags, 'runner-id', 'runner_id')],
@@ -521,6 +522,9 @@ function buildDaemonArgv(flags = {}, ctx = {}) {
     if (value !== undefined) {
       argv.push(flagName, String(value))
     }
+  }
+  if (flags['no-host-deploy'] || flags.no_host_deploy) {
+    argv.push('--no-host-deploy')
   }
   if (flags['seed-demo-item'] || flags.seed_demo_item) {
     argv.push('--seed-demo-item')

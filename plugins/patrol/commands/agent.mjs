@@ -446,13 +446,17 @@ export async function execute(commandId, ctx = {}) {
   const flags = ctx.flags ?? {}
   switch (commandId) {
     case 'ops.patrol.agent.register': {
-      const fileFlag = flags.file ?? ctx.positionals?.[0]
+      const fileFlag = flags.file ?? flags.config ?? ctx.positionals?.[0]
       if (!fileFlag) {
-        throw new Error('ops.patrol.agent.register requires --file <path-to-agents.yaml>')
+        throw new Error(
+          'ops.patrol.agent.register requires --file <path-to-agents.yaml> (tip: run `aisaaskit patrol init` to generate ~/.config/aisaas/agents.yaml)',
+        )
       }
       const resolvedPath = resolve(ctx.cwd ?? process.cwd(), String(fileFlag))
       if (!existsSync(resolvedPath)) {
-        throw new Error(`Agent config file not found: ${resolvedPath}`)
+        throw new Error(
+          `Agent config file not found: ${resolvedPath} (tip: run \`aisaaskit patrol init\` to create one)`,
+        )
       }
       const content = readFileSync(resolvedPath, 'utf8')
       const dryRun = resolveDryRun(flags, ctx)

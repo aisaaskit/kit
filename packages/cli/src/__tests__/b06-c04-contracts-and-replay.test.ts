@@ -56,7 +56,7 @@ describe('B06: official plugin auth declarations, legacy plugin guard, compactSp
         }
       }
     }
-    expect(patrolTotal).toBe(23)
+    expect(patrolTotal).toBe(24)
 
     const { registry } = createCliRuntime({ cwd: root })
     const gameCmds = registry.listAll().filter((c) => c.service === 'game')

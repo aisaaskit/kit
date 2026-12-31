@@ -6,7 +6,7 @@ import { EXIT_CODES, type CommandSpec } from '@aisaaskit/contracts'
 import { getBooleanFlag, getStringFlag } from '../../../core/argv.js'
 import { CliExecutionError, okResult, type CommandResult } from '../../../core/envelope.js'
 import type { CommandContext } from '../../../core/registry.js'
-import { assertSafePublicHttpUrl } from '../../discover/index.js'
+import { assertSafePublicHttpUrl } from '../../discover/shared.js'
 import { resolveFallbackChromiumPath } from '../../project/business-journey.js'
 
 const execFileAsync = promisify(execFile)

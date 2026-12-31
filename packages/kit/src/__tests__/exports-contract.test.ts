@@ -35,7 +35,7 @@ describe('@aisaaskit/kit subpath exports & packaging contract', () => {
 
   it('declares clean v0.4.0 SaaS-only subpaths (including ./credits, ./email, ./ssrf) and omits all 7 @aisaaskit/agent subpaths', () => {
     expect(pkg.name).toBe('@aisaaskit/kit')
-    expect(pkg.version).toBe('0.7.14')
+    expect(pkg.version).toBe('0.8.0')
     expect(pkg.files).toContain('dist')
     expect(pkg.exports['./credits']).toEqual({
       types: './dist/credits.d.ts',
@@ -114,7 +114,45 @@ describe('@aisaaskit/kit subpath exports & packaging contract', () => {
     expect(typeof emailMod.createEmailCaptureHandler).toBe('function')
     expect(typeof emailMod.createEmailSender).toBe('function')
     expect(typeof emailMod.runLifecycleDripBatch).toBe('function')
-  })
+    expect(typeof emailMod.wireCommerceAndCreditsEmails).toBe('function')
+    expect(typeof emailMod.createPostmarkEmailTransport).toBe('function')
+    expect(typeof emailMod.createAwsSesEmailTransport).toBe('function')
+    expect(typeof emailMod.createCloudflareEmailWorkerTransport).toBe('function')
+
+    const aiMeterMod = await import(pathToFileURL(resolve(KIT_DIR, pkg.exports['./ai-meter'].default)).href)
+    expect(typeof aiMeterMod.wrapOpenAIClient).toBe('function')
+    expect(typeof aiMeterMod.wrapAnthropicClient).toBe('function')
+    expect(typeof aiMeterMod.createVercelAiMeterMiddleware).toBe('function')
+    expect(typeof aiMeterMod.DistributedCostBreaker).toBe('function')
+
+    const shieldMod = await import(pathToFileURL(resolve(KIT_DIR, pkg.exports['./shield'].default)).href)
+    expect(typeof shieldMod.verifyTurnstileToken).toBe('function')
+    expect(typeof shieldMod.canonicalizeEmailForAntiAbuse).toBe('function')
+    expect(typeof shieldMod.isDisposableEmail).toBe('function')
+    expect(typeof shieldMod.createTrialAbuseGuard).toBe('function')
+    expect(typeof shieldMod.createAntiAbuseMiddleware).toBe('function')
+
+    const flagsMod = await import(pathToFileURL(resolve(KIT_DIR, pkg.exports['./flags'].default)).href)
+    expect(typeof flagsMod.createEdgeFlagsClient).toBe('function')
+    expect(typeof flagsMod.buildZeroClsFlagBootstrapScript).toBe('function')
+    expect(typeof flagsMod.fnv1a32).toBe('function')
+
+    const apiKeysMod = await import(pathToFileURL(resolve(KIT_DIR, pkg.exports['./api-keys'].default)).href)
+    expect(typeof apiKeysMod.createApiKeyStore).toBe('function')
+    expect(typeof apiKeysMod.createApiKeyMeteredMiddleware).toBe('function')
+
+    const ormMod = await import(pathToFileURL(resolve(KIT_DIR, pkg.exports['./orm'].default)).href)
+    expect(typeof ormMod.createDrizzleSqlAdapter).toBe('function')
+    expect(typeof ormMod.createPrismaSqlAdapter).toBe('function')
+
+    const nextMod = await import(pathToFileURL(resolve(KIT_DIR, pkg.exports['./next'].default)).href)
+    expect(typeof nextMod.createNextAisaasMiddleware).toBe('function')
+    expect(typeof nextMod.createNextEventIngestHandler).toBe('function')
+
+    const astroMod = await import(pathToFileURL(resolve(KIT_DIR, pkg.exports['./astro'].default)).href)
+    expect(typeof astroMod.createAstroAisaasMiddleware).toBe('function')
+    expect(typeof astroMod.renderAstroSeoHead).toBe('function')
+  }, 15_000)
 
   it('re-exports v0.7.6 analytics & commerce helpers from root barrel without conflicts', async () => {
     const rootMod = await import(pathToFileURL(resolve(KIT_DIR, pkg.exports['.'].default)).href)

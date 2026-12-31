@@ -49,19 +49,31 @@ import {
   handleGrowthExperimentStop,
 } from './experiments.js'
 import {
+  GROWTH_PROMOTE_VIDEO_GATE_SPEC,
+  GROWTH_PROMOTE_VIDEO_SPEC,
+  handleGrowthPromoteVideo,
+  handleGrowthPromoteVideoGate,
+} from './promote/video.js'
+import {
   GROWTH_PUBLISH_ADAPTERS_SPEC,
   GROWTH_PUBLISH_APPROVE_SPEC,
+  GROWTH_PUBLISH_AUTO_DRAFT_SPEC,
   GROWTH_PUBLISH_CANCEL_SPEC,
   GROWTH_PUBLISH_LIST_SPEC,
+  GROWTH_PUBLISH_QA_CHECK_SPEC,
   GROWTH_PUBLISH_RUN_DUE_SPEC,
   GROWTH_PUBLISH_SCHEDULE_SPEC,
+  GROWTH_PUBLISH_SYNC_METRICS_SPEC,
   GROWTH_REVIEW_WEEKLY_SPEC,
   handleGrowthPublishAdapters,
   handleGrowthPublishApprove,
+  handleGrowthPublishAutoDraft,
   handleGrowthPublishCancel,
   handleGrowthPublishList,
+  handleGrowthPublishQaCheck,
   handleGrowthPublishRunDue,
   handleGrowthPublishSchedule,
+  handleGrowthPublishSyncMetrics,
   handleGrowthReviewWeekly,
 } from './publish.js'
 import {
@@ -174,14 +186,21 @@ export function registerGrowthService(registry: CommandRegistry): void {
   // 30. growth.seo.matrix (path: growth seo-matrix)
   registry.register(GROWTH_SEO_MATRIX_SPEC, handleGrowthSeoMatrix, { service: 'growth', owner: 'builtin' })
 
-  // 31. growth.publish.* (Phase 2 multi-platform publishing orchestration)
+  // 31. growth.publish.* (Phase 2/3B multi-platform publishing orchestration & external metrics sync)
   registry.register(GROWTH_PUBLISH_ADAPTERS_SPEC, handleGrowthPublishAdapters, { service: 'growth', owner: 'builtin' })
   registry.register(GROWTH_PUBLISH_SCHEDULE_SPEC, handleGrowthPublishSchedule, { service: 'growth', owner: 'builtin' })
   registry.register(GROWTH_PUBLISH_LIST_SPEC, handleGrowthPublishList, { service: 'growth', owner: 'builtin' })
   registry.register(GROWTH_PUBLISH_APPROVE_SPEC, handleGrowthPublishApprove, { service: 'growth', owner: 'builtin' })
   registry.register(GROWTH_PUBLISH_CANCEL_SPEC, handleGrowthPublishCancel, { service: 'growth', owner: 'builtin' })
   registry.register(GROWTH_PUBLISH_RUN_DUE_SPEC, handleGrowthPublishRunDue, { service: 'growth', owner: 'builtin' })
+  registry.register(GROWTH_PUBLISH_AUTO_DRAFT_SPEC, handleGrowthPublishAutoDraft, { service: 'growth', owner: 'builtin' })
+  registry.register(GROWTH_PUBLISH_SYNC_METRICS_SPEC, handleGrowthPublishSyncMetrics, { service: 'growth', owner: 'builtin' })
+  registry.register(GROWTH_PUBLISH_QA_CHECK_SPEC, handleGrowthPublishQaCheck, { service: 'growth', owner: 'builtin' })
 
   // 32. growth.review.weekly (Phase 3 Console weekly growth review)
   registry.register(GROWTH_REVIEW_WEEKLY_SPEC, handleGrowthReviewWeekly, { service: 'growth', owner: 'builtin' })
+
+  // 33. growth.promote.video & growth.promote.video_gate (deterministic video render & FFprobe/FFmpeg gate)
+  registry.register(GROWTH_PROMOTE_VIDEO_SPEC, handleGrowthPromoteVideo, { service: 'growth', owner: 'builtin' })
+  registry.register(GROWTH_PROMOTE_VIDEO_GATE_SPEC, handleGrowthPromoteVideoGate, { service: 'growth', owner: 'builtin' })
 }

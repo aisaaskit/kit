@@ -8,14 +8,10 @@ description: "[L1 Workflow] AppGraph-targeted (--affected-by latest) QA-isolated
 > Layer: **L1** · Role: `project_pipeline` · Stage: **S3–S4 (Sandbox & Post-Deploy QA)** · Entry: `aisaaskit-project-lifecycle`
 
 ## 1. When to Use
-- Running pre-deploy (`--serve`) or post-deploy (`--env sandbox|production`) QA-isolated Playwright walkthroughs, smoke checks, billing/MCP capability gates, and scored **8-Dim Visual + UX Critique**.
-- Filing, claiming, commenting on, or handing off functional, visual, or UX defect tickets across agents.
+- Pre/post-deploy QA-isolated Playwright walkthroughs, smoke/billing/MCP gates, 8-Dim PNG critiques, and defect ticket handoffs.
 
 ## 2. When NOT to Use (Routing)
-- **Automated Loop 1 repair-verify-release** → `aisaaskit-loop-qa`.
-- **UI tokens, Domain Profiles & bespoke AI imagery** → `aisaaskit-ui-craft`.
-- **SEO/GEO strategy, keyword expansion & IndexNow** → `aisaaskit-seo-geo`.
-- **8D growth diagnosis & conversion experiments** → `aisaaskit-loop-growth`.
+- Loop 1 auto-repair → `aisaaskit-loop-qa`; UI craft → `aisaaskit-ui-craft`; SEO/GEO → `aisaaskit-seo-geo`; 8D growth/experiments → `aisaaskit-loop-growth`.
 
 ## 3. Core Pipeline & Commands
 
@@ -34,8 +30,8 @@ description: "[L1 Workflow] AppGraph-targeted (--affected-by latest) QA-isolated
 - Daemon JSON & Vault contract: [../aisaaskit-platform-evolve/references/daemon-handoff-contract.md](../aisaaskit-platform-evolve/references/daemon-handoff-contract.md)
 
 ## 5. Hard Invariants
-1. **Same-Origin QA Header & Cost Awareness**: Every live probe MUST carry `?utm_source=qa` (or `/?internal=1`) and same-origin `X-AISaaS-QA: 1` via `context.route('**/*', ...)` — NEVER global `extraHTTPHeaders` (breaks Paddle CORS). `X-AISaaS-QA: 1` isolates D1 funnels without waiving upstream LLM token billing.
-2. **Evidence Over Claims & 8-Dim Gate**: Never report `passed` without screenshots/journey evidence (`inconclusive` wins); open `1024px`/`1280px`/`390px` PNGs via `read_file` and score all 8 dims (`< 4/5` = P1 defect).
-3. **3-Architecture Gate Split**: **All stacks** (React SPA, Astro MPA, Tier-1 Adopted Worker) MUST pass zero-JS SSR first paint, `1024×768` `/billing` `CLS <= 0.05`, tri-viewport 8-dim PNG `>= 4/5`, and unique route `<title>`. **React SPA only**: verify `entry-server.tsx` + `hydrateRoot` zero-FOUC and client `<Link>` `document.title` updates (`/billing` <-> `/account`).
-4. **Google-OAuth Billing QA & Lifetime Guard**: On Google-OAuth-only sites, run `project qa billing --mode sandbox --dir . --json` unattended (verifying signature, grant, refund, `post_upgrade_quota_uplift`, and **Lifetime-blocks-Pro-Monthly**) and log `O1/O3` when live Paddle overlay lacks `--auth-cookie`.
-5. **Explicit `--env`, `zsh` Quoting & Platform Escalation**: Pass `--env` on all remote writes, avoid double-quoted backticks in `zsh` (`--file` or `<<'EOF'`), and file SDK/CLI bugs to `--project _platform --type sdk_bug`.
+1. **Same-Origin QA Header, 1P Telemetry Hygiene & Cost Awareness**: Every live probe MUST carry `?utm_source=qa` (or `/?internal=1`) and same-origin `X-AISaaS-QA: 1` via `context.route('**/*', ...)` — NEVER global `extraHTTPHeaders` (breaks Paddle CORS). Verify real-user 1P telemetry uses `500ms` dwell + `40px` scroll debounce (`createEngagementTracker`) and `sample` split tagging (`persistLandingAttribution`) so bounces/demos never distort funnels; `X-AISaaS-QA: 1` does not waive upstream LLM billing.
+2. **Evidence Over Claims, Scope-Aware Experiment Window & 8-Dim Gate**: Never report `passed` without screenshots/journey evidence (`inconclusive` wins); open `1024px`/`1280px`/`390px` PNGs via `read_file` and score all 8 dims (`< 4/5` = P1). Respect Scope-Aware experiment windows (`deploy.active_experiment_scope_guard`: backend-only `scope_safe: true` deploys pass; frozen route edits require `--override-experiment-guard`).
+3. **3-Architecture Gate Split**: **All stacks** MUST pass zero-JS SSR first paint, `1024×768` `/billing` `CLS <= 0.05`, tri-viewport 8-dim PNG `>= 4/5`, and unique route `<title>`. **React SPA only**: verify `entry-server.tsx` + `hydrateRoot` zero-FOUC and `<Link>` `document.title` updates (`/billing` <-> `/account`).
+4. **Google-OAuth Billing QA & Lifetime Guard**: On Google-OAuth-only sites, run `project qa billing --mode sandbox --dir . --json` unattended (signature, grant, refund, `post_upgrade_quota_uplift`, `billing.byo_vs_managed_parity`, **Lifetime-blocks-Pro-Monthly**) and log `O1/O3` if live Paddle overlay lacks `--auth-cookie`.
+5. **Explicit `--env`, `zsh` Quoting & Platform Escalation**: Pass `--env` on all remote writes, avoid double-quoted backticks in `zsh` (`--file`/`<<'EOF'`), and file SDK/CLI bugs to `--project _platform --type sdk_bug`.

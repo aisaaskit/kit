@@ -8,14 +8,10 @@ description: "[L0 Entry · Loop 4] Platform self-evolution (M0-M4), fleet fricti
 > Layer: **L0** · Role: `entry` · Stage: **M0–M4** · Loop: `L4_meta_evolve` · First Command: `aisaaskit ops meta next --env production --json`
 
 ## 1. When to Use
-- Auditing fleet friction (breakers, stale crons, `in_review`, ghost deliveries, locks, SDK/skill drift), reviewing the daily action brief & L1 2h delay queue, and logging skill adoption (`ops skill-metrics`).
-- Running Loop 4 (`L4_meta_evolve`): `LoopLog` 8-category triage, Brand/Voice prereq check, single-variable blind replay, cross-model critic-judge, `A4` promotion/rollback, and fleet `wiki_curate` / Know-How graduation.
+- Fleet friction audits (breakers, crons, `in_review`, ghost deliveries, locks, SDK/skill drift), daily briefs, L1 2h delay queue, Loop 4 (`L4_meta_evolve`) blind replay, A4 rollout/rollback, and `wiki_curate`.
 
 ## 2. When NOT to Use (Routing)
-- **Single-app build, deploy, or growth** → `aisaaskit-project-lifecycle` (`aisaaskit next`).
-- **Single-project S0 pre-build niche/OpenSEO/domain validation** → `aisaaskit-site-discovery`.
-- **Concrete SDK, CLI, template, or plugin bugs (`sdk_bug`)** → `aisaaskit-loop-sdk`.
-- **Isolated single-site functional defects (`bug`)** → `aisaaskit-loop-qa`.
+- Single-app lifecycle → `aisaaskit-project-lifecycle`; S0 discovery → `aisaaskit-site-discovery`; SDK/CLI bugs → `aisaaskit-loop-sdk`; Single-site bugs → `aisaaskit-loop-qa`.
 
 ## 3. Core Pipeline & Commands
 
@@ -34,7 +30,7 @@ description: "[L0 Entry · Loop 4] Platform self-evolution (M0-M4), fleet fricti
 - Cross-Agent Handoff, Host-2PC, shell quoting & Daemon JSON contract: [references/daemon-handoff-contract.md](./references/daemon-handoff-contract.md)
 
 ## 5. Hard Invariants
-1. **Protection Zone Hard Wall**: Reject candidates touching L0 gates, `A4` guardrails, hidden eval ground truth, or `aisaaskit-platform-evolve` promotion logic.
-2. **Single-Variable Replay & Brand/Voice Prereq**: Change ONE factor under identical `suite_id`/`base_commit`/`sdk_version`/`scoring_rule_version` (denominator=0 -> `inconclusive`). Block skill-quality blame if `product/brand-profile` or `product/voice-guide` has placeholders.
-3. **Cross-Model Critic-Judge & Regex Demotion**: Review with a heterogeneous model + channel good/bad calibration set; hard factual/security errors = automatic veto AND mandatory demotion into deterministic regex/static checks.
-4. **A4 Approval, L1 2h Queue & Host-2PC**: Never auto-promote Skill/DAG/Routing without A4 sign-off; hold non-urgent L1 actions in the 2h delay queue (`ops delay-queue`); edit in `/var/tmp/wt-*` (local commit only in daemon worktrees, `<<'EOF'`), restart daemon only when `ops lock list` is clear, and canary 1 site first.
+1. **Protection Zone & Zero Ghost Delivery**: Reject candidates touching L0 gates, `A4` guardrails, hidden eval ground truth, or `aisaaskit-platform-evolve` promotion logic. Enforce **Zero Ghost Delivery**: `0` unverified closures (`artifact_digest` + build/test + live readback/Host-2PC receipt required before `done`).
+2. **Distillation Sink Triage (SDK vs CLI vs Skill)**: Prefer machine-enforced sinks over prose: reusable runtime logic across `>=2` sites -> `@aisaaskit/kit` primitive; statically/live-checkable redline -> `@aisaaskit/cli` hard gate; workflow/decision heuristic only -> `skills/` redline. Never bloat `SKILL.md` when a CLI gate can fail closed.
+3. **Single-Variable Replay, Brand/Voice Prereq & Critic-Judge**: Change ONE factor under identical `suite_id`/`base_commit`/`sdk_version`/`scoring_rule_version` (denominator=0 -> `inconclusive`). Block skill blame if `product/brand-profile` or `product/voice-guide` has placeholders. Review with a heterogeneous critic-judge; hard factual/security errors = automatic veto AND demotion into deterministic checks.
+4. **A4 Approval, L1 2h Queue & Host-2PC**: Never auto-promote Skill/DAG/Routing without A4 sign-off; hold non-urgent L1 actions in `ops delay-queue`; edit in `/var/tmp/wt-*` (local commit only in daemon worktrees, `<<'EOF'`), restart daemon only when `ops lock list` is clear, and canary 1 site first.

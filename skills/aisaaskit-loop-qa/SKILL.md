@@ -8,12 +8,10 @@ description: "[L1 Loop 1] Single-site bug & incident repair orchestrator (L1_saa
 > Layer: **L1** · Role: `platform_ops` · Stage: **Ops (Loop 1)** · Loop: `L1_saas_qa_repair` · Entry: `aisaaskit-platform-evolve`
 
 ## 1. When to Use
-- Running end-to-end automated defect discovery, deduplication, isolated worktree repair, independent Sandbox verification, and controlled release on a single AISaaS site (`bug` / `incident` tickets, including `paid_but_not_activated`).
+- Single-site defect triage, isolated worktree repair, independent Sandbox verification, and governed release (`bug`/`incident`/`paid_but_not_activated`).
 
 ## 2. When NOT to Use (Routing)
-- **`tool_or_cli_error` or the same defect recurring across `>=2` sites** → emit `arbitrate` LoopLog and route to `aisaaskit-loop-sdk` (`sdk_bug`).
-- **Conversion/SEO growth experiments without functional defects** → use `aisaaskit-loop-growth`.
-- **Single-variable Skill/Workflow/Routing meta-optimization** → use `aisaaskit-platform-evolve` (`L4_meta_evolve`).
+- `tool_or_cli_error` or `>=2`-site defect → `aisaaskit-loop-sdk` (`sdk_bug`); Growth experiments → `aisaaskit-loop-growth`; Meta-evolution → `aisaaskit-platform-evolve`.
 
 ## 3. Core Pipeline & Commands
 
@@ -39,7 +37,7 @@ description: "[L1 Loop 1] Single-site bug & incident repair orchestrator (L1_saa
 - Daemon JSON, Host-2PC execution split, shell quoting & Vault contract: [../aisaaskit-platform-evolve/references/daemon-handoff-contract.md](../aisaaskit-platform-evolve/references/daemon-handoff-contract.md)
 
 ## 5. Hard Invariants
-1. **No Evidence = `inconclusive`**: Exit code `0` without tri-viewport (`1280x800`, `1024x768`, `390x844`) browser screenshots/DOM traces is `blocked`, never `passed`; new `artifact_digest` supersedes prior verdicts.
-2. **Independence & Circuit Breaker**: Producer cannot self-verify; 2 consecutive identical `error_signature` failures with no new evidence trip the circuit breaker (`blocked`).
-3. **Cross-Loop Arbitration**: P0/P1 repairs (priority `100`) preempt active experiments (`confounded_by_release`); P2/P3 repairs defer while an experiment window is open.
-4. **Persist-Before-Notify & Host-2PC Boundary**: Persist run snapshot before notifying. Interactive CLI ships directly with `release_id` + rollback ID; Patrol Daemon worktrees stop at local commit for Host 2PC per `daemon-handoff-contract.md`, escalating ONLY on `O1–O4` / `S1–S4`.
+1. **Zero Ghost Delivery & No Evidence = `inconclusive`**: Never close a ticket `done` or claim fixed without reproducible verification receipts (passing regression test, fresh `artifact_digest`, tri-viewport `1280x800`/`1024x768`/`390x844` screenshots/DOM traces, and live `release_id` when shipped). Exit code `0` without evidence is `blocked`/`inconclusive`, never `passed`.
+2. **Independence, Circuit Breaker & Distillation Triage**: Producer cannot self-verify; 2 consecutive identical `error_signature` failures with no new evidence trip the breaker (`blocked`). **Distillation split**: one-off site defect -> fix site only; shared root cause across `>=2` sites or missing platform guard -> escalate to Loop 2 (`sdk_bug`) / Loop 4 to distill into SDK primitive, CLI hard gate, or Skill redline.
+3. **Cross-Loop Arbitration**: P0/P1 repairs (priority `100`) preempt active experiments (`confounded_by_release`); P2/P3 repairs respect `deploy.active_experiment_scope_guard` (pure backend `scope_safe: true` deploys proceed; frozen route changes defer).
+4. **Persist-Before-Notify & Host-2PC Boundary**: Persist run snapshot before notifying. Interactive CLI ships directly with `release_id` + rollback ID; Patrol Daemon worktrees stop at local commit for Host 2PC per `daemon-handoff-contract.md`, escalating ONLY on `O1–O4`/`S1–S4`.

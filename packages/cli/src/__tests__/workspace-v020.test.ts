@@ -199,14 +199,14 @@ describe('AISaaS CLI v0.2.3 Concurrency-Safe App × Env Model & Bidirectional --
     const skillSvc = data.services.find((s) => s.service === 'skill')
     const pluginSvc = data.services.find((s) => s.service === 'plugin')
     expect(data.services.find((s) => s.service === 'mcp')).toBeUndefined()
-    expect(discoverSvc?.command_count).toBe(44)
+    expect(discoverSvc?.command_count).toBe(45)
     expect(discoverSvc?.group_counts.wiki).toBe(23)
     expect(projectSvc?.command_count).toBe(46)
     expect(projectSvc?.group_counts.deploy).toBe(7)
     expect(projectSvc?.group_counts.qa).toBe(6)
-    expect(growthSvc?.command_count).toBe(60)
+    expect(growthSvc?.command_count).toBe(65)
     expect(growthSvc?.group_counts.mail).toBe(6)
-    expect(growthSvc?.group_counts.publish).toBe(6)
+    expect(growthSvc?.group_counts.publish).toBe(9)
     expect(growthSvc?.group_counts.review).toBe(1)
     expect(gameSvc?.command_count).toBe(9)
     expect(gameSvc?.group_counts.policy).toBe(2)
@@ -225,7 +225,7 @@ describe('AISaaS CLI v0.2.3 Concurrency-Safe App × Env Model & Bidirectional --
     expect(opsSvc?.group_counts.meta).toBe(2)
     expect(skillSvc?.command_count).toBe(8)
     expect(pluginSvc?.command_count).toBe(2)
-    expect(data.commands.length).toBe(273)
+    expect(data.commands.length).toBe(279)
 
     for (const policyId of [
       'console.policy.show',

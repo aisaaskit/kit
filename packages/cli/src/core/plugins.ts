@@ -53,15 +53,19 @@ export const OFFICIAL_CLI_PLUGINS: readonly OfficialCliPluginMeta[] = [
 export function resolveSubNamespacePlugin(
   positionals: readonly string[],
 ): OfficialCliPluginMeta | undefined {
-  if (positionals.length < 2) return undefined
+  if (positionals.length < 1) return undefined
   const lowered = positionals.map((t) => t.trim().toLowerCase())
   return OFFICIAL_CLI_PLUGINS.find((p) => {
     if (!p.service.includes('.')) return false
     const segments = p.service.split('.')
-    return (
+    if (
       lowered.length >= segments.length &&
       segments.every((seg, idx) => lowered[idx] === seg)
-    )
+    ) {
+      return true
+    }
+    const shortName = segments.at(-1)
+    return Boolean(shortName && lowered[0] === shortName)
   })
 }
 

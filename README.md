@@ -1,4 +1,4 @@
-# AISaaS Kit (`v0.7.14`)
+# AISaaS Kit (`v0.8.0`)
 
 **The Stack-Agnostic AI SaaS Operating Kit** — plus a **$5/mo Cloudflare Workers** official starter — for auditing, verifying, monetizing, deploying, and operating AI SaaS apps & HTML5 game portals.
 
@@ -46,11 +46,11 @@ pnpm run dev
 
 ## MIT Open Core (`$0` Forever) vs. Optional Console Cloud
 
-All **11 packages**, both starter templates, all **14 AI agent skills**, and the local patrol runner are **MIT open source (`$0` forever)**. Optional **[AISaaS Console Cloud](https://aisaaskit.app/pricing)** adds hosted fleet telemetry, automated daily digests, encrypted credential vaults, and metered multi-engine GEO/keyword proxies.
+All **15 packages**, both starter templates, all **14 AI agent skills**, and the local patrol runner are **MIT open source (`$0` forever)**. Optional **[AISaaS Console Cloud](https://aisaaskit.app/pricing)** adds hosted fleet telemetry, automated daily digests, encrypted credential vaults, and metered multi-engine GEO/keyword proxies.
 
 | Capability / Tier | MIT Open Core (`$0` Forever) | Optional Console Cloud ([aisaaskit.app/pricing](https://aisaaskit.app/pricing)) |
 | --- | --- | --- |
-| **11 SDK/CLI/Agent Packages + Templates + 14 Skills** | Included (MIT, unlimited self-host) | Included |
+| **15 SDK/CLI/Agent/Plugin Packages + Templates + 14 Skills** | Included (MIT, unlimited self-host) | Included |
 | **`project adopt`, `project verify`, `qa seo`, `qa billing`** | Unlimited local runs (`0 cr`) | Syncs reports, AppGraph diffs & change logs |
 | **`@aisaaskit/plugin-patrol` Autonomous Runner** | **Open-Source BYO Runner (`0 cr`)** — run on your own machine/CI | Fleet ticket queue, shared locks & multi-repo orchestration |
 | **Hobby (`$0`)** | — | Free workspace onboarding & local CLI sync |
@@ -69,7 +69,7 @@ Every metered CLI command supports `--dry-run` for a **zero-credit pre-flight es
 | --- | --- | --- |
 | **`growth seo-verify` (`seo/verify`) & `growth sync run` (`seo/collectors`)** | **`0 cr`** (BYO GSC & Bing credentials, included in Pro) | — |
 | **`discover keywords`** | **`0 cr`** (BYOK OpenSEO MCP, up to 700 kw/call) | **`1 cr / batch <= 25 keywords`** (`--managed`) |
-| **`growth geo sweep`** | **`0 cr`** (`--byok`) | Perplexity **`1 cr`** · ChatGPT **`2 cr`** · Gemini (`google_aio`) **`2 cr`** · Claude **`2 cr`** (**`7 cr`** full 4-engine / prompt) |
+| **`growth geo sweep`** | — *(Platform-Managed only; `--dry-run` is `0 cr` preview)* | Perplexity **`1 cr`** · ChatGPT **`2 cr`** · Gemini (`google_aio`) **`2 cr`** · Claude **`2 cr`** (**`7 cr`** full 4-engine / prompt) |
 | **`growth geo-evolve`** | **`0 cr`** (`--dry-run`) | **`1 cr / run`** |
 | **`discover wiki eval run`** | **`0 cr`** (deterministic retrieval eval) | **`2 cr / run`** (`--dispatch-judge` Wiki Eval Judge) |
 | **`@aisaaskit/plugin-patrol`** | **`0 cr`** (Open-Source BYO Runner) | Optional Console ticket queue & lock coordination |
@@ -84,7 +84,7 @@ npx aisaaskit discover wiki eval run --split all --dispatch-judge --dry-run --js
 
 ---
 
-## Packages (11 MIT Packages · `v0.7.14`)
+## Packages (15 MIT Packages · `v0.8.0`)
 
 AISaaS Kit follows a strict **4-Tier Architecture** keeping Edge/browser runtime packages completely free of `node:*` builtins and platform CLI coupling:
 
@@ -92,13 +92,17 @@ AISaaS Kit follows a strict **4-Tier Architecture** keeping Edge/browser runtime
 | --- | --- | --- | --- |
 | `@aisaaskit/core` | `packages/core` | Tier 1 | Edge-safe core primitives: `defineConfig`, plaintext-secret guards, `defineAction`, AppGraph DAG diffing, and `defineTracking` schemas |
 | `@aisaaskit/contracts` | `packages/contracts` | Tier 2 | Typed platform contracts: CLI envelopes, exit codes `0..9`, Dashboard API paths, LoopLog schemas, A4 guardrails, and dual-line version policy |
-| `@aisaaskit/kit` | `packages/kit` | Tier 2 | Full-stack Cloudflare Workers runtime SDK: auth, billing (Paddle/Stripe/Polar/Creem), credits ledger, D1/R2, AI routing, SSRF guards, and SEO/GEO |
+| `@aisaaskit/kit` | `packages/kit` | Tier 2 | Full-stack Edge runtime SDK: auth, billing (Paddle/Stripe/Polar/Creem), FIFO credits ledger, AI metering, anti-abuse shield, lifecycle email, zero-CLS flags, API keys, Drizzle/Prisma/Next/Astro adapters, SSRF guards, and SEO/GEO |
 | `@aisaaskit/game-sdk` | `packages/game-sdk` | Tier 2 | Zero-Node browser & Edge SDK for HTML5 game portals: typed iframe `postMessage` bridge, kids-safe ad hygiene guards, and daily challenges |
 | `@aisaaskit/extractors` | `packages/extractors` | Tier 2 | Edge-compatible web, video, transcript, comment, DNS-over-HTTPS, local PDF, and technical SEO site-audit extractors |
 | `@aisaaskit/agent` | `packages/agent` | Tier 3 | AI agent runtime: tool execution loops, MCP client/server, D1/R2 virtual workspace FS, eval harness, and HTTP/Cloudflare/E2B sandbox adapters |
 | `@aisaaskit/cli` | `packages/cli` | Tier 3 | Core CLI engine powering `project`, `discover`, `growth`, `game`, `ml`, `ops`, `skill`, and `plugin` workflows |
 | `@aisaaskit/sandbox-runner` | `services/sandbox-runner` | Tier 3 | Zero-dependency HTTP & SSE sandbox runner with fail-closed Linux `bubblewrap` (`bwrap`) namespace isolation |
-| `@aisaaskit/plugin-patrol` | `plugins/patrol` | Tier 3 | Open-source BYO autonomous L1–L4 closed-loop patrol orchestrator, Host-2PC release daemon, and CLI plugin (`0 cr`) |
+| `@aisaaskit/plugin-patrol` | `plugins/patrol` | Tier 3 | Open-source BYO autonomous L1–L4 closed-loop patrol orchestrator, `patrol init` wizard, Host-2PC release daemon, and CLI plugin (`0 cr`) |
+| `@aisaaskit/plugin-growth-widgets` | `plugins/growth-widgets` | Tier 3 | Waitlist queue, two-sided referral rewards, feedback intake with Console forwarding, and XSS-safe embeddable scripts |
+| `@aisaaskit/plugin-pseo` | `plugins/pseo` | Tier 3 | Declarative Programmatic SEO & GEO manifest validator (anti-thin-content & FAQ-JSON-LD parity), Sitemap/llms.txt/Schema generator, and CLI plugin |
+| `@aisaaskit/plugin-async-jobs` | `plugins/async-jobs` | Tier 3 | Persistent SQL resumable async job state machine, Edge-universal SSE progress streaming, and credits-backed failure auto-refunds |
+| `@aisaaskit/plugin-billing-dodo` | `plugins/billing-dodo` | Tier 3 | Dodo Payments Merchant-of-Record billing driver: Standard Webhooks HMAC-SHA256 verification, canonical event normalization, and Edge-safe checkout |
 | `aisaaskit` | `packages/aisaaskit` | Tier 4 | Top-level CLI distribution bundling `@aisaaskit/cli` and `@aisaaskit/plugin-patrol` (`npx aisaaskit ...`) |
 | `create-aisaaskit` | `packages/create-aisaaskit` | Tier 4 | Interactive & zero-config project initializer (`npm create aisaaskit@latest my-app`) |
 

@@ -71,6 +71,8 @@ export * from './kit.js'
 export * from './radar.js'
 export * from './gap-roi.js'
 export * from './media.js'
+export * from './video-gate.js'
+export * from './video.js'
 
 const PROMOTE_KIT_SPEC: CommandSpec = {
   id: 'growth.promote.kit',

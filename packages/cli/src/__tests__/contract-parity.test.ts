@@ -81,7 +81,7 @@ describe('CLI & bundled plugin contract parity', () => {
     expect(builtinCount).toBeGreaterThanOrEqual(240)
     expect(gameCount).toBe(9)
     expect(mlCount).toBe(15)
-    expect(patrolCount).toBe(23)
+    expect(patrolCount).toBe(24)
   })
 
   it('enforces zero camelCase long flags in inputSchema.properties across built-ins and plugins', () => {
@@ -210,7 +210,7 @@ describe('CLI & bundled plugin contract parity', () => {
     }
     expect(typeof schemaAll.cli_entry_path).toBe('string')
     expect(schemaAll.builtin_command_count).toBeGreaterThanOrEqual(231)
-    expect(schemaAll.plugin_command_count).toBe(23)
+    expect(schemaAll.plugin_command_count).toBe(24)
     expect(schemaAll.total_command_count).toBe(allRegistered.length)
     expect(schemaAll.capability_digest).toMatch(/^[0-9a-f]{64}$/)
   })

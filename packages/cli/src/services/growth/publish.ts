@@ -9,6 +9,11 @@ import {
 } from '../../core/console-client.js'
 import { CliExecutionError, okResult, type CommandResult } from '../../core/envelope.js'
 import type { CommandContext } from '../../core/registry.js'
+import {
+  evaluatePublishContentQa,
+  parseMarkdownTitleAndBody,
+  type ContentReviewStage,
+} from './content-qa.js'
 
 type ControlEnv = 'sandbox' | 'production'
 
@@ -244,6 +249,7 @@ export const GROWTH_PUBLISH_SCHEDULE_SPEC: CommandSpec = {
       'angle-key': { type: 'string', description: 'Optional deduplication angle key for this campaign/post' },
       'asset-id': { type: 'string', description: 'Optional Console distribution_assets asset_id for attribution linkage' },
       'dedup-key': { type: 'string', description: 'Optional explicit deduplication key override' },
+      force: { type: 'boolean', description: 'Override 14-day angle dedup or non-fatal content QA hard-block' },
       ...COMMON_PUBLISH_CONTROL_FLAGS,
     },
     required: ['project', 'platform', 'title'],
@@ -344,6 +350,7 @@ export async function handleGrowthPublishSchedule(ctx: CommandContext): Promise<
   const angleKey = getStringFlag(ctx.flags, 'angle-key')?.trim() || undefined
   const assetId = getStringFlag(ctx.flags, 'asset-id')?.trim() || undefined
   const explicitDedupKey = getStringFlag(ctx.flags, 'dedup-key')?.trim() || undefined
+  const force = getBooleanFlag(ctx.flags, 'force')
 
   const policy = resolvePublishPlatformPolicy(platformRaw)
   const dedupKey = explicitDedupKey ?? derivePublishDedupKey(projectId, platformRaw, title, angleKey)
@@ -363,6 +370,7 @@ export async function handleGrowthPublishSchedule(ctx: CommandContext): Promise<
     ...(mediaUrls.length > 0 ? { media_urls: mediaUrls } : {}),
     ...(scheduledFor ? { scheduled_for: scheduledFor } : {}),
     ...(assetId ? { asset_id: assetId } : {}),
+    ...(force ? { force: true } : {}),
   }
 
   const path = controlApiPath('/publish-schedules')
@@ -485,6 +493,8 @@ export const GROWTH_PUBLISH_APPROVE_SPEC: CommandSpec = {
       'schedule-id': { type: 'string', description: 'Schedule ID to approve (or pass as positional argument)' },
       'published-url': { type: 'string', description: 'Optional live published URL (e.g. after manually posting an A4 draft)' },
       'external-post-id': { type: 'string', description: 'Optional external platform post/thread ID' },
+      'scheduled-for': { type: 'string', description: 'Optional ISO-8601 dispatch timestamp when queuing a safe API draft into L1_delayed' },
+      'force-queue-l1': { type: 'boolean', description: 'Explicitly request L1_delayed queueing (still rejected by Console for strict A4 platforms)' },
       notes: { type: 'string', description: 'Optional approval notes' },
       ...COMMON_PUBLISH_CONTROL_FLAGS,
     },
@@ -525,11 +535,27 @@ export async function handleGrowthPublishApprove(ctx: CommandContext): Promise<C
 
   const publishedUrl = getStringFlag(ctx.flags, 'published-url')?.trim() || undefined
   const externalPostId = getStringFlag(ctx.flags, 'external-post-id')?.trim() || undefined
+  const scheduledFor = getStringFlag(ctx.flags, 'scheduled-for')?.trim() || undefined
+  const forceQueueL1 =
+    ctx.flags['force-queue-l1'] !== undefined
+      ? getBooleanFlag(ctx.flags, 'force-queue-l1')
+      : undefined
   const notes = getStringFlag(ctx.flags, 'notes')?.trim() || undefined
+
+  if (scheduledFor && !Number.isFinite(Date.parse(scheduledFor))) {
+    throw new CliExecutionError({
+      code: 'INVALID_SCHEDULED_FOR',
+      category: 'args',
+      reason: `Invalid --scheduled-for timestamp "${scheduledFor}". Provide a valid ISO-8601 UTC timestamp.`,
+      exitCode: EXIT_CODES.INVALID_ARGS,
+    })
+  }
 
   const payload: Record<string, unknown> = {
     ...(publishedUrl ? { published_url: publishedUrl } : {}),
     ...(externalPostId ? { external_post_id: externalPostId } : {}),
+    ...(scheduledFor ? { scheduled_for: scheduledFor } : {}),
+    ...(forceQueueL1 !== undefined ? { force_queue_l1: forceQueueL1 } : {}),
     ...(notes ? { notes } : {}),
   }
 
@@ -692,6 +718,454 @@ export async function handleGrowthPublishRunDue(ctx: CommandContext): Promise<Co
     mode: ctx.dryRun ? 'preview' : 'apply',
     remote_applied: !ctx.dryRun,
   }
+  return res
+}
+
+// --- 6b. growth publish auto-draft (Phase 3B report-to-platform syndication auto-drafter) ---
+
+export const GROWTH_PUBLISH_AUTO_DRAFT_SPEC: CommandSpec = {
+  id: 'growth.publish.auto_draft',
+  path: ['growth', 'publish', 'auto-draft'],
+  summary:
+    'Scan fleet /reports/index.json feeds and auto-draft attributed syndication schedules (default A4_human_approval)',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      project: {
+        type: 'string',
+        description: 'Optional single project_id filter (defaults to all active workspace projects with reports_index_url)',
+      },
+      platforms: {
+        type: 'string',
+        description: 'Comma-separated target platforms (default: devto,reddit_draft)',
+      },
+      'max-per-project': {
+        type: 'integer',
+        minimum: 1,
+        maximum: 5,
+        description: 'Max new drafts created per project in one run (default: 1)',
+      },
+      'max-total': {
+        type: 'integer',
+        minimum: 1,
+        maximum: 20,
+        description: 'Max total new drafts created across the fleet in one run (default: 4)',
+      },
+      'autonomy-mode': {
+        type: 'string',
+        enum: ['A4_human_approval', 'L1_delayed'],
+        description: 'Autonomy mode for safe API platforms (default: A4_human_approval; reddit_draft/hn_draft always enforce A4)',
+      },
+      'notify-feishu': {
+        type: 'boolean',
+        description: 'Send consolidated Feishu approval card when new drafts are created',
+      },
+      ...COMMON_PUBLISH_CONTROL_FLAGS,
+    },
+  },
+  outputSchema: {
+    type: 'object',
+    properties: {
+      dry_run: { type: 'boolean' },
+      projects_scanned: { type: 'integer' },
+      reports_discovered: { type: 'integer' },
+      drafts_created: { type: 'integer' },
+      created: { type: 'array' },
+    },
+  },
+  effects: { local: 'none', remote: 'write' },
+  auth: 'required',
+  risk: 'low',
+  permissions: ['dashboard.write'],
+  confirmation: 'none',
+  mayIncurCost: false,
+  supports: { dryRun: true, async: false, resume: false },
+  outputMode: 'json',
+  useWhen: [
+    'Generating deduplicated, utm_content-tracked syndication drafts automatically from published site reports',
+  ],
+  avoidWhen: [],
+  examples: [
+    'aisaaskit growth publish auto-draft --dry-run --env production --json',
+    'aisaaskit growth publish auto-draft --project my-app --platforms devto,reddit_draft --max-per-project 2 --env production --json',
+  ],
+}
+
+export async function handleGrowthPublishAutoDraft(ctx: CommandContext): Promise<CommandResult> {
+  const env = resolveControlEnv(ctx)
+  const project = getStringFlag(ctx.flags, 'project')?.trim() || undefined
+  const rawPlatforms = getStringFlag(ctx.flags, 'platforms')?.trim() || undefined
+  const platforms = rawPlatforms
+    ? rawPlatforms
+        .split(',')
+        .map((p) => p.trim())
+        .filter(Boolean)
+    : undefined
+  if (platforms) {
+    for (const p of platforms) {
+      if (!isValidPublishPlatform(p)) {
+        throw new CliExecutionError({
+          code: 'INVALID_PUBLISH_PLATFORM',
+          category: 'args',
+          reason: `Invalid platform "${p}" in --platforms. Allowed: ${PUBLISH_PLATFORMS.join(', ')}.`,
+          exitCode: EXIT_CODES.INVALID_ARGS,
+        })
+      }
+    }
+  }
+  const maxPerProject = parseOptionalBoundedInt(
+    getStringFlag(ctx.flags, 'max-per-project'),
+    'max-per-project',
+    1,
+    5,
+  )
+  const maxTotal = parseOptionalBoundedInt(
+    getStringFlag(ctx.flags, 'max-total'),
+    'max-total',
+    1,
+    20,
+  )
+  const rawAutonomy = getStringFlag(ctx.flags, 'autonomy-mode')?.trim() || undefined
+  if (rawAutonomy && rawAutonomy !== 'A4_human_approval' && rawAutonomy !== 'L1_delayed') {
+    throw new CliExecutionError({
+      code: 'INVALID_AUTONOMY_MODE',
+      category: 'args',
+      reason: `Invalid --autonomy-mode "${rawAutonomy}". Allowed: A4_human_approval, L1_delayed.`,
+      exitCode: EXIT_CODES.INVALID_ARGS,
+    })
+  }
+  const notifyFeishu =
+    ctx.flags['notify-feishu'] !== undefined
+      ? getBooleanFlag(ctx.flags, 'notify-feishu')
+      : undefined
+
+  const payload: Record<string, unknown> = {
+    dry_run: ctx.dryRun,
+    ...(project ? { project_id: project } : {}),
+    ...(platforms && platforms.length > 0 ? { platforms } : {}),
+    ...(maxPerProject !== undefined ? { max_per_project: maxPerProject } : {}),
+    ...(maxTotal !== undefined ? { max_total: maxTotal } : {}),
+    ...(rawAutonomy ? { autonomy_mode: rawAutonomy } : {}),
+    ...(notifyFeishu !== undefined ? { notify_feishu: notifyFeishu } : {}),
+  }
+
+  const conn = resolveControlConn(ctx, env)
+  const data = await consoleFetchJson<Record<string, unknown>>(
+    conn,
+    controlApiPath('/publish-schedules/auto-draft'),
+    {
+      method: 'POST',
+      body: payload,
+      maxRetries: 0,
+    },
+  )
+  const res = okResult(GROWTH_PUBLISH_AUTO_DRAFT_SPEC.id, data)
+  res.envelope.execution = {
+    mode: ctx.dryRun ? 'preview' : 'apply',
+    remote_applied: !ctx.dryRun,
+  }
+  return res
+}
+
+// --- 6c. growth publish sync-metrics (Phase 3B external social/blog metrics pull-back) ---
+
+export const GROWTH_PUBLISH_SYNC_METRICS_SPEC: CommandSpec = {
+  id: 'growth.publish.sync_metrics',
+  path: ['growth', 'publish', 'sync-metrics'],
+  summary:
+    'Pull live external views, reactions, comments, canonical backlinks & high-intent comment leads from Dev.to, Hashnode, GitHub, HN, Reddit & YouTube into Console',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      project: {
+        type: 'string',
+        description: 'Optional project_id filter (defaults to all active workspace distribution assets)',
+      },
+      ...COMMON_PUBLISH_CONTROL_FLAGS,
+    },
+  },
+  outputSchema: {
+    type: 'object',
+    properties: {
+      assets_scanned: { type: 'integer' },
+      assets_updated: { type: 'integer' },
+      leads_created: { type: 'integer' },
+      errors: { type: 'array' },
+      results: { type: 'array' },
+    },
+  },
+  effects: { local: 'none', remote: 'write' },
+  auth: 'required',
+  risk: 'low',
+  permissions: ['dashboard.write'],
+  confirmation: 'none',
+  mayIncurCost: false,
+  supports: { dryRun: true, async: false, resume: false },
+  outputMode: 'json',
+  useWhen: [
+    'Pulling live external page views, reactions, canonical backlink health, and high-intent comment leads for published syndication assets',
+  ],
+  avoidWhen: [],
+  examples: [
+    'aisaaskit growth publish sync-metrics --project my-app --env production --json',
+    'aisaaskit growth publish sync-metrics --env production --json',
+  ],
+}
+
+export async function handleGrowthPublishSyncMetrics(ctx: CommandContext): Promise<CommandResult> {
+  const env = resolveControlEnv(ctx)
+  const project = getStringFlag(ctx.flags, 'project')?.trim() || undefined
+  const payload: Record<string, unknown> = {
+    env,
+    ...(project ? { project_id: project } : {}),
+  }
+  const path = controlApiPath('/social-metrics/sync')
+  if (ctx.dryRun) {
+    const res = okResult(GROWTH_PUBLISH_SYNC_METRICS_SPEC.id, {
+      dry_run: true,
+      env,
+      path,
+      payload,
+    })
+    res.envelope.execution = { mode: 'preview', remote_applied: false }
+    return res
+  }
+
+  const conn = resolveControlConn(ctx, env)
+  const data = await consoleFetchJson<Record<string, unknown>>(conn, path, {
+    method: 'POST',
+    body: payload,
+    maxRetries: 0,
+  })
+  const res = okResult(GROWTH_PUBLISH_SYNC_METRICS_SPEC.id, data)
+  res.envelope.execution = { mode: 'apply', remote_applied: true }
+  return res
+}
+
+// --- 6d. growth publish qa-check (Strict 3-state content QA gate: pass | needs_media | fail) ---
+
+export const GROWTH_PUBLISH_QA_CHECK_SPEC: CommandSpec = {
+  id: 'growth.publish.qa_check',
+  path: ['growth', 'publish', 'qa-check'],
+  summary:
+    'Run strict 3-state deterministic content QA gates (pass | needs_media | fail) on a local markdown file, inline draft, or Console publish schedule before approval/dispatch',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      'schedule-id': {
+        type: 'string',
+        description: 'Optional Console schedule_id to fetch and audit (also accepted as positional argument)',
+      },
+      file: {
+        type: 'string',
+        description: 'Optional local markdown draft file path to audit offline',
+      },
+      'body-file': {
+        type: 'string',
+        description: 'Alias for --file',
+      },
+      platform: {
+        type: 'string',
+        description: 'Target platform (e.g. devto, x_official, reddit_draft, hn_draft, hashnode)',
+      },
+      title: {
+        type: 'string',
+        description: 'Draft title (auto-extracted from frontmatter or leading # Heading when auditing a file)',
+      },
+      body: {
+        type: 'string',
+        description: 'Inline markdown/plain body text to audit offline',
+      },
+      'tracked-url': {
+        type: 'string',
+        description: 'Optional tracked attribution URL to validate Asset-First utm_content hygiene',
+      },
+      'media-urls': {
+        type: 'string',
+        description: 'Comma-separated attached visual media URLs',
+      },
+      'media-count': {
+        type: 'integer',
+        minimum: 0,
+        maximum: 50,
+        description: 'Number of attached visual media assets',
+      },
+      'require-media': {
+        type: 'boolean',
+        description: 'Require at least 1 visual asset at pre_publish stage (returns needs_media exit 7 if missing)',
+      },
+      stage: {
+        type: 'string',
+        enum: ['pre_media', 'pre_publish'],
+        description: 'Two-stage review phase: pre_media (text-first check) or pre_publish (final check including media)',
+      },
+      'min-words': {
+        type: 'integer',
+        minimum: 1,
+        maximum: 10000,
+        description: 'Optional minimum word/CJK character count threshold (default: 10)',
+      },
+      ...COMMON_PUBLISH_CONTROL_FLAGS,
+    },
+  },
+  outputSchema: {
+    type: 'object',
+    properties: {
+      verdict: { type: 'string', enum: ['pass', 'needs_media', 'fail'] },
+      platform: { type: 'string' },
+      stage: { type: 'string' },
+      pass_count: { type: 'integer' },
+      total_gates: { type: 'integer' },
+      failed_gates: { type: 'array' },
+      needs_media_gates: { type: 'array' },
+      gates: { type: 'array' },
+    },
+  },
+  effects: { local: 'none', remote: 'read' },
+  auth: 'optional',
+  risk: 'low',
+  permissions: ['dashboard.read'],
+  confirmation: 'none',
+  mayIncurCost: false,
+  supports: { dryRun: false, async: false, resume: false },
+  outputMode: 'json',
+  useWhen: [
+    'Verifying title/body numeric consistency, X 0-link/280-char caps, placeholder/localhost leaks, Asset-First UTM hygiene, and visual media completeness before approving or publishing',
+  ],
+  avoidWhen: [],
+  examples: [
+    'aisaaskit growth publish qa-check --file ./post.md --platform devto --stage pre_media --json',
+    'aisaaskit growth publish qa-check psch_123 --env production --json',
+  ],
+}
+
+export async function handleGrowthPublishQaCheck(ctx: CommandContext): Promise<CommandResult> {
+  const scheduleId = (getStringFlag(ctx.flags, 'schedule-id') ?? ctx.positionals[0] ?? '').trim()
+  const filePath = (getStringFlag(ctx.flags, 'file') ?? getStringFlag(ctx.flags, 'body-file') ?? '').trim()
+  let title = getStringFlag(ctx.flags, 'title')?.trim() ?? ''
+  let body = getStringFlag(ctx.flags, 'body') ?? ''
+  let platform = getStringFlag(ctx.flags, 'platform')?.trim() ?? ''
+  let trackedUrl = getStringFlag(ctx.flags, 'tracked-url')?.trim() || null
+  const rawMediaUrls = getStringFlag(ctx.flags, 'media-urls')?.trim() ?? ''
+  let mediaUrls = rawMediaUrls
+    ? rawMediaUrls
+        .split(',')
+        .map((u) => u.trim())
+        .filter(Boolean)
+    : []
+  const mediaCount = parseOptionalBoundedInt(getStringFlag(ctx.flags, 'media-count'), 'media-count', 0, 50)
+  const minWords = parseOptionalBoundedInt(getStringFlag(ctx.flags, 'min-words'), 'min-words', 1, 10000)
+  const requireMedia = getBooleanFlag(ctx.flags, 'require-media')
+  const rawStage = getStringFlag(ctx.flags, 'stage')?.trim() || 'pre_publish'
+  const stage: ContentReviewStage =
+    rawStage === 'pre_media' || rawStage === 'pre_publish' ? rawStage : 'pre_publish'
+
+  if (filePath) {
+    const abs = resolve(ctx.cwd, filePath)
+    if (!existsSync(abs)) {
+      throw new CliExecutionError({
+        code: 'FILE_NOT_FOUND',
+        category: 'args',
+        reason: `Cannot read draft file: ${filePath}`,
+        exitCode: EXIT_CODES.INVALID_ARGS,
+      })
+    }
+    const parsed = parseMarkdownTitleAndBody(readFileSync(abs, 'utf8'))
+    body = parsed.body
+    if (!title && parsed.title) title = parsed.title
+    if (!platform && parsed.platform) platform = parsed.platform
+  } else if (scheduleId) {
+    const env = resolveControlEnv(ctx)
+    const conn = resolveControlConn(ctx, env)
+    const fetched = await consoleFetchJson<{ ok?: boolean; schedule?: Record<string, unknown> }>(
+      conn,
+      controlApiPath(`/publish-schedules/${encodeURIComponent(scheduleId)}`),
+      { method: 'GET' },
+    )
+    const sched = fetched.schedule ?? (fetched as unknown as Record<string, unknown>)
+    if (!title && typeof sched.title === 'string') title = sched.title
+    if (!body && typeof sched.body_markdown === 'string') body = sched.body_markdown
+    if (!platform && typeof sched.platform === 'string') platform = sched.platform
+    if (!trackedUrl && typeof sched.tracked_url === 'string') trackedUrl = sched.tracked_url
+    if (mediaUrls.length === 0 && Array.isArray(sched.media_urls)) {
+      mediaUrls = sched.media_urls.filter((u): u is string => typeof u === 'string' && u.trim().length > 0)
+    }
+  }
+
+  if (!body.trim() && !title.trim()) {
+    throw new CliExecutionError({
+      code: 'MISSING_QA_INPUT',
+      category: 'args',
+      reason: 'Provide --schedule-id <id>, --file <path>, or --title + --body for `aisaaskit growth publish qa-check`.',
+      exitCode: EXIT_CODES.INVALID_ARGS,
+    })
+  }
+
+  const qa = evaluatePublishContentQa({
+    title,
+    body,
+    platform,
+    trackedUrl,
+    mediaUrls,
+    mediaCount,
+    requireMedia,
+    stage,
+    minWords,
+  })
+
+  if (qa.verdict === 'fail') {
+    const failedSummary = qa.gates
+      .filter((g) => g.status === 'fail')
+      .map((g) => `${g.code}: ${g.message}`)
+      .join('; ')
+    const res = okResult(GROWTH_PUBLISH_QA_CHECK_SPEC.id, {
+      ...(scheduleId ? { schedule_id: scheduleId } : {}),
+      ...qa,
+    })
+    res.exitCode = EXIT_CODES.GATE_FAILED
+    res.envelope.ok = false
+    res.envelope.status = 'failed'
+    res.envelope.verdict = 'failed'
+    res.envelope.can_proceed = false
+    res.envelope.error = {
+      code: qa.failed_gates.includes('title_body_number_mismatch')
+        ? 'TITLE_BODY_NUMBER_MISMATCH'
+        : 'CONTENT_QA_FAILED',
+      category: 'gate',
+      reason: `Content QA failed (${qa.failed_gates.join(', ')}): ${failedSummary}`,
+      retryable: false,
+      exit_code: EXIT_CODES.GATE_FAILED,
+      hint: 'Fix the failing gate(s) and re-run `aisaaskit growth publish qa-check`.',
+    }
+    return res
+  }
+
+  if (qa.verdict === 'needs_media') {
+    const res = okResult(GROWTH_PUBLISH_QA_CHECK_SPEC.id, {
+      ...(scheduleId ? { schedule_id: scheduleId } : {}),
+      ...qa,
+    })
+    res.exitCode = EXIT_CODES.GATE_FAILED
+    res.envelope.ok = false
+    res.envelope.status = 'failed'
+    res.envelope.verdict = 'failed'
+    res.envelope.can_proceed = false
+    res.envelope.error = {
+      code: 'CONTENT_QA_NEEDS_MEDIA',
+      category: 'gate',
+      reason: `Content QA requires visual media for pre_publish review on ${qa.platform} (verdict=needs_media).`,
+      retryable: false,
+      exit_code: EXIT_CODES.GATE_FAILED,
+      hint: 'Attach screenshots/video via `aisaaskit growth promote media` or pass --media-urls / --media-count, then re-run qa-check.',
+    }
+    return res
+  }
+
+  const res = okResult(GROWTH_PUBLISH_QA_CHECK_SPEC.id, {
+    ...(scheduleId ? { schedule_id: scheduleId } : {}),
+    ...qa,
+  })
+  res.envelope.verdict = 'passed'
   return res
 }
 

@@ -147,6 +147,17 @@ aisaaskit discover smoke-test lifecycle-tick --dry-run --max-auto-create 2 --env
 - **Anti-False-Kill Rule**: If a page has **`< 10` logged outreach touches**, **auto-extend** the observation window and schedule outreach rather than false-killing a cold page with `NO-GO`.
 - **On Pass**: Retain the seed leads list so S4 Prod Launch wakes them immediately (`growth distribution wake-leads`).
 
+### B.1 Preheat Page Verification & `preheat-handoff.v1` Contract (`discover smoke-test verify`)
+Before running outreach or downstream promo/video capture against a live preheat page, verify it deterministically (Node/TS + optional Playwright, zero live funnel pollution):
+```bash
+aisaaskit discover smoke-test verify --url "https://example.com/early-access/my-tool" --dry-run --json
+aisaaskit discover smoke-test verify --url "https://example.com/early-access/my-tool" --smoke-id smoke-1 --browser --out ./preheat-handoff.json --out-dir ./evidence --json
+aisaaskit discover smoke-test verify --slug my-tool --base-url "https://example.com" --test-email qa@example.com --browser --hook "Stop manual checks,Preview in 10s" --key-numbers "10s audit,0 logins" --out ./preheat-handoff.json --json
+```
+- **Deterministic HTTP & HTML Gates**: Verifies HTTP `200`, decoded `<title>` and `<h1>`, `<meta name="robots" content="noindex">` (pass `--allow-indexed` only for public SEO preheat pages), `og:image` / `--expected-og` / `--expected-hero` (`HEAD 200` + `image/*`), `<form>` or interactive CTA presence, QA UTM preservation, and leak-free rendered HTML (rejects `undefined`, `NaN`, `TODO_REPLACE`, `#gf_ticket=`, `sk-live-`).
+- **Dual-Viewport Browser & QA-Isolated Lead Check (`--browser`)**: Uses Playwright/Chromium with `X-AISaaS-QA: 1` and `?utm_source=qa&utm_medium=preheat_verify` across desktop (`1440×900`) and mobile (`390×844`), asserting zero horizontal overflow (`scrollWidth <= innerWidth + 2`), real `before_state !== after_state` interaction, optional `--test-email` HTTP `200`/`201` + visible confirmation, and saving `desktop-before.png`, `desktop-after.png`, and `mobile-390x844.png` into `--out-dir`.
+- **`preheat-handoff.v1` Contract & Hard Fail Gate**: Writes `--out <path>` ONLY when every gate passes (`schema_version: "preheat-handoff.v1"`, `verification.overall_status: "verified"`, `capture_target_url` containing `utm_source=qa`, non-empty `video_seed.hook_variants`, `key_numbers`, `boundary_disclaimer`). Any gate failure exits with code `7` (`GATE_FAILED`).
+
 ### C. Dual-Track Keyword Lock (`discover keyword-lock`)
 Prevent cross-site cannibalization across the AISaaS fleet before claiming keywords for a new standalone app or hub comparison page:
 ```bash

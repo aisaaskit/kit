@@ -26,6 +26,8 @@ export interface PageHeadMetaInput {
   hreflangLinks?: ReadonlyArray<{ hreflang: string; href: string }>
   defaultLocaleHref?: string
   primaryImageOfPage?: PrimaryImageOfPageInput
+  /** Optional Bing Webmaster Tools verification token rendered as `<meta name="msvalidate.01">`. */
+  bingSiteVerification?: string
 }
 
 export interface PageHeadMeta {
@@ -35,6 +37,7 @@ export interface PageHeadMeta {
   robots: string
   hreflangLinks: Array<{ rel: 'alternate'; hreflang: string; href: string }>
   primaryImageOfPage?: PrimaryImageOfPageInput
+  bingSiteVerification?: string
 }
 
 function assertHttpUrl(raw: string, field: string): string {
@@ -149,6 +152,10 @@ export function buildPageHeadMeta(input: PageHeadMetaInput): PageHeadMeta {
   const primaryImageOfPage = input.primaryImageOfPage
     ? normalizePrimaryImageOfPage(input.primaryImageOfPage)
     : undefined
+  const bingSiteVerification =
+    typeof input.bingSiteVerification === 'string' && input.bingSiteVerification.trim().length > 0
+      ? input.bingSiteVerification.trim()
+      : undefined
 
   return {
     title: fullTitle,
@@ -157,6 +164,7 @@ export function buildPageHeadMeta(input: PageHeadMetaInput): PageHeadMeta {
     robots,
     hreflangLinks,
     ...(primaryImageOfPage ? { primaryImageOfPage } : {}),
+    ...(bingSiteVerification ? { bingSiteVerification } : {}),
   }
 }
 
@@ -199,6 +207,7 @@ export interface RenderPageHeadHtmlOptions {
   twitterCard?: string
   primaryImageOfPage?: PrimaryImageOfPageInput
   hreflangLinks?: ReadonlyArray<{ hreflang: string; href: string }>
+  bingSiteVerification?: string
 }
 
 function escapeHtml(value: string): string {
@@ -258,6 +267,13 @@ export function renderPageHeadHtml(
     `<link rel="canonical" href="${escapeHtml(meta.canonical)}" />`,
     `<meta name="robots" content="${escapeHtml(meta.robots)}" />`,
   ]
+  const bingVerificationCode =
+    (typeof options?.bingSiteVerification === 'string' && options.bingSiteVerification.trim()) ||
+    (typeof meta.bingSiteVerification === 'string' && meta.bingSiteVerification.trim()) ||
+    ''
+  if (bingVerificationCode) {
+    lines.push(`<meta name="msvalidate.01" content="${escapeHtml(bingVerificationCode)}" />`)
+  }
 
   const mergedHreflangs: Array<{ hreflang: string; href: string }> = []
   const seenHreflang = new Set<string>()
@@ -1396,4 +1412,71 @@ export function buildStaticTextUtf8HeadersFile(
   const trimmed = normalizedExisting.trimEnd()
   const prefix = trimmed.length > 0 ? `${trimmed}\n\n` : ''
   return `${prefix}${missingBlocks.join('\n\n')}\n`
+}
+
+// ---------------------------------------------------------------------------
+// Bing Permanent Verification & Static SEO UTF-8 Headers Middleware
+// ---------------------------------------------------------------------------
+
+const BING_SITE_AUTH_CODE_RE = /^[A-Za-z0-9_-]{8,128}$/
+
+/**
+ * Renders the canonical `/BingSiteAuth.xml` ownership verification payload for Bing Webmaster Tools.
+ */
+export function renderBingSiteAuthXml(code: string): string {
+  const trimmed = typeof code === 'string' ? code.trim() : ''
+  if (!trimmed || !BING_SITE_AUTH_CODE_RE.test(trimmed)) {
+    throw new Error(
+      'renderBingSiteAuthXml: code must be an 8-128 character alphanumeric/underscore/hyphen Bing verification token',
+    )
+  }
+  return `<?xml version="1.0"?>\n<users>\n\t<user>${trimmed}</user>\n</users>\n`
+}
+
+const STATIC_SEO_PATH_RE =
+  /^\/(?:robots\.txt|llms[^/]*\.txt|sitemap[^/]*\.xml|bingsiteauth\.xml)$/i
+
+export function isStaticSeoTextPath(pathname: string): boolean {
+  if (typeof pathname !== 'string' || !pathname) return false
+  const normalized = pathname.startsWith('/') ? pathname : `/${pathname}`
+  return STATIC_SEO_PATH_RE.test(normalized)
+}
+
+export interface StaticSeoHeadersMiddlewareOptions {
+  /** Additional exact pathnames (case-insensitive) to enforce `; charset=utf-8` on. */
+  extraPaths?: readonly string[]
+  /** Optional custom matcher overriding the default `/robots.txt`, `/llms*.txt`, `/sitemap*.xml`, `/BingSiteAuth.xml` rule. */
+  matchPath?: (pathname: string) => boolean
+}
+
+/**
+ * Hono/Fetch-compatible middleware that enforces `; charset=utf-8` on all static SEO/GEO
+ * text & XML discovery endpoints: `/robots.txt`, `/llms*.txt`, `/sitemap*.xml`, and `/BingSiteAuth.xml`.
+ */
+export function createStaticSeoHeadersMiddleware(
+  options: StaticSeoHeadersMiddlewareOptions = {},
+): (c: Utf8StaticTextMiddlewareContext, next: () => Promise<void>) => Promise<void> {
+  const extraSet = new Set(
+    (options.extraPaths ?? []).map((p) =>
+      p.startsWith('/') ? p.toLowerCase() : `/${p.toLowerCase()}`,
+    ),
+  )
+
+  return async (c, next) => {
+    await next()
+    if (!c.res) return
+    let pathname = c.req.path
+    if (!pathname) {
+      try {
+        pathname = new URL(c.req.url, 'https://example.invalid').pathname
+      } catch {
+        return
+      }
+    }
+    const matched = options.matchPath
+      ? options.matchPath(pathname)
+      : isStaticSeoTextPath(pathname) || extraSet.has(pathname.toLowerCase())
+    if (!matched) return
+    c.res = ensureUtf8TextContentType(c.res, pathname)
+  }
 }

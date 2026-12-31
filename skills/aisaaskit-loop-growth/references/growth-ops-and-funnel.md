@@ -76,7 +76,12 @@ Aggregate funnel counts hide *why* visitors drop off. Before editing conversion 
 - **Synchronous Ship Iron Rule (Interactive CLI vs Patrol Worktree)**:
   - **Interactive CLI Sessions**: Never background `build`, `test`, `deploy`, or `walkthrough` across turns, and never exit with placeholder status. Complete `git pull -> edit -> build -> full test -> deploy -> QA walkthrough (rollback on fail) -> dual change log` in one synchronous run.
   - **Patrol Daemon Isolated Worktree (`scoped_repair`)**: Follow `../aisaaskit-platform-evolve/references/daemon-handoff-contract.md` — execute local build, tests, and worktree git commit only. NEVER run `project deploy push` directly inside the subagent; hand off to Host 2PC for unified deployment and post-deploy verification.
-- **Single-Canary-Per-Site & Observation Window**: Run at most one active experiment/canary per app; never declare winner or churn titles/layouts before both `window_days` and `min_sample_size` complete (unless a P0 error/revenue regression fires).
+- **Single-Canary-Per-Site & Scope-Aware Experiment Window Layering**:
+  - Run at most one active experiment/canary per app; never declare winner or churn frozen target copy/layouts before both `window_days` and `min_sample_size` complete (unless a P0 error/revenue regression fires).
+  - **Scope-Aware Layering (`deploy.active_experiment_scope_guard`)**: `project deploy plan` and `project deploy push` diff `git diff --name-only` against active experiment `target_page` / `frozen_paths`. Pure backend/infra/migration/security fixes with zero overlap pass automatically with `scope_safe: true` without disrupting the experiment window; frontend changes touching frozen experiment routes hard-block unless `--override-experiment-guard` is explicitly supplied.
+- **1P Anti-Bounce Telemetry (`500ms` / `40px`) & `sample` Split Tagging**:
+  - Use `createEngagementTracker({ minDwellMs: 500, minScrollY: 40 })` from `@aisaaskit/kit/browser` so instant bounces and prefetch previews never inflate `engaged_view`.
+  - Use `persistLandingAttribution()` to preserve first-touch UTM/referrer and `is_sample` / `sample_key` split tags across SPA navigations so demo/sample runs (`2a`) remain cleanly separated from organic own-input activations (`2b`).
 - **Automatic Dual Change & Experiment Registration (Console + Local Ledger)**:
   1. Log in AISaaS Console: `aisaaskit growth change log --project <id> --env production --summary "<change>" --hypothesis "<hypothesis>" --expected-metric <metric> --commit-sha <sha> --deploy-id <release_id> --json`
   2. Create bounded experiment: `aisaaskit growth experiment create --project <id> --env production --change-id <change_id> --name "<name>" --hypothesis "<hypothesis>" --primary-metric first_value_rate --window-days 14 --min-sample-size 200 --json`
@@ -179,16 +184,47 @@ Always classify a campaign or funnel bottleneck into one of these 4 exact paths 
   ```bash
   aisaaskit growth promote kit --project <id> --schedule --env production --json
   ```
-- **Direct Schedule, List, Approve, Cancel & Dispatch Due Posts**:
+- **Two-Stage Content Review & Deterministic 3-State `qa-check` (`pass` | `needs_media` | `fail`)**:
+  - **Stage 1 (`pre_media`)**: Run before visual asset creation to catch title/body monetary & percentage mismatches (`$19` in title vs `$29` in body), unreplaced `{{...}}`/`TODO`/`localhost` leaks, unverified guarantee claims, X >280-char / main-post external links, and invalid `utm_content=bio` placements without blocking on missing visuals:
+    ```bash
+    aisaaskit growth publish qa-check --file ./post.md --platform devto --stage pre_media --json
+    ```
+  - **Stage 2 (`pre_publish`)**: Run on the final scheduled draft (`--schedule-id <id>`) after media attachment (`--require-media` for visual channels). Missing required media returns strict `needs_media` (exit `7`) — never treat missing media as `pass`.
+    ```bash
+    aisaaskit growth publish qa-check <schedule_id> --stage pre_publish --env production --json
+    ```
+- **Direct Schedule, Auto-Draft, Sync Metrics, Approve (with staggered `--scheduled-for`), Cancel & Dispatch Due Posts**:
   ```bash
+  aisaaskit growth publish auto-draft --dry-run --env production --json
   aisaaskit growth publish schedule --project <id> --platform devto --title "<title>" --body-file ./post.md --canonical-url https://<domain>/blog/post --tags webdev,saas --env production --dry-run --json
   aisaaskit growth publish list --project <id> --env production --json
+  aisaaskit growth publish approve <schedule_id> --scheduled-for 2027-01-01T13:00:00Z --env production --dry-run --json
   aisaaskit growth publish approve <schedule_id> --published-url https://reddit.com/r/saas/comments/xyz --env production --dry-run --json
   aisaaskit growth publish cancel <schedule_id> --env production --dry-run --json
   aisaaskit growth publish run-due --dry-run --env production --json
+  aisaaskit growth publish sync-metrics --project <id> --env production --json
   ```
 - **Weekly Automated Fleet Growth Review** (supports `--dry-run`, `--notify-feishu`, `--auto-create-work-orders`):
   ```bash
   aisaaskit growth review weekly --dry-run --env production --json
   aisaaskit growth review weekly --notify-feishu --auto-create-work-orders --env production --json
   ```
+
+### F. Pre-Shoot Preheat Admission, Deterministic Promo Video Render & Video-Gate
+Before shooting or rendering short-form promo videos (`9:16` Shorts/Reels or `16:9` product demos), enforce three deterministic gates in sequence:
+1. **Pre-Shoot `preheat-handoff` Admission Gate**:
+   - Reject any `preheat-handoff.v1`/`v2` unless `verification.overall_status === "verified"`, `live_url` is a safe public `https://` URL, `capture_target_url` contains `utm_source=qa` or `utm_source=internal` (never pollute live human funnels), `video_seed.hook_variants` has `>= 1` entry, `video_seed.key_numbers` is non-empty when provided, and `video_seed.boundary_disclaimer` is non-empty.
+2. **Deterministic Render + Leak Scan (`growth promote video`)**:
+   - Preview the storyboard and leak scan with `--dry-run`, then render a real `H.264 / yuv420p / +faststart` MP4 (`1080×1920` for `9:16`, `1280×720` for `16:9`) plus `poster.png`, 4-frame `contact-strip.png`, `video-handoff.json`, and automatic `video-gate` verification:
+     ```bash
+     aisaaskit growth promote video --handoff ./preheat-handoff.json --aspect 9:16 --dry-run --json
+     aisaaskit growth promote video --handoff ./preheat-handoff.json --aspect 9:16 --render --json
+     ```
+3. **Standalone Deterministic Video Quality Gate (`growth promote video-gate`)**:
+   - Audits any MP4 via `ffprobe` + FFmpeg `blackdetect` (+ optional `--require-audio` `volumedetect` >= `-55 dB`) across 7 hard checks (`file_exists_and_non_empty`, `video_stream_codec`, `resolution_and_aspect`, `duration_window`, `faststart_moov`, `no_black_frame_collapse`, `audio_track_check`) and exits `7` (`GATE_FAILED`) on failure:
+     ```bash
+     aisaaskit growth promote video-gate --file ./promo-9x16.mp4 --aspect 9:16 --extract-review-frames --json
+     aisaaskit growth promote video-gate --file ./promo-16x9.mp4 --aspect 16:9 --handoff ./preheat-handoff.json --json
+     ```
+4. **Spoiler-Free Blind Visual Audit Checklist** (generated in `blind_audit_checklist` alongside `poster.png` + `contact-strip.png`):
+   - Review strictly in order without author spoilers: **(1) Title & Poster click-intent** (clear value in <= 2s) -> **(2) 0–3s opening hook retention** (frame 1 contrast, zero blank/logo stall) -> **(3) Before/After visual proof** (frames 2–3 concrete transformation) -> **(4) Zero leaked tokens/PII/broken UI** (`#gf_ticket=`, API keys, `undefined`/`NaN`/`TODO_REPLACE`) -> **(5) CTA, key numbers & boundary disclaimer parity** with the live landing page.

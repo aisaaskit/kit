@@ -3859,10 +3859,20 @@ export function resolveAgyAgentConfig(opts: {
   actionKind?: 'diagnose' | 'sandbox_repair' | 'production_release'
   modelOverride?: string
   effortOverride?: string
+  env?: NodeJS.ProcessEnv
 }): ResolvedAgyAgentConfig {
   let doc: Record<string, unknown> | null = opts.agentsConfig ?? null
   if (!doc) {
-    const cfgPath = opts.agentsConfigPath ?? DEFAULT_AGENTS_CONFIG_PATH
+    const envCfgDir = opts.env?.AISAAS_CONFIG_DIR?.trim()
+    const envHome = opts.env?.AISAAS_HOME_DIR?.trim() || opts.env?.HOME?.trim()
+    const envAgentsPath =
+      opts.env?.AISAAS_AGENTS_CONFIG?.trim() ||
+      (envCfgDir
+        ? join(envCfgDir, 'agents.yaml')
+        : envHome
+          ? join(envHome, '.config', 'aisaas', 'agents.yaml')
+          : undefined)
+    const cfgPath = opts.agentsConfigPath ?? envAgentsPath ?? DEFAULT_AGENTS_CONFIG_PATH
     if (cfgPath && existsSync(cfgPath)) {
       try {
         const parsed = parseYaml(readFileSync(cfgPath, 'utf8'))
@@ -5107,6 +5117,7 @@ export function buildAgyDaemonInvocation(
     actionKind: mode === 'scoped_repair' ? 'sandbox_repair' : 'diagnose',
     modelOverride: input.model ?? payloadModel,
     effortOverride: input.effort ?? payloadEffort,
+    env: input.baseEnv,
   })
 
   const workdir =
@@ -6356,10 +6367,47 @@ export function buildAgentsSnapshotFromYaml(
         ]
 
   const instances: NonNullable<AgentsSnapshotPayload['instances']> = rawAgents.map((a) => {
-    const profileId = String(a.model_profile_id ?? a.model ?? DEFAULT_AGY_MODEL)
+    const rawTags = Array.isArray(a.tags) ? a.tags.map(String) : []
+    const binaryTag = rawTags.find((t) => t.startsWith('binary:'))?.slice('binary:'.length).trim()
+    const rawProfileHint = String(
+      a.model_profile_id ?? a.model ?? (typeof a.binary === 'string' ? a.binary : '') ?? '',
+    )
+    const rawFamilyHint = a.model_family ? String(a.model_family) : rawProfileHint
+    const inferredVendorFamily = extractVendorModelFamily(rawFamilyHint)
+    const inferredHarness: CodingCliHarness =
+      binaryTag
+        ? detectCodingHarnessFromCommand(binaryTag, 'agy')
+        : typeof a.binary === 'string' && a.binary.trim()
+          ? detectCodingHarnessFromCommand(a.binary, 'agy')
+          : inferredVendorFamily === 'claude'
+            ? 'claude'
+            : inferredVendorFamily === 'openai'
+              ? 'codex'
+              : 'agy'
+
+    const fallbackModel =
+      inferredHarness === 'claude'
+        ? DEFAULT_CLAUDE_MODEL
+        : inferredHarness === 'codex'
+          ? DEFAULT_CODEX_MODEL
+          : DEFAULT_AGY_MODEL
+    const profileId = String(a.model_profile_id ?? a.model ?? fallbackModel)
     const rawFamily = a.model_family ? String(a.model_family) : profileId
+    const defaultCredRef =
+      inferredHarness === 'claude'
+        ? 'env:CLAUDE_CLI_AUTH'
+        : inferredHarness === 'codex'
+          ? 'env:CODEX_CLI_AUTH'
+          : `file:${join(resolveDaemonHomeDir(), '.gemini', 'antigravity-cli', 'antigravity-oauth-token-unified')}`
+    const defaultAgentId =
+      inferredHarness === 'claude'
+        ? 'claude-agent'
+        : inferredHarness === 'codex'
+          ? 'codex-agent'
+          : 'agy-agent'
+
     return {
-      agent_id: String(a.agent_id ?? a.id ?? 'agy-agent'),
+      agent_id: String(a.agent_id ?? a.id ?? defaultAgentId),
       runner_id: String(a.runner_id ?? cfgRunnerId),
       runtime: a.runtime === 'stateless-api' ? ('stateless-api' as const) : ('workspace-cli' as const),
       model_profile_id: profileId,
@@ -6372,10 +6420,7 @@ export function buildAgentsSnapshotFromYaml(
           ? Math.trunc(Number(a.active_leases))
           : 0,
       status: 'online' as const,
-      credential_ref: String(
-        a.credential_ref ??
-          `file:${join(resolveDaemonHomeDir(), '.gemini', 'antigravity-cli', 'antigravity-oauth-token-unified')}`,
-      ),
+      credential_ref: String(a.credential_ref ?? defaultCredRef),
       config_digest: String(a.config_digest ?? 'agents-yaml'),
       last_probe_at: nowTs,
     }
@@ -7076,7 +7121,7 @@ export function evaluateScopedRepairEvidenceGate(params: {
       return {
         verified: false,
         errorCode: 'missing_local_repo',
-        reason: `[Missing Local Repo: missing_local_repo] Cannot auto-close scoped_repair ticket (project=${evidenceCheck.projectId ?? 'unknown'}, repo=${evidenceCheck.repoPath ?? 'unlinked'}) without a resolved local git repository (isGitRepo=false); clone the repo and register local_dir in apps.json before retrying.`,
+        reason: `[Missing Local Repo: missing_local_repo] Cannot auto-close scoped_repair ticket (project=${evidenceCheck.projectId ?? 'unknown'}, repo=${evidenceCheck.repoPath ?? 'unlinked'}) without a resolved local git repository (isGitRepo=false); connect the GitHub repo in AISaaS Console for automatic GitHub App PR delivery, or clone locally and run \`aisaaskit project link\` (registers local_dir in apps.json) before retrying.`,
       }
     }
     return { verified: true }
@@ -16455,14 +16500,16 @@ export function parseDaemonCliArgs(
     envDeliveryMode === 'pull_request' || envDeliveryMode === 'direct_push'
       ? envDeliveryMode
       : undefined
-  let agentsConfigPath = envVars.AISAAS_AGENTS_CONFIG?.trim() || DEFAULT_AGENTS_CONFIG_PATH
+  const resolvedHome = envVars.AISAAS_HOME_DIR?.trim() || envVars.HOME?.trim() || resolveDaemonHomeDir()
+  const resolvedConfigDir = envVars.AISAAS_CONFIG_DIR?.trim() || join(resolvedHome, '.config', 'aisaas')
+  let agentsConfigPath = envVars.AISAAS_AGENTS_CONFIG?.trim() || join(resolvedConfigDir, 'agents.yaml')
   let seedDemoItem = false
   let json = false
   let runnerId = `patrol-daemon-${hostname().replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 24)}`
   let projectId = DEFAULT_PROJECT_ID
   let appFilter: string | undefined
   let env: DaemonPollEnv = 'sandbox'
-  let stateDir = DEFAULT_STATE_DIR
+  let stateDir = envVars.AISAAS_PATROL_STATE_DIR?.trim() || join(resolvedConfigDir, 'patrol-daemon')
   let dashboardUrl: string | undefined
   let token: string | undefined
   let envFilePath: string | undefined
@@ -16535,7 +16582,7 @@ export function parseDaemonCliArgs(
       }
       deliveryMode = val
       i++
-    } else if (arg === '--agents-config') {
+    } else if (arg === '--agents-config' || arg === '--config') {
       agentsConfigPath = nextValue(i, arg)
       i++
     } else if (arg === '--seed-demo-item') {
@@ -16644,9 +16691,9 @@ export function printHelp(): void {
       '  --interval <seconds>   Run continuously with graceful SIGINT/SIGTERM drain',
       `  --smoke-url <url>      Non-destructive QA smoke target (default: ${DEFAULT_SMOKE_URL})`,
       '  --autonomy A1|A2|A3    Autonomy policy level (default: A2; A4 guardrails always enforced)',
-      '  --executor smoke|agy|claude|codex Execution backend (default: smoke; env: AISAAS_DAEMON_EXECUTOR)',
+      '  --executor auto|smoke|claude|codex|agy Execution backend (default: smoke; use auto to detect claude/codex/agy; env: AISAAS_DAEMON_EXECUTOR)',
       '  --delivery-mode <mode> Code delivery mode: pull_request|direct_push (default: pull_request for external workspaces)',
-      `  --agents-config <path> Agent model/effort YAML config (default: ${DEFAULT_AGENTS_CONFIG_PATH})`,
+      `  --config, --agents-config <path> Agent model/effort YAML config (default: ${DEFAULT_AGENTS_CONFIG_PATH}; generate via \`aisaaskit patrol init\`)`,
       '  --seed-demo-item       Seed a sandbox walkthrough Action Center item before polling',
       '  --app, --project <id>  App / Project ID filter (optional; omit to poll all workspace projects)',
       '  --env <env>            Target environment: local|sandbox|production|all (default: sandbox)',

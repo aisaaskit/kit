@@ -415,3 +415,194 @@ export async function forwardFirstPartyEvent(
     return false
   }
 }
+
+export interface EdgeAnalyticsRelayOptions {
+  /** Pathname handled by the relay endpoint (default: `'/e'`). */
+  path?: string
+  /** Fallback project ID when `env.AISAAS_PROJECT_ID` is unset. */
+  projectId?: string
+  /** Fallback environment when `env.ENVIRONMENT` is unset. */
+  env?: string
+  /** Request timeout in ms passed to `forwardFirstPartyEvent` (default: 3000ms). */
+  timeoutMs?: number
+  /** Optional explicit ingestion URL override. */
+  ingestUrl?: string
+  /** Optional custom fetch implementation (useful in tests). */
+  fetchImpl?: typeof fetch
+  /** Optional event name allowlist; events outside the list are ignored. */
+  allowedEvents?: readonly string[]
+  /** Max events accepted in a single batch payload (default: 25). */
+  maxEventsPerBatch?: number
+  /** Max raw JSON payload bytes accepted (default: 32768). */
+  maxBodyBytes?: number
+}
+
+export interface EdgeAnalyticsRelay {
+  readonly path: string
+  matches(req: Request): boolean
+  handle(
+    req: Request,
+    env: TelemetryLiteEnv | null | undefined,
+    ctx?: WaitUntilContext | ExecutionContextCarrier | null,
+  ): Promise<Response>
+  wrap<TEnv extends TelemetryLiteEnv = TelemetryLiteEnv, TCtx = WaitUntilContext>(
+    upstream: (req: Request, env: TEnv, ctx: TCtx) => Response | Promise<Response>,
+  ): (req: Request, env: TEnv, ctx: TCtx) => Promise<Response>
+}
+
+/**
+ * One-line Edge analytics relay for non-Hono static/Astro Cloudflare Workers:
+ * mounts same-origin `POST /e` with automatic QA/bot filtering, Cloudflare Service Binding
+ * (`env.DASHBOARD`) preference, and non-blocking `ctx.waitUntil(...)` forwarding.
+ */
+export function createEdgeAnalyticsRelay(
+  options: EdgeAnalyticsRelayOptions = {},
+): EdgeAnalyticsRelay {
+  const relayPath = options.path?.trim()
+    ? options.path.trim().startsWith('/')
+      ? options.path.trim()
+      : `/${options.path.trim()}`
+    : '/e'
+  const maxEventsPerBatch = Math.max(1, Math.min(100, Math.floor(options.maxEventsPerBatch ?? 25)))
+  const maxBodyBytes = Math.max(512, Math.floor(options.maxBodyBytes ?? 32768))
+  const allowedSet = options.allowedEvents?.length
+    ? new Set(options.allowedEvents.map((e) => e.trim()).filter(Boolean))
+    : null
+
+  const jsonRes = (body: Record<string, unknown>, status = 202, extra?: Record<string, string>) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: {
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': 'no-store',
+        ...extra,
+      },
+    })
+
+  function matches(req: Request): boolean {
+    try {
+      const pathname = new URL(req.url, 'https://example.invalid').pathname
+      return pathname === relayPath
+    } catch {
+      return false
+    }
+  }
+
+  async function handle(
+    req: Request,
+    env: TelemetryLiteEnv | null | undefined,
+    ctx?: WaitUntilContext | ExecutionContextCarrier | null,
+  ): Promise<Response> {
+    if (req.method.toUpperCase() !== 'POST') {
+      return jsonRes({ ok: false, error: 'method_not_allowed' }, 405, { allow: 'POST' })
+    }
+
+    if (isBotOrQaRequest(req)) {
+      return jsonRes({ ok: true, accepted: 0, filtered: true }, 202)
+    }
+
+    let rawBody = ''
+    try {
+      rawBody = await req.text()
+    } catch {
+      return jsonRes({ ok: false, error: 'invalid_body' }, 400)
+    }
+
+    if (new TextEncoder().encode(rawBody).byteLength > maxBodyBytes) {
+      return jsonRes({ ok: false, error: 'payload_too_large' }, 413)
+    }
+
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(rawBody)
+    } catch {
+      return jsonRes({ ok: false, error: 'invalid_json' }, 400)
+    }
+
+    const rawEvents: unknown[] =
+      parsed && typeof parsed === 'object' && Array.isArray((parsed as { events?: unknown }).events)
+        ? ((parsed as { events: unknown[] }).events)
+        : parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+          ? [parsed]
+          : []
+
+    if (rawEvents.length === 0) {
+      return jsonRes({ ok: true, accepted: 0 }, 202)
+    }
+
+    const effectiveEnv: TelemetryLiteEnv = {
+      ...(env ?? {}),
+      ...(options.projectId && !env?.AISAAS_PROJECT_ID ? { AISAAS_PROJECT_ID: options.projectId } : {}),
+      ...(options.env && !env?.ENVIRONMENT ? { ENVIRONMENT: options.env } : {}),
+    }
+    const cfCountry = getRequestHeader(req, 'cf-ipcountry')?.trim() || undefined
+    const referer = getRequestHeader(req, 'referer')?.trim() || undefined
+
+    let accepted = 0
+    let filtered = 0
+    const slice = rawEvents.slice(0, maxEventsPerBatch)
+
+    const forwardTasks: Promise<boolean>[] = []
+    for (const item of slice) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+      const rec = item as TelemetryLiteEventPayload
+      const eventName = typeof rec.event_name === 'string' ? rec.event_name.trim() : ''
+      if (!eventName) continue
+      if (allowedSet && !allowedSet.has(eventName)) {
+        filtered += 1
+        continue
+      }
+      if (
+        rec.is_internal === true ||
+        rec.traffic === 'internal' ||
+        rec.traffic === 'bot' ||
+        (typeof rec.utm_source === 'string' &&
+          TELEMETRY_LITE_QA_UTM_SOURCES.includes(rec.utm_source.trim().toLowerCase()))
+      ) {
+        filtered += 1
+        continue
+      }
+      accepted += 1
+      const enriched: TelemetryLiteEventPayload = {
+        ...rec,
+        event_name: eventName,
+        ...(cfCountry && !rec.country ? { country: cfCountry } : {}),
+        ...(referer && !rec.referrer ? { referrer: referer } : {}),
+      }
+      forwardTasks.push(
+        forwardFirstPartyEvent(effectiveEnv, ctx, enriched, req, {
+          timeoutMs: options.timeoutMs,
+          ingestUrl: options.ingestUrl,
+          fetchImpl: options.fetchImpl,
+        }),
+      )
+    }
+
+    if (forwardTasks.length > 0) {
+      const batchPromise = Promise.all(forwardTasks)
+      if (!safeWaitUntil(ctx, batchPromise)) {
+        await batchPromise
+      }
+    }
+
+    return jsonRes({ ok: true, accepted, filtered, queued: accepted > 0 }, 202)
+  }
+
+  function wrap<TEnv extends TelemetryLiteEnv = TelemetryLiteEnv, TCtx = WaitUntilContext>(
+    upstream: (req: Request, env: TEnv, ctx: TCtx) => Response | Promise<Response>,
+  ): (req: Request, env: TEnv, ctx: TCtx) => Promise<Response> {
+    return async (req: Request, env: TEnv, ctx: TCtx): Promise<Response> => {
+      if (matches(req)) {
+        return handle(req, env, ctx as WaitUntilContext | ExecutionContextCarrier | null | undefined)
+      }
+      return await upstream(req, env, ctx)
+    }
+  }
+
+  return {
+    path: relayPath,
+    matches,
+    handle,
+    wrap,
+  }
+}

@@ -1,0 +1,123 @@
+[
+  {
+    "id": "pseo.validate",
+    "path": [
+      "pseo",
+      "validate"
+    ],
+    "summary": "Validate a declarative pSEO & GEO manifest for word floors, unique titles/descriptions, and FAQ <details> vs FAQPage JSON-LD parity",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "manifest"
+      ],
+      "properties": {
+        "manifest": {
+          "type": "string",
+          "description": "Path to declarative pSEO manifest JSON file"
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "issues": {
+          "type": "array"
+        }
+      }
+    },
+    "effects": {
+      "local": "read",
+      "remote": "none"
+    },
+    "auth": "none",
+    "risk": "low",
+    "permissions": [
+      "pseo.validate"
+    ],
+    "confirmation": "none",
+    "mayIncurCost": false,
+    "supports": {
+      "dryRun": true,
+      "async": false,
+      "resume": false
+    },
+    "outputMode": "json",
+    "useWhen": [
+      "Checking programmatic SEO pages against thin-content, duplicate metadata, and FAQ Schema drift before build"
+    ],
+    "avoidWhen": [],
+    "examples": [
+      "aisaaskit pseo validate --manifest ./pseo.manifest.json --json"
+    ]
+  },
+  {
+    "id": "pseo.generate",
+    "path": [
+      "pseo",
+      "generate"
+    ],
+    "summary": "Generate Sitemap XML, llms.txt fragment, BreadcrumbList/FAQPage/WebApplication JSON-LD, and Astro/MDX manifests from a pSEO manifest",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "manifest"
+      ],
+      "properties": {
+        "manifest": {
+          "type": "string",
+          "description": "Path to declarative pSEO manifest JSON file"
+        },
+        "out-dir": {
+          "type": "string",
+          "description": "Directory to write generated Sitemap, llms.txt, MDX, and JSON manifest files"
+        },
+        "allow-invalid": {
+          "type": "boolean",
+          "description": "Allow generating artifacts even when validation reports errors"
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "pages_generated": {
+          "type": "integer"
+        },
+        "files": {
+          "type": "array"
+        }
+      }
+    },
+    "effects": {
+      "local": "write",
+      "remote": "none"
+    },
+    "auth": "none",
+    "risk": "low",
+    "permissions": [
+      "pseo.generate"
+    ],
+    "confirmation": "none",
+    "mayIncurCost": false,
+    "supports": {
+      "dryRun": true,
+      "async": false,
+      "resume": false
+    },
+    "outputMode": "json",
+    "useWhen": [
+      "Building standardized pSEO & GEO artifacts from a validated manifest"
+    ],
+    "avoidWhen": [],
+    "examples": [
+      "aisaaskit pseo generate --manifest ./pseo.manifest.json --out-dir ./src/generated/pseo --json"
+    ]
+  }
+]

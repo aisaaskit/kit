@@ -382,8 +382,8 @@ describe('P1-02: Skill conflict preview, local edit protection & CLI capability 
     const staleSummary = staleRegistry.getCapabilitySummary('/usr/local/bin/aisaaskit')
 
     expect(fullSummary.cli_version).toBe(staleSummary.cli_version)
-    expect(fullSummary.builtin_command_count).toBe(273)
-    expect(staleSummary.builtin_command_count).toBe(272)
+    expect(fullSummary.builtin_command_count).toBe(279)
+    expect(staleSummary.builtin_command_count).toBe(278)
     expect(fullSummary.builtin_command_count - staleSummary.builtin_command_count).toBe(1)
     expect(fullSummary.capability_digest).not.toBe(staleSummary.capability_digest)
     expect(fullSummary.cli_entry_path).not.toBe(staleSummary.cli_entry_path)

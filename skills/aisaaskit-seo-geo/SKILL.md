@@ -8,13 +8,10 @@ description: "[L2 Guard] Enforces Section 3.6 SEO/GEO standards: technical SEO a
 > Layer: **L2** · Role: `specialist` · Stage: **S2–S4 (SEO/GEO Static & Launch Guard)** · Kind: `guard` · Entry: `aisaaskit-project-lifecycle`
 
 ## 1. When to Use
-- Enforcing Section 3.6 SEO/GEO invariants during S2–S4 builds or S5 search visibility optimization across AISaaS pages.
-- Running technical SEO audits, diagnosing GSC indexing or AI search citation gaps, expanding keywords, or pushing IndexNow + Bing feeds.
+- Enforcing Section 3.6 SEO/GEO invariants (SSR, Schema, IndexNow, Bing, OpenSEO) during S2–S5 builds or search visibility optimization.
 
 ## 2. When NOT to Use (Routing)
-- **Visual design, layout archetypes, AI imagery & screenshot critique** → `aisaaskit-ui-craft`.
-- **8D funnel/economics diagnosis & 14-day conversion experiments** → `aisaaskit-loop-growth`.
-- **Pre-build new-site niche discovery** → `aisaaskit-site-discovery`.
+- Visual design & 8-dim critique → `aisaaskit-ui-craft`; 8D funnel/experiments → `aisaaskit-loop-growth`; S0 niche discovery → `aisaaskit-site-discovery`.
 
 ## 3. Core Pipeline & Commands
 
@@ -31,9 +28,8 @@ description: "[L2 Guard] Enforces Section 3.6 SEO/GEO standards: technical SEO a
 - Daemon & Host 2PC handoff: [../aisaaskit-platform-evolve/references/daemon-handoff-contract.md](../aisaaskit-platform-evolve/references/daemon-handoff-contract.md)
 
 ## 5. Hard Invariants
-1. **Above-the-Fold Placement Guard (`AnswerCard` Below Primary UI)**: On tool pages (`/`, `/audit`) and `/pricing`, keep primary tool inputs and pricing grids above the fold and render full GEO `AnswerCard` blocks **below** them in SSR DOM (or keep any above-the-fold summary `<= 2 lines`).
-2. **Non-FAQ `<details>` Ban (Copilot Exempted)**: Reserve native `<details><summary>` for `FaqAccordion` backed 1:1 by `FAQPage` JSON-LD — **exempting** `details.agent-tool` tool-call cards inside Agent Copilot containers (`[data-agent-chat]`); use `<button aria-expanded>` + `<div role="region">` elsewhere (`smoke.faq_jsonld_parity`).
-3. **Observation-Window Guard**: Run `aisaaskit growth experiment list --project <id> --env production --json` before editing live copy; while an experiment window is open, freeze body copy, `<title>`/`<h1>`/meta, and `/llms.txt` text (technical metadata, a11y & SDK/security fixes only).
-4. **AI-Citation Blindspot & 3-Engine OpenSEO Cap**: US volume (`discover keywords`) can read `0`/`null` for competitors cited **#1** by ChatGPT/Gemini/Google AIO — init & pause the 3-engine tracker (`chatgpt,gemini,google_ai_overview`, `$0.09/mo`) via `growth openseo init`, then run the `~$0.07` baseline via `growth openseo run --mode ai-visibility --dry-run`. NEVER leave 5-engine Claude/Perplexity weekly checks active (`$5.37/mo`, 60× cost).
-5. **Dual Ship Mode**: Interactive CLI deploys verified SSR/schema/canonical/robots/sitemap/IndexNow fixes + walkthrough synchronously; Patrol `scoped_repair` worktrees follow `../aisaaskit-platform-evolve/references/daemon-handoff-contract.md` (local build/test/commit only; Host 2PC deploys — never subagent `deploy push`). Never call `scrape_page` or publish thin AI filler.
-6. **Thin-Directory, Snapshot `noindex`, `/reports/index.json` & Dual-Track Locks**: Emit `noindex, follow` on `<3`-entity directory pages; keep `/s/:token` & `/r/:token` `noindex, nofollow` + `Cache-Control: no-store` + `Referrer-Policy: no-referrer` while exposing desensitized flagship samples at `/reports/index.json`; check `keyword_locks` (`app_tool` vs `site_comparison`) before adding hub/comparison pSEO pages.
+1. **Above-the-Fold & Non-FAQ `<details>` Ban**: Keep primary tool inputs and pricing grids above the fold (render full `AnswerCard` **below** in SSR DOM, or keep any above-the-fold summary `<= 2 lines`). Reserve `<details><summary>` for `FaqAccordion` backed 1:1 by `FAQPage` JSON-LD — exempting `details.agent-tool` inside `[data-agent-chat]`; use `<button aria-expanded>` elsewhere (`smoke.faq_jsonld_parity`).
+2. **Bing Dual Verification, Immutable IndexNow Key & `dist/llms.txt` Rebuild**: Production sites MUST serve both `/BingSiteAuth.xml` (200 XML) AND `<meta name="msvalidate.01">` (`seo.bing_permanent_verification`) plus `; charset=utf-8` on `/robots.txt`, `/llms*.txt`, `/sitemap*.xml`, `/BingSiteAuth.xml` (`geo.utf8_static_text_headers`, `createStaticSeoHeadersMiddleware`). Pin `indexnow_key_hash` in `aisaas.lock`/`.aisaas/profile.yaml` (`seo.indexnow_key_pinned` hard-blocks deletion/edits without `--allow-indexnow-key-rotation`). Always rebuild `dist/llms.txt` from the main repo source (`geo.llms_txt_sync`).
+3. **Observation-Window Guard & On-Site SEO Stop-Loss -> Backlinks**: Run `aisaaskit growth experiment list --project <id> --env production --json` before copy edits; freeze experiment target copy/meta during active windows. Once technical SEO + SSR + indexing are green with flat clicks, stop endless on-site micro-tweaks and shift effort to external backlinks, directories, and community distribution.
+4. **AI-Citation Blindspot & 3-Engine OpenSEO Cap**: US volume can read `0`/`null` for competitors cited **#1** by ChatGPT/Gemini/Google AIO — init paused 3-engine tracker (`chatgpt,gemini,google_ai_overview`, `$0.09/mo`) via `growth openseo init`, run `~$0.07` baseline (`growth openseo run --mode ai-visibility --dry-run`). NEVER leave 5-engine weekly checks active (`$5.37/mo`).
+5. **Dual Ship Mode, Thin-Directory & Snapshot Privacy**: Interactive CLI ships+verifies synchronously; Patrol worktrees commit locally only (Host 2PC deploys). Emit `noindex, follow` on `<3`-entity directories; keep `/s/:token` & `/r/:token` `noindex, nofollow` + `no-store` + `no-referrer`; expose desensitized `/reports/index.json`; check `keyword_locks` before hub/comparison pages. Never call `scrape_page`.

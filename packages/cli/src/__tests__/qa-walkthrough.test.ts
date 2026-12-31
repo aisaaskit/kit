@@ -72,7 +72,7 @@ describe('Template favicon hygiene & core version bump', () => {
       const pkg = JSON.parse(readFileSync(join(tplDir, 'package.json'), 'utf8')) as {
         dependencies: Record<string, string>
       }
-      expect(pkg.dependencies['@aisaaskit/core']).toMatch(/^\^0\.7\.\d+$/)
+      expect(pkg.dependencies['@aisaaskit/core']).toMatch(/^\^0\.8\.\d+$/)
     }
 
     const toolHtml = readFileSync(resolve(templatesDir, 'tool-first', 'index.html'), 'utf8')

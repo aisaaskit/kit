@@ -581,7 +581,7 @@ describe('Autonomy A1-A4, Cross-Loop Arbitration, LoopLog, EvalEngine & CLI Plug
     expect(manifest.version).toBe(pkgRaw.version)
     expect(manifest).toEqual({
       plugin_id: 'aisaaskit-plugin-patrol',
-      version: '0.7.14',
+      version: '0.8.0',
       service: 'ops.patrol',
       cli_api: '^2.0.0',
       commands: './commands.json',
@@ -603,6 +603,7 @@ describe('Autonomy A1-A4, Cross-Loop Arbitration, LoopLog, EvalEngine & CLI Plug
     }
 
     const expectedIds = [
+      'ops.patrol.init',
       'ops.patrol.daemon',
       'ops.patrol.plan',
       'ops.patrol.run',
@@ -628,7 +629,7 @@ describe('Autonomy A1-A4, Cross-Loop Arbitration, LoopLog, EvalEngine & CLI Plug
       'ops.patrol.evolve.rollback',
     ]
     expect(commands.map((c) => c.id)).toEqual(expectedIds)
-    expect(commands).toHaveLength(23)
+    expect(commands).toHaveLength(24)
 
     const globalFlags = new Set([
       'json',

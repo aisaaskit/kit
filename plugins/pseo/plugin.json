@@ -1,0 +1,9 @@
+{
+  "plugin_id": "aisaaskit-plugin-pseo",
+  "version": "0.8.0",
+  "service": "pseo",
+  "cli_api": "^2.0.0",
+  "commands": "./commands.json",
+  "entry": "./entry.mjs",
+  "requires": []
+}

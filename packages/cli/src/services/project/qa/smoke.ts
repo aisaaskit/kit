@@ -1367,6 +1367,7 @@ export async function handleQaSeo(ctx: CommandContext): Promise<CommandResult> {
     ): Promise<{
       status: number
       text: string | null
+      contentType: string | null
       robotsHeader: string | null
       transientError: string | null
     }> => {
@@ -1381,6 +1382,7 @@ export async function handleQaSeo(ctx: CommandContext): Promise<CommandResult> {
           return {
             status: res.status,
             text: null,
+            contentType: res.headers.get('content-type'),
             robotsHeader: res.headers.get('x-robots-tag'),
             transientError: `HTTP ${res.status}`,
           }
@@ -1388,6 +1390,7 @@ export async function handleQaSeo(ctx: CommandContext): Promise<CommandResult> {
         return {
           status: res.status,
           text: res.ok ? txt : null,
+          contentType: res.headers.get('content-type'),
           robotsHeader: res.headers.get('x-robots-tag'),
           transientError: null,
         }
@@ -1395,6 +1398,7 @@ export async function handleQaSeo(ctx: CommandContext): Promise<CommandResult> {
         return {
           status: 0,
           text: null,
+          contentType: null,
           robotsHeader: null,
           transientError: formatSmokeNetworkCause(err),
         }
@@ -1416,12 +1420,16 @@ export async function handleQaSeo(ctx: CommandContext): Promise<CommandResult> {
         ? getBooleanFlag(ctx.flags, 'allow-noindex')
         : undefined
 
-    const [pageRes, robotsRes, llmsRes, sitemapRes] = await Promise.all([
+    const [pageRes, robotsRes, llmsRes, sitemapRes, bingRes] = await Promise.all([
       fetchTextSafe(parsedUrl.toString()),
       fetchTextSafe(`${origin}/robots.txt`),
       fetchTextSafe(`${origin}/llms.txt`),
       fetchTextSafe(`${origin}/sitemap.xml`),
+      fetchTextSafe(`${origin}/BingSiteAuth.xml`),
     ])
+    const isLoopbackHost = ['localhost', '127.0.0.1', '[::1]', '::1'].includes(
+      parsedUrl.hostname.toLowerCase(),
+    )
     const htmlReport = auditHtmlDocument(pageRes.text ?? '', {
       url: parsedUrl.toString(),
       statusCode: pageRes.status,
@@ -1432,6 +1440,17 @@ export async function handleQaSeo(ctx: CommandContext): Promise<CommandResult> {
       robotsTxtProbeError: robotsRes.transientError,
       llmsTxtProbeError: llmsRes.transientError,
       sitemapXmlProbeError: sitemapRes.transientError,
+      bingSiteAuthXml: bingRes.text,
+      bingSiteAuthStatus: bingRes.status,
+      bingSiteAuthProbeError: bingRes.transientError,
+      requireBingVerification: effectiveEnv === 'production',
+      enforceUtf8StaticHeaders: !isLoopbackHost || explicitEnv === 'production',
+      staticTextContentTypes: {
+        robots: robotsRes.contentType,
+        llms: llmsRes.contentType,
+        sitemap: sitemapRes.contentType,
+        bingSiteAuth: bingRes.contentType,
+      },
       ...robotsPolicy(parsedUrl.toString(), effectiveEnv, explicitAllowNoindex),
     })
     const passedCount = htmlReport.checks.filter((c) => c.passed).length

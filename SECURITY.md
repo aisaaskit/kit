@@ -4,8 +4,8 @@
 
 | Version | Supported |
 | --- | --- |
-| `0.7.x` | Yes |
-| `< 0.7.0` | Upgrade to `>= 0.7.14` recommended |
+| `0.8.x` | Yes |
+| `< 0.8.0` | Upgrade to `>= 0.8.0` recommended |
 
 ## Reporting a Vulnerability
 

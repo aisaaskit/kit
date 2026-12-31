@@ -1,0 +1,274 @@
+import { DatabaseSync } from 'node:sqlite'
+import { describe, expect, it, vi } from 'vitest'
+import { createNodeSqliteAdapter } from '@aisaaskit/kit/adapters'
+import { createCreditsLedger } from '@aisaaskit/kit/credits'
+import {
+  createJobRunnerWithCredits,
+  createJobSseStreamResponse,
+  SqlResumableJobStore,
+} from '../index.js'
+
+function createSqliteJobStore() {
+  const db = new DatabaseSync(':memory:')
+  const adapter = createNodeSqliteAdapter(db)
+  return new SqlResumableJobStore(adapter)
+}
+
+async function readFullStreamText(res: Response): Promise<string> {
+  const reader = res.body!.getReader()
+  const decoder = new TextDecoder()
+  let out = ''
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    out += decoder.decode(value, { stream: true })
+  }
+  out += decoder.decode()
+  return out
+}
+
+describe('@aisaaskit/plugin-async-jobs', () => {
+  it('persists full job state transitions, idempotencyKey dedup/conflict, retry counts, and timeout reclamation in SQLite', async () => {
+    const store = createSqliteJobStore()
+    await store.init()
+
+    const t0 = 1_700_000_000_000
+    const first = await store.enqueueJob({
+      jobType: 'video_render',
+      accountId: 'acct_1',
+      idempotencyKey: 'render-100',
+      input: { resolution: '1080p' },
+      maxAttempts: 2,
+      timeoutMs: 5_000,
+      nowMs: t0,
+    })
+    expect(first.alreadyExists).toBe(false)
+    expect(first.job.status).toBe('queued')
+
+    // Same idempotency key + same input returns existing job
+    const dup = await store.enqueueJob({
+      jobType: 'video_render',
+      accountId: 'acct_1',
+      idempotencyKey: 'render-100',
+      input: { resolution: '1080p' },
+      nowMs: t0 + 10,
+    })
+    expect(dup.alreadyExists).toBe(true)
+    expect(dup.job.jobId).toBe(first.job.jobId)
+
+    // Same idempotency key + different payload throws IDEMPOTENCY_CONFLICT
+    await expect(
+      store.enqueueJob({
+        jobType: 'video_render',
+        accountId: 'acct_1',
+        idempotencyKey: 'render-100',
+        input: { resolution: '4k' },
+        nowMs: t0 + 20,
+      }),
+    ).rejects.toThrow(/different payload/i)
+
+    // Attempt 1 starts and times out -> requeued since attempts (1) < maxAttempts (2)
+    const started1 = await store.startJob(first.job.jobId, { timeoutMs: 5_000, nowMs: t0 + 100 })
+    expect(started1.status).toBe('running')
+    expect(started1.attempts).toBe(1)
+
+    await store.reportProgress(first.job.jobId, 45, {
+      message: 'Encoding frames',
+      previewPatch: { frame: 45 },
+      nowMs: t0 + 500,
+    })
+
+    const reclaimed1 = await store.reclaimTimedOutJobs(t0 + 6_000)
+    expect(reclaimed1.requeued).toHaveLength(1)
+    expect(reclaimed1.requeued[0]?.status).toBe('queued')
+    expect(reclaimed1.failed).toHaveLength(0)
+
+    // Attempt 2 starts and times out -> permanently failed since attempts (2) >= maxAttempts (2)
+    const started2 = await store.startJob(first.job.jobId, { timeoutMs: 5_000, nowMs: t0 + 7_000 })
+    expect(started2.attempts).toBe(2)
+
+    const reclaimed2 = await store.reclaimTimedOutJobs(t0 + 13_000)
+    expect(reclaimed2.requeued).toHaveLength(0)
+    expect(reclaimed2.failed).toHaveLength(1)
+    expect(reclaimed2.failed[0]?.status).toBe('failed')
+  })
+
+  it('atomically reserves credits, commits actual credits on success, fires completion email hook, and replays idempotently without double-charging', async () => {
+    const store = createSqliteJobStore()
+    await store.init()
+    const ledger = createCreditsLedger()
+    await ledger.init()
+    await ledger.grant({ accountId: 'acct_pro', amount: 100, source: 'topup' })
+
+    const emailHook = vi.fn()
+    const runner = createJobRunnerWithCredits({
+      store,
+      credits: ledger,
+      onCompleteEmail: emailHook,
+    })
+
+    const run1 = await runner.runJob({
+      jobType: 'deep_audit',
+      accountId: 'acct_pro',
+      idempotencyKey: 'audit-42',
+      creditsCost: 30,
+      resolveActualCredits: (res: { pages: number }) => res.pages * 10,
+      run: async (ctx) => {
+        await ctx.updateProgress(50, 'Scanning pages', { scanned: 1 })
+        return { pages: 2 }
+      },
+    })
+
+    expect(run1.replayed).toBe(false)
+    expect(run1.creditsCommitted).toBe(true)
+    expect(run1.creditsRefunded).toBe(false)
+    expect(run1.emailNotified).toBe(true)
+    expect(run1.job.status).toBe('completed')
+    expect(run1.job.creditsSettled).toBe(20)
+    expect(run1.job.result).toEqual({ pages: 2 })
+    // 100 - 20 settled (10 unused reserved credits automatically returned!)
+    expect((await ledger.getBalance('acct_pro')).available).toBe(80)
+    expect((await ledger.getBalance('acct_pro')).reserved).toBe(0)
+    expect(emailHook).toHaveBeenCalledTimes(1)
+
+    // Replaying same idempotencyKey returns completed job without re-charging credits
+    const runReplay = await runner.runJob({
+      jobType: 'deep_audit',
+      accountId: 'acct_pro',
+      idempotencyKey: 'audit-42',
+      creditsCost: 30,
+      run: async () => {
+        throw new Error('Should never execute on completed replay')
+      },
+    })
+    expect(runReplay.replayed).toBe(true)
+    expect((await ledger.getBalance('acct_pro')).available).toBe(80)
+  })
+
+  it('refunds 100% of reserved credits automatically on handler error, timeout, or insufficient balance', async () => {
+    const store = createSqliteJobStore()
+    await store.init()
+    const ledger = createCreditsLedger()
+    await ledger.init()
+    await ledger.grant({ accountId: 'acct_user', amount: 50, source: 'topup' })
+
+    const runner = createJobRunnerWithCredits({
+      store,
+      credits: ledger,
+    })
+
+    // 1. Handler throws -> 100% credits refunded
+    const failedRun = await runner.runJob({
+      jobType: 'image_gen',
+      accountId: 'acct_user',
+      creditsCost: 25,
+      run: async () => {
+        throw new Error('Upstream GPU 503')
+      },
+    })
+    expect(failedRun.job.status).toBe('failed')
+    expect(failedRun.creditsRefunded).toBe(true)
+    expect((await ledger.getBalance('acct_user')).available).toBe(50)
+    expect((await ledger.getBalance('acct_user')).reserved).toBe(0)
+
+    // 2. Handler times out -> 100% credits refunded
+    const timedOutRun = await runner.runJob({
+      jobType: 'slow_task',
+      accountId: 'acct_user',
+      creditsCost: 40,
+      timeoutMs: 120,
+      run: async (ctx) => {
+        await new Promise((resolve) => {
+          const id = setTimeout(resolve, 1_000)
+          ctx.signal.addEventListener('abort', () => {
+            clearTimeout(id)
+            resolve(undefined)
+          })
+        })
+        return { done: true }
+      },
+    })
+    expect(timedOutRun.job.status).toBe('failed')
+    expect(timedOutRun.creditsRefunded).toBe(true)
+    expect(timedOutRun.error).toMatch(/timed out/i)
+    expect((await ledger.getBalance('acct_user')).available).toBe(50)
+
+    // 3. Insufficient credits -> throws BEFORE handler runs
+    const handlerSpy = vi.fn()
+    await expect(
+      runner.runJob({
+        jobType: 'expensive_task',
+        accountId: 'acct_user',
+        creditsCost: 999,
+        run: handlerSpy,
+      }),
+    ).rejects.toThrow()
+    expect(handlerSpy).not.toHaveBeenCalled()
+    expect((await ledger.getBalance('acct_user')).available).toBe(50)
+
+    // 4. Reclaiming a crashed/orphaned timed-out job also refunds its reserved credits
+    const orphan = await store.enqueueJob({
+      jobType: 'crashed_worker',
+      accountId: 'acct_user',
+      maxAttempts: 1,
+      timeoutMs: 1_000,
+      nowMs: 1_000,
+    })
+    const opId = `asyncjob:${orphan.job.jobId}:attempt:1`
+    await ledger.reserve({
+      operationId: opId,
+      accountId: 'acct_user',
+      feature: 'crashed_worker',
+      amount: 20,
+    })
+    await store.startJob(orphan.job.jobId, {
+      timeoutMs: 1_000,
+      creditOperationId: opId,
+      creditsReserved: 20,
+      nowMs: 1_000,
+    })
+    expect((await ledger.getBalance('acct_user')).available).toBe(30)
+
+    const reclaimed = await runner.reclaimTimedOutAndRefund(5_000)
+    expect(reclaimed.failed).toHaveLength(1)
+    expect(reclaimed.refundedJobIds).toContain(orphan.job.jobId)
+    expect((await ledger.getBalance('acct_user')).available).toBe(50)
+  })
+
+  it('streams SSE status, progress, and terminal completed events via standard Web ReadableStream', async () => {
+    const store = createSqliteJobStore()
+    await store.init()
+
+    const { job } = await store.enqueueJob({ jobType: 'report_export', accountId: 'acct_sse' })
+    await store.startJob(job.jobId)
+
+    const res = createJobSseStreamResponse(store, job.jobId, {
+      pollIntervalMs: 25,
+      heartbeatIntervalMs: 5_000,
+      maxDurationMs: 5_000,
+    })
+    expect(res.headers.get('content-type')).toBe('text/event-stream; charset=utf-8')
+    expect(res.headers.get('cache-control')).toContain('no-cache')
+
+    // Drive progress updates asynchronously while reading the SSE stream
+    setTimeout(async () => {
+      await store.reportProgress(job.jobId, 60, { message: 'Rendering PDF' })
+      setTimeout(async () => {
+        await store.completeJob(job.jobId, { result: { url: 'https://cdn.example.com/r.pdf' } })
+      }, 45)
+    }, 35)
+
+    const text = await readFullStreamText(res)
+    expect(text).toContain('event: status')
+    expect(text).toContain('event: progress')
+    expect(text).toContain('Rendering PDF')
+    expect(text).toContain('event: completed')
+    expect(text).toContain('https://cdn.example.com/r.pdf')
+
+    // Non-existent job emits error event and closes cleanly
+    const missingRes = createJobSseStreamResponse(store, 'job_missing', { pollIntervalMs: 20 })
+    const missingText = await readFullStreamText(missingRes)
+    expect(missingText).toContain('event: error')
+    expect(missingText).toContain('job_not_found')
+  })
+})

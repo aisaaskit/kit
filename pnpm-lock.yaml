@@ -130,6 +130,63 @@ importers:
         specifier: ^3.24.2
         version: 3.25.76
 
+  plugins/async-jobs:
+    dependencies:
+      '@aisaaskit/core':
+        specifier: workspace:*
+        version: link:../../packages/core
+      '@aisaaskit/kit':
+        specifier: workspace:*
+        version: link:../../packages/kit
+    devDependencies:
+      '@types/node':
+        specifier: ^22.13.4
+        version: 22.20.8
+      typescript:
+        specifier: ^5.8.2
+        version: 5.9.3
+      vitest:
+        specifier: ^3.1.1
+        version: 3.2.7(@types/node@22.20.8)(jsdom@25.0.1)(yaml@2.9.1)
+
+  plugins/billing-dodo:
+    dependencies:
+      '@aisaaskit/core':
+        specifier: workspace:*
+        version: link:../../packages/core
+      '@aisaaskit/kit':
+        specifier: workspace:*
+        version: link:../../packages/kit
+    devDependencies:
+      '@types/node':
+        specifier: ^22.13.4
+        version: 22.20.8
+      typescript:
+        specifier: ^5.8.2
+        version: 5.9.3
+      vitest:
+        specifier: ^3.1.1
+        version: 3.2.7(@types/node@22.20.8)(jsdom@25.0.1)(yaml@2.9.1)
+
+  plugins/growth-widgets:
+    dependencies:
+      '@aisaaskit/core':
+        specifier: workspace:*
+        version: link:../../packages/core
+      '@aisaaskit/kit':
+        specifier: workspace:*
+        version: link:../../packages/kit
+    devDependencies:
+      '@types/node':
+        specifier: ^22.13.4
+        version: 22.20.8
+      typescript:
+        specifier: ^5.8.2
+        version: 5.9.3
+      vitest:
+        specifier: ^3.1.1
+        version: 3.2.7(@types/node@22.20.8)(jsdom@25.0.1)(yaml@2.9.1)
+
   plugins/patrol:
     dependencies:
       '@aisaaskit/contracts':
@@ -141,6 +198,25 @@ importers:
       zod:
         specifier: ^3.24.2
         version: 3.25.76
+    devDependencies:
+      '@types/node':
+        specifier: ^22.13.4
+        version: 22.20.8
+      typescript:
+        specifier: ^5.8.2
+        version: 5.9.3
+      vitest:
+        specifier: ^3.1.1
+        version: 3.2.7(@types/node@22.20.8)(jsdom@25.0.1)(yaml@2.9.1)
+
+  plugins/pseo:
+    dependencies:
+      '@aisaaskit/core':
+        specifier: workspace:*
+        version: link:../../packages/core
+      '@aisaaskit/kit':
+        specifier: workspace:*
+        version: link:../../packages/kit
     devDependencies:
       '@types/node':
         specifier: ^22.13.4

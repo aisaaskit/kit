@@ -1294,7 +1294,12 @@ export function createSqlAgentSessionStore(
     async findSessionByRunId(actorKey: string, runId: string): Promise<AgentSession | null> {
       await ensureInit()
       const escapedRunKey = JSON.stringify(runId)
-      const escapedLike = escapedRunKey.replace(/[\\%_]/g, (ch) => `\\${ch}`)
+      const matchClause =
+        resolvedDialect === 'postgres'
+          ? 'POSITION(? IN state_json) > 0'
+          : resolvedDialect === 'mysql'
+            ? 'LOCATE(?, state_json) > 0'
+            : 'INSTR(state_json, ?) > 0'
       const candidateRows = await db.query<{
         session_id: string
         actor_key: string
@@ -1303,10 +1308,10 @@ export function createSqlAgentSessionStore(
       }>(
         `SELECT session_id, actor_key, status, state_json
          FROM ${sessionsTable}
-         WHERE actor_key = ? AND state_json LIKE ? ESCAPE '\\'
+         WHERE actor_key = ? AND ${matchClause}
          ORDER BY updated_at_ms DESC
          LIMIT 20`,
-        [actorKey, `%${escapedLike}%`],
+        [actorKey, escapedRunKey],
       )
       for (const row of candidateRows) {
         try {

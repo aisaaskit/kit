@@ -36,6 +36,7 @@ import type {
   TemplateSchemaObjects,
 } from './types.js'
 import { APP_UPGRADE_SPEC } from './specs.js'
+import { auditLocalSdkVersionDrift } from './distill-gates.js'
 
 const REQUIRED_ON_CONFLICT_UNIQUE_KEYS: ReadonlyArray<{
   table: string
@@ -1123,8 +1124,14 @@ export async function handleProjectUpgrade(ctx: CommandContext): Promise<Command
   const apply = getBooleanFlag(ctx.flags, 'apply')
   const migrate = getBooleanFlag(ctx.flags, 'migrate')
   const shouldInstall = getBooleanFlag(ctx.flags, 'install')
+  const securityMode = getBooleanFlag(ctx.flags, 'security')
   const shouldReport = getBooleanFlag(ctx.flags, 'report')
   const dryRun = ctx.dryRun || !apply
+
+  const localVersionDriftBefore = auditLocalSdkVersionDrift(dir, {
+    security: securityMode,
+    policyPath,
+  })
 
   let plan
   try {
@@ -1207,6 +1214,10 @@ export async function handleProjectUpgrade(ctx: CommandContext): Promise<Command
     has_migration_drift: hasMigrationDrift,
   }
 
+  const localVersionDriftAfter = plan.applied
+    ? auditLocalSdkVersionDrift(dir, { security: securityMode, policyPath })
+    : localVersionDriftBefore
+
   const migrationDriftFields = {
     schema_check_mode: migrationDrift.schema_check_mode,
     missing_template_migrations: migrationDrift.missing_template_migrations,
@@ -1221,6 +1232,8 @@ export async function handleProjectUpgrade(ctx: CommandContext): Promise<Command
     template_drift: templateDrift,
     managed_modules: managedModulesReport.summary,
     ejected_modules: ejectedModules,
+    security_mode: securityMode,
+    local_version_drift: localVersionDriftAfter,
   }
 
   let installed = false
@@ -1391,6 +1404,17 @@ export async function handleProjectUpgrade(ctx: CommandContext): Promise<Command
   }
   for (const w of plan.after.warnings) notices.push(w)
   for (const m of ejectedModules) notices.push(m.message)
+  if (securityMode && localVersionDriftBefore.missing_security_patches.length > 0) {
+    if (plan.applied) {
+      notices.push(
+        `Security upgrade applied for ${localVersionDriftBefore.missing_security_patches.length} package(s) and refreshed aisaas.lock (sdk_version=${plan.lock_changes.sdk_version.to}).`,
+      )
+    } else {
+      notices.push(
+        `Security patches missing (${localVersionDriftBefore.missing_security_patches.map((p) => `${p.package}@${p.installed ?? p.declared ?? 'unknown'} -> ${p.recommended}`).join(', ')}). Run \`aisaaskit project upgrade --security --apply --install\` to apply and refresh aisaas.lock.`,
+      )
+    }
+  }
 
   if (shouldReport) {
     const heartbeat = await reportProjectSdkVersions(ctx)

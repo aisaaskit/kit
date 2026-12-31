@@ -1,6 +1,7 @@
 import { execute as executeAgent } from './commands/agent.mjs'
 import { execute as executeEval } from './commands/eval.mjs'
 import { execute as executeEvolution } from './commands/evolution.mjs'
+import { execute as executeInit } from './commands/init.mjs'
 import { execute as executePipeline } from './commands/pipeline.mjs'
 
 const PIPELINE_COMMANDS = new Set([
@@ -42,6 +43,9 @@ function normalizeContext(ctx = {}) {
 
 export async function execute(commandId, ctx = {}) {
   const normalizedCtx = normalizeContext(ctx)
+  if (commandId === 'ops.patrol.init' || commandId === 'patrol.init') {
+    return executeInit(commandId, normalizedCtx)
+  }
   if (PIPELINE_COMMANDS.has(commandId)) return executePipeline(commandId, normalizedCtx)
   if (commandId.startsWith('ops.patrol.agent.')) return executeAgent(commandId, normalizedCtx)
   if (commandId.startsWith('ops.patrol.eval.')) return executeEval(commandId, normalizedCtx)

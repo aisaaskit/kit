@@ -32,3 +32,11 @@ Load this reference during Loop 1 (`aisaaskit-loop-qa` / `L1_saas_qa_repair`) di
   - Run `aisaaskit project verify --json`, targeted regression tests, and local `--serve` QA walkthroughs, then commit locally (`git commit`) on the isolated worktree branch.
   - **NEVER run `project deploy push`, `project deploy ship`, `wrangler deploy`, or `git push`** inside a daemon worktree—sandbox/production publishing and post-deploy readback are executed exclusively by Orchestrator Host 2PC (`hostDeployRunner`).
   - Obey strict Vault & shell quoting rules: inject shared secrets via `aisaaskit console cred exec --keys <KEY> --env production --cmd '<cmd>'` (never echo plaintext tokens) and write multi-line ticket/QA Markdown via `cat <<'EOF' > ./note.md` (`--file`), never double-quoted `"..."` containing backticks or `$`.
+
+## 4. Zero Ghost Delivery & Distillation Split Criteria
+- **Zero Ghost Delivery Iron Rule**: A repair is NEVER complete on verbal assurance, static diff inspection, or dry-run output alone. Every `done` closure MUST attach: (1) commit SHA + failing-then-passing regression test output, (2) `project verify` & tri-viewport walkthrough receipts matching the current `artifact_digest`, and (3) deployed `release_id` + post-deploy readback receipt (or Host-2PC handoff receipt in daemon worktrees).
+- **Distillation Split Criteria (Site Fix vs Platform Sink)**:
+  - **Fix Site Only**: Domain-specific business logic, copy, layout, or single-site data migration.
+  - **Distill to `@aisaaskit/kit` SDK Primitive**: Reusable runtime guard/helper needed by `>=2` sites (e.g., billing loss-prevention, bucketed credits refund, Edge analytics relay, static SEO headers).
+  - **Distill to `@aisaaskit/cli` Hard Gate**: Machine-verifiable invariant that should fail closed before deploy (`project verify`, `deploy plan`/`push`, `qa seo`, `qa billing`).
+  - **Distill to `skills/` Redline**: Operational decision heuristic or workflow guardrail that cannot be purely statically checked.

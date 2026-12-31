@@ -228,6 +228,10 @@ export const APP_UPGRADE_SPEC: CommandSpec = {
         type: 'boolean',
         description: 'When used with --apply, run package manager install to refresh node_modules immediately',
       },
+      security: {
+        type: 'boolean',
+        description: 'Focus on missing SDK security patches and refresh aisaas.lock with one-command remediation',
+      },
       report: {
         type: 'boolean',
         description: 'Report project SDK/CLI version compliance heartbeat to Control Plane',
@@ -382,6 +386,16 @@ export const APP_VERIFY_SPEC: CommandSpec = {
         type: 'boolean',
         description:
           'Treat SDK wiring hand-written duplicate warnings and P1 security gaps in ejected modules (sdk.managed_modules) as blocking failures',
+      },
+      security: {
+        type: 'boolean',
+        description:
+          'Enforce strict security patch baseline check in sdk.local_version_drift with one-command upgrade hint',
+      },
+      'allow-indexnow-key-rotation': {
+        type: 'boolean',
+        description:
+          'Explicitly allow deleting or rotating a pinned IndexNow key file (public/<32hex>.txt) during seo.indexnow_key_pinned check',
       },
     },
   },
@@ -871,6 +885,7 @@ export const APP_REGISTER_SPEC: CommandSpec = {
         description: 'Autonomy governance level (A0..A4)',
       },
       'primary-funnel-id': { type: 'string', description: 'Primary conversion funnel ID' },
+      'reports-index-url': { type: 'string', description: 'Public HTTPS URL of the site /reports/index.json syndication feed' },
       dir: { type: 'string', description: 'Local project directory to inspect and link in workspace' },
       env: {
         type: 'string',

@@ -16,6 +16,8 @@ import {
   type WorkerDeployStatus,
 } from './types.js'
 import { DEPLOY_PUSH_SPEC } from './specs.js'
+import { auditIndexNowKeyPinned } from '../distill-gates.js'
+import { evaluateActiveExperimentScopeGuard } from './experiment-guard.js'
 import {
   collectDefaultDeploySecrets,
   formatDirtyFilesHint,
@@ -175,6 +177,43 @@ export async function handleDeployPush(ctx: CommandContext): Promise<CommandResu
       formatStaleStaticAssetsMessage('project deploy push', staticAssetsSync),
       'STALE_STATIC_ASSETS',
       'Run npm run build before project deploy plan',
+    )
+  }
+
+  // Re-verify pinned IndexNow key immutability unless --allow-indexnow-key-rotation is passed
+  const allowIndexNowRotation = getBooleanFlag(ctx.flags, 'allow-indexnow-key-rotation')
+  const indexNowPin = auditIndexNowKeyPinned(dir, { allowRotation: allowIndexNowRotation })
+  if (!indexNowPin.passed) {
+    return gateFailedResult(
+      DEPLOY_PUSH_SPEC.id,
+      {
+        plan_id: planId,
+        env,
+        indexnow_key_pin: indexNowPin,
+      },
+      indexNowPin.message,
+      indexNowPin.code ?? 'INDEXNOW_KEY_DRIFT',
+      indexNowPin.hint,
+    )
+  }
+
+  // Re-verify Scope-Aware active experiment guard unless --override-experiment-guard is passed
+  const overrideExperimentGuard = getBooleanFlag(ctx.flags, 'override-experiment-guard')
+  const experimentGuard = evaluateActiveExperimentScopeGuard(dir, {
+    override: overrideExperimentGuard,
+  })
+  if (!experimentGuard.passed) {
+    return gateFailedResult(
+      DEPLOY_PUSH_SPEC.id,
+      {
+        plan_id: planId,
+        env,
+        scope_safe: experimentGuard.scope_safe,
+        experiment_scope_guard: experimentGuard,
+      },
+      experimentGuard.message,
+      'ACTIVE_EXPERIMENT_SCOPE_CONFLICT',
+      experimentGuard.hint,
     )
   }
 
@@ -369,6 +408,8 @@ export async function handleDeployPush(ctx: CommandContext): Promise<CommandResu
   const planResolveNotices = [
     ...(resolvedFromLatest ? [`Resolved --plan latest to ${planId}.`] : []),
     ...(behindOriginNotice ? [behindOriginNotice] : []),
+    ...(indexNowPin.overridden ? [indexNowPin.message] : []),
+    ...(experimentGuard.overridden ? [experimentGuard.message] : []),
   ]
   const pushBlockerDetails: Record<string, Record<string, unknown>> = {
     ...(plan.blocker_details ?? {}),
@@ -386,6 +427,8 @@ export async function handleDeployPush(ctx: CommandContext): Promise<CommandResu
     ...(resolvedFromLatest ? { resolved_from_plan_alias: 'latest' as const } : {}),
     env,
     worker_name: plan.worker_name,
+    scope_safe: experimentGuard.scope_safe,
+    experiment_scope_guard: experimentGuard,
     preview_only: previewOnly,
     ...(previewBlockers.length > 0 ? { preview_blockers: previewBlockers } : {}),
     ...(effectiveDirtyFiles.length > 0 ? { dirty_files: effectiveDirtyFiles } : {}),

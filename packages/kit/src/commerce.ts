@@ -32,20 +32,47 @@ export {
 import {
   buildOAuthAuthorizeUrl,
   createPkcePair,
+  extractClientIp,
   extractOAuthAttributionFromRequest,
   parseCookies,
   parseOAuthUtmCookieValue,
   serializeOAuthUtmCookieValue,
+  type ExtractClientIpOptions,
 } from './auth.js'
 import {
   createCheckoutCsp,
+  resolveEffectivePlan,
   verifyCreemWebhookSignature,
   verifyPaddleWebhookSignature,
   verifyPolarWebhookSignature,
   verifyStripeWebhookSignature,
+  type EffectivePlanResolution,
+  type SubscriptionEffectivePlanInput,
 } from './billing.js'
+export { resolveEffectivePlan, type EffectivePlanResolution, type SubscriptionEffectivePlanInput }
 import { isValidEmail, normalizeEmail, type EmailSender } from './email.js'
-import { base64UrlEncodeBytes, sha256HexAsync, timingSafeEqualString } from './_crypto.js'
+import {
+  base64UrlDecodeToString,
+  base64UrlEncodeBytes,
+  base64UrlEncodeString,
+  hmacSha256Base64Url,
+  sha256HexAsync,
+  timingSafeEqualString,
+} from './_crypto.js'
+
+function parseSignedMinorAmount(raw: unknown): number | null {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return Math.round(raw)
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (/^[+-]?\d+(?:\.\d+)?$/.test(trimmed)) {
+      const n = Number(trimmed)
+      if (Number.isFinite(n)) return Math.round(n)
+    }
+  }
+  return null
+}
 
 const workerdFetch: typeof fetch = (input, init) => globalThis.fetch(input, init)
 
@@ -5320,6 +5347,13 @@ export function createCommerce(config: CommerceConfig): Commerce {
 
       const txnId = nonEmpty(obj.id)
       if (!txnId) return c.text('Missing transaction', 400)
+      const explicitStripeTotal =
+        parseSignedMinorAmount(obj.amount_total) ??
+        parseSignedMinorAmount(obj.amount_paid) ??
+        parseSignedMinorAmount(obj.total)
+      if (explicitStripeTotal !== null && explicitStripeTotal <= 0) {
+        return c.text('Ignored non-positive payment')
+      }
       const subscriptionId = nonEmpty(obj.subscription)
       const customerId = nonEmpty(obj.customer)
       const clientRefAccount = nonEmpty(obj.client_reference_id)
@@ -6086,6 +6120,13 @@ export function createCommerce(config: CommerceConfig): Commerce {
     if (eventType === 'order.paid') {
       const orderId = nonEmpty(data.id) ?? nonEmpty(metadata?.order_id) ?? nonEmpty(data.checkout_id)
       if (!orderId) return c.text('Missing transaction', 400)
+      const explicitPolarTotal =
+        parseSignedMinorAmount(data.total_amount) ??
+        parseSignedMinorAmount(data.amount) ??
+        parseSignedMinorAmount(data.net_amount)
+      if (explicitPolarTotal !== null && explicitPolarTotal <= 0) {
+        return c.text('Ignored non-positive payment')
+      }
       const checkoutId = nonEmpty(data.checkout_id)
       const metaOrderId = nonEmpty(metadata?.order_id)
       const subscriptionId = nonEmpty(data.subscription_id) ?? nonEmpty(subscriptionObj?.id)
@@ -6755,6 +6796,13 @@ export function createCommerce(config: CommerceConfig): Commerce {
         nonEmpty(obj.id) ??
         nonEmpty(metadata?.order_id)
       if (!txnId) return c.text('Missing transaction', 400)
+      const explicitCreemTotal =
+        parseSignedMinorAmount(orderObj?.amount) ??
+        parseSignedMinorAmount(obj.amount) ??
+        parseSignedMinorAmount(prodObj?.price)
+      if (explicitCreemTotal !== null && explicitCreemTotal <= 0) {
+        return c.text('Ignored non-positive payment')
+      }
       const checkoutId =
         eventType === 'checkout.completed' ? nonEmpty(obj.id) : nonEmpty(checkoutObj?.id)
       const metaOrderId = nonEmpty(metadata?.order_id)
@@ -7428,6 +7476,16 @@ export function createCommerce(config: CommerceConfig): Commerce {
       : (data.transaction_id ?? (event_type === 'transaction.refunded' ? data.id : undefined))
     if (!id) return c.text('Missing transaction', 400)
 
+    if (paid) {
+      const explicitPaddleTotal =
+        parseSignedMinorAmount(data.details?.totals?.total) ??
+        parseSignedMinorAmount(data.totals?.total) ??
+        parseSignedMinorAmount(data.payout_totals?.total)
+      if (explicitPaddleTotal !== null && explicitPaddleTotal <= 0) {
+        return c.text('Ignored non-positive payment')
+      }
+    }
+
     const seenTxnEvent = await first(db.prepare('SELECT 1 AS ok FROM paddle_events WHERE event_id=?').bind(event_id))
     if (seenTxnEvent) return c.text('OK')
 
@@ -7953,4 +8011,527 @@ export function registerCommerce(app: CommerceApp, config: CommerceConfig): Comm
   const commerce = createCommerce(config)
   commerce.register(app)
   return commerce
+}
+
+// ---------------------------------------------------------------------------
+// One-Time Digital Pack Primitive (Paddle verify -> idempotent order -> signed download + IP daily limit)
+// ---------------------------------------------------------------------------
+
+export interface DigitalPackOrder {
+  orderId: string
+  packId: string
+  customerEmail: string | null
+  amountCents: number
+  currency: string
+  status: 'paid' | 'revoked'
+  createdAt: string
+  updatedAt: string
+  metadata?: Record<string, unknown>
+}
+
+export interface DigitalPackOrderStore {
+  getOrder(orderId: string): MaybePromise<DigitalPackOrder | null>
+  /** Idempotent insert: returns `{ order, created: true }` on first insert, or `{ order, created: false }` if already exists. */
+  createOrderIdempotent(
+    order: DigitalPackOrder,
+  ): MaybePromise<{ order: DigitalPackOrder; created: boolean }>
+  revokeOrder(orderId: string, updatedAt: string): MaybePromise<boolean>
+}
+
+export interface DigitalPackDailyRateLimiter {
+  /** Atomically increments daily count for `key` and returns `{ allowed, count, limit }`. */
+  checkAndIncrement(
+    key: string,
+    limit: number,
+  ): MaybePromise<{ allowed: boolean; count: number; limit: number }>
+}
+
+export const DIGITAL_PACK_ORDERS_SQL_SCHEMA = `CREATE TABLE IF NOT EXISTS digital_pack_orders (
+  order_id TEXT PRIMARY KEY,
+  pack_id TEXT NOT NULL,
+  customer_email TEXT,
+  amount_cents INTEGER NOT NULL,
+  currency TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'paid',
+  metadata_json TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);`
+
+export class InMemoryDigitalPackOrderStore implements DigitalPackOrderStore {
+  private readonly orders = new Map<string, DigitalPackOrder>()
+
+  getOrder(orderId: string): DigitalPackOrder | null {
+    const existing = this.orders.get(orderId)
+    return existing ? { ...existing } : null
+  }
+
+  createOrderIdempotent(order: DigitalPackOrder): { order: DigitalPackOrder; created: boolean } {
+    const existing = this.orders.get(order.orderId)
+    if (existing) {
+      return { order: { ...existing }, created: false }
+    }
+    const stored: DigitalPackOrder = { ...order }
+    this.orders.set(order.orderId, stored)
+    return { order: { ...stored }, created: true }
+  }
+
+  revokeOrder(orderId: string, updatedAt: string): boolean {
+    const existing = this.orders.get(orderId)
+    if (!existing) return false
+    existing.status = 'revoked'
+    existing.updatedAt = updatedAt
+    return true
+  }
+}
+
+export function createD1DigitalPackOrderStore(db: CommerceDb): DigitalPackOrderStore {
+  return {
+    async getOrder(orderId: string): Promise<DigitalPackOrder | null> {
+      const row = (await db
+        .prepare(
+          'SELECT order_id, pack_id, customer_email, amount_cents, currency, status, metadata_json, created_at, updated_at FROM digital_pack_orders WHERE order_id=?',
+        )
+        .bind(orderId)
+        .first()) as Record<string, unknown> | null
+      if (!row) return null
+      let metadata: Record<string, unknown> | undefined
+      if (typeof row.metadata_json === 'string' && row.metadata_json.trim()) {
+        try {
+          metadata = JSON.parse(row.metadata_json) as Record<string, unknown>
+        } catch {
+          metadata = undefined
+        }
+      }
+      return {
+        orderId: String(row.order_id),
+        packId: String(row.pack_id),
+        customerEmail: typeof row.customer_email === 'string' ? row.customer_email : null,
+        amountCents: Number(row.amount_cents ?? 0),
+        currency: String(row.currency ?? 'USD'),
+        status: row.status === 'revoked' ? 'revoked' : 'paid',
+        createdAt: String(row.created_at),
+        updatedAt: String(row.updated_at),
+        ...(metadata ? { metadata } : {}),
+      }
+    },
+
+    async createOrderIdempotent(
+      order: DigitalPackOrder,
+    ): Promise<{ order: DigitalPackOrder; created: boolean }> {
+      const res = (await db
+        .prepare(
+          'INSERT OR IGNORE INTO digital_pack_orders(order_id, pack_id, customer_email, amount_cents, currency, status, metadata_json, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?)',
+        )
+        .bind(
+          order.orderId,
+          order.packId,
+          order.customerEmail,
+          order.amountCents,
+          order.currency,
+          order.status,
+          order.metadata ? JSON.stringify(order.metadata) : null,
+          order.createdAt,
+          order.updatedAt,
+        )
+        .run()) as { meta?: { changes?: number }; changes?: number } | undefined
+      const changes = res?.meta?.changes ?? res?.changes
+      const existing = await this.getOrder(order.orderId)
+      return {
+        order: existing ?? order,
+        created: changes === undefined ? true : changes > 0,
+      }
+    },
+
+    async revokeOrder(orderId: string, updatedAt: string): Promise<boolean> {
+      const res = (await db
+        .prepare("UPDATE digital_pack_orders SET status='revoked', updated_at=? WHERE order_id=?")
+        .bind(updatedAt, orderId)
+        .run()) as { meta?: { changes?: number }; changes?: number } | undefined
+      const changes = res?.meta?.changes ?? res?.changes
+      return changes === undefined ? true : changes > 0
+    },
+  }
+}
+
+export class InMemoryDigitalPackRateLimiter implements DigitalPackDailyRateLimiter {
+  private readonly counts = new Map<string, number>()
+
+  checkAndIncrement(
+    key: string,
+    limit: number,
+  ): { allowed: boolean; count: number; limit: number } {
+    const next = (this.counts.get(key) ?? 0) + 1
+    this.counts.set(key, next)
+    return {
+      allowed: next <= limit,
+      count: next,
+      limit,
+    }
+  }
+}
+
+export interface DigitalPackDownloadTokenPayload {
+  orderId: string
+  packId: string
+  iat: number
+  exp: number
+}
+
+export interface DigitalPackHandlersOptions {
+  /** Paddle webhook secret for verifying `Paddle-Signature`. */
+  paddleWebhookSecret: string
+  /** HMAC secret used to sign & verify download tokens. */
+  downloadSecret: string
+  /** Optional map of Paddle `price_id` -> canonical `packId`. */
+  priceToPackMap?: Readonly<Record<string, string>>
+  /** Default `packId` when `priceToPackMap` / `custom_data.pack_id` does not specify one. */
+  defaultPackId?: string
+  /** Download token validity in seconds (default: 7 days). */
+  downloadTokenTtlSeconds?: number
+  /** Max downloads per client IP per UTC day per order (default: 10). */
+  dailyIpLimit?: number
+  /** Optional base URL used to construct `download_url` in webhook responses. */
+  downloadBaseUrl?: string
+  /** Optional client IP extraction options passed to `extractClientIp`. */
+  ipOptions?: ExtractClientIpOptions
+  /** Replay tolerance in seconds for Paddle webhook signatures (default: 300). */
+  webhookToleranceSeconds?: number
+  /** Pluggable order store (defaults to `InMemoryDigitalPackOrderStore`). */
+  orderStore?: DigitalPackOrderStore
+  /** Pluggable IP daily rate limiter (defaults to `InMemoryDigitalPackRateLimiter`). */
+  rateLimiter?: DigitalPackDailyRateLimiter
+  /** Clock override for deterministic testing. */
+  nowMs?: () => number
+  /** Callback delivering the actual digital asset response on verified download. */
+  resolveAsset: (ctx: {
+    order: DigitalPackOrder
+    packId: string
+    tokenPayload: DigitalPackDownloadTokenPayload
+    clientIp: string
+    request: Request
+  }) => MaybePromise<Response>
+  /** Optional hook invoked once when a new paid order is fulfilled. */
+  onOrderFulfilled?: (ctx: {
+    order: DigitalPackOrder
+    downloadToken: string
+    downloadUrl: string | null
+  }) => MaybePromise<void>
+}
+
+export interface DigitalPackHandlers {
+  signDownloadToken(input: { orderId: string; packId: string; ttlSeconds?: number }): Promise<string>
+  verifyDownloadToken(
+    token: string,
+    nowSec?: number,
+  ): Promise<{ ok: true; payload: DigitalPackDownloadTokenPayload } | { ok: false; reason: string }>
+  handleWebhook(request: Request): Promise<Response>
+  handleDownload(request: Request): Promise<Response>
+}
+
+/**
+ * Framework-agnostic one-time digital pack commerce primitive (shared by static & Edge sites):
+ * Paddle webhook signature verification -> non-positive amount guard -> idempotent order write ->
+ * HMAC-signed download token issuance + daily per-IP re-download rate limiting + refund revocation.
+ */
+export function createDigitalPackHandlers(options: DigitalPackHandlersOptions): DigitalPackHandlers {
+  const orderStore = options.orderStore ?? new InMemoryDigitalPackOrderStore()
+  const rateLimiter = options.rateLimiter ?? new InMemoryDigitalPackRateLimiter()
+  const nowMs = options.nowMs ?? (() => Date.now())
+  const tokenTtlSeconds = Math.max(60, Math.floor(options.downloadTokenTtlSeconds ?? 7 * 24 * 3600))
+  const dailyIpLimit = Math.max(1, Math.floor(options.dailyIpLimit ?? 10))
+  const defaultPackId = options.defaultPackId?.trim() || 'digital_pack'
+
+  const jsonResponse = (body: unknown, status = 200, extraHeaders?: Record<string, string>) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: {
+        'content-type': 'application/json; charset=utf-8',
+        ...extraHeaders,
+      },
+    })
+
+  async function signDownloadToken(input: {
+    orderId: string
+    packId: string
+    ttlSeconds?: number
+  }): Promise<string> {
+    const iat = Math.floor(nowMs() / 1000)
+    const ttl = Math.max(60, Math.floor(input.ttlSeconds ?? tokenTtlSeconds))
+    const payload: DigitalPackDownloadTokenPayload = {
+      orderId: input.orderId,
+      packId: input.packId,
+      iat,
+      exp: iat + ttl,
+    }
+    const encodedPayload = base64UrlEncodeString(JSON.stringify(payload))
+    const sig = await hmacSha256Base64Url(options.downloadSecret, encodedPayload)
+    return `${encodedPayload}.${sig}`
+  }
+
+  async function verifyDownloadToken(
+    token: string,
+    nowSec = Math.floor(nowMs() / 1000),
+  ): Promise<{ ok: true; payload: DigitalPackDownloadTokenPayload } | { ok: false; reason: string }> {
+    const trimmed = typeof token === 'string' ? token.trim() : ''
+    const dotIdx = trimmed.indexOf('.')
+    if (dotIdx <= 0 || dotIdx !== trimmed.lastIndexOf('.')) {
+      return { ok: false, reason: 'malformed_token' }
+    }
+    const encodedPayload = trimmed.slice(0, dotIdx)
+    const providedSig = trimmed.slice(dotIdx + 1)
+    if (!encodedPayload || !providedSig) {
+      return { ok: false, reason: 'malformed_token' }
+    }
+    const expectedSig = await hmacSha256Base64Url(options.downloadSecret, encodedPayload)
+    if (!timingSafeEqualString(providedSig, expectedSig)) {
+      return { ok: false, reason: 'invalid_signature' }
+    }
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(base64UrlDecodeToString(encodedPayload))
+    } catch {
+      return { ok: false, reason: 'malformed_payload' }
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ok: false, reason: 'malformed_payload' }
+    }
+    const rec = parsed as Record<string, unknown>
+    const orderId = nonEmpty(rec.orderId)
+    const packId = nonEmpty(rec.packId)
+    const iat = typeof rec.iat === 'number' && Number.isFinite(rec.iat) ? rec.iat : null
+    const exp = typeof rec.exp === 'number' && Number.isFinite(rec.exp) ? rec.exp : null
+    if (!orderId || !packId || iat === null || exp === null) {
+      return { ok: false, reason: 'missing_claims' }
+    }
+    if (nowSec > exp) {
+      return { ok: false, reason: 'token_expired' }
+    }
+    return {
+      ok: true,
+      payload: { orderId, packId, iat, exp },
+    }
+  }
+
+  async function handleWebhook(request: Request): Promise<Response> {
+    if (request.method.toUpperCase() !== 'POST') {
+      return jsonResponse({ error: 'method_not_allowed' }, 405, { allow: 'POST' })
+    }
+    const rawBody = await request.text()
+    const sigCheck = await verifyPaddleWebhookSignature(
+      rawBody,
+      request.headers.get('paddle-signature'),
+      options.paddleWebhookSecret,
+      {
+        toleranceSeconds: options.webhookToleranceSeconds ?? 300,
+        nowSeconds: Math.floor(nowMs() / 1000),
+      },
+    )
+    if (!sigCheck.ok) {
+      return jsonResponse(
+        { error: 'invalid_signature', reason: sigCheck.reason ?? 'signature_mismatch' },
+        401,
+      )
+    }
+
+    let root: Record<string, unknown>
+    try {
+      const parsed = JSON.parse(rawBody) as unknown
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return jsonResponse({ error: 'invalid_payload' }, 400)
+      }
+      root = parsed as Record<string, unknown>
+    } catch {
+      return jsonResponse({ error: 'invalid_json' }, 400)
+    }
+
+    const eventType = nonEmpty(root.event_type) ?? ''
+    const data =
+      root.data && typeof root.data === 'object' && !Array.isArray(root.data)
+        ? (root.data as Record<string, unknown>)
+        : {}
+    const nowIso = new Date(nowMs()).toISOString()
+
+    // Handle refund / chargeback revocation
+    const isRevokeEvent =
+      ((eventType === 'adjustment.created' || eventType === 'adjustment.updated') &&
+        data.status === 'approved' &&
+        ['refund', 'chargeback'].includes(String(data.action ?? '').toLowerCase())) ||
+      eventType === 'transaction.refunded'
+    if (isRevokeEvent) {
+      const targetOrderId =
+        nonEmpty(data.transaction_id) ??
+        (eventType === 'transaction.refunded' ? nonEmpty(data.id) : null)
+      if (!targetOrderId) {
+        return jsonResponse({ error: 'missing_transaction_id' }, 400)
+      }
+      const revoked = await orderStore.revokeOrder(targetOrderId, nowIso)
+      return jsonResponse({ ok: true, revoked, order_id: targetOrderId })
+    }
+
+    const isPaidEvent =
+      (eventType === 'transaction.completed' && (!data.status || data.status === 'completed')) ||
+      (eventType === 'transaction.paid' &&
+        (!data.status || data.status === 'paid' || data.status === 'completed'))
+    if (!isPaidEvent) {
+      return jsonResponse({ ok: true, ignored: true, event_type: eventType })
+    }
+
+    const orderId = nonEmpty(data.id)
+    if (!orderId) {
+      return jsonResponse({ error: 'missing_transaction_id' }, 400)
+    }
+
+    const details =
+      data.details && typeof data.details === 'object'
+        ? (data.details as Record<string, unknown>)
+        : null
+    const detailsTotals =
+      details?.totals && typeof details.totals === 'object'
+        ? (details.totals as Record<string, unknown>)
+        : null
+    const dataTotals =
+      data.totals && typeof data.totals === 'object'
+        ? (data.totals as Record<string, unknown>)
+        : null
+    const amountCents =
+      parseSignedMinorAmount(detailsTotals?.total) ?? parseSignedMinorAmount(dataTotals?.total)
+    if (amountCents === null || amountCents <= 0) {
+      return jsonResponse(
+        {
+          ok: true,
+          ignored: true,
+          reason: 'non_positive_payment_amount',
+          amount_cents: amountCents,
+        },
+        200,
+      )
+    }
+
+    const customData =
+      data.custom_data && typeof data.custom_data === 'object' && !Array.isArray(data.custom_data)
+        ? (data.custom_data as Record<string, unknown>)
+        : {}
+    const items = Array.isArray(data.items) ? data.items : []
+    let matchedPackFromPrice: string | null = null
+    if (options.priceToPackMap) {
+      for (const item of items) {
+        if (!item || typeof item !== 'object') continue
+        const rec = item as Record<string, unknown>
+        const priceObj =
+          rec.price && typeof rec.price === 'object' ? (rec.price as Record<string, unknown>) : null
+        const priceId = nonEmpty(priceObj?.id) ?? nonEmpty(rec.price_id)
+        if (priceId && options.priceToPackMap[priceId]) {
+          matchedPackFromPrice = options.priceToPackMap[priceId]!
+          break
+        }
+      }
+    }
+    const packId =
+      matchedPackFromPrice ?? nonEmpty(customData.pack_id) ?? defaultPackId
+    const customerEmail =
+      nonEmpty(customData.email) ??
+      nonEmpty(
+        data.customer && typeof data.customer === 'object'
+          ? (data.customer as Record<string, unknown>).email
+          : null,
+      )
+    const currency = (nonEmpty(data.currency_code) ?? 'USD').toUpperCase()
+
+    const { order, created } = await orderStore.createOrderIdempotent({
+      orderId,
+      packId,
+      customerEmail,
+      amountCents,
+      currency,
+      status: 'paid',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      ...(Object.keys(customData).length > 0 ? { metadata: customData } : {}),
+    })
+
+    const downloadToken = await signDownloadToken({ orderId: order.orderId, packId: order.packId })
+    const downloadUrl = options.downloadBaseUrl
+      ? `${options.downloadBaseUrl.replace(/\/+$/, '')}?token=${encodeURIComponent(downloadToken)}`
+      : null
+
+    if (created && options.onOrderFulfilled) {
+      await options.onOrderFulfilled({ order, downloadToken, downloadUrl })
+    }
+
+    return jsonResponse({
+      ok: true,
+      order_id: order.orderId,
+      pack_id: order.packId,
+      already_fulfilled: !created,
+      download_token: downloadToken,
+      ...(downloadUrl ? { download_url: downloadUrl } : {}),
+    })
+  }
+
+  async function handleDownload(request: Request): Promise<Response> {
+    if (request.method.toUpperCase() !== 'GET') {
+      return jsonResponse({ error: 'method_not_allowed' }, 405, { allow: 'GET' })
+    }
+    let token: string | null = null
+    try {
+      const url = new URL(request.url, 'https://example.invalid')
+      token = nonEmpty(url.searchParams.get('token'))
+    } catch {
+      token = null
+    }
+    if (!token) {
+      const authHeader = request.headers.get('authorization')?.trim() ?? ''
+      if (authHeader.toLowerCase().startsWith('bearer ')) {
+        token = nonEmpty(authHeader.slice(7))
+      }
+    }
+    if (!token) {
+      return jsonResponse({ error: 'missing_download_token' }, 401)
+    }
+
+    const verified = await verifyDownloadToken(token)
+    if (!verified.ok) {
+      return jsonResponse({ error: 'invalid_download_token', reason: verified.reason }, 401)
+    }
+
+    const order = await orderStore.getOrder(verified.payload.orderId)
+    if (!order) {
+      return jsonResponse({ error: 'order_not_found' }, 404)
+    }
+    if (order.status !== 'paid') {
+      return jsonResponse({ error: 'order_revoked', status: order.status }, 403)
+    }
+
+    const clientIp = extractClientIp(request, options.ipOptions)
+    const utcDay = new Date(nowMs()).toISOString().slice(0, 10)
+    const limitKey = `pack_dl:${clientIp}:${utcDay}:${order.orderId}`
+    const rateCheck = await rateLimiter.checkAndIncrement(limitKey, dailyIpLimit)
+    if (!rateCheck.allowed) {
+      return jsonResponse(
+        {
+          error: 'daily_download_limit_exceeded',
+          limit: rateCheck.limit,
+          count: rateCheck.count,
+        },
+        429,
+        { 'retry-after': '86400' },
+      )
+    }
+
+    return await options.resolveAsset({
+      order,
+      packId: verified.payload.packId,
+      tokenPayload: verified.payload,
+      clientIp,
+      request,
+    })
+  }
+
+  return {
+    signDownloadToken,
+    verifyDownloadToken,
+    handleWebhook,
+    handleDownload,
+  }
 }

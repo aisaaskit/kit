@@ -11,6 +11,13 @@ Load this reference during **M1 (Attribution Routing)**, **M2 (Gate Hardening)**
 | Daemon closes ticket `done` without live deploy | Manually inspect each PR | Enforce `hostDeployRunner` + cloud `deploy:<project>:<env>` lock + repo circuit breaker | `aisaaskit ops cluster breaker list --env production --json` |
 | Agents repeatedly pick retired flags or wrong stage | Add more prose paragraphs | Add machine-verifiable CLI command (`aisaaskit next`), tighten `SKILL.md`, verify via `doctor --scope skills` | `aisaaskit doctor --scope skills --json` |
 
+### Distillation Sink Split Criteria & Zero Ghost Delivery
+- **Zero Ghost Delivery Iron Rule**: Any ticket or rollout claiming completion without verifiable evidence receipts (commit SHA, passing build/tests, current `artifact_digest` QA receipt, and live `release_id` or Host-2PC handoff) is counted as a **ghost delivery** (`M4` target = `0`, immediate rollout halt).
+- **Three-Layer Distillation Priority** (always pick the lowest/strongest deterministic layer):
+  1. **SDK Primitive (`packages/kit`)**: Cross-site runtime logic or loss-prevention contract reused by `>= 2` apps (e.g., billing negative-amount guard, bucketed credit refunds, Edge analytics relay, static SEO UTF-8 middleware).
+  2. **CLI Hard Gate (`packages/cli`)**: Deterministic pre-deploy/QA invariant that fails closed with structured exit code `7` (e.g., `seo.bing_permanent_verification`, `seo.indexnow_key_pinned`, `deploy.active_experiment_scope_guard`, `security.no_cf_redirect_error`, `security.no_untrusted_xff`, `wrangler.prod_hygiene`, `sdk.local_version_drift`, `billing.byo_vs_managed_parity`).
+  3. **Skill Redline (`skills/`)**: Concise operational heuristic or cross-stage routing rule only after SDK/CLI deterministic guards are already in place (respect `SKILL.md` byte budgets; place detailed playbooks in `references/`).
+
 ## 2. M2 Pre-Release Gate Checklist
 
 Always run `aisaaskit ops meta gate --dir . --full --json` and verify every gate passes:
