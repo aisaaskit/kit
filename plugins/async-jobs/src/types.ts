@@ -203,6 +203,8 @@ export interface RunJobWithCreditsResult<TResult = unknown> {
   emailNotified: boolean
   leaseLost?: boolean
   error?: string
+  /** Populated when job completion CAS succeeded in SQL but `credits.commit()` still failed after retry (reservation lock intentionally preserved for reconciliation). */
+  commitError?: string
 }
 
 export interface JobRunnerWithCreditsOptions {

@@ -175,6 +175,11 @@ export function createJobRunnerWithCredits(
         record.attempts === runningJob.attempts &&
         record.creditOperationId === creditOperationId
 
+      let completionWon = false
+      let completedJob!: AsyncJobRecord<TResult>
+      let completedResult!: TResult
+      let settledAmount = input.creditsCost
+
       try {
         const result = await Promise.race([
           input.run({
@@ -202,7 +207,7 @@ export function createJobRunnerWithCredits(
         // 4. Atomically win the fenced completion CAS BEFORE committing credits or sending completion emails.
         //    Prevents double-charging & spurious completion emails when lease reclamation / cancellation races.
         const resolvedActual = input.resolveActualCredits?.(result)
-        const settledAmount =
+        settledAmount =
           typeof resolvedActual === 'number' &&
           Number.isInteger(resolvedActual) &&
           resolvedActual >= 0 &&
@@ -239,9 +244,9 @@ export function createJobRunnerWithCredits(
           }
         }
 
-        let completedJob: AsyncJobRecord<TResult>
+        let casJob: AsyncJobRecord<TResult>
         try {
-          completedJob = await options.store.completeJob<TResult>(runningJob.jobId, {
+          casJob = await options.store.completeJob<TResult>(runningJob.jobId, {
             result,
             creditsSettled: settledAmount,
             nowMs: now(),
@@ -256,49 +261,23 @@ export function createJobRunnerWithCredits(
         }
 
         // Defensive guard for custom AsyncJobStore implementations that don't throw JobLeaseLostError
-        if (completedJob.status !== 'completed' || !isCurrentAttemptRecord(completedJob)) {
+        if (casJob.status !== 'completed' || !isCurrentAttemptRecord(casJob)) {
           return handleLeaseLost(
-            completedJob,
-            `Job attempt ${runningJob.attempts} lost lease before completion (status: ${completedJob.status})`,
+            casJob,
+            `Job attempt ${runningJob.attempts} lost lease before completion (status: ${casJob.status})`,
           )
         }
 
-        // 5. Commit credits ONLY after winning the atomic completion CAS
-        await options.credits.commit(creditOperationId, {
-          actualAmount: settledAmount,
-          modelId: input.modelId ?? null,
-          costUsd: input.costUsd ?? null,
-          metadata: {
-            jobId: runningJob.jobId,
-            jobType: runningJob.jobType,
-            attempt: runningJob.attempts,
-          },
-        })
-
-        // 6. Best-effort completion email hook (only after completion CAS + credit commit)
-        let emailNotified = false
-        if (options.onCompleteEmail) {
-          try {
-            await options.onCompleteEmail({
-              job: completedJob,
-              accountId,
-              result,
-            })
-            emailNotified = true
-          } catch (emailErr) {
-            options.onEmailError?.(emailErr, completedJob)
-          }
-        }
-
-        return {
-          job: completedJob,
-          replayed: false,
-          creditsCommitted: true,
-          creditsRefunded: false,
-          emailNotified,
-        }
+        // Completion CAS is durably committed in SQL: never release credits or failJob from here on.
+        completionWon = true
+        completedJob = casJob
+        completedResult = result
       } catch (err) {
         if (timerId !== undefined) clearTimeout(timerId)
+
+        if (completionWon) {
+          throw err
+        }
 
         const isTimeout = isAbortOrTimeoutError(err, timedOut)
         const errorMessage = err instanceof Error ? err.message : String(err)
@@ -306,7 +285,7 @@ export function createJobRunnerWithCredits(
           ? `job_timeout:${runningJob.jobId}`
           : `job_failed:${runningJob.jobId}`
 
-        // Automatic 100% credit refund on ANY failure or timeout (scoped to this attempt's creditOperationId)
+        // Automatic 100% credit refund on ANY failure or timeout BEFORE completion CAS wins
         const refunded = await releaseReservedCreditsSafe(creditOperationId, refundReason)
 
         const latestState = await options.store.getJob(runningJob.jobId)
@@ -343,6 +322,72 @@ export function createJobRunnerWithCredits(
           emailNotified: false,
           error: errorMessage,
         }
+      }
+
+      // 5. Commit credits ONLY after winning the atomic completion CAS (strictly outside failure-refund catch).
+      //    Retry once in place on transient errors; if commit still fails, NEVER release credits or failJob —
+      //    preserve the reservation lock so reconciliation can settle the completed job later.
+      const commitPayload = {
+        actualAmount: settledAmount,
+        modelId: input.modelId ?? null,
+        costUsd: input.costUsd ?? null,
+        metadata: {
+          jobId: runningJob.jobId,
+          jobType: runningJob.jobType,
+          attempt: runningJob.attempts,
+        },
+      }
+      let creditsCommitted = false
+      let commitErr: unknown
+      for (let commitAttempt = 0; commitAttempt < 2; commitAttempt += 1) {
+        try {
+          await options.credits.commit(creditOperationId, commitPayload)
+          creditsCommitted = true
+          commitErr = undefined
+          break
+        } catch (err) {
+          commitErr = err
+        }
+      }
+
+      if (!creditsCommitted) {
+        const commitErrorMessage =
+          commitErr instanceof Error ? commitErr.message : String(commitErr)
+        if (input.rethrowOnFailure) {
+          throw commitErr
+        }
+        return {
+          job: completedJob,
+          replayed: false,
+          creditsCommitted: false,
+          creditsRefunded: false,
+          emailNotified: false,
+          commitError: commitErrorMessage,
+          error: commitErrorMessage,
+        }
+      }
+
+      // 6. Best-effort completion email hook (only after completion CAS + credit commit)
+      let emailNotified = false
+      if (options.onCompleteEmail) {
+        try {
+          await options.onCompleteEmail({
+            job: completedJob,
+            accountId,
+            result: completedResult,
+          })
+          emailNotified = true
+        } catch (emailErr) {
+          options.onEmailError?.(emailErr, completedJob)
+        }
+      }
+
+      return {
+        job: completedJob,
+        replayed: false,
+        creditsCommitted: true,
+        creditsRefunded: false,
+        emailNotified,
       }
     },
 

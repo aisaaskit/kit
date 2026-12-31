@@ -578,4 +578,120 @@ describe('@aisaaskit/plugin-async-jobs', () => {
     expect((await ledger.getBalance('acct_cas')).available).toBe(80)
     expect((await ledger.getBalance('acct_cas')).reserved).toBe(0)
   })
+
+  it('v0.8.3 regression: preserves completion & reservation lock when credits.commit() fails after winning CAS (retries once, never releases or fails job)', async () => {
+    const store = createSqliteJobStore()
+    await store.init()
+    const ledger = createCreditsLedger()
+    await ledger.init()
+    await ledger.grant({ accountId: 'acct_commit_guard', amount: 100, source: 'topup' })
+
+    const failJobSpy = vi.spyOn(store, 'failJob')
+    const releaseSpy = vi.spyOn(ledger, 'release')
+    const realCommit = ledger.commit.bind(ledger)
+
+    // Case 1: credits.commit throws once (transient), succeeds on in-place idempotent retry -> settles cleanly
+    let transientCalls = 0
+    const commitSpy = vi.spyOn(ledger, 'commit').mockImplementation(async (opId, opts) => {
+      transientCalls += 1
+      if (transientCalls === 1) {
+        throw new Error('transient D1 commit timeout')
+      }
+      return realCommit(opId, opts)
+    })
+
+    const emailSpy = vi.fn()
+    const runner = createJobRunnerWithCredits({
+      store,
+      credits: ledger,
+      onCompleteEmail: emailSpy,
+    })
+
+    const recovered = await runner.runJob({
+      jobType: 'report_gen',
+      accountId: 'acct_commit_guard',
+      idempotencyKey: 'commit-retry-ok',
+      creditsCost: 25,
+      run: async () => ({ reportId: 'rep_1' }),
+    })
+
+    expect(recovered.creditsCommitted).toBe(true)
+    expect(recovered.creditsRefunded).toBe(false)
+    expect(recovered.commitError).toBeUndefined()
+    expect(recovered.error).toBeUndefined()
+    expect(recovered.emailNotified).toBe(true)
+    expect(recovered.job.status).toBe('completed')
+    expect(recovered.job.result).toEqual({ reportId: 'rep_1' })
+    expect(recovered.job.creditsSettled).toBe(25)
+    expect(commitSpy).toHaveBeenCalledTimes(2)
+    expect(releaseSpy).toHaveBeenCalledTimes(0)
+    expect(failJobSpy).toHaveBeenCalledTimes(0)
+    expect(emailSpy).toHaveBeenCalledTimes(1)
+    expect((await ledger.getBalance('acct_commit_guard')).available).toBe(75)
+    expect((await ledger.getBalance('acct_commit_guard')).reserved).toBe(0)
+
+    // Case 2: credits.commit fails on both initial call & retry -> NEVER calls release() or failJob(),
+    // preserves status='completed' and reservation lock for reconciliation, skips completion email
+    commitSpy.mockReset()
+    commitSpy.mockRejectedValue(new Error('persistent ledger 503'))
+    emailSpy.mockClear()
+
+    const uncommited = await runner.runJob({
+      jobType: 'report_gen',
+      accountId: 'acct_commit_guard',
+      idempotencyKey: 'commit-retry-fail',
+      creditsCost: 30,
+      run: async () => ({ reportId: 'rep_2' }),
+    })
+
+    expect(uncommited.creditsCommitted).toBe(false)
+    expect(uncommited.creditsRefunded).toBe(false)
+    expect(uncommited.emailNotified).toBe(false)
+    expect(uncommited.commitError).toContain('persistent ledger 503')
+    expect(uncommited.error).toContain('persistent ledger 503')
+    expect(uncommited.job.status).toBe('completed')
+    expect(uncommited.job.result).toEqual({ reportId: 'rep_2' })
+    expect(uncommited.job.creditsSettled).toBe(30)
+    expect(commitSpy).toHaveBeenCalledTimes(2)
+    expect(releaseSpy).toHaveBeenCalledTimes(0)
+    expect(failJobSpy).toHaveBeenCalledTimes(0)
+    expect(emailSpy).not.toHaveBeenCalled()
+
+    // Persisted DB state remains 'completed' with creditsRefunded=false
+    const persisted = (await store.getJob(uncommited.job.jobId))!
+    expect(persisted.status).toBe('completed')
+    expect(persisted.creditsRefunded).toBe(false)
+    expect(persisted.creditsSettled).toBe(30)
+
+    // Reservation lock stays intact (available 75 - 30 = 45, reserved = 30) so reconciliation can settle later!
+    const balLocked = await ledger.getBalance('acct_commit_guard')
+    expect(balLocked.available).toBe(45)
+    expect(balLocked.reserved).toBe(30)
+
+    // Reconciler later retries commit(creditOperationId) and settles cleanly
+    await realCommit(persisted.creditOperationId!, { actualAmount: 30 })
+    const balReconciled = await ledger.getBalance('acct_commit_guard')
+    expect(balReconciled.available).toBe(45)
+    expect(balReconciled.reserved).toBe(0)
+
+    // Case 3: rethrowOnFailure=true rethrows commit error while STILL never calling release() or failJob()
+    commitSpy.mockClear()
+    await expect(
+      runner.runJob({
+        jobType: 'report_gen',
+        accountId: 'acct_commit_guard',
+        idempotencyKey: 'commit-retry-rethrow',
+        creditsCost: 15,
+        rethrowOnFailure: true,
+        run: async () => ({ reportId: 'rep_3' }),
+      }),
+    ).rejects.toThrow('persistent ledger 503')
+
+    expect(commitSpy).toHaveBeenCalledTimes(2)
+    expect(releaseSpy).toHaveBeenCalledTimes(0)
+    expect(failJobSpy).toHaveBeenCalledTimes(0)
+    const persisted3 = (await store.getJobByIdempotencyKey('commit-retry-rethrow'))!
+    expect(persisted3.status).toBe('completed')
+    expect((await ledger.getBalance('acct_commit_guard')).reserved).toBe(15)
+  })
 })

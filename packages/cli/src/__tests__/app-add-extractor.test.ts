@@ -88,7 +88,7 @@ describe('aisaas project add extractor & app init --with extractors', () => {
     expect(data.modules).toEqual(['video', 'comments', 'web'])
     expect(data.added_dependency).toMatchObject({
       name: '@aisaaskit/extractors',
-      version: '^0.8.2',
+      version: '^0.8.3',
       status: 'planned',
       added: true,
     })
@@ -144,7 +144,7 @@ describe('aisaas project add extractor & app init --with extractors', () => {
 
     expect(data1.added_dependency).toMatchObject({
       name: '@aisaaskit/extractors',
-      version: '^0.8.2',
+      version: '^0.8.3',
       status: 'added',
     })
     expect(data1.routes_scaffolded).toEqual([
@@ -166,7 +166,7 @@ describe('aisaas project add extractor & app init --with extractors', () => {
     const pkg = JSON.parse(readFileSync(join(appDir, 'package.json'), 'utf8')) as {
       dependencies: Record<string, string>
     }
-    expect(pkg.dependencies['@aisaaskit/extractors']).toBe('^0.8.2')
+    expect(pkg.dependencies['@aisaaskit/extractors']).toBe('^0.8.3')
 
     // Route file written with exact @aisaaskit/extractors/* subpaths & @aisaaskit/kit hooks
     const routeSrc = readFileSync(join(appDir, 'server', 'routes', 'extractors.ts'), 'utf8')
@@ -338,7 +338,7 @@ describe('aisaas project add extractor & app init --with extractors', () => {
     const pkg1 = JSON.parse(readFileSync(join(appDir1, 'package.json'), 'utf8')) as {
       dependencies: Record<string, string>
     }
-    expect(pkg1.dependencies['@aisaaskit/extractors']).toBe('^0.8.2')
+    expect(pkg1.dependencies['@aisaaskit/extractors']).toBe('^0.8.3')
 
     // app verify passes immediately on the freshly initialized app
     const verify1 = await runCli(['project', 'verify', '--dir', appDir1, '--json'])

@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-export const CLI_VERSION = '0.8.2'
+export const CLI_VERSION = '0.8.3'
 export const CLI_API_VERSION = '2.0.0'
 
 export const BUILTIN_SERVICES = [
