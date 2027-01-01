@@ -1,5 +1,5 @@
 id: aisaaskit-dev
-version: 3.0.1
+version: 3.0.2
 layer: L1
 role_group: project_pipeline
 stage: S1-S4
