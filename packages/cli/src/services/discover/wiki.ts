@@ -952,6 +952,136 @@ const DISCOVER_KB_WIKI_LINT_SPEC: CommandSpec = {
   ],
 }
 
+const DISCOVER_KB_WIKI_GOVERN_SPEC: CommandSpec = {
+  id: 'discover.wiki.govern',
+  path: ['discover', 'wiki', 'govern'],
+  summary:
+    'Run automated Opportunity KB & Wiki governance (retire zombies, merge duplicates, prune noise, enrich SEO, recompile Wiki)',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      'no-retire-zombies': {
+        type: 'boolean',
+        default: false,
+        description: 'Skip retiring stale low-score zombie topics',
+      },
+      'no-merge-duplicates': {
+        type: 'boolean',
+        default: false,
+        description: 'Skip merging near-duplicate opportunity topics',
+      },
+      'no-prune-noise': {
+        type: 'boolean',
+        default: false,
+        description: 'Skip pruning uncurated noise topics',
+      },
+      'no-compile-wiki': {
+        type: 'boolean',
+        default: false,
+        description: 'Skip recompiling Wiki pages after governance',
+      },
+      'no-enrich-seo': {
+        type: 'boolean',
+        default: false,
+        description: 'Skip OpenSEO enrichment pass during governance',
+      },
+      'no-sync-portfolio-sources': {
+        type: 'boolean',
+        default: false,
+        description: 'Skip syncing default portfolio source configs',
+      },
+      'zombie-days': {
+        type: 'integer',
+        minimum: 7,
+        maximum: 365,
+        description: 'Age threshold in days before stale low-score topics retire (default: 30)',
+      },
+      'zombie-score-threshold': {
+        type: 'number',
+        minimum: 0,
+        maximum: 100,
+        description: 'Opportunity score ceiling below which stale topics retire (default: 35)',
+      },
+      'duplicate-threshold': {
+        type: 'number',
+        minimum: 0.6,
+        maximum: 0.95,
+        description: 'Similarity threshold (0.6-0.95) for merging duplicate topics (default: 0.75)',
+      },
+      ...COMMON_CONTROL_FLAGS,
+    },
+  },
+  outputSchema: {
+    type: 'object',
+    properties: {
+      ok: { type: 'boolean' },
+      dry_run: { type: 'boolean' },
+      decayed_count: { type: 'integer' },
+      zombies_retired: { type: 'integer' },
+      noise_dismissed: { type: 'integer' },
+      duplicates_merged: { type: 'integer' },
+      retired_topic_ids: { type: 'array' },
+      noise_topic_ids: { type: 'array' },
+      merged_pairs: { type: 'array' },
+      wiki: { type: 'object' },
+      seo_enrich: { type: 'object' },
+    },
+  },
+  effects: { local: 'none', remote: 'write' },
+  auth: 'required',
+  risk: 'low',
+  permissions: ['dashboard.write'],
+  confirmation: 'none',
+  mayIncurCost: false,
+  supports: { dryRun: true, async: false, resume: false },
+  outputMode: 'json',
+  useWhen: ['Running scheduled or manual Opportunity KB & Wiki governance to prune noise, retire zombies, merge duplicates, and recompile Wiki'],
+  avoidWhen: [],
+  examples: [
+    'aisaaskit discover wiki govern --dry-run --env production --json',
+    'aisaaskit discover wiki govern --zombie-days 30 --duplicate-threshold 0.75 --env production --json',
+  ],
+}
+
+const DISCOVER_KB_WIKI_MONITOR_SPEC: CommandSpec = {
+  id: 'discover.wiki.monitor',
+  path: ['discover', 'wiki', 'monitor'],
+  summary:
+    'Inspect live Opportunity KB & Wiki automation health metrics and drift findings (read-only)',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      ...COMMON_CONTROL_FLAGS,
+    },
+  },
+  outputSchema: {
+    type: 'object',
+    properties: {
+      ok: { type: 'boolean' },
+      healthy: { type: 'boolean' },
+      checked_at: { type: 'string' },
+      workspace_id: { type: 'string' },
+      metrics: { type: 'object' },
+      findings: { type: 'array' },
+      tickets_created: { type: 'array' },
+      notified: { type: 'boolean' },
+    },
+  },
+  effects: { local: 'none', remote: 'read' },
+  auth: 'required',
+  risk: 'low',
+  permissions: ['dashboard.read'],
+  confirmation: 'none',
+  mayIncurCost: false,
+  supports: { dryRun: false, async: false, resume: false },
+  outputMode: 'json',
+  useWhen: ['Checking Opportunity KB sync freshness, Wiki eval regressions, source drought, and stuck curation tickets without mutating state'],
+  avoidWhen: [],
+  examples: [
+    'aisaaskit discover wiki monitor --env production --json',
+  ],
+}
+
 const DISCOVER_KB_WIKI_EXPORT_SPEC: CommandSpec = {
   id: 'discover.wiki.export',
   path: ['discover', 'wiki', 'export'],
@@ -2235,6 +2365,107 @@ export function registerWikiService(registry: CommandRegistry): void {
         { body: { force }, timeoutMs: 30_000 },
       )
       return okResult(DISCOVER_KB_WIKI_EVAL_OPTIMIZE_SPEC.id, data)
+    },
+    { service: 'discover', owner: 'builtin' },
+  )
+
+  // 24. discover wiki govern
+  registry.register(
+    DISCOVER_KB_WIKI_GOVERN_SPEC,
+    async (ctx) => {
+      const env = resolveRemoteEnv(ctx)
+      const zombieDaysRaw = getStringFlag(ctx.flags, 'zombie-days')
+      let zombieDays: number | undefined
+      if (zombieDaysRaw !== undefined && zombieDaysRaw.trim() !== '') {
+        const parsed = parseOptionalInt(zombieDaysRaw)
+        if (parsed === undefined || parsed < 7 || parsed > 365) {
+          throw new CliExecutionError({
+            code: 'INVALID_FLAG_VALUE',
+            category: 'args',
+            reason: `Invalid --zombie-days "${zombieDaysRaw}". Expected an integer between 7 and 365.`,
+            exitCode: EXIT_CODES.INVALID_ARGS,
+          })
+        }
+        zombieDays = parsed
+      }
+
+      const zombieScoreRaw = getStringFlag(ctx.flags, 'zombie-score-threshold')
+      let zombieScoreThreshold: number | undefined
+      if (zombieScoreRaw !== undefined && zombieScoreRaw.trim() !== '') {
+        const parsed = parseOptionalNumber(zombieScoreRaw)
+        if (parsed === undefined || parsed < 0 || parsed > 100) {
+          throw new CliExecutionError({
+            code: 'INVALID_FLAG_VALUE',
+            category: 'args',
+            reason: `Invalid --zombie-score-threshold "${zombieScoreRaw}". Expected a number between 0 and 100.`,
+            exitCode: EXIT_CODES.INVALID_ARGS,
+          })
+        }
+        zombieScoreThreshold = parsed
+      }
+
+      const dupThresholdRaw = getStringFlag(ctx.flags, 'duplicate-threshold')
+      let duplicateThreshold: number | undefined
+      if (dupThresholdRaw !== undefined && dupThresholdRaw.trim() !== '') {
+        const parsed = parseOptionalNumber(dupThresholdRaw)
+        if (parsed === undefined || parsed < 0.6 || parsed > 0.95) {
+          throw new CliExecutionError({
+            code: 'INVALID_FLAG_VALUE',
+            category: 'args',
+            reason: `Invalid --duplicate-threshold "${dupThresholdRaw}". Expected a number between 0.6 and 0.95.`,
+            exitCode: EXIT_CODES.INVALID_ARGS,
+          })
+        }
+        duplicateThreshold = parsed
+      }
+
+      const body: Record<string, unknown> = {
+        dry_run: ctx.dryRun,
+        ...(getBooleanFlag(ctx.flags, 'no-retire-zombies') ? { retire_zombies: false } : {}),
+        ...(getBooleanFlag(ctx.flags, 'no-merge-duplicates') ? { merge_duplicates: false } : {}),
+        ...(getBooleanFlag(ctx.flags, 'no-prune-noise') ? { prune_noise: false } : {}),
+        ...(getBooleanFlag(ctx.flags, 'no-compile-wiki') ? { compile_wiki: false } : {}),
+        ...(getBooleanFlag(ctx.flags, 'no-enrich-seo') ? { enrich_seo: false } : {}),
+        ...(getBooleanFlag(ctx.flags, 'no-sync-portfolio-sources')
+          ? { sync_portfolio_sources: false }
+          : {}),
+        ...(zombieDays !== undefined ? { zombie_days: zombieDays } : {}),
+        ...(zombieScoreThreshold !== undefined
+          ? { zombie_score_threshold: zombieScoreThreshold }
+          : {}),
+        ...(duplicateThreshold !== undefined ? { duplicate_threshold: duplicateThreshold } : {}),
+      }
+
+      const conn = resolveKbConnection(ctx, env)
+      const data = await requestKbApi(
+        conn,
+        'POST',
+        controlApiPath('/opportunities/kb/govern'),
+        { body, timeoutMs: 60_000 },
+      )
+      const res = okResult(DISCOVER_KB_WIKI_GOVERN_SPEC.id, data)
+      res.envelope.execution = {
+        mode: ctx.dryRun ? 'preview' : 'apply',
+        remote_applied: !ctx.dryRun,
+      }
+      return res
+    },
+    { service: 'discover', owner: 'builtin' },
+  )
+
+  // 25. discover wiki monitor
+  registry.register(
+    DISCOVER_KB_WIKI_MONITOR_SPEC,
+    async (ctx) => {
+      const env = resolveRemoteEnv(ctx)
+      const conn = resolveKbConnection(ctx, env)
+      const data = await requestKbApi(
+        conn,
+        'GET',
+        controlApiPath('/opportunities/kb/monitor'),
+        { timeoutMs: 30_000 },
+      )
+      return okResult(DISCOVER_KB_WIKI_MONITOR_SPEC.id, data)
     },
     { service: 'discover', owner: 'builtin' },
   )

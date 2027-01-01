@@ -860,7 +860,20 @@ describe('4. Discover dual-flywheel commands (lead, smoke-test, keyword-lock) & 
           return Response.json({ smoke_id: 'smk_1', recorded: true })
         }
         if (url.pathname === '/v1/control/smoke-tests/smk_1' && method === 'PATCH') {
-          return Response.json({ smoke_id: 'smk_1', status: body.status, verdict: body.verdict })
+          return Response.json({
+            smoke_id: 'smk_1',
+            status: body.status,
+            verdict: body.verdict,
+            notes: body.notes,
+          })
+        }
+        if (url.pathname === '/v1/control/smoke-tests/smk_1/evaluate' && method === 'POST') {
+          return Response.json({
+            ok: true,
+            decision: 'passed',
+            window_elapsed: false,
+            smoke_test: { smoke_id: 'smk_1', status: 'passed', qualified_submissions: 4, pass_threshold: 3 },
+          })
         }
         if (url.pathname === '/v1/control/keyword-locks' && method === 'GET') {
           return Response.json({ total: 1, locks: [{ lock_id: 'kwl_1' }] })
@@ -923,11 +936,27 @@ describe('4. Discover dual-flywheel commands (lead, smoke-test, keyword-lock) & 
       (
         await runCli([
           'discover', 'smoke-test', 'status', 'smk_1',
-          '--status', 'completed', '--verdict', 'go',
+          '--status', 'passed', '--verdict', 'go', '--notes', '4/20 replied, 2 paid',
           ...authFlags,
         ])
       ).exitCode,
     ).toBe(EXIT_CODES.OK)
+
+    const evalDryRes = await runCli([
+      'discover', 'smoke-test', 'evaluate', 'smk_1', '--dry-run', ...authFlags,
+    ])
+    expect(evalDryRes.exitCode).toBe(EXIT_CODES.OK)
+    const evalDryEnv = CliEnvelopeSchema.parse(JSON.parse(evalDryRes.stdout))
+    expect(evalDryEnv.command_id).toBe('discover.smoke_test.evaluate')
+    expect(evalDryEnv.execution).toEqual({ mode: 'preview', remote_applied: false })
+
+    const evalRes = await runCli([
+      'discover', 'smoke-test', 'evaluate', 'smk_1', ...authFlags,
+    ])
+    expect(evalRes.exitCode).toBe(EXIT_CODES.OK)
+    const evalEnv = CliEnvelopeSchema.parse(JSON.parse(evalRes.stdout))
+    expect(evalEnv.command_id).toBe('discover.smoke_test.evaluate')
+    expect((evalEnv.data as Record<string, unknown>).decision).toBe('passed')
 
     expect((await runCli(['discover', 'keyword-lock', 'list', ...authFlags])).exitCode).toBe(EXIT_CODES.OK)
     expect(
@@ -959,11 +988,25 @@ describe('4. Discover dual-flywheel commands (lead, smoke-test, keyword-lock) & 
       'POST /v1/control/smoke-tests/smk_1/outreach',
       'GET /v1/control/smoke-tests',
       'PATCH /v1/control/smoke-tests/smk_1',
+      'POST /v1/control/smoke-tests/smk_1/evaluate',
       'GET /v1/control/keyword-locks',
       'POST /v1/control/keyword-locks/check',
       'POST /v1/control/keyword-locks',
       'DELETE /v1/control/keyword-locks/kwl_1',
     ])
+
+    // Verify invalid smoke-test status enum values are strictly rejected and missing smoke-id fails on evaluate
+    for (const badStatus of ['completed', 'killed', 'unknown']) {
+      const badRes = await runCli([
+        'discover', 'smoke-test', 'status', 'smk_1',
+        '--status', badStatus, ...authFlags,
+      ])
+      expect(badRes.exitCode, `expected invalid status "${badStatus}" to fail`).toBe(EXIT_CODES.INVALID_ARGS)
+      expect(JSON.parse(badRes.stdout).error.code).toBe('INVALID_FLAG_VALUE')
+    }
+    const missingEvalIdRes = await runCli(['discover', 'smoke-test', 'evaluate', ...authFlags])
+    expect(missingEvalIdRes.exitCode).toBe(EXIT_CODES.INVALID_ARGS)
+    expect(JSON.parse(missingEvalIdRes.stdout).error.code).toBe('MISSING_SMOKE_ID')
   })
 
   it('attaches upwork_dorks and delivery_fit on discover pain --upwork-dorks and delivery_fit + us_4_keyword_kd_summary on discover brief', async () => {

@@ -36,6 +36,9 @@ requires:
     - growth.indexnow
     - growth.distribution.list
     - growth.distribution.add
+    - growth.distribution.delete
+    - growth.distribution.sync_prs
+    - growth.distribution.verify_directories
     - growth.distribution.retire
     - growth.distribution.reconcile
     - growth.distribution.content_funnel
@@ -90,6 +93,9 @@ requires:
     growth.sync.run: [dashboard.write]
     growth.indexnow: [network.write]
     growth.distribution.add: [dashboard.write]
+    growth.distribution.delete: [dashboard.write]
+    growth.distribution.sync_prs: [dashboard.write]
+    growth.distribution.verify_directories: [dashboard.write]
     growth.distribution.retire: [dashboard.write]
     growth.distribution.reconcile: [dashboard.write]
     growth.change.log: [dashboard.write]

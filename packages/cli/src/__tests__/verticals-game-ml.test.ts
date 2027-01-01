@@ -145,7 +145,7 @@ describe('Built-in game & ml domains, official ops patrol plugin registry, help 
       /^\s{2}ops patrol\s+plugin\s+.*\(plugin: @aisaaskit\/plugin-patrol\)/m,
     )
     expect(withoutPlugins.stdout).toMatch(/^\s{2}console ai\s+15\s+/m)
-    expect(withoutPlugins.stdout).toMatch(/^\s{2}discover wiki\s+23\s+/m)
+    expect(withoutPlugins.stdout).toMatch(/^\s{2}discover wiki\s+25\s+/m)
     expect(withoutPlugins.stdout).toMatch(/^\s{2}growth mail\s+6\s+/m)
     expect(withoutPlugins.stdout).toMatch(/^\s{2}skill\s+8\s+/m)
     expect(withoutPlugins.stdout).toMatch(/^\s{2}plugin\s+2\s+/m)

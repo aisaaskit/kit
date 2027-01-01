@@ -140,6 +140,8 @@ aisaaskit discover smoke-test create --slug "<slug>" --title "<preheat headline>
 aisaaskit discover smoke-test list --env production --json
 aisaaskit discover smoke-test touch --env production --json
 aisaaskit discover smoke-test status --env production --json
+aisaaskit discover smoke-test evaluate <smoke_id> --dry-run --env production --json
+aisaaskit discover smoke-test evaluate <smoke_id> --env production --json
 aisaaskit discover smoke-test lifecycle-tick --dry-run --max-auto-create 2 --env production --json
 ```
 - **Outreach-Triggered 7-Day Clock**: The **7-day validation countdown starts ONLY after `>= 10` real outreach touches** are logged (`discover smoke-test touch`) to vetted seed leads or target communities.
@@ -161,6 +163,7 @@ aisaaskit discover smoke-test verify --slug my-tool --base-url "https://example.
 ### C. Dual-Track Keyword Lock (`discover keyword-lock`)
 Prevent cross-site cannibalization across the AISaaS fleet before claiming keywords for a new standalone app or hub comparison page:
 ```bash
+aisaaskit discover keyword-lock list --env production --json
 aisaaskit discover keyword-lock check --env production --json
 aisaaskit discover keyword-lock acquire --env production --json
 aisaaskit discover keyword-lock release --env production --json

@@ -89,7 +89,7 @@ afterEach(() => {
 })
 
 describe('wiki top-level service CLI suite', () => {
-  it('registers all 23 discover.wiki.* commands in `schema "discover wiki" --json` and `schema "discover wiki topic" --json`', async () => {
+  it('registers all 25 discover.wiki.* commands in `schema "discover wiki" --json` and `schema "discover wiki topic" --json`', async () => {
     const res = await runCli(['schema', 'discover wiki', '--json'], { cwd })
     expect(res.exitCode).toBe(EXIT_CODES.OK)
     const env = CliEnvelopeSchema.parse(JSON.parse(res.stdout))
@@ -112,9 +112,11 @@ describe('wiki top-level service CLI suite', () => {
       'discover.wiki.eval.runs',
       'discover.wiki.eval.show',
       'discover.wiki.export',
+      'discover.wiki.govern',
       'discover.wiki.graduate',
       'discover.wiki.index',
       'discover.wiki.lint',
+      'discover.wiki.monitor',
       'discover.wiki.query',
       'discover.wiki.read',
       'discover.wiki.runs',
@@ -1433,5 +1435,157 @@ describe('wiki top-level service CLI suite', () => {
       if (originalEvalRole === undefined) delete process.env.AISAAS_WIKI_EVAL_ROLE
       else process.env.AISAAS_WIKI_EVAL_ROLE = originalEvalRole
     }
+  })
+
+  it('24-25. `discover wiki govern` and `discover wiki monitor` wire to exact Opportunity KB endpoints with dry-run & flag validation', async () => {
+    const { calls } = stubKbFetch((call) => {
+      if (call.url.endsWith('/opportunities/kb/govern')) {
+        const reqBody = (call.body ?? {}) as Record<string, unknown>
+        return {
+          body: {
+            ok: true,
+            dry_run: Boolean(reqBody.dry_run),
+            decayed_count: 4,
+            zombies_retired: 2,
+            noise_dismissed: 3,
+            duplicates_merged: 1,
+            retired_topic_ids: ['top_old_1', 'top_old_2'],
+            noise_topic_ids: ['top_noise_1'],
+            merged_pairs: [{ winner_id: 'top_a', loser_id: 'top_b', similarity: 0.88 }],
+          },
+        }
+      }
+      if (call.url.endsWith('/opportunities/kb/monitor')) {
+        return {
+          body: {
+            ok: true,
+            healthy: true,
+            checked_at: '2027-01-01T08:00:00.000Z',
+            workspace_id: 'ws_default',
+            metrics: {
+              enabled_sources: 9,
+              recent_runs_24h: 12,
+              error_runs_24h: 0,
+              last_sync_at: '2027-01-01T07:30:00.000Z',
+              last_eval_at: '2027-01-01T06:00:00.000Z',
+              last_eval_score: 93.64,
+              last_eval_verdict: 'passed',
+              active_topics: 84,
+              topic_wiki_pages: 84,
+              stuck_curate_tickets: 0,
+            },
+            findings: [],
+            tickets_created: [],
+            notified: false,
+          },
+        }
+      }
+      return { status: 404, body: { error: 'unexpected_url' } }
+    })
+
+    // 1. govern --dry-run preview
+    const dryRes = await runCli(
+      [
+        'discover',
+        'wiki',
+        'govern',
+        '--dry-run',
+        '--zombie-days',
+        '21',
+        '--duplicate-threshold',
+        '0.8',
+        '--no-enrich-seo',
+        '--url',
+        CONSOLE_URL,
+        '--token',
+        CONSOLE_TOKEN,
+        '--json',
+      ],
+      { cwd },
+    )
+    expect(dryRes.exitCode).toBe(EXIT_CODES.OK)
+    const dryEnv = CliEnvelopeSchema.parse(JSON.parse(dryRes.stdout))
+    expect(dryEnv.command_id).toBe('discover.wiki.govern')
+    expect(dryEnv.execution).toEqual({ mode: 'preview', remote_applied: false })
+    expect(calls[0]).toMatchObject({
+      method: 'POST',
+      url: `${CONSOLE_URL}/v1/control/opportunities/kb/govern`,
+      body: {
+        dry_run: true,
+        enrich_seo: false,
+        zombie_days: 21,
+        duplicate_threshold: 0.8,
+      },
+    })
+
+    // 2. govern live apply
+    const liveRes = await runCli(
+      [
+        'discover',
+        'wiki',
+        'govern',
+        '--no-compile-wiki',
+        '--url',
+        CONSOLE_URL,
+        '--token',
+        CONSOLE_TOKEN,
+        '--json',
+      ],
+      { cwd },
+    )
+    expect(liveRes.exitCode).toBe(EXIT_CODES.OK)
+    const liveEnv = CliEnvelopeSchema.parse(JSON.parse(liveRes.stdout))
+    expect(liveEnv.execution).toEqual({ mode: 'apply', remote_applied: true })
+    expect(calls[1]).toMatchObject({
+      method: 'POST',
+      url: `${CONSOLE_URL}/v1/control/opportunities/kb/govern`,
+      body: {
+        dry_run: false,
+        compile_wiki: false,
+      },
+    })
+
+    // 3. invalid bounds fail fast without HTTP call
+    const badDupRes = await runCli(
+      [
+        'discover',
+        'wiki',
+        'govern',
+        '--duplicate-threshold',
+        '0.2',
+        '--url',
+        CONSOLE_URL,
+        '--token',
+        CONSOLE_TOKEN,
+        '--json',
+      ],
+      { cwd },
+    )
+    expect(badDupRes.exitCode).toBe(EXIT_CODES.INVALID_ARGS)
+    expect(JSON.parse(badDupRes.stdout).error.code).toBe('INVALID_FLAG_VALUE')
+    expect(calls).toHaveLength(2)
+
+    // 4. monitor read-only GET
+    const monRes = await runCli(
+      [
+        'discover',
+        'wiki',
+        'monitor',
+        '--url',
+        CONSOLE_URL,
+        '--token',
+        CONSOLE_TOKEN,
+        '--json',
+      ],
+      { cwd },
+    )
+    expect(monRes.exitCode).toBe(EXIT_CODES.OK)
+    const monEnv = CliEnvelopeSchema.parse(JSON.parse(monRes.stdout))
+    expect(monEnv.command_id).toBe('discover.wiki.monitor')
+    expect((monEnv.data as Record<string, unknown>).healthy).toBe(true)
+    expect(calls[2]).toMatchObject({
+      method: 'GET',
+      url: `${CONSOLE_URL}/v1/control/opportunities/kb/monitor`,
+    })
   })
 })

@@ -93,6 +93,8 @@ Inspect full CLI flag schemas with `aisaaskit schema "ops delay-queue" --json` a
   ```bash
   aisaaskit ops delay-queue list --env production --json
   aisaaskit ops delay-queue veto --env production --json
+  aisaaskit ops delay-queue flush --dry-run --env production --json
+  aisaaskit ops delay-queue flush --env production --json
   ```
 - **Daily Action Brief**: Run the consolidated daily operator brief each morning to review pending L1 delay-queue items (veto if needed), skill adoption/rework regressions (`ops skill-metrics report`), `reconciling` distribution assets, and top `ops meta next` friction sinks in one pass:
   ```bash

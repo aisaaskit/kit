@@ -89,7 +89,7 @@ describe('human-readable default CLI output', () => {
     expect(res.stdout).toMatch(/^\s{2}ml model\s+9\s+/m)
     // Domain sub-resources & CLI tools appear in their v0.6.0+ blocks
     expect(res.stdout).toMatch(/^\s{2}console ai\s+15\s+/m)
-    expect(res.stdout).toMatch(/^\s{2}discover wiki\s+23\s+/m)
+    expect(res.stdout).toMatch(/^\s{2}discover wiki\s+25\s+/m)
     expect(res.stdout).toMatch(/^\s{2}growth mail\s+6\s+/m)
     expect(res.stdout).toMatch(/^\s{2}skill\s+8\s+/m)
     expect(res.stdout).toMatch(/^\s{2}plugin\s+2\s+/m)

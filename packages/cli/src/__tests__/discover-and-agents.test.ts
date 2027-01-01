@@ -100,6 +100,7 @@ describe('expanded coding agent skill targets & aisaaskit-site-discovery skill',
       'discover.pain',
       'discover.serp',
       'discover.smoke_test.create',
+      'discover.smoke_test.evaluate',
       'discover.smoke_test.lifecycle_tick',
       'discover.smoke_test.list',
       'discover.smoke_test.status',
@@ -108,8 +109,8 @@ describe('expanded coding agent skill targets & aisaaskit-site-discovery skill',
       'discover.spy',
       'discover.suggest',
     ])
-    expect(wikiIds).toHaveLength(23)
-    expect(cmdIds).toHaveLength(45)
+    expect(wikiIds).toHaveLength(25)
+    expect(cmdIds).toHaveLength(48)
   })
 })
 

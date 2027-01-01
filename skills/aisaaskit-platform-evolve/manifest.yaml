@@ -34,6 +34,7 @@ requires:
     - ops.brief
     - ops.delay_queue.list
     - ops.delay_queue.veto
+    - ops.delay_queue.flush
     - ops.skill_metrics.log
     - ops.skill_metrics.report
     - console.ai.eval.run
@@ -61,6 +62,8 @@ requires:
     - discover.wiki.query
     - discover.wiki.compile
     - discover.wiki.lint
+    - discover.wiki.govern
+    - discover.wiki.monitor
     - discover.wiki.graduate
     - discover.wiki.sync
     - discover.wiki.source.list
@@ -76,6 +79,7 @@ requires:
     ops.cluster.pause: [dashboard.write]
     ops.cluster.resume: [dashboard.write]
     ops.delay_queue.veto: [dashboard.write]
+    ops.delay_queue.flush: [dashboard.write]
     ops.skill_metrics.log: [dashboard.write]
     console.ai.eval.run: [agent.eval.run]
     console.ai.eval.harvest: [agent.eval.harvest]
@@ -88,6 +92,7 @@ requires:
     discover.wiki.query: [dashboard.write]
     discover.wiki.compile: [dashboard.write]
     discover.wiki.lint: [dashboard.write]
+    discover.wiki.govern: [dashboard.write]
     discover.wiki.graduate: [dashboard.write]
     discover.wiki.sync: [dashboard.write]
     discover.wiki.source.add: [dashboard.write]

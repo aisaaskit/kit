@@ -937,6 +937,7 @@ describe('5. Progressive CLI schema registration & contract validity for all 10 
       .sort()
     expect(smokeIds).toEqual([
       'discover.smoke_test.create',
+      'discover.smoke_test.evaluate',
       'discover.smoke_test.lifecycle_tick',
       'discover.smoke_test.list',
       'discover.smoke_test.status',

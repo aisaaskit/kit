@@ -18,6 +18,17 @@ export const ACTION_PAIN_KEYWORDS = [
   'handover',
 ] as const
 
+export const SMOKE_TEST_STATUSES = [
+  'draft',
+  'active',
+  'running',
+  'passed',
+  'failed',
+  'archived',
+] as const
+
+export type SmokeTestStatus = (typeof SMOKE_TEST_STATUSES)[number]
+
 export type DeliveryFitClass = 'zero_oauth' | 'light_api' | 'heavy_oauth' | 'heavy_scrape'
 
 export interface DeliveryFitAssessment {
@@ -532,7 +543,7 @@ const DISCOVER_LEAD_HARVEST_SPEC: CommandSpec = {
   ],
 }
 
-// --- 2. discover smoke-test list|create|touch|status ---
+// --- 2. discover smoke-test list|create|touch|status|evaluate|lifecycle-tick ---
 
 const DISCOVER_SMOKE_TEST_LIST_SPEC: CommandSpec = {
   id: 'discover.smoke_test.list',
@@ -542,7 +553,11 @@ const DISCOVER_SMOKE_TEST_LIST_SPEC: CommandSpec = {
     type: 'object',
     properties: {
       project: { type: 'string', description: 'Optional project ID filter' },
-      status: { type: 'string', description: 'Optional smoke test status filter (e.g. active, completed, killed)' },
+      status: {
+        type: 'string',
+        enum: [...SMOKE_TEST_STATUSES],
+        description: 'Optional smoke test status filter (draft|active|running|passed|failed|archived)',
+      },
       limit: { type: 'integer', minimum: 1, maximum: 200, default: 50, description: 'Max smoke tests to return' },
       ...COMMON_CONTROL_FLAGS,
     },
@@ -660,14 +675,21 @@ const DISCOVER_SMOKE_TEST_TOUCH_SPEC: CommandSpec = {
 const DISCOVER_SMOKE_TEST_STATUS_SPEC: CommandSpec = {
   id: 'discover.smoke_test.status',
   path: ['discover', 'smoke-test', 'status'],
-  summary: 'Inspect a smoke test status or update its lifecycle status/verdict in AISaaS Console',
+  summary: 'Inspect a smoke test status or update its lifecycle status/verdict/notes in AISaaS Console',
   inputSchema: {
     type: 'object',
     properties: {
       'smoke-id': { type: 'string', description: 'Smoke test ID (or pass as positional argument)' },
-      status: { type: 'string', description: 'Optional new status to apply via PATCH (e.g. active, completed, killed)' },
-      verdict: { type: 'string', description: 'Optional validation verdict to apply via PATCH (e.g. go, pivot, kill, pending)' },
-      notes: { type: 'string', description: 'Optional status/decision notes' },
+      status: {
+        type: 'string',
+        enum: [...SMOKE_TEST_STATUSES],
+        description: 'Optional new status to apply via PATCH (draft|active|running|passed|failed|archived)',
+      },
+      verdict: {
+        type: 'string',
+        description: 'Optional validation verdict to apply via PATCH (e.g. go, pivot, kill, pending)',
+      },
+      notes: { type: 'string', description: 'Optional status/decision notes persisted via PATCH' },
       project: { type: 'string', description: 'Optional project ID filter when listing status' },
       ...COMMON_CONTROL_FLAGS,
     },
@@ -691,7 +713,46 @@ const DISCOVER_SMOKE_TEST_STATUS_SPEC: CommandSpec = {
   avoidWhen: [],
   examples: [
     'aisaaskit discover smoke-test status smoke-1 --json',
-    'aisaaskit discover smoke-test status smoke-1 --status completed --verdict go --notes "4/20 replied, 2 paid" --json',
+    'aisaaskit discover smoke-test status smoke-1 --status passed --verdict go --notes "4/20 replied, 2 paid" --json',
+  ],
+}
+
+const DISCOVER_SMOKE_TEST_EVALUATE_SPEC: CommandSpec = {
+  id: 'discover.smoke_test.evaluate',
+  path: ['discover', 'smoke-test', 'evaluate'],
+  summary: 'Evaluate a pre-build smoke test against its 7-day outreach window and pass threshold in AISaaS Console',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      'smoke-id': { type: 'string', description: 'Smoke test ID to evaluate (or pass as positional argument)' },
+      ...COMMON_CONTROL_FLAGS,
+    },
+  },
+  outputSchema: {
+    type: 'object',
+    properties: {
+      ok: { type: 'boolean' },
+      decision: {
+        type: 'string',
+        enum: ['passed', 'failed', 'in_progress', 'awaiting_outreach'],
+      },
+      window_elapsed: { type: 'boolean' },
+      smoke_test: { type: 'object' },
+    },
+  },
+  effects: { local: 'none', remote: 'write' },
+  auth: 'required',
+  risk: 'low',
+  permissions: ['dashboard.write'],
+  confirmation: 'none',
+  mayIncurCost: false,
+  supports: { dryRun: true, async: false, resume: false },
+  outputMode: 'json',
+  useWhen: ['Triggering deterministic evaluation of a single S0.5 smoke test to compute passed/failed/in_progress/awaiting_outreach verdict'],
+  avoidWhen: [],
+  examples: [
+    'aisaaskit discover smoke-test evaluate smoke-1 --env production --json',
+    'aisaaskit discover smoke-test evaluate --smoke-id smoke-1 --dry-run --env production --json',
   ],
 }
 
@@ -1310,7 +1371,20 @@ export function registerDiscoverDualFlywheelCommands(registry: CommandRegistry):
     async (ctx) => {
       const env = resolveControlEnv(ctx)
       const smokeId = (getStringFlag(ctx.flags, 'smoke-id') ?? ctx.positionals[0] ?? '').trim()
-      const status = getStringFlag(ctx.flags, 'status')?.trim() || undefined
+      const rawStatus = getStringFlag(ctx.flags, 'status')?.trim()
+      let status: SmokeTestStatus | undefined
+      if (rawStatus) {
+        const normalized = rawStatus.toLowerCase()
+        if (!(SMOKE_TEST_STATUSES as readonly string[]).includes(normalized)) {
+          throw new CliExecutionError({
+            code: 'INVALID_FLAG_VALUE',
+            category: 'args',
+            reason: `Invalid --status "${rawStatus}". Allowed values: ${SMOKE_TEST_STATUSES.join(', ')}.`,
+            exitCode: EXIT_CODES.INVALID_ARGS,
+          })
+        }
+        status = normalized as SmokeTestStatus
+      }
       const verdict = getStringFlag(ctx.flags, 'verdict')?.trim() || undefined
       const notes = getStringFlag(ctx.flags, 'notes')?.trim() || undefined
       const isMutation = Boolean(status || verdict || notes)
@@ -1331,13 +1405,15 @@ export function registerDiscoverDualFlywheelCommands(registry: CommandRegistry):
         }
         const path = controlApiPath(`/smoke-tests/${encodeURIComponent(smokeId)}`)
         if (ctx.dryRun) {
-          return okResult(DISCOVER_SMOKE_TEST_STATUS_SPEC.id, {
+          const res = okResult(DISCOVER_SMOKE_TEST_STATUS_SPEC.id, {
             dry_run: true,
             env,
             smoke_id: smokeId,
             path,
             payload,
           })
+          res.envelope.execution = { mode: 'preview', remote_applied: false }
+          return res
         }
         const conn = resolveControlConn(ctx, env)
         const data = await consoleFetchJson<Record<string, unknown>>(conn, path, {
@@ -1373,6 +1449,43 @@ export function registerDiscoverDualFlywheelCommands(registry: CommandRegistry):
       const res = okResult(DISCOVER_SMOKE_TEST_STATUS_SPEC.id, resultPayload)
       res.envelope.execution = { mode: 'read', remote_applied: false }
       return res
+    },
+    { service: 'discover', owner: 'builtin' },
+  )
+
+  // discover smoke-test evaluate
+  registry.register(
+    DISCOVER_SMOKE_TEST_EVALUATE_SPEC,
+    async (ctx) => {
+      const env = resolveControlEnv(ctx)
+      const smokeId = (getStringFlag(ctx.flags, 'smoke-id') ?? ctx.positionals[0] ?? '').trim()
+      if (!smokeId) {
+        throw new CliExecutionError({
+          code: 'MISSING_SMOKE_ID',
+          category: 'args',
+          reason: 'Required <smoke_id> (or --smoke-id <id>) is missing for `discover smoke-test evaluate`.',
+          exitCode: EXIT_CODES.INVALID_ARGS,
+        })
+      }
+      const path = controlApiPath(`/smoke-tests/${encodeURIComponent(smokeId)}/evaluate`)
+      if (ctx.dryRun) {
+        const res = okResult(DISCOVER_SMOKE_TEST_EVALUATE_SPEC.id, {
+          dry_run: true,
+          env,
+          smoke_id: smokeId,
+          method: 'POST',
+          path,
+        })
+        res.envelope.execution = { mode: 'preview', remote_applied: false }
+        return res
+      }
+      const conn = resolveControlConn(ctx, env)
+      const data = await consoleFetchJson<Record<string, unknown>>(conn, path, {
+        method: 'POST',
+        body: {},
+        maxRetries: 0,
+      })
+      return okResult(DISCOVER_SMOKE_TEST_EVALUATE_SPEC.id, data)
     },
     { service: 'discover', owner: 'builtin' },
   )

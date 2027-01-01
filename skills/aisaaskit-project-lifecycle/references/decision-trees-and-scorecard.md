@@ -71,6 +71,14 @@ In addition to live custom domain, `/api/health`, 1P `/e` telemetry, scheduled c
 | **100–1000 UV (Conversion)** | Landing-to-activation or activation-to-checkout drop-off | `aisaaskit growth review weekly --dry-run --env production --json` · `aisaaskit growth diagnose --project <id> --env production --json` · `aisaaskit growth experiment create --project <id> --hypothesis '<single-variable hypothesis>' --env production --json` |
 | **1000+ UV / Revenue (Compounding)** | Margin efficiency, long-tail expansion, retention | `aisaaskit growth economics --project <id> --env production --json` · `aisaaskit growth keyword-expand --project <id> --env production --json` · `aisaaskit growth email campaign --project <id> --kind newsletter --to <emails> --env production --dry-run --json` |
 
+### Multi-Platform Publish Queue (Cold Start -> Scale)
+
+When queueing, approving, cancelling, or flushing due outbound posts across configured adapters (`growth publish adapters`), always preview with `--dry-run` first and honor A4 human-approval channels:
+- Schedule draft: `aisaaskit growth publish schedule --project <id> --platform devto --title "<title>" --body-file ./post.md --env production --dry-run --json`
+- Approve queued item: `aisaaskit growth publish approve <schedule_id> --env production --dry-run --json`
+- Cancel queued item: `aisaaskit growth publish cancel <schedule_id> --env production --dry-run --json`
+- Dispatch matured due posts: `aisaaskit growth publish run-due --dry-run --env production --json`
+
 ### Cold-Start Week 1 Flagship Snapshots & Persona Hub Graduation
 
 - **Week-1 Flagship Snapshots (S4/S5 Cold Start)**: Immediately after S4 production launch (`0–100 UV`), pre-run **3–5 real flagship-company problem snapshots** on shareable read-only routes (`/s/` or `/r/`) for community and outreach icebreaking. Use these concrete proof artifacts to validate `first_value_rate` with real target buyers before scaling directory submissions or outbound campaigns.

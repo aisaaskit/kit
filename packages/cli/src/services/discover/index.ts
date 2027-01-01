@@ -138,12 +138,14 @@ export { analyzeTrendsCurve, fetchDataForSeoTrends } from './trends.js'
 
 export {
   ACTION_PAIN_KEYWORDS,
+  SMOKE_TEST_STATUSES,
   buildUpworkAndActionDorkQueries,
   buildUs4KeywordKdSummary,
   classifyDeliveryFit,
   registerDiscoverDualFlywheelCommands,
   type DeliveryFitAssessment,
   type DeliveryFitClass,
+  type SmokeTestStatus,
   type UpworkActionDorkQuery,
   type Us4KeywordKdEntry,
   type Us4KeywordKdSummary,

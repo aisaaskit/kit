@@ -3,9 +3,12 @@
 Load this reference when dispatched on a platform-level `wiki_curate` work order or running weekly Karpathy LLM Wiki hygiene under `aisaaskit-platform-evolve`.
 
 ## Standard 5-Step Wiki Curation Sequence
-1. **Audit Index & Link Health**: Inspect total pages, orphans, broken `[[wikilinks]]`, stale dossiers, and uncompiled topics:
+1. **Audit Index, Health Monitor & Automated Governance**: Inspect total pages, automation health/drift findings, orphans, broken `[[wikilinks]]`, stale dossiers, zombie/noise topics, and uncompiled topics:
    ```bash
    aisaaskit discover wiki index --env production --json
+   aisaaskit discover wiki monitor --env production --json
+   aisaaskit discover wiki govern --dry-run --env production --json
+   aisaaskit discover wiki govern --env production --json
    aisaaskit discover wiki lint --fix --env production --json
    ```
 2. **Sync Upstream Sources & Compile Topics (When Scheduled)**:

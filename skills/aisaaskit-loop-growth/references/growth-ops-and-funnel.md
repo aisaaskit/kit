@@ -135,10 +135,16 @@ Inspect schemas with `aisaaskit schema "growth distribution" --json`.
     aisaaskit growth distribution reconcile --project <id> --env production --json
     ```
   - Only retry if read-back confirms `remote_applied = false`. After **3 consecutive `unknown` read-backs**, **stop retrying and escalate to human verification** to prevent duplicate posts or double-emailed leads.
-- **Retiring Superseded Drafts (`retired`)**:
+- **Retiring Superseded Drafts (`retired`) & Ledger Hygiene (`verify-directories` / `sync-prs` / `delete`)**:
   - Whenever copy, screenshots, or campaign URLs are rewritten or replaced, explicitly retire the older draft with a pointer (`replaced_by_asset_id`) so neither humans nor scheduled agents accidentally publish stale copy:
     ```bash
     aisaaskit growth distribution retire --project <id> --env production --json
+    ```
+  - Periodically verify live directory backlinks, reconcile GitHub Awesome-list PR states, and remove duplicate/erroneous ledger rows (always preview `--dry-run` before deleting):
+    ```bash
+    aisaaskit growth distribution verify-directories --project <id> --env production --json
+    aisaaskit growth distribution sync-prs --project <id> --env production --apply --json
+    aisaaskit growth distribution delete <asset_id> --project <id> --env production --dry-run --json
     ```
 
 ### C. High-Leverage Distribution Playbooks & Per-Content Attribution
