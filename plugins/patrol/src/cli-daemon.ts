@@ -7196,6 +7196,8 @@ export interface HostVerifyDiffScopedRegression {
   base_failed_ids: string[]
   new_failed_ids: string[]
   resolved_failed_ids: string[]
+  never_exempt_failed_ids?: string[]
+  skipped_reason?: string
 }
 
 export interface HostVerifyResult {
@@ -8577,6 +8579,157 @@ function normalizeHostVerifyResult(res: HostVerifyResult): HostVerifyResult {
   return errorCode && errorCode !== res.error_code ? { ...res, error_code: errorCode } : res
 }
 
+export const NEVER_BASELINE_EXEMPT_CHECK_IDS: ReadonlySet<string> = new Set<string>([
+  'sdk.version_policy',
+  'env.isolation',
+  'security.no_cf_redirect_error',
+])
+
+function getBaseVerifyCheckId(failedId: string): string {
+  const colonIdx = failedId.indexOf(':')
+  return colonIdx > 0 ? failedId.slice(0, colonIdx) : failedId
+}
+
+function findNeverBaselineExemptFailedIds(failedIds: readonly string[]): string[] {
+  return failedIds.filter((id) => NEVER_BASELINE_EXEMPT_CHECK_IDS.has(getBaseVerifyCheckId(id)))
+}
+
+function normalizeVerifyFindingPath(raw: string): string {
+  let s = raw.trim().replace(/\\/g, '/')
+  while (s.startsWith('./')) s = s.slice(2)
+  // Strip trailing :line or :line:col so benign line-number shifts do not churn signatures
+  s = s.replace(/:\d+(?::\d+)?$/, '')
+  return s
+}
+
+function isNonBlockingFindingItem(rec: Record<string, unknown>): boolean {
+  if (rec.passed === true || rec.status === 'pass' || rec.status === 'ok') return true
+  if (typeof rec.severity === 'string') {
+    const sev = rec.severity.trim().toLowerCase()
+    if (sev === 'warning' || sev === 'warn' || sev === 'info' || sev === 'advisory') {
+      return true
+    }
+  }
+  return false
+}
+
+function extractFindingItemSubKey(checkId: string, item: unknown, prefix?: string): string | null {
+  if (typeof item === 'string') {
+    const cleaned = normalizeVerifyFindingPath(item)
+    if (!cleaned) return null
+    return prefix ? `${prefix}:${cleaned}` : cleaned
+  }
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return null
+  const rec = item as Record<string, unknown>
+  if (isNonBlockingFindingItem(rec)) return null
+
+  const rawId = typeof rec.id === 'string' ? rec.id.trim() : ''
+  if (checkId === 'seo.geo_guards' && rawId) {
+    return rawId
+  }
+
+  const rawFile =
+    typeof rec.file === 'string'
+      ? rec.file
+      : typeof rec.path === 'string'
+        ? rec.path
+        : typeof rec.relPath === 'string'
+          ? rec.relPath
+          : typeof rec.filePath === 'string'
+            ? rec.filePath
+            : typeof rec.file_path === 'string'
+              ? rec.file_path
+              : ''
+  const normFile = rawFile ? normalizeVerifyFindingPath(rawFile) : ''
+
+  const funnelId = typeof rec.funnel_id === 'string' ? rec.funnel_id.trim() : ''
+  const eventName = typeof rec.event_name === 'string' ? rec.event_name.trim() : ''
+  if (funnelId && eventName) {
+    const base = `${funnelId}:${eventName}`
+    return prefix ? `${prefix}:${base}` : base
+  }
+
+  const modName = typeof rec.module === 'string' ? rec.module.trim() : ''
+  const ticketRef = typeof rec.ticket === 'string' ? rec.ticket.trim() : ''
+  if (modName && ticketRef) {
+    const base = normFile ? `${modName}:${ticketRef}:${normFile}` : `${modName}:${ticketRef}`
+    return prefix ? `${prefix}:${base}` : base
+  }
+
+  const pkgName = typeof rec.package === 'string' ? rec.package.trim() : ''
+  const kind = typeof rec.kind === 'string' ? rec.kind.trim() : ''
+  if (pkgName && kind) {
+    const base = `${pkgName}:${kind}`
+    return prefix ? `${prefix}:${base}` : base
+  }
+
+  const ruleOrSub =
+    rawId ||
+    (typeof rec.rule === 'string' ? rec.rule.trim() : '') ||
+    (typeof rec.code === 'string' ? rec.code.trim() : '') ||
+    (typeof rec.symbol === 'string' ? rec.symbol.trim() : '') ||
+    (typeof rec.scope === 'string' ? rec.scope.trim() : '') ||
+    kind ||
+    pkgName ||
+    modName ||
+    (typeof rec.name === 'string' ? rec.name.trim() : '') ||
+    (typeof rec.key === 'string' ? rec.key.trim() : '') ||
+    (typeof rec.event === 'string' ? rec.event.trim() : '')
+
+  let base = ''
+  if (normFile && ruleOrSub) {
+    base = `${normFile}:${ruleOrSub}`
+  } else if (normFile) {
+    base = normFile
+  } else if (ruleOrSub) {
+    base = ruleOrSub
+  }
+  if (!base) return null
+  return prefix ? `${prefix}:${base}` : base
+}
+
+function collectGranularSubKeysFromDetails(checkId: string, details: unknown): string[] {
+  const keys: string[] = []
+  const pushList = (list: unknown, prefix?: string): void => {
+    if (!Array.isArray(list)) return
+    for (const item of list) {
+      const subKey = extractFindingItemSubKey(checkId, item, prefix)
+      if (subKey) keys.push(subKey)
+    }
+  }
+
+  if (Array.isArray(details)) {
+    pushList(details)
+    return keys
+  }
+  if (!details || typeof details !== 'object') {
+    return keys
+  }
+
+  const d = details as Record<string, unknown>
+
+  // Structured check-specific finding buckets
+  if (Array.isArray(d.shadowed_primitives)) pushList(d.shadowed_primitives, 'shadowed')
+  if (Array.isArray(d.dead_sdk_wrappers)) pushList(d.dead_sdk_wrappers, 'dead_wrapper')
+  if (Array.isArray(d.hand_written_duplicates)) pushList(d.hand_written_duplicates, 'duplicate')
+  if (Array.isArray(d.drift_findings)) {
+    pushList(d.drift_findings)
+  } else if (Array.isArray(d.missing_security_patches)) {
+    pushList(d.missing_security_patches)
+  }
+  if (Array.isArray(d.dangling_funnel_events)) pushList(d.dangling_funnel_events)
+  if (Array.isArray(d.p1_security_gaps)) pushList(d.p1_security_gaps)
+  if (Array.isArray(d.undeclared_events)) pushList(d.undeclared_events)
+
+  // Generic multi-finding containers
+  if (Array.isArray(d.findings)) pushList(d.findings)
+  if (Array.isArray(d.violations)) pushList(d.violations)
+  if (Array.isArray(d.files)) pushList(d.files)
+  if (Array.isArray(d.issues)) pushList(d.issues)
+
+  return keys
+}
+
 export function extractProjectVerifyFailedCheckIds(stdout: string, stderr = ''): string[] {
   const envelope = parseCliJsonEnvelopeSafe(stdout) ?? parseCliJsonEnvelopeSafe(stderr)
   if (!envelope || typeof envelope.data !== 'object' || envelope.data === null) {
@@ -8592,19 +8745,13 @@ export function extractProjectVerifyFailedCheckIds(stdout: string, stderr = ''):
     if (!id) continue
     const failed = rec.passed === false || rec.status === 'fail'
     if (!failed) continue
-    const subIds =
-      id === 'seo.geo_guards' && Array.isArray(rec.details)
-        ? rec.details
-            .map((sub) =>
-              sub && typeof sub === 'object' && typeof (sub as Record<string, unknown>).id === 'string'
-                ? String((sub as Record<string, unknown>).id).trim()
-                : '',
-            )
-            .filter(Boolean)
-        : []
-    if (subIds.length > 0) {
-      for (const subId of subIds) {
-        ids.add(`${id}:${subId}`)
+    const subKeys = collectGranularSubKeysFromDetails(id, rec.details)
+    if (subKeys.length > 0) {
+      const counts = new Map<string, number>()
+      for (const subKey of subKeys) {
+        const nextCount = (counts.get(subKey) ?? 0) + 1
+        counts.set(subKey, nextCount)
+        ids.add(nextCount === 1 ? `${id}:${subKey}` : `${id}:${subKey}#${nextCount}`)
       }
     } else {
       ids.add(id)
@@ -8613,7 +8760,42 @@ export function extractProjectVerifyFailedCheckIds(stdout: string, stderr = ''):
   return Array.from(ids).sort()
 }
 
-export function isTier1AdoptedProject(workdir: string): boolean {
+function detectTier1FromVerifyOutput(stdout?: string, stderr?: string): boolean {
+  if (!stdout && !stderr) return false
+  const envelope =
+    (stdout ? parseCliJsonEnvelopeSafe(stdout) : null) ??
+    (stderr ? parseCliJsonEnvelopeSafe(stderr) : null)
+  if (!envelope || typeof envelope.data !== 'object' || envelope.data === null) {
+    return false
+  }
+  const data = envelope.data as Record<string, unknown>
+  if (
+    data.adoption_tier === 'tier1' ||
+    data.adoptionTier === 'tier1' ||
+    data.template === 'adopted' ||
+    data.template === 'adopted-tier1'
+  ) {
+    return true
+  }
+  const checks = Array.isArray(data.checks) ? data.checks : []
+  for (const c of checks) {
+    if (!c || typeof c !== 'object') continue
+    const details = (c as Record<string, unknown>).details
+    if (details && typeof details === 'object' && !Array.isArray(details)) {
+      const d = details as Record<string, unknown>
+      if (d.adoption_tier === 'tier1' || d.adoptionTier === 'tier1') {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+export function isTier1AdoptedProject(
+  workdir: string,
+  verifyStdout?: string,
+  verifyStderr?: string,
+): boolean {
   const lockPath = join(workdir, 'aisaas.lock')
   if (existsSync(lockPath)) {
     try {
@@ -8633,22 +8815,33 @@ export function isTier1AdoptedProject(workdir: string): boolean {
   if (existsSync(profilePath)) {
     try {
       const parsed = parseYaml(readFileSync(profilePath, 'utf8')) as Record<string, unknown> | null
-      if (parsed?.adoption_tier === 'tier1') return true
+      if (
+        parsed?.adoption_tier === 'tier1' ||
+        parsed?.template === 'adopted-tier1' ||
+        parsed?.template === 'adopted'
+      ) {
+        return true
+      }
     } catch {
       // ignore
     }
   }
-  for (const cfgName of ['aisaas.config.ts', 'aisaas.config.mjs', 'aisaas.config.js']) {
+  for (const cfgName of ['aisaas.config.ts', 'aisaas.config.mjs', 'aisaas.config.js', 'aisaas.config.json']) {
     const cfgPath = join(workdir, cfgName)
     if (!existsSync(cfgPath)) continue
     try {
       const raw = readFileSync(cfgPath, 'utf8')
-      if (/\badoptionTier\s*:\s*['"]tier1['"]/.test(raw)) return true
+      if (
+        /["']?adoption(?:Tier|_tier)["']?\s*:\s*['"]tier1['"]/.test(raw) ||
+        /["']?template["']?\s*:\s*['"]adopted(?:-tier1)?['"]/.test(raw)
+      ) {
+        return true
+      }
     } catch {
       // ignore
     }
   }
-  return false
+  return detectTier1FromVerifyOutput(verifyStdout, verifyStderr)
 }
 
 export type ProjectVerifyExecFn = (cwd: string) => Promise<HostVerifyResult>
@@ -8674,6 +8867,50 @@ async function evaluateProjectVerifyDiffScopedRegression(params: {
   const headFailedIds = extractProjectVerifyFailedCheckIds(headResult.stdout, headResult.stderr)
   if (headFailedIds.length === 0) {
     return headResult
+  }
+
+  const isHeadTier1 = isTier1AdoptedProject(workdir, headResult.stdout, headResult.stderr)
+
+  // Hard invariant: security/policy critical checks are NEVER baseline-exempted regardless of
+  // top-level error_code (even when combined with other legacy failures under APP_VERIFY_FAILED).
+  const neverExemptFailedIds = findNeverBaselineExemptFailedIds(headFailedIds)
+  if (neverExemptFailedIds.length > 0) {
+    const note = `never_baseline_exempt: hard-blocking project verify failure(s) cannot be baseline-exempted: ${neverExemptFailedIds.join(', ')}`
+    return {
+      ...headResult,
+      stderr: [note, headResult.stderr].filter(Boolean).join('\n'),
+      diff_scoped_regression: {
+        enabled: false,
+        adoption_tier: isHeadTier1 ? 'tier1' : null,
+        base_ref: baseCommit || '',
+        base_commit: baseCommit || '',
+        head_failed_ids: headFailedIds,
+        base_failed_ids: [],
+        new_failed_ids: neverExemptFailedIds,
+        resolved_failed_ids: [],
+        never_exempt_failed_ids: neverExemptFailedIds,
+        skipped_reason: 'never_baseline_exempt',
+      },
+    }
+  }
+
+  // Only Tier-1 adopted legacy repositories may use diff-scoped baseline downgrade;
+  // standard full-stack projects must stay strictly green.
+  if (!isHeadTier1) {
+    return {
+      ...headResult,
+      diff_scoped_regression: {
+        enabled: false,
+        adoption_tier: null,
+        base_ref: baseCommit || '',
+        base_commit: baseCommit || '',
+        head_failed_ids: headFailedIds,
+        base_failed_ids: [],
+        new_failed_ids: headFailedIds,
+        resolved_failed_ids: [],
+        skipped_reason: 'non_tier1_project',
+      },
+    }
   }
 
   const headShaRes = await runGitCommand(['-C', workdir, 'rev-parse', '--verify', 'HEAD^{commit}'], {
@@ -8747,6 +8984,25 @@ async function evaluateProjectVerifyDiffScopedRegression(params: {
       return headResult
     }
 
+    // Prevent a PR from forging adoption_tier: 'tier1' on a non-tier1 baseline repo to bypass gates
+    const isBaseTier1 = isTier1AdoptedProject(baseWorktreeDir, baseResult.stdout, baseResult.stderr)
+    if (!isBaseTier1) {
+      return {
+        ...headResult,
+        diff_scoped_regression: {
+          enabled: false,
+          adoption_tier: null,
+          base_ref: baseRefUsed,
+          base_commit: baseSha,
+          head_failed_ids: headFailedIds,
+          base_failed_ids: [],
+          new_failed_ids: headFailedIds,
+          resolved_failed_ids: [],
+          skipped_reason: 'non_tier1_baseline',
+        },
+      }
+    }
+
     const baseFailedIds = baseResult.ok
       ? []
       : extractProjectVerifyFailedCheckIds(baseResult.stdout, baseResult.stderr)
@@ -8754,11 +9010,10 @@ async function evaluateProjectVerifyDiffScopedRegression(params: {
     const headFailedSet = new Set(headFailedIds)
     const newFailedIds = headFailedIds.filter((id) => !baseFailedSet.has(id))
     const resolvedFailedIds = baseFailedIds.filter((id) => !headFailedSet.has(id))
-    const isTier1 = isTier1AdoptedProject(workdir)
 
     const diffMeta: HostVerifyDiffScopedRegression = {
       enabled: true,
-      adoption_tier: isTier1 ? 'tier1' : null,
+      adoption_tier: 'tier1',
       base_ref: baseRefUsed,
       base_commit: baseSha,
       head_failed_ids: headFailedIds,

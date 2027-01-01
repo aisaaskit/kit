@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   DEFAULT_WORKTREE_BASE_DIR,
+  NEVER_BASELINE_EXEMPT_CHECK_IDS,
   extractProjectVerifyFailedCheckIds,
   isTier1AdoptedProject,
   runHostDeterministicVerification,
@@ -209,7 +210,12 @@ describe('TK-a8ed44522f57: Host Independent Verifier diff-scoped baseline regres
         return makeVerifyEnvelope([
           { id: 'security.no_untrusted_xff' },
           { id: 'sdk.local_version_drift' },
-          { id: 'security.no_cf_redirect_error' },
+          {
+            id: 'wrangler.prod_hygiene',
+            details: {
+              findings: [{ file: 'wrangler.jsonc', scope: 'top-level' }],
+            },
+          },
         ])
       },
     })
@@ -217,9 +223,11 @@ describe('TK-a8ed44522f57: Host Independent Verifier diff-scoped baseline regres
     expect(res.ok).toBe(false)
     expect(res.exit_code).toBe(7)
     expect(res.baseline_verify_warnings).toBeUndefined()
-    expect(res.diff_scoped_regression?.new_failed_ids).toEqual(['security.no_cf_redirect_error'])
+    expect(res.diff_scoped_regression?.new_failed_ids).toEqual([
+      'wrangler.prod_hygiene:wrangler.jsonc:top-level',
+    ])
     expect(res.stderr).toContain('diff_scoped_regression')
-    expect(res.stderr).toContain('security.no_cf_redirect_error')
+    expect(res.stderr).toContain('wrangler.prod_hygiene:wrangler.jsonc:top-level')
 
     const worktrees = gitSync(repoDir, ['worktree', 'list', '--porcelain'])
     expect(worktrees.split('\n').filter((l) => l.startsWith('worktree '))).toHaveLength(1)
@@ -262,8 +270,8 @@ describe('TK-a8ed44522f57: Host Independent Verifier diff-scoped baseline regres
     expect(res.diff_scoped_regression?.new_failed_ids).toEqual(['seo.geo_guards:seo.h1_single'])
   })
 
-  it('STRICTLY BLOCKS when baseline was clean (0 failures) and HEAD fails', async () => {
-    const { repoDir, baseCommit } = createTier1Repo({ tier1: false })
+  it('STRICTLY BLOCKS when Tier-1 baseline was clean (0 failures) and HEAD fails', async () => {
+    const { repoDir, baseCommit } = createTier1Repo({ tier1: true })
     writeFileSync(join(repoDir, 'state.json'), JSON.stringify({ state: 'head-broken' }), 'utf8')
     gitSync(repoDir, ['add', 'state.json'])
     gitSync(repoDir, ['commit', '-m', 'feat: breaks clean repo'])
@@ -272,7 +280,7 @@ describe('TK-a8ed44522f57: Host Independent Verifier diff-scoped baseline regres
     const res = await runHostDeterministicVerification({
       workdir: repoDir,
       ticketId: 'TK-diff-clean-base',
-      projectId: 'std-site',
+      projectId: 'anglecue',
       baseCommit,
       headCommit,
       projectVerifyExec: async (cwd) => {
@@ -330,6 +338,197 @@ describe('TK-a8ed44522f57: Host Independent Verifier diff-scoped baseline regres
     expect(res.ok).toBe(false)
     expect(res.exit_code).toBe(7)
     expect(res.error_code).toBe('SDK_VERSION_BELOW_MIN_REQUIRED')
+    expect(calls).toBe(1)
+  })
+
+  it('STRICTLY BLOCKS (host_verify_failed) when base has legacy XFF in worker/util.js and HEAD introduces XFF in new file worker/billing.js (finding-level signature)', async () => {
+    const { repoDir, baseCommit } = createTier1Repo({ tier1: true })
+    writeFileSync(join(repoDir, 'state.json'), JSON.stringify({ state: 'head-new-xff-file' }), 'utf8')
+    gitSync(repoDir, ['add', 'state.json'])
+    gitSync(repoDir, ['commit', '-m', 'feat: adds billing endpoint with raw xff'])
+    const headCommit = gitSync(repoDir, ['rev-parse', 'HEAD'])
+
+    const res = await runHostDeterministicVerification({
+      workdir: repoDir,
+      ticketId: 'TK-diff-xff-new-file',
+      projectId: 'anglecue',
+      baseCommit,
+      headCommit,
+      projectVerifyExec: async (cwd) => {
+        const state = JSON.parse(readFileSync(join(cwd, 'state.json'), 'utf8')) as { state: string }
+        if (state.state === 'baseline') {
+          return makeVerifyEnvelope([
+            {
+              id: 'security.no_untrusted_xff',
+              details: {
+                violations: [
+                  { file: 'worker/util.js', line: 12, snippet: "req.headers.get('x-forwarded-for')" },
+                ],
+              },
+            },
+          ])
+        }
+        return makeVerifyEnvelope([
+          {
+            id: 'security.no_untrusted_xff',
+            details: {
+              violations: [
+                // Line number shifted in existing file (should not churn), plus NEW file violation
+                { file: 'worker/util.js', line: 28, snippet: "req.headers.get('x-forwarded-for')" },
+                { file: 'worker/billing.js', line: 9, snippet: "req.headers.get('x-forwarded-for')" },
+              ],
+            },
+          },
+        ])
+      },
+    })
+
+    expect(res.ok).toBe(false)
+    expect(res.exit_code).toBe(7)
+    expect(res.baseline_verify_warnings).toBeUndefined()
+    expect(res.diff_scoped_regression?.base_failed_ids).toEqual([
+      'security.no_untrusted_xff:worker/util.js',
+    ])
+    expect(res.diff_scoped_regression?.head_failed_ids).toEqual([
+      'security.no_untrusted_xff:worker/billing.js',
+      'security.no_untrusted_xff:worker/util.js',
+    ])
+    expect(res.diff_scoped_regression?.new_failed_ids).toEqual([
+      'security.no_untrusted_xff:worker/billing.js',
+    ])
+    expect(res.stderr).toContain('security.no_untrusted_xff:worker/billing.js')
+
+    // Also verifies same-file count increase (#2) and multi-finding checks (sdk.wiring_audit / wrangler.prod_hygiene)
+    const multiFindingEnv = makeVerifyEnvelope([
+      {
+        id: 'security.no_untrusted_xff',
+        details: {
+          violations: [
+            { file: './worker/util.js', line: 10 },
+            { file: 'worker\\util.js', line: 45 },
+          ],
+        },
+      },
+      {
+        id: 'sdk.wiring_audit',
+        details: {
+          shadowed_primitives: [{ file: 'server/auth.ts', symbol: 'verifySession' }],
+          dead_sdk_wrappers: [{ file: 'server/kit.ts' }],
+        },
+      },
+    ])
+    expect(extractProjectVerifyFailedCheckIds(multiFindingEnv.stdout)).toEqual([
+      'sdk.wiring_audit:dead_wrapper:server/kit.ts',
+      'sdk.wiring_audit:shadowed:server/auth.ts:verifySession',
+      'security.no_untrusted_xff:worker/util.js',
+      'security.no_untrusted_xff:worker/util.js#2',
+    ])
+  })
+
+  it('NEVER baseline-exempts sdk.version_policy, env.isolation, or security.no_cf_redirect_error even when combined with legacy failures under APP_VERIFY_FAILED', async () => {
+    expect(NEVER_BASELINE_EXEMPT_CHECK_IDS.has('sdk.version_policy')).toBe(true)
+    expect(NEVER_BASELINE_EXEMPT_CHECK_IDS.has('env.isolation')).toBe(true)
+    expect(NEVER_BASELINE_EXEMPT_CHECK_IDS.has('security.no_cf_redirect_error')).toBe(true)
+
+    const criticalCases: Array<{
+      id: string
+      details?: unknown
+      expectedPrefix: string
+    }> = [
+      {
+        id: 'sdk.version_policy',
+        details: { violations: ['@aisaaskit/kit@0.5.0 below min_required 0.7.0'] },
+        expectedPrefix: 'sdk.version_policy:',
+      },
+      {
+        id: 'env.isolation',
+        details: [{ file: 'wrangler.jsonc', code: 'SECRET_LEAK', message: 'secret in vars' }],
+        expectedPrefix: 'env.isolation:',
+      },
+      {
+        id: 'security.no_cf_redirect_error',
+        details: { violations: [{ file: 'worker/fetch.ts', line: 42 }] },
+        expectedPrefix: 'security.no_cf_redirect_error:worker/fetch.ts',
+      },
+    ]
+
+    for (const tc of criticalCases) {
+      const { repoDir, baseCommit } = createTier1Repo({ tier1: true })
+      writeFileSync(join(repoDir, 'state.json'), JSON.stringify({ state: `head-${tc.id}` }), 'utf8')
+      gitSync(repoDir, ['add', 'state.json'])
+      gitSync(repoDir, ['commit', '-m', `chore: combined failure ${tc.id}`])
+      const headCommit = gitSync(repoDir, ['rev-parse', 'HEAD'])
+
+      let calls = 0
+      const res = await runHostDeterministicVerification({
+        workdir: repoDir,
+        ticketId: `TK-never-exempt-${tc.id}`,
+        projectId: 'anglecue',
+        baseCommit,
+        headCommit,
+        projectVerifyExec: async () => {
+          calls += 1
+          // Combined failure produces top-level error.code === 'APP_VERIFY_FAILED'
+          return makeVerifyEnvelope([
+            {
+              id: 'security.no_untrusted_xff',
+              details: { violations: [{ file: 'worker/util.js', line: 5 }] },
+            },
+            { id: tc.id, ...(tc.details !== undefined ? { details: tc.details } : {}) },
+          ])
+        },
+      })
+
+      expect(res.ok).toBe(false)
+      expect(res.exit_code).toBe(7)
+      expect(res.error_code).toBe('APP_VERIFY_FAILED')
+      expect(res.baseline_verify_warnings).toBeUndefined()
+      expect(res.diff_scoped_regression?.enabled).toBe(false)
+      expect(res.diff_scoped_regression?.skipped_reason).toBe('never_baseline_exempt')
+      expect(
+        res.diff_scoped_regression?.never_exempt_failed_ids?.some((id) =>
+          id.startsWith(tc.expectedPrefix),
+        ),
+      ).toBe(true)
+      expect(res.stderr).toContain('never_baseline_exempt')
+      // Short-circuits before creating any baseline worktree
+      expect(calls).toBe(1)
+    }
+  })
+
+  it('STRICTLY BLOCKS non-tier1 standard projects with pre-existing failures without enabling baseline downgrade', async () => {
+    const { repoDir, baseCommit } = createTier1Repo({ tier1: false })
+    writeFileSync(join(repoDir, 'state.json'), JSON.stringify({ state: 'head-std-unchanged' }), 'utf8')
+    gitSync(repoDir, ['add', 'state.json'])
+    gitSync(repoDir, ['commit', '-m', 'chore: unrelated change on standard repo'])
+    const headCommit = gitSync(repoDir, ['rev-parse', 'HEAD'])
+
+    let calls = 0
+    const res = await runHostDeterministicVerification({
+      workdir: repoDir,
+      ticketId: 'TK-non-tier1-strict',
+      projectId: 'std-site',
+      baseCommit,
+      headCommit,
+      projectVerifyExec: async () => {
+        calls += 1
+        // Even if baseline and HEAD have identical pre-existing failures, standard repos must NOT downgrade
+        return makeVerifyEnvelope([
+          {
+            id: 'security.no_untrusted_xff',
+            details: { violations: [{ file: 'server/index.ts', line: 10 }] },
+          },
+        ])
+      },
+    })
+
+    expect(res.ok).toBe(false)
+    expect(res.exit_code).toBe(7)
+    expect(res.baseline_verify_warnings).toBeUndefined()
+    expect(res.diff_scoped_regression?.enabled).toBe(false)
+    expect(res.diff_scoped_regression?.adoption_tier).toBeNull()
+    expect(res.diff_scoped_regression?.skipped_reason).toBe('non_tier1_project')
+    // Must not spawn baseline worktree for non-tier1 standard repos
     expect(calls).toBe(1)
   })
 })
