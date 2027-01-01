@@ -154,11 +154,11 @@ describe('CLI SEO/GEO hard gates (non-FAQ <details>, entity-escaped <title> <= 6
     expect(directRes.passed).toBe(false)
   })
 
-  it('2. enforces raw HTML entity-escaped <title> length <= 60 in both static audit and live HTML smoke', () => {
+  it('2. enforces visible decoded <title> length <= 60 (recording raw_escaped_length for diagnostics) in both static audit and live HTML smoke', () => {
     expect(escapeHtmlTitleEntities('A & B — Free')).toBe('A &amp; B — Free')
     expect(escapeHtmlTitleEntities('A &amp; B &#39;Pro&#39;')).toBe('A &amp; B &#39;Pro&#39;')
 
-    // Decoded length = 58 chars, but `&` -> `&amp;` pushes raw escaped length to 62 (> 60)!
+    // Decoded length = 58 chars (<= 60 visible budget); `&` -> `&amp;` makes raw_escaped = 62, must PASS while preserving diagnostic raw_escaped_length
     const decoded58WithAmp = 'Free Invoice & Receipt Generator for Small Business Owners'
     expect(decoded58WithAmp.length).toBe(58)
     expect(escapeHtmlTitleEntities(decoded58WithAmp).length).toBe(62)
@@ -167,29 +167,36 @@ describe('CLI SEO/GEO hard gates (non-FAQ <details>, entity-escaped <title> <= 6
     scaffoldMinimalAstroProject(staticRoot, { title: decoded58WithAmp })
     const staticReport = auditProjectSeoGeo(staticRoot)
     const staticTitleCheck = staticReport.checks.find((c) => c.id === 'seo.title_budget')
-    expect(staticTitleCheck?.passed).toBe(false)
+    expect(staticTitleCheck?.passed).toBe(true)
     expect(staticTitleCheck?.details?.raw_escaped_length).toBe(62)
     expect(staticTitleCheck?.details?.decoded_length).toBe(58)
 
-    // Live HTML smoke with entity-escaped &amp; pushing raw <title> to 62 chars
+    // Live HTML smoke with entity-escaped &amp; where decoded <= 60 passes and records raw_escaped_length
     const words = Array.from({ length: 70 }, (_, i) => `word${i}`).join(' ')
     const liveReport = auditHtmlDocument(
       `<!doctype html><html><head><title>Free Invoice &amp; Receipt Generator for Small Business Owners</title><link rel="canonical" href="https://example.com/" /></head><body><h1>Invoices</h1><p>${words}</p></body></html>`,
       { url: 'https://example.com/', statusCode: 200 },
     )
     const liveTitleCheck = liveReport.checks.find((c) => c.id === 'smoke.title')
-    expect(liveTitleCheck?.passed).toBe(false)
+    expect(liveTitleCheck?.passed).toBe(true)
     expect(liveTitleCheck?.details?.raw_escaped_length).toBe(62)
     expect(liveTitleCheck?.details?.decoded_length).toBe(58)
 
-    // Within 60 raw escaped chars passes both
-    const okTitle = 'Free Invoice &amp; Receipt Tool — Instant PDF Generator'
-    expect(okTitle.length).toBe(55)
-    const okLive = auditHtmlDocument(
-      `<!doctype html><html><head><title>${okTitle}</title><link rel="canonical" href="https://example.com/" /></head><body><h1>Invoices</h1><p>${words}</p></body></html>`,
+    // Decoded length = 61 chars (> 60 visible budget) MUST fail both static and live checks
+    const decoded61WithAmp = 'Free Invoice & Receipt Generator for Small Business Owners 99'
+    expect(decoded61WithAmp.length).toBe(61)
+    const overStaticRoot = makeTempDir('seo-title-over60-')
+    scaffoldMinimalAstroProject(overStaticRoot, { title: decoded61WithAmp })
+    const overStaticCheck = auditProjectSeoGeo(overStaticRoot).checks.find((c) => c.id === 'seo.title_budget')
+    expect(overStaticCheck?.passed).toBe(false)
+    expect(overStaticCheck?.details?.decoded_length).toBe(61)
+    expect(overStaticCheck?.details?.raw_escaped_length).toBe(65)
+
+    const overLive = auditHtmlDocument(
+      `<!doctype html><html><head><title>Free Invoice &amp; Receipt Generator for Small Business Owners 99</title><link rel="canonical" href="https://example.com/" /></head><body><h1>Invoices</h1><p>${words}</p></body></html>`,
       { url: 'https://example.com/', statusCode: 200 },
     )
-    expect(okLive.checks.find((c) => c.id === 'smoke.title')?.passed).toBe(true)
+    expect(overLive.checks.find((c) => c.id === 'smoke.title')?.passed).toBe(false)
   })
 
   it('3. detects public/llms.txt vs built dist/llms.txt content drift and missing dist/llms.txt', () => {

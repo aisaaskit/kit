@@ -9,6 +9,7 @@ import {
 import { getBooleanFlag, getStringFlag } from '../../core/argv.js'
 import {
   type CommandResult,
+  type NormalizedCheckStatus,
   gateFailedResult,
   okResult,
   withNormalizedCheckStatus,
@@ -687,7 +688,13 @@ export async function handleProjectVerify(ctx: CommandContext): Promise<CommandR
   const inferredEnv = ctx.env ? null : inferTargetEnvForProjectVerify(wranglerInspect, dir)
   const targetEnv = ctx.env ?? inferredEnv!.targetEnv
   const inferredEnvNotice = inferredEnv?.notice ?? null
-  const checks: Array<{ id: string; passed: boolean; message: string; details?: unknown }> = []
+  const checks: Array<{
+    id: string
+    passed: boolean
+    status?: NormalizedCheckStatus
+    message: string
+    details?: unknown
+  }> = []
 
   const detectAdoptionTier = (): 'tier1' | null => {
     const lockFilePath = resolve(dir, 'aisaas.lock')
@@ -971,7 +978,16 @@ export async function handleProjectVerify(ctx: CommandContext): Promise<CommandR
       cap.name === 'billing' && !names.includes('auth') && !configNames.includes('auth')
     const installed = cap.state === 'installed' && inConfig && inProfile
 
-    if (!installed && adoptionTier === 'tier1' && (cap.name === 'analytics' || cap.name === 'seo' || cap.name === 'billing')) {
+    if (
+      !installed &&
+      adoptionTier === 'tier1' &&
+      (cap.name === 'analytics' ||
+        cap.name === 'seo' ||
+        cap.name === 'billing' ||
+        cap.name === 'auth' ||
+        cap.name === 'ai' ||
+        cap.name === 'mcp-server')
+    ) {
       if (cap.name === 'analytics') {
         const tier1Verified = hasTier1SameOriginOr1p || Boolean(resolvedTracking)
         checks.push({
@@ -1023,6 +1039,26 @@ export async function handleProjectVerify(ctx: CommandContext): Promise<CommandR
             adoption_tier: 'tier1',
             tier1_contract_verified: true,
             guest_checkout_mode: isGuestCheckoutBilling,
+          },
+        })
+        continue
+      }
+      if (cap.name === 'auth' || cap.name === 'ai' || cap.name === 'mcp-server') {
+        const msg = `Warning (Tier-1): legacy repository layout skips standard full-stack template path check for '${cap.name}' (adoption_tier: tier1; align standard paths after Wave 2 migration).`
+        tier1VerifyWarnings.push(msg)
+        checks.push({
+          id: 'capability.' + cap.name.replace(/-/g, '_'),
+          passed: true,
+          status: 'warn',
+          message: msg,
+          details: {
+            ...cap,
+            in_config: configNames.includes(cap.name),
+            in_profile: names.includes(cap.name),
+            adoption_tier: 'tier1',
+            downgraded_to_warning: true,
+            advisory: true,
+            wave2_deferred: true,
           },
         })
         continue

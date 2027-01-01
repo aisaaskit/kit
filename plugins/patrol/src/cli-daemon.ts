@@ -7187,6 +7187,17 @@ export function evaluateScopedRepairEvidenceGate(params: {
   return { verified: true }
 }
 
+export interface HostVerifyDiffScopedRegression {
+  enabled: boolean
+  adoption_tier: 'tier1' | null
+  base_ref: string
+  base_commit: string
+  head_failed_ids: string[]
+  base_failed_ids: string[]
+  new_failed_ids: string[]
+  resolved_failed_ids: string[]
+}
+
 export interface HostVerifyResult {
   ok: boolean
   exit_code: number
@@ -7195,6 +7206,8 @@ export interface HostVerifyResult {
   stderr: string
   infra_blocked?: boolean
   error_code?: string
+  baseline_verify_warnings?: string[]
+  diff_scoped_regression?: HostVerifyDiffScopedRegression
 }
 
 export type HostVerifyRunner = (params: {
@@ -8564,6 +8577,252 @@ function normalizeHostVerifyResult(res: HostVerifyResult): HostVerifyResult {
   return errorCode && errorCode !== res.error_code ? { ...res, error_code: errorCode } : res
 }
 
+export function extractProjectVerifyFailedCheckIds(stdout: string, stderr = ''): string[] {
+  const envelope = parseCliJsonEnvelopeSafe(stdout) ?? parseCliJsonEnvelopeSafe(stderr)
+  if (!envelope || typeof envelope.data !== 'object' || envelope.data === null) {
+    return []
+  }
+  const data = envelope.data as Record<string, unknown>
+  const checks = Array.isArray(data.checks) ? data.checks : []
+  const ids = new Set<string>()
+  for (const c of checks) {
+    if (!c || typeof c !== 'object') continue
+    const rec = c as Record<string, unknown>
+    const id = typeof rec.id === 'string' ? rec.id.trim() : ''
+    if (!id) continue
+    const failed = rec.passed === false || rec.status === 'fail'
+    if (!failed) continue
+    const subIds =
+      id === 'seo.geo_guards' && Array.isArray(rec.details)
+        ? rec.details
+            .map((sub) =>
+              sub && typeof sub === 'object' && typeof (sub as Record<string, unknown>).id === 'string'
+                ? String((sub as Record<string, unknown>).id).trim()
+                : '',
+            )
+            .filter(Boolean)
+        : []
+    if (subIds.length > 0) {
+      for (const subId of subIds) {
+        ids.add(`${id}:${subId}`)
+      }
+    } else {
+      ids.add(id)
+    }
+  }
+  return Array.from(ids).sort()
+}
+
+export function isTier1AdoptedProject(workdir: string): boolean {
+  const lockPath = join(workdir, 'aisaas.lock')
+  if (existsSync(lockPath)) {
+    try {
+      const parsed = parseYaml(readFileSync(lockPath, 'utf8')) as Record<string, unknown> | null
+      if (
+        parsed?.adoption_tier === 'tier1' ||
+        parsed?.template === 'adopted-tier1' ||
+        parsed?.template === 'adopted'
+      ) {
+        return true
+      }
+    } catch {
+      // ignore
+    }
+  }
+  const profilePath = join(workdir, '.aisaas', 'profile.yaml')
+  if (existsSync(profilePath)) {
+    try {
+      const parsed = parseYaml(readFileSync(profilePath, 'utf8')) as Record<string, unknown> | null
+      if (parsed?.adoption_tier === 'tier1') return true
+    } catch {
+      // ignore
+    }
+  }
+  for (const cfgName of ['aisaas.config.ts', 'aisaas.config.mjs', 'aisaas.config.js']) {
+    const cfgPath = join(workdir, cfgName)
+    if (!existsSync(cfgPath)) continue
+    try {
+      const raw = readFileSync(cfgPath, 'utf8')
+      if (/\badoptionTier\s*:\s*['"]tier1['"]/.test(raw)) return true
+    } catch {
+      // ignore
+    }
+  }
+  return false
+}
+
+export type ProjectVerifyExecFn = (cwd: string) => Promise<HostVerifyResult>
+
+async function evaluateProjectVerifyDiffScopedRegression(params: {
+  workdir: string
+  mainRepoPath?: string
+  baseCommit: string
+  headResult: HostVerifyResult
+  runVerifyAtDir: ProjectVerifyExecFn
+}): Promise<HostVerifyResult> {
+  const { workdir, mainRepoPath, baseCommit, headResult, runVerifyAtDir } = params
+  if (
+    headResult.ok ||
+    headResult.infra_blocked ||
+    headResult.error_code === 'CLI_VERSION_BLOCKED' ||
+    headResult.error_code === 'SDK_VERSION_BELOW_MIN_REQUIRED' ||
+    (headResult.exit_code !== 7 && headResult.error_code !== 'APP_VERIFY_FAILED')
+  ) {
+    return headResult
+  }
+
+  const headFailedIds = extractProjectVerifyFailedCheckIds(headResult.stdout, headResult.stderr)
+  if (headFailedIds.length === 0) {
+    return headResult
+  }
+
+  const headShaRes = await runGitCommand(['-C', workdir, 'rev-parse', '--verify', 'HEAD^{commit}'], {
+    timeoutMs: 10_000,
+  })
+  const headSha = headShaRes.ok ? headShaRes.stdout.trim() : ''
+  if (!headSha) {
+    return headResult
+  }
+
+  const baseCandidates = [
+    ...(baseCommit && baseCommit !== 'unknown' ? [baseCommit.trim()] : []),
+    'origin/main',
+  ].filter(Boolean)
+  let baseRefUsed = ''
+  let baseSha = ''
+  for (const candidate of baseCandidates) {
+    const res = await runGitCommand(['-C', workdir, 'rev-parse', '--verify', `${candidate}^{commit}`], {
+      timeoutMs: 10_000,
+    })
+    if (res.ok && res.stdout.trim()) {
+      baseRefUsed = candidate
+      baseSha = res.stdout.trim()
+      break
+    }
+  }
+  if (!baseSha || baseSha === headSha) {
+    return headResult
+  }
+
+  const tmpParent = mkdtempSync(join(DEFAULT_WORKTREE_BASE_DIR, 'wt-verify-base-'))
+  const baseWorktreeDir = join(tmpParent, 'repo')
+  let worktreeAdded = false
+  let createdNodeModulesSymlink = false
+
+  try {
+    const addRes = await runGitCommand(
+      ['-C', workdir, 'worktree', 'add', '--detach', baseWorktreeDir, baseSha],
+      { timeoutMs: 30_000 },
+    )
+    if (!addRes.ok || !existsSync(baseWorktreeDir)) {
+      return headResult
+    }
+    worktreeAdded = true
+
+    const baseNodeModules = join(baseWorktreeDir, 'node_modules')
+    if (!existsSync(baseNodeModules)) {
+      const sourceNodeModulesCandidates = [
+        join(workdir, 'node_modules'),
+        ...(mainRepoPath ? [join(mainRepoPath, 'node_modules')] : []),
+      ]
+      for (const candidateNm of sourceNodeModulesCandidates) {
+        if (!existsSync(candidateNm)) continue
+        try {
+          const realNm = realpathSync(candidateNm)
+          symlinkSync(realNm, baseNodeModules, 'dir')
+          createdNodeModulesSymlink = true
+          break
+        } catch {
+          // best effort
+        }
+      }
+    }
+
+    const baseResult = normalizeHostVerifyResult(await runVerifyAtDir(baseWorktreeDir))
+    if (
+      baseResult.infra_blocked ||
+      baseResult.error_code === 'CLI_VERSION_BLOCKED' ||
+      (!baseResult.ok && baseResult.exit_code !== 7 && baseResult.error_code !== 'APP_VERIFY_FAILED')
+    ) {
+      return headResult
+    }
+
+    const baseFailedIds = baseResult.ok
+      ? []
+      : extractProjectVerifyFailedCheckIds(baseResult.stdout, baseResult.stderr)
+    const baseFailedSet = new Set(baseFailedIds)
+    const headFailedSet = new Set(headFailedIds)
+    const newFailedIds = headFailedIds.filter((id) => !baseFailedSet.has(id))
+    const resolvedFailedIds = baseFailedIds.filter((id) => !headFailedSet.has(id))
+    const isTier1 = isTier1AdoptedProject(workdir)
+
+    const diffMeta: HostVerifyDiffScopedRegression = {
+      enabled: true,
+      adoption_tier: isTier1 ? 'tier1' : null,
+      base_ref: baseRefUsed,
+      base_commit: baseSha,
+      head_failed_ids: headFailedIds,
+      base_failed_ids: baseFailedIds,
+      new_failed_ids: newFailedIds,
+      resolved_failed_ids: resolvedFailedIds,
+    }
+
+    if (newFailedIds.length === 0 && baseFailedIds.length > 0) {
+      const baselineWarnings = headFailedIds.map(
+        (id) =>
+          `baseline_verify_warning (${baseRefUsed.slice(0, 12)}): pre-existing project verify failure '${id}' unchanged by this ticket`,
+      )
+      return {
+        ok: true,
+        exit_code: 0,
+        command: headResult.command,
+        stdout: headResult.stdout,
+        stderr: headResult.stderr,
+        baseline_verify_warnings: baselineWarnings,
+        diff_scoped_regression: diffMeta,
+      }
+    }
+
+    const regressionNote =
+      newFailedIds.length > 0
+        ? `diff_scoped_regression: new project verify failure(s) introduced vs ${baseRefUsed.slice(0, 12)}: ${newFailedIds.join(', ')}`
+        : ''
+    return {
+      ...headResult,
+      stderr: regressionNote
+        ? [regressionNote, headResult.stderr].filter(Boolean).join('\n')
+        : headResult.stderr,
+      diff_scoped_regression: diffMeta,
+    }
+  } finally {
+    if (createdNodeModulesSymlink) {
+      try {
+        const nmPath = join(baseWorktreeDir, 'node_modules')
+        if (lstatSync(nmPath).isSymbolicLink()) {
+          unlinkSync(nmPath)
+        }
+      } catch {
+        // best effort
+      }
+    }
+    if (worktreeAdded) {
+      await runGitCommand(['-C', workdir, 'worktree', 'remove', '--force', baseWorktreeDir], {
+        timeoutMs: 15_000,
+      }).catch(() => {})
+    }
+    try {
+      rmSync(tmpParent, { recursive: true, force: true })
+    } catch {
+      // best effort
+    }
+    if (worktreeAdded) {
+      await runGitCommand(['-C', workdir, 'worktree', 'prune'], { timeoutMs: 10_000 }).catch(
+        () => {},
+      )
+    }
+  }
+}
+
 export async function runHostDeterministicVerification(params: {
   workdir?: string
   mainRepoPath?: string
@@ -8573,6 +8832,7 @@ export async function runHostDeterministicVerification(params: {
   headCommit: string
   modifiedPaths?: string[]
   customRunner?: HostVerifyRunner
+  projectVerifyExec?: ProjectVerifyExecFn
   signal?: AbortSignal
 }): Promise<HostVerifyResult> {
   throwIfLeaseSignalAborted(params.signal)
@@ -8618,34 +8878,52 @@ export async function runHostDeterministicVerification(params: {
     existsSync(join(workdir, 'aisaas.config.js')) ||
     existsSync(join(workdir, 'aisaas.config.json'))
   if (hasAisaasConfig) {
-    const resolvedCli = resolveAisaasCommand()
+    const resolvedCli = params.projectVerifyExec
+      ? { cmd: 'aisaaskit', prefixArgs: [] as string[], available: true }
+      : resolveAisaasCommand()
     if (resolvedCli.available) {
       const cmdArgs = [...resolvedCli.prefixArgs, 'project', 'verify', '--json']
       const display = 'aisaaskit project verify --json'
-      try {
-        const res = await execFileAsync(resolvedCli.cmd, cmdArgs, {
-          cwd: workdir,
-          timeout: 120_000,
-          maxBuffer: 4 * 1024 * 1024,
-          env: isolatedVerifyEnv,
-        })
-        return {
-          ok: true,
-          exit_code: 0,
-          command: display,
-          stdout: res.stdout.trim(),
-          stderr: res.stderr.trim(),
-        }
-      } catch (err) {
-        const e = err as { code?: number; stdout?: string; stderr?: string; message?: string }
-        return normalizeHostVerifyResult({
-          ok: false,
-          exit_code: typeof e.code === 'number' ? e.code : 1,
-          command: display,
-          stdout: (e.stdout ?? '').trim(),
-          stderr: (e.stderr ?? e.message ?? String(err)).trim(),
-        })
+      const runVerifyAtDir: ProjectVerifyExecFn = params.projectVerifyExec
+        ? params.projectVerifyExec
+        : async (targetCwd: string) => {
+            try {
+              const res = await execFileAsync(resolvedCli.cmd, cmdArgs, {
+                cwd: targetCwd,
+                timeout: 120_000,
+                maxBuffer: 4 * 1024 * 1024,
+                env: isolatedVerifyEnv,
+              })
+              return {
+                ok: true,
+                exit_code: 0,
+                command: display,
+                stdout: res.stdout.trim(),
+                stderr: res.stderr.trim(),
+              }
+            } catch (err) {
+              const e = err as { code?: number; stdout?: string; stderr?: string; message?: string }
+              return normalizeHostVerifyResult({
+                ok: false,
+                exit_code: typeof e.code === 'number' ? e.code : 1,
+                command: display,
+                stdout: (e.stdout ?? '').trim(),
+                stderr: (e.stderr ?? e.message ?? String(err)).trim(),
+              })
+            }
+          }
+
+      const headVerifyRes = normalizeHostVerifyResult(await runVerifyAtDir(workdir))
+      if (headVerifyRes.ok) {
+        return headVerifyRes
       }
+      return evaluateProjectVerifyDiffScopedRegression({
+        workdir,
+        mainRepoPath: params.mainRepoPath,
+        baseCommit: params.baseCommit,
+        headResult: headVerifyRes,
+        runVerifyAtDir,
+      })
     }
   }
 
@@ -13370,6 +13648,9 @@ async function processActionItem(ctx: {
           ...(workerVersionIds.length > 0 ? { worker_version_ids: workerVersionIds } : {}),
           ...(worktreeCleanup.recoveryBranch ? { recovery_branch: worktreeCleanup.recoveryBranch } : {}),
           ...(finalReconcileResult ? { reconcile_state: finalReconcileResult.state } : {}),
+          ...(finalHostVerifyResult?.baseline_verify_warnings?.length
+            ? { baseline_verify_warnings: finalHostVerifyResult.baseline_verify_warnings }
+            : {}),
         },
       })
 
@@ -15942,6 +16223,9 @@ async function processStandaloneTicket(ctx: {
           ...(workerVersionIds.length > 0 ? { worker_version_ids: workerVersionIds } : {}),
           ...(worktreeCleanup.recoveryBranch ? { recovery_branch: worktreeCleanup.recoveryBranch } : {}),
           ...(finalReconcileResult ? { reconcile_state: finalReconcileResult.state } : {}),
+          ...(finalHostVerifyResult?.baseline_verify_warnings?.length
+            ? { baseline_verify_warnings: finalHostVerifyResult.baseline_verify_warnings }
+            : {}),
         },
       })
 

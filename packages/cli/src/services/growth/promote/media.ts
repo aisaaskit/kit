@@ -8,6 +8,7 @@ import { CliExecutionError, okResult, type CommandResult } from '../../../core/e
 import type { CommandContext } from '../../../core/registry.js'
 import { assertSafePublicHttpUrl } from '../../discover/shared.js'
 import { resolveFallbackChromiumPath } from '../../project/business-journey.js'
+import { loadPlaywrightModule } from '../../project/qa/walkthrough-browser.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -544,19 +545,10 @@ export interface ExecutePromoteMediaDeps {
 }
 
 async function tryLoadPlaywrightChromium(): Promise<PromoteMediaPlaywrightChromiumLike | null> {
-  for (const modName of ['playwright-core', 'playwright'] as const) {
-    try {
-      const mod = (await import(modName)) as {
-        chromium?: { launch: (opts?: Record<string, unknown>) => Promise<unknown> }
-        default?: { chromium?: { launch: (opts?: Record<string, unknown>) => Promise<unknown> } }
-      }
-      const chromium = mod.chromium ?? mod.default?.chromium
-      if (chromium && typeof chromium.launch === 'function') {
-        return chromium as PromoteMediaPlaywrightChromiumLike
-      }
-    } catch {
-      // module not installed
-    }
+  const loaded = await loadPlaywrightModule(undefined, process.cwd())
+  const chromium = loaded?.mod?.chromium
+  if (chromium && typeof chromium.launch === 'function') {
+    return chromium as unknown as PromoteMediaPlaywrightChromiumLike
   }
   return null
 }

@@ -16,6 +16,7 @@ import {
   type MediaLeakScanResult,
 } from '../growth/promote/media.js'
 import { resolveFallbackChromiumPath } from '../project/business-journey.js'
+import { loadPlaywrightModule } from '../project/qa/walkthrough-browser.js'
 import {
   assertSafePublicHttpUrl,
   decodeHtmlEntities,
@@ -796,19 +797,10 @@ export async function verifyPreheatHtmlAndAssets(
 }
 
 async function tryLoadPlaywrightChromium(): Promise<PreheatPlaywrightChromiumLike | null> {
-  for (const modName of ['playwright-core', 'playwright'] as const) {
-    try {
-      const mod = (await import(modName)) as {
-        chromium?: { launch: (opts?: Record<string, unknown>) => Promise<unknown> }
-        default?: { chromium?: { launch: (opts?: Record<string, unknown>) => Promise<unknown> } }
-      }
-      const chromium = mod.chromium ?? mod.default?.chromium
-      if (chromium && typeof chromium.launch === 'function') {
-        return chromium as PreheatPlaywrightChromiumLike
-      }
-    } catch {
-      // module unavailable
-    }
+  const loaded = await loadPlaywrightModule(undefined, process.cwd())
+  const chromium = loaded?.mod?.chromium
+  if (chromium && typeof chromium.launch === 'function') {
+    return chromium as unknown as PreheatPlaywrightChromiumLike
   }
   return null
 }

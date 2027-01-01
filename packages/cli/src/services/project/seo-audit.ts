@@ -622,7 +622,7 @@ function stripTagsToSingleLine(raw: string): string {
 /**
  * Escapes raw HTML title characters (`&`, `<`, `>`, `"`, `'`) into HTML entities
  * without double-escaping already-valid entities (e.g. `&amp;`, `&#39;`, `&#x27;`),
- * so static `<title>` checks enforce the exact rendered raw HTML byte/character budget (`<= 60`).
+ * for diagnostic `raw_escaped_length` reporting alongside the visible decoded budget (`<= 60`).
  */
 export function escapeHtmlTitleEntities(raw: string): string {
   return raw
@@ -1472,19 +1472,18 @@ function tryAuditWorkerSsrSeoGeo(root: string, auditDirs?: ResolvedStaticAuditDi
   if (rawHtmlTitle.length > 0 && !isSsrPlaceholderValue(rawHtmlTitle)) {
     const escapedHtmlTitle = escapeHtmlTitleEntities(rawHtmlTitle)
     const decodedHtmlTitle = decodeHtmlEntities(rawHtmlTitle)
-    const titleValid = escapedHtmlTitle.length <= 60 && decodedHtmlTitle.length <= 60
+    const titleValid = decodedHtmlTitle.length > 0 && decodedHtmlTitle.length <= 60
     checks.push({
       id: 'seo.title_budget',
       passed: titleValid,
       severity: 'error',
       message: titleValid
-        ? `Title "${rawHtmlTitle}" is within 60-character budget (raw_escaped=${escapedHtmlTitle.length}, decoded=${decodedHtmlTitle.length}).`
-        : decodedHtmlTitle.length <= 60
-          ? `Raw HTML entity-escaped <title> exceeds 60-character budget (raw_escaped=${escapedHtmlTitle.length}, decoded=${decodedHtmlTitle.length}): "${escapedHtmlTitle}".`
-          : `Title exceeds 60-character budget (raw_escaped=${escapedHtmlTitle.length}, decoded=${decodedHtmlTitle.length}).`,
+        ? `Title "${decodedHtmlTitle}" is within 60-character visible budget (decoded=${decodedHtmlTitle.length}, raw_escaped=${escapedHtmlTitle.length}).`
+        : `Title exceeds 60-character visible budget (decoded=${decodedHtmlTitle.length}, raw_escaped=${escapedHtmlTitle.length}).`,
       details: {
         title: rawHtmlTitle,
-        length: escapedHtmlTitle.length,
+        decoded_title: decodedHtmlTitle,
+        length: decodedHtmlTitle.length,
         raw_escaped_length: escapedHtmlTitle.length,
         decoded_length: decodedHtmlTitle.length,
         max: 60,
@@ -1501,19 +1500,18 @@ function tryAuditWorkerSsrSeoGeo(root: string, auditDirs?: ResolvedStaticAuditDi
     if (ssrTitle.length > 0) {
       const escapedSsrTitle = escapeHtmlTitleEntities(ssrTitle)
       const decodedSsrTitle = decodeHtmlEntities(ssrTitle)
-      const titleValid = escapedSsrTitle.length <= 60 && decodedSsrTitle.length <= 60
+      const titleValid = decodedSsrTitle.length > 0 && decodedSsrTitle.length <= 60
       checks.push({
         id: 'seo.title_budget',
         passed: titleValid,
         severity: 'error',
         message: titleValid
-          ? `SSR title "${ssrTitle}" is within 60-character budget (raw_escaped=${escapedSsrTitle.length}, decoded=${decodedSsrTitle.length}).`
-          : decodedSsrTitle.length <= 60
-            ? `SSR title exceeds 60-character budget after HTML entity escaping (raw_escaped=${escapedSsrTitle.length}, decoded=${decodedSsrTitle.length}): "${escapedSsrTitle}".`
-            : `SSR title exceeds 60-character budget (raw_escaped=${escapedSsrTitle.length}, decoded=${decodedSsrTitle.length}).`,
+          ? `SSR title "${decodedSsrTitle}" is within 60-character visible budget (decoded=${decodedSsrTitle.length}, raw_escaped=${escapedSsrTitle.length}).`
+          : `SSR title exceeds 60-character visible budget (decoded=${decodedSsrTitle.length}, raw_escaped=${escapedSsrTitle.length}).`,
         details: {
           title: ssrTitle,
-          length: escapedSsrTitle.length,
+          decoded_title: decodedSsrTitle,
+          length: decodedSsrTitle.length,
           raw_escaped_length: escapedSsrTitle.length,
           decoded_length: decodedSsrTitle.length,
           max: 60,
@@ -1916,19 +1914,18 @@ export function auditProjectSeoGeo(projectDir: string): SeoAuditReport {
   if (titleText.length > 0) {
     const escapedTitleText = escapeHtmlTitleEntities(titleText)
     const decodedTitleText = decodeHtmlEntities(titleText)
-    const titleValid = escapedTitleText.length <= 60 && decodedTitleText.length <= 60
+    const titleValid = decodedTitleText.length > 0 && decodedTitleText.length <= 60
     checks.push({
       id: 'seo.title_budget',
       passed: titleValid,
       severity: 'error',
       message: titleValid
-        ? `Title "${titleText}" is within 60-character budget (raw_escaped=${escapedTitleText.length}, decoded=${decodedTitleText.length}).`
-        : decodedTitleText.length <= 60
-          ? `Raw HTML entity-escaped <title> exceeds 60-character budget (raw_escaped=${escapedTitleText.length}, decoded=${decodedTitleText.length}): "${escapedTitleText}".`
-          : `Title exceeds 60-character budget (raw_escaped=${escapedTitleText.length}, decoded=${decodedTitleText.length}).`,
+        ? `Title "${decodedTitleText}" is within 60-character visible budget (decoded=${decodedTitleText.length}, raw_escaped=${escapedTitleText.length}).`
+        : `Title exceeds 60-character visible budget (decoded=${decodedTitleText.length}, raw_escaped=${escapedTitleText.length}).`,
       details: {
         title: titleText,
-        length: escapedTitleText.length,
+        decoded_title: decodedTitleText,
+        length: decodedTitleText.length,
         raw_escaped_length: escapedTitleText.length,
         decoded_length: decodedTitleText.length,
         max: 60,
@@ -2337,21 +2334,19 @@ export function auditHtmlDocument(
     message: canonical ? `Canonical: ${canonical}` : 'Missing <link rel="canonical">.',
   })
 
-  // 3. Title <= 60 chars (enforces BOTH decoded display length AND raw HTML entity-escaped length <= 60)
+  // 3. Title <= 60 visible chars (judged by decoded display length; raw_escaped_length kept in details for diagnostics)
   const titleMatch = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html)
   const rawTitle = (titleMatch?.[1] ?? '').replace(/\s+/g, ' ').trim()
   const title = decodeHtmlEntities(rawTitle)
   const rawTitleLen = rawTitle.length
-  const titleWithinBudget = title.length > 0 && title.length <= 60 && rawTitleLen <= 60
+  const titleWithinBudget = title.length > 0 && title.length <= 60
   checks.push({
     id: 'smoke.title',
     passed: titleWithinBudget,
     severity: 'error',
     message: titleWithinBudget
       ? `Title OK (decoded=${title.length}, raw_escaped=${rawTitleLen} chars): "${title}".`
-      : title.length > 0 && title.length <= 60 && rawTitleLen > 60
-        ? `Raw HTML entity-escaped <title> exceeds 60 chars (raw_escaped=${rawTitleLen}, decoded=${title.length}): "${rawTitle}".`
-        : `Title missing or > 60 chars (decoded=${title.length}, raw_escaped=${rawTitleLen}): "${title}".`,
+      : `Title missing or > 60 visible chars (decoded=${title.length}, raw_escaped=${rawTitleLen}): "${title}".`,
     details: {
       title,
       raw_title: rawTitle,
