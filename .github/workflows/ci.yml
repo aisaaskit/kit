@@ -42,8 +42,16 @@ jobs:
       - name: Typecheck all packages
         run: pnpm run typecheck
 
-      - name: Run unit tests
+      - name: Run unit tests (full suite on Node 22+)
+        if: matrix.node-version != 20
         run: pnpm run test -- --testTimeout=30000 --hookTimeout=30000
+
+      - name: Run Node 20 LTS compatibility tests (packages without built-in node:sqlite harness + CLI runtime)
+        if: matrix.node-version == 20
+        run: |
+          pnpm --filter @aisaaskit/core --filter @aisaaskit/contracts --filter @aisaaskit/extractors --filter @aisaaskit/game-sdk --filter @aisaaskit/plugin-billing-dodo --filter @aisaaskit/plugin-pseo --filter @aisaaskit/sandbox-runner --workspace-concurrency=1 test -- --testTimeout=30000 --hookTimeout=30000
+          node packages/cli/dist/bin.js --version
+          node packages/cli/dist/bin.js schema --json >/dev/null
 
       - name: Verify architecture & release meta gate
         run: node packages/cli/dist/bin.js ops meta gate --dir . --json
