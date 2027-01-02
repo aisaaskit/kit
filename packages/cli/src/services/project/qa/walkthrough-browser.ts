@@ -602,7 +602,12 @@ export async function resetContextStateBetweenRoutes(params: {
   }
 }
 
-export async function captureZeroJsPageAudit(params: {
+export interface ZeroJsPageAuditResult {
+  finding: VisualLayoutCheckFinding
+  snapshot: ZeroJsDomSnapshot
+}
+
+export async function captureZeroJsPageAuditWithSnapshot(params: {
   browser: PlaywrightBrowserLike
   pageUrlStr: string
   targetOrigin: string
@@ -614,7 +619,7 @@ export async function captureZeroJsPageAudit(params: {
   retryBaseDelayMs?: number
   reusedContext?: PlaywrightContextLike
   reusedPage?: PlaywrightPageLike
-}): Promise<VisualLayoutCheckFinding | null> {
+}): Promise<ZeroJsPageAuditResult | null> {
   const {
     browser,
     pageUrlStr,
@@ -718,7 +723,7 @@ export async function captureZeroJsPageAudit(params: {
     if (typeof rec.viewportWidth !== 'number' || typeof rec.documentScrollWidth !== 'number') {
       return null
     }
-    return evaluateZeroJsSnapshot({
+    const snapshot: ZeroJsDomSnapshot = {
       path,
       viewportWidth: rec.viewportWidth,
       viewportHeight: rec.viewportHeight ?? viewport.height,
@@ -731,7 +736,11 @@ export async function captureZeroJsPageAudit(params: {
       rawTextLength: Number(rec.rawTextLength ?? 0),
       styledElementCount: Number(rec.styledElementCount ?? 0),
       hasSsrShell: Boolean(rec.hasSsrShell),
-    })
+    }
+    return {
+      finding: evaluateZeroJsSnapshot(snapshot),
+      snapshot,
+    }
   } catch {
     return null
   } finally {
@@ -739,6 +748,13 @@ export async function captureZeroJsPageAudit(params: {
       await zeroJsContext?.close?.().catch(() => {})
     }
   }
+}
+
+export async function captureZeroJsPageAudit(
+  params: Parameters<typeof captureZeroJsPageAuditWithSnapshot>[0],
+): Promise<VisualLayoutCheckFinding | null> {
+  const result = await captureZeroJsPageAuditWithSnapshot(params)
+  return result ? result.finding : null
 }
 
 export async function captureMobilePageAudit(params: {
@@ -754,6 +770,7 @@ export async function captureMobilePageAudit(params: {
   maxRetries?: number
   retryBaseDelayMs?: number
   authCookie?: string
+  skipAgentToggleClick?: boolean
   reusedContext?: PlaywrightContextLike
   reusedPage?: PlaywrightPageLike
 }): Promise<{
@@ -775,6 +792,7 @@ export async function captureMobilePageAudit(params: {
     maxRetries,
     retryBaseDelayMs,
     authCookie,
+    skipAgentToggleClick = false,
     reusedContext,
     reusedPage,
   } = params
@@ -855,7 +873,7 @@ export async function captureMobilePageAudit(params: {
 
     await settlePageForScreenshot(mobilePage)
 
-    const mobileEvalRaw = await mobilePage.evaluate(() => {
+    const mobileEvalRaw = await mobilePage.evaluate((skipToggleClick?: boolean) => {
       const win = globalThis as unknown as { __AISAAS_CSP_VIOLATIONS__?: unknown }
       const cspViolations = Array.isArray(win.__AISAAS_CSP_VIOLATIONS__)
         ? win.__AISAAS_CSP_VIOLATIONS__.map(String)
@@ -1138,33 +1156,43 @@ export async function captureMobilePageAudit(params: {
           if (toggleEl && drawerEl && isVisible(toggleEl)) {
             const initialAriaExpanded = toggleEl.getAttribute('aria-expanded')
             const initialDrawerVisible = isVisible(drawerEl)
-            toggleEl.click()
-            const afterToggleClickAriaExpanded = toggleEl.getAttribute('aria-expanded')
-            const afterToggleClickDrawerVisible = isVisible(drawerEl)
-            let afterCloseClickAriaExpanded: string | null | undefined
-            let afterCloseClickDrawerVisible: boolean | undefined
-            const closeVisible = Boolean(closeEl && isVisible(closeEl))
-            if (afterToggleClickDrawerVisible && closeEl && closeVisible) {
-              closeEl.click()
-              afterCloseClickAriaExpanded = toggleEl.getAttribute('aria-expanded')
-              afterCloseClickDrawerVisible = isVisible(drawerEl)
-              if (initialDrawerVisible) {
+            if (skipToggleClick) {
+              agentOutputsToggle = {
+                toggleSelector: '[data-agent-outputs-toggle]',
+                drawerSelector: '[data-agent-outputs]',
+                initialAriaExpanded,
+                initialDrawerVisible,
+                interactionTested: false,
+              }
+            } else {
+              toggleEl.click()
+              const afterToggleClickAriaExpanded = toggleEl.getAttribute('aria-expanded')
+              const afterToggleClickDrawerVisible = isVisible(drawerEl)
+              let afterCloseClickAriaExpanded: string | null | undefined
+              let afterCloseClickDrawerVisible: boolean | undefined
+              const closeVisible = Boolean(closeEl && isVisible(closeEl))
+              if (afterToggleClickDrawerVisible && closeEl && closeVisible) {
+                closeEl.click()
+                afterCloseClickAriaExpanded = toggleEl.getAttribute('aria-expanded')
+                afterCloseClickDrawerVisible = isVisible(drawerEl)
+                if (initialDrawerVisible) {
+                  toggleEl.click()
+                }
+              } else if (afterToggleClickDrawerVisible !== initialDrawerVisible) {
                 toggleEl.click()
               }
-            } else if (afterToggleClickDrawerVisible !== initialDrawerVisible) {
-              toggleEl.click()
-            }
-            agentOutputsToggle = {
-              toggleSelector: '[data-agent-outputs-toggle]',
-              drawerSelector: '[data-agent-outputs]',
-              initialAriaExpanded,
-              initialDrawerVisible,
-              afterToggleClickAriaExpanded,
-              afterToggleClickDrawerVisible,
-              closeSelector: closeVisible ? '[data-agent-outputs-close]' : null,
-              ...(afterCloseClickAriaExpanded !== undefined ? { afterCloseClickAriaExpanded } : {}),
-              ...(afterCloseClickDrawerVisible !== undefined ? { afterCloseClickDrawerVisible } : {}),
-              interactionTested: true,
+              agentOutputsToggle = {
+                toggleSelector: '[data-agent-outputs-toggle]',
+                drawerSelector: '[data-agent-outputs]',
+                initialAriaExpanded,
+                initialDrawerVisible,
+                afterToggleClickAriaExpanded,
+                afterToggleClickDrawerVisible,
+                closeSelector: closeVisible ? '[data-agent-outputs-close]' : null,
+                ...(afterCloseClickAriaExpanded !== undefined ? { afterCloseClickAriaExpanded } : {}),
+                ...(afterCloseClickDrawerVisible !== undefined ? { afterCloseClickDrawerVisible } : {}),
+                interactionTested: true,
+              }
             }
           }
 
@@ -1376,7 +1404,7 @@ export async function captureMobilePageAudit(params: {
           agentComposerTextareas,
         },
       }
-    })
+    }, skipAgentToggleClick)
 
     let horizontalOverflowMobile = false
     let mobileDomCspViolations: string[] = []

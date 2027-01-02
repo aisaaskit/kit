@@ -48,7 +48,7 @@ describe('v0.3.33 regression: visual.zero_js_fouc stylesheet load, ResponsivePic
           stylesheetsLoaded = true
         }
       },
-      evaluate: async () => {
+      evaluate: async <T = unknown>() => {
         callOrder.push(`evaluate:loaded=${stylesheetsLoaded}`)
         return {
           viewportWidth: 1280,
@@ -62,7 +62,7 @@ describe('v0.3.33 regression: visual.zero_js_fouc stylesheet load, ResponsivePic
           rawTextLength: 240,
           styledElementCount: stylesheetsLoaded ? 12 : 0,
           hasSsrShell: true,
-        }
+        } as T
       },
       screenshot: async () => {},
     }

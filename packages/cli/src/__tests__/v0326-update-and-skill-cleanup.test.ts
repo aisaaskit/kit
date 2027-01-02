@@ -272,7 +272,7 @@ describe('TK-f2fe7221d7a3: CLI update global skills sync, replaced skill dir cle
       npmListJson: JSON.stringify({
         dependencies: {
           aisaaskit: { version: '0.3.7' },
-          '@aisaaskit/cli': { version: '0.3.26', resolved: 'file:../../root/repos/aisaas/packages/cli' },
+          '@aisaaskit/cli': { version: '0.3.26', resolved: 'file:../../srv/repos/aisaas/packages/cli' },
         },
       }),
     })

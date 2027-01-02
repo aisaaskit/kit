@@ -2,7 +2,7 @@ import { EXIT_CODES } from '@aisaaskit/contracts'
 import { CliExecutionError } from './envelope.js'
 
 /**
- * Canonical AISaaS Console auth error helpers (dws-inspired).
+ * Canonical AISaaS Console structured auth error helpers.
  *
  * - `AUTH_REQUIRED` (exit 4 = AWAITING_AUTH): local credentials missing.
  * - `AUTH_TOKEN_EXPIRED` (exit 4 = AWAITING_AUTH): server rejected token (HTTP 401).

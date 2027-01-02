@@ -155,6 +155,27 @@ export const QA_WALKTHROUGH_SPEC: CommandSpec = {
         type: 'number',
         description: `Per-request HTTP and Playwright page.goto timeout in milliseconds (default: ${WALKTHROUGH_GOTO_TIMEOUT_MS})`,
       },
+      mode: {
+        type: 'string',
+        enum: ['full', 'capture-only', 'reeval'],
+        description:
+          'Walkthrough mode: "full" (default capture + evaluate), "capture-only" (seal immutable capture_manifest.json evidence bundle without gate pass), or "reeval" (offline zero-browser re-evaluation of --bundle-dir)',
+      },
+      'bundle-dir': {
+        type: 'string',
+        description:
+          'Directory to write (in full/capture-only mode) or read (in reeval mode) sealed capture_manifest.json evidence bundle and blind_review_packet.json',
+      },
+      'probe-4state': {
+        type: 'boolean',
+        description:
+          'Exercise 1-click sample -> loading during-frames -> deliverable screenshot and scan for generic template microcopy during --browser walkthrough',
+      },
+      'allow-prod-write': {
+        type: 'boolean',
+        description:
+          'Explicitly permit write/mutation steps during --env production walkthroughs (otherwise stopped safely as PROD_GUARD_STOPPED -> unverified)',
+      },
       'upload-artifacts': {
         type: 'boolean',
         description:
@@ -171,10 +192,23 @@ export const QA_WALKTHROUGH_SPEC: CommandSpec = {
   outputSchema: {
     type: 'object',
     properties: {
+      dir: { type: 'string' },
+      project_id: { type: ['string', 'null'] },
+      env: { type: ['string', 'null'] },
+      release_id: { type: ['string', 'null'] },
+      commit_sha: { type: ['string', 'null'] },
+      build_digest: { type: ['string', 'null'] },
+      executed_at: { type: 'string' },
+      targeted: { type: 'boolean' },
       required: { type: 'number' },
       passed: { type: 'number' },
       failed: { type: 'number' },
       skipped: { type: 'number' },
+      mode: { type: 'string', enum: ['full', 'capture-only', 'reeval'] },
+      bundle_dir: { type: 'string' },
+      pass_summary: { type: 'object' },
+      evidence_bundle: { type: 'object' },
+      bundle_evaluation: { type: 'object' },
       verification_scope: { type: 'string' },
       runtime_verified: { type: 'boolean' },
       browser_verified: { type: 'boolean' },
@@ -187,6 +221,7 @@ export const QA_WALKTHROUGH_SPEC: CommandSpec = {
       selected_routes: { type: 'array', items: { type: 'string' } },
       rerun_command: { type: 'string' },
       finding_ids: { type: 'array' },
+      findings: { type: 'array' },
       evidence_refs: { type: 'array' },
       r2_artifact_refs: { type: 'array', items: { type: 'string' } },
       journeys: { type: 'array' },
@@ -207,6 +242,7 @@ export const QA_WALKTHROUGH_SPEC: CommandSpec = {
       stale_dist_detected: { type: 'boolean' },
       rebuilt_stale_dist: { type: 'boolean' },
       stale_files_sample: { type: 'array' },
+      stale_dist_warning: { type: 'string' },
     },
   },
   effects: { local: 'write', remote: 'read' },
@@ -304,8 +340,8 @@ export const QA_MCP_SPEC: CommandSpec = {
     properties: {
       url: { type: 'string' },
       passed: { type: 'boolean' },
-      protocol_version: { type: 'string' },
-      server_name: { type: 'string' },
+      protocol_version: { type: ['string', 'null'] },
+      server_name: { type: ['string', 'null'] },
       registry_slug: { type: ['string', 'null'] },
       tools_count: { type: 'number' },
       tools: { type: 'array', items: { type: 'string' } },

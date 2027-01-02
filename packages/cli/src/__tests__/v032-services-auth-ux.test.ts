@@ -245,7 +245,7 @@ describe('v0.3.2 project list logged-out fail-fast & --local offline mode', () =
   })
 })
 
-describe('v0.3.2 clean dws-style HTTP 401/403 error handling (no raw JSON dumps)', () => {
+describe('v0.3.2 clean structured HTTP 401/403 error handling (no raw JSON dumps)', () => {
   const RAW_401_PAYLOAD = {
     error: 'invalid_token',
     detail: 'JWT signature mismatch',

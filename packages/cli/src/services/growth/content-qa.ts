@@ -1,5 +1,5 @@
 // Deterministic Three-State Content QA Gate (`pass` | `needs_media` | `fail`)
-// Absorbed from dev01 operational growth pipeline & hardened via Phase 3B review.
+// Enforces factual consistency, link hygiene, and media readiness across distribution stages.
 
 export type ContentQaVerdict = 'pass' | 'needs_media' | 'fail'
 export type ContentQaGateStatus = 'pass' | 'needs_media' | 'fail'

@@ -107,7 +107,7 @@ afterEach(() => {
   }
 })
 
-describe('v0.3.2 Centralized Auth Gate, Zero Cross-Env Bleed, Clean Logout & dws-style Auth Errors', () => {
+describe('v0.3.2 Centralized Auth Gate, Zero Cross-Env Bleed, Clean Logout & Structured Auth Errors', () => {
   describe('1. P0 bin.ts: never bleed sandbox.env into production/default env after logout', () => {
     it('blocks default production commands with AUTH_REQUIRED instead of falling back to sandbox.env', async () => {
       const hitPaths: string[] = []
@@ -446,7 +446,7 @@ describe('v0.3.2 Centralized Auth Gate, Zero Cross-Env Bleed, Clean Logout & dws
     })
   })
 
-  describe('4. Canonical dws-style AUTH_TOKEN_EXPIRED (401) & FORBIDDEN (403) without raw JSON dumps', () => {
+  describe('4. Canonical structured AUTH_TOKEN_EXPIRED (401) & FORBIDDEN (403) without raw JSON dumps', () => {
     it('maps HTTP 401 to AUTH_TOKEN_EXPIRED (exit 4) with clean reason and login hint', async () => {
       const conn = resolveConsoleConnection({
         url: 'https://console.example.test',

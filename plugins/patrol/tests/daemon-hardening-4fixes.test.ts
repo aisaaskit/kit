@@ -371,7 +371,7 @@ describe('Patrol Daemon 4-point hardening', () => {
           }),
         ).toBe(aisaasDir)
 
-        // With inMemoryStore=true and no explicit reposRootDir, never auto-probe real host /root/repos
+        // With inMemoryStore=true and no explicit reposRootDir, never auto-probe default host repos directory
         expect(
           resolveProjectLocalDir('_console', {
             inMemoryStore: true,

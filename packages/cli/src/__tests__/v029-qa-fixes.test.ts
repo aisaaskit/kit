@@ -304,9 +304,9 @@ describe('v0.2.9 TK-2928ff4e8671: dedicated fresh mobile BrowserContext for mobi
               async waitForLoadState(state: string) {
                 events.push(`waitForLoadState:${state}`)
               },
-              async evaluate() {
+              async evaluate<T = unknown>() {
                 events.push('evaluate')
-                return { overflow: false, cspViolations: [] }
+                return { overflow: false, cspViolations: [] } as T
               },
               async screenshot(sOpts: { path: string; fullPage?: boolean; animations?: 'disabled' | 'allow' }) {
                 events.push('screenshot')

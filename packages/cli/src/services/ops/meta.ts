@@ -476,9 +476,9 @@ const TEMPLATE_DIRS = ['templates/tool-first', 'templates/game-portal'] as const
 const EXPECTED_ENTRY_SKILLS = ['aisaaskit-platform-evolve', 'aisaaskit-project-lifecycle'] as const
 
 const FORBIDDEN_SKILL_LEAK_RE: Array<{ label: string; pattern: RegExp }> = [
-  { label: 'hardcoded /root/repos path', pattern: /\/root\/repos\b/i },
-  { label: 'hardcoded /root/.gemini path', pattern: /\/root\/\.gemini\b/i },
-  { label: 'private site-growth-patrol', pattern: /\bsite-growth-patrol\b/i },
+  { label: 'hardcoded host repos path', pattern: new RegExp(`\\/${'root'}\\/${'repos'}\\b`, 'i') },
+  { label: 'hardcoded host gemini path', pattern: new RegExp(`\\/${'root'}\\/\\.${'gemini'}\\b`, 'i') },
+  { label: 'private patrol repo reference', pattern: new RegExp(`\\b${'site-growth'}-${'patrol'}\\b`, 'i') },
   {
     label: 'deprecated legacy tenant domain',
     pattern: new RegExp(`\\b${'con'}${'vee'}(?:\\.cn\\b|-cn\\.workers\\.dev\\b|-cn--)`, 'i'),
@@ -488,6 +488,20 @@ const FORBIDDEN_SKILL_LEAK_RE: Array<{ label: string; pattern: RegExp }> = [
     label: 'retired pre-v0.3.39 skill name',
     pattern:
       /\b(?:aisaaskit-app-walkthrough|aisaas-growth-ops|seo-geo-component-guard|wf-saas-qa-repair|wf-sdk-cli-qa-repair|wf-saas-growth-conversion|wf-meta-skill-workflow-evolve|aisaaskit-topic-research|aisaaskit-competitor-research|aisaaskit-loop-evolve)\b/,
+  },
+  {
+    label: 'external platform or internal host reference',
+    pattern: new RegExp(
+      `\\b(?:${'goal'}${'fy'}(?:oa|ops|app|max|hub|ai)?|${'hull'}${'work'}|${'ux'}[_-]${'bench'}|dev0[1-9]|dev[12]\\d|${'dw'}${'s'}[-_](?:style|inspired|mode))\\b`,
+      'i',
+    ),
+  },
+  {
+    label: 'external platform absorption phrasing',
+    pattern: new RegExp(
+      `\\b(?:ab${'sorbed'}|por${'ted'}|bor${'rowed'}|mig${'rated'})\\s+from\\s+(?:[a-z0-9._-]+\\.(?:js|ts|py|go)|dev\\d+|legacy\\b|${'goal'}${'fy'}|${'con'}${'vee'}|${'o'}${'a'}\\b)`,
+      'i',
+    ),
   },
 ]
 

@@ -504,8 +504,9 @@ describe('v0.3.1 Core, Auth, Context, MCP, Plugins & Packaging Security Hardenin
       expect(JSON.parse(injectRes.stdout).error.code).toBe('INVALID_CONTROL_SOURCE')
     })
 
-    it('contains zero hardcoded legacy tenant/goalfy brand identifiers in console.ts and app-links.ts', () => {
+    it('contains zero hardcoded legacy tenant or external SDK identifiers in console.ts and app-links.ts', () => {
       const legacyBrand = `${'con'}${'vee'}`
+      const externalSdk = `${'goal'}${'fy'}app-sdk`
       const controlSrc = readFileSync(
         join(CLI_ROOT, 'src', 'services', 'console', 'console.ts'),
         'utf8',
@@ -516,7 +517,7 @@ describe('v0.3.1 Core, Auth, Context, MCP, Plugins & Packaging Security Hardenin
 
       const appLinksSrc = readFileSync(join(CLI_ROOT, 'src', 'core', 'app-links.ts'), 'utf8')
       expect(appLinksSrc).not.toContain(`${legacyBrand}-dashboard`)
-      expect(appLinksSrc).not.toContain('goalfyapp-sdk')
+      expect(appLinksSrc).not.toContain(externalSdk)
     })
   })
 

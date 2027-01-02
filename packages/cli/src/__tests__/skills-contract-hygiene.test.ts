@@ -47,9 +47,9 @@ const SKILL_DOC_GLOBAL_FLAGS = new Set([
 ])
 
 const FORBIDDEN_SKILL_LEAK_PATTERNS: Array<{ label: string; pattern: RegExp }> = [
-  { label: 'hardcoded /root/repos path', pattern: /\/root\/repos\b/i },
-  { label: 'hardcoded /root/.gemini path', pattern: /\/root\/\.gemini\b/i },
-  { label: 'private site-growth-patrol script/repo', pattern: /\bsite-growth-patrol\b/i },
+  { label: 'hardcoded host repos path', pattern: new RegExp(`\\/${'root'}\\/${'repos'}\\b`, 'i') },
+  { label: 'hardcoded host gemini path', pattern: new RegExp(`\\/${'root'}\\/\\.${'gemini'}\\b`, 'i') },
+  { label: 'private patrol script/repo', pattern: new RegExp(`\\b${'site-growth'}-${'patrol'}\\b`, 'i') },
   { label: 'private patrol Python scripts', pattern: /\b(?:fetch-competitor|budget-guard|walkthrough-smoke|collect-context|commit-snapshot)\.py\b/i },
   {
     label: 'deprecated legacy tenant domain/email/worker',
@@ -80,6 +80,17 @@ const FORBIDDEN_SKILL_LEAK_PATTERNS: Array<{ label: string; pattern: RegExp }> =
   {
     label: 'deprecated fake .ssr-shell shadow HTML pattern',
     pattern: /\.ssr-shell\b/,
+  },
+  {
+    label: 'external platform or internal host reference',
+    pattern: new RegExp(
+      `\\b(?:${'goal'}${'fy'}(?:oa|ops|app|max|hub|ai)?|${'hull'}${'work'}|${'ux'}_${'bench'}|dev0[1-9]|dev1[0-9]|${'dw'}${'s'}-(?:style|inspired))\\b`,
+      'i',
+    ),
+  },
+  {
+    label: 'external platform absorption phrasing',
+    pattern: /\b(?:absorbed|ported|borrowed|migrated)\s+from\s+(?:dev\d+|legacy\s+)/i,
   },
 ]
 

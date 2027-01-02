@@ -999,7 +999,7 @@ describe('@aisaaskit/kit/sandbox — CloudflareSandboxAdapter, HttpSandboxAdapte
 
   it('supports HttpSandboxAdapter, strict secret redaction on upstream errors, and bash_exec output cap + approval flags', async () => {
     const daemon = createInMemorySandboxDaemon()
-    const secretApiKey = 'sk-hullwork-super-secret-key-998877'
+    const secretApiKey = 'sk-sandbox-super-secret-key-998877'
 
     const httpSandbox = createHttpSandboxAdapter({
       baseUrl: 'https://sandbox-cluster.example.com',

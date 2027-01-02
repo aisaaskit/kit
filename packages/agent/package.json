@@ -1,6 +1,6 @@
 {
   "name": "@aisaaskit/agent",
-  "version": "0.8.3",
+  "version": "0.8.4",
   "description": "Edge-ready AI agent runtime for AISaaS Kit — tool loops, MCP client/server, D1/R2 virtual workspace filesystem, evaluation harness, and HTTP/Cloudflare/E2B sandbox adapters",
   "type": "module",
   "sideEffects": false,

@@ -1471,7 +1471,7 @@ describe('Batch 2: Prompt Injection Sandbox, Playbook Auto-Load, Telemetry Fidel
 
     // 2. Expanded PII & secret redaction (/root/..., 40-char CF token, pdl_*, re_*, rk_*/whsec_*, 1//0*, Ed25519)
     const leaky = [
-      '/root/repos/aisaas/packages/cli',
+      '/root/workspace/aisaas/packages/cli',
       'CF=Ab9Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9St0Uv1Wx2Yz3A',
       'pdl_live_apikey_1234567890abcdef123456',
       're_98765432_abcdefghijklmnopqrstuvwx',
@@ -1481,7 +1481,7 @@ describe('Batch 2: Prompt Injection Sandbox, Playbook Auto-Load, Telemetry Fidel
       `${'-----BEGIN ' + 'PRIVATE KEY-----'} MC4CAQAwBQYDK2VwBCIEID1234567890 ${'-----END ' + 'PRIVATE KEY-----'}`,
     ].join(' ')
     const redacted = sanitizeCommandSignal(leaky, 800)
-    expect(redacted).toContain('~/repos/aisaas/packages/cli')
+    expect(redacted).toContain('~/workspace/aisaas/packages/cli')
     expect(redacted).not.toContain('/root/')
     expect(redacted).not.toContain('Ab9Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9St0Uv1Wx2Yz3A')
     expect(redacted).not.toContain('pdl_live_')

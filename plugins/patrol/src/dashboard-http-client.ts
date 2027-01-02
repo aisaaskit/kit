@@ -34,7 +34,7 @@ import {
   WorkOrderTypeSchema,
 } from '@aisaaskit/contracts'
 
-export const DAEMON_USER_AGENT = 'aisaaskit-patrol-daemon/0.8.3'
+export const DAEMON_USER_AGENT = 'aisaaskit-patrol-daemon/0.8.4'
 export const DEFAULT_HTTP_RETRY_DELAYS_MS: readonly number[] = [500, 1500, 3000]
 const RETRYABLE_HTTP_STATUSES = new Set<number>([500, 502, 503, 504])
 export const DEFAULT_SANDBOX_ENV_PATH = join(homedir(), '.config', 'aisaas', 'sandbox.env')

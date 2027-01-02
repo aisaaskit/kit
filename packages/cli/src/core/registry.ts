@@ -693,7 +693,7 @@ export class CommandRegistry {
       })
     }
 
-    // Centralized dws-style pre-dispatch AISaaS Console auth gate
+    // Centralized pre-dispatch AISaaS Console auth gate
     if (
       command.owner !== 'builtin' &&
       spec.auth === undefined &&

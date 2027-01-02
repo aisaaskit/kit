@@ -1,6 +1,6 @@
 {
   "name": "@aisaaskit/plugin-billing-dodo",
-  "version": "0.8.3",
+  "version": "0.8.4",
   "description": "Dodo Payments Merchant-of-Record billing driver for AISaaS Kit — Standard Webhooks HMAC-SHA256 verification, CanonicalBillingEvent normalization, and Edge-safe Checkout Sessions API",
   "type": "module",
   "sideEffects": false,

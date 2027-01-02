@@ -613,6 +613,7 @@ describe('qa walkthrough Playwright browser support', () => {
       { width: 1024, height: 768 },
       { width: 1440, height: 900 },
       { width: 390, height: 844 },
+      { width: 1440, height: 900 },
     ])
     expect(result.console_errors).toEqual([])
     expect(result.page_errors).toEqual([])

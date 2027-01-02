@@ -712,7 +712,7 @@ describe('`aisaaskit next` / `aisaaskit project guide` lifecycle state machine',
     }
   })
 
-  it('sanitizes public CLI schema examples so zero hardcoded /root/repos/ paths or internal sites leak externally', async () => {
+  it('sanitizes public CLI schema examples so zero hardcoded host repos paths or internal sites leak externally', async () => {
     const schemaRes = await runCli(['schema', '--all', '--json'])
     expect(schemaRes.exitCode).toBe(EXIT_CODES.OK)
     const parsed = JSON.parse(schemaRes.stdout) as { data: { commands: Array<{ id: string; examples?: string[] }> } }

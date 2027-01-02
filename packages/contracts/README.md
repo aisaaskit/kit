@@ -37,8 +37,8 @@ const envelope = CliEnvelopeSchema.parse({
 })
 
 const compliance = evaluateSdkVersionCompliance({
-  installedVersion: '0.8.3',
-  latestStable: '0.8.3',
+  installedVersion: '0.8.4',
+  latestStable: '0.8.4',
 })
 ```
 

@@ -179,7 +179,6 @@ export function inspectLocalAppDir(dir: string): LocalRepoCandidate | null {
     base === 'aisaas' ||
     base === 'console' ||
     base === 'aisaas-dashboard' ||
-    base === 'site-growth-patrol' ||
     base === 'open-seo' ||
     base.startsWith('_') ||
     base.startsWith('wt-') ||

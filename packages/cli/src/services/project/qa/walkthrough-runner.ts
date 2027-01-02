@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { EXIT_CODES } from '@aisaaskit/contracts'
@@ -25,6 +26,7 @@ import {
   type VisualLayoutCheckFinding,
   type VisualLayoutDomSnapshot,
   type WalkthroughStructuredFinding,
+  type ZeroJsDomSnapshot,
 } from './types.js'
 import {
   AUTH_AUDIT_PAGES,
@@ -43,7 +45,7 @@ import {
 } from './visual.js'
 import {
   captureMobilePageAudit,
-  captureZeroJsPageAudit,
+  captureZeroJsPageAuditWithSnapshot,
   CSP_CONSOLE_RE,
   evaluateEmptyHeroSubmitProbe,
   executeBeforeClickActions,
@@ -59,6 +61,38 @@ import {
   summarizeBeforeClickActions,
   WALKTHROUGH_INIT_SCRIPT,
 } from './walkthrough-browser.js'
+import {
+  probeFourStateInteractionOnPage,
+  type FourStateInteractionProbeResult,
+} from './interaction-probe.js'
+
+function computeCollisionSafeSlug(
+  relPath: string,
+  claimedSlugs: Map<string, string>,
+): string {
+  const normalized = normalizeRoutePath(relPath)
+  let base: string
+  if (normalized === '/') {
+    base = 'root'
+  } else {
+    const cleaned = normalized.replace(/^\/+/, '').replace(/[^a-zA-Z0-9_-]+/g, '-') || 'page'
+    base = cleaned === 'root' ? 'route-root' : cleaned
+  }
+  const existing = claimedSlugs.get(base)
+  if (!existing || existing === normalized) {
+    claimedSlugs.set(base, normalized)
+    return base
+  }
+  const shortHash = createHash('sha256').update(normalized).digest('hex').slice(0, 6)
+  let candidate = `${base}-${shortHash}`
+  let suffix = 2
+  while (claimedSlugs.has(candidate) && claimedSlugs.get(candidate) !== normalized) {
+    candidate = `${base}-${shortHash}-${suffix}`
+    suffix += 1
+  }
+  claimedSlugs.set(candidate, normalized)
+  return candidate
+}
 
 export async function runPlaywrightWalkthrough(
   options: PlaywrightWalkthroughOptions,
@@ -76,6 +110,8 @@ export async function runPlaywrightWalkthrough(
   const mobileCheck = options.mobileCheck ?? true
   const zeroJsCheck = options.zeroJsCheck ?? mobileCheck
   const authCookie = options.authCookie?.trim() || undefined
+  const prodInteractionBlocked =
+    options.env === 'production' && !options.allowProdInteraction
   const beforeClicks = parseBeforeClickSelectors(options.beforeClick)
   const beforeWaitMs = parseBeforeWaitMs(options.beforeWaitMs)
   const beforeClickTimeoutMs =
@@ -147,6 +183,7 @@ export async function runPlaywrightWalkthrough(
   let sharedZeroJsUsed = false
   let supportsDedicatedMobileContext = false
   const allScreenshots: string[] = []
+  const claimedRouteSlugs = new Map<string, string>()
   try {
     const targetOrigin = tagged.origin
     let page: PlaywrightPageLike
@@ -390,13 +427,21 @@ export async function runPlaywrightWalkthrough(
 
       const pageBeforeClickActions =
         beforeClicks.length > 0
-          ? await executeBeforeClickActions(
-              page,
-              relPath,
-              beforeClicks,
-              beforeWaitMs,
-              beforeClickTimeoutMs,
-            )
+          ? prodInteractionBlocked
+            ? beforeClicks.map((selector) => ({
+                route: relPath,
+                selector,
+                clicked: false,
+                elapsed_ms: 0,
+                reason: 'PROD_GUARD_STOPPED',
+              }))
+            : await executeBeforeClickActions(
+                page,
+                relPath,
+                beforeClicks,
+                beforeWaitMs,
+                beforeClickTimeoutMs,
+              )
           : undefined
 
       const clsEval = await page.evaluate(() => {
@@ -441,7 +486,7 @@ export async function runPlaywrightWalkthrough(
           : []
       const clsScore = Number((typeof clsRaw === 'number' && Number.isFinite(clsRaw) ? clsRaw : 0).toFixed(4))
 
-      const desktopEvalRaw = await page.evaluate(() => {
+      const desktopEvalRaw = await page.evaluate((skipToggleClick?: boolean) => {
         const vw = window.innerWidth
         const vh = window.innerHeight
         const docScrollWidth = document.documentElement.scrollWidth
@@ -862,33 +907,43 @@ export async function runPlaywrightWalkthrough(
             if (toggleEl && drawerEl && isVisible(toggleEl)) {
               const initialAriaExpanded = toggleEl.getAttribute('aria-expanded')
               const initialDrawerVisible = isVisible(drawerEl)
-              toggleEl.click()
-              const afterToggleClickAriaExpanded = toggleEl.getAttribute('aria-expanded')
-              const afterToggleClickDrawerVisible = isVisible(drawerEl)
-              let afterCloseClickAriaExpanded: string | null | undefined
-              let afterCloseClickDrawerVisible: boolean | undefined
-              const closeVisible = Boolean(closeEl && isVisible(closeEl))
-              if (afterToggleClickDrawerVisible && closeEl && closeVisible) {
-                closeEl.click()
-                afterCloseClickAriaExpanded = toggleEl.getAttribute('aria-expanded')
-                afterCloseClickDrawerVisible = isVisible(drawerEl)
-                if (initialDrawerVisible) {
+              if (skipToggleClick) {
+                agentOutputsToggle = {
+                  toggleSelector: '[data-agent-outputs-toggle]',
+                  drawerSelector: '[data-agent-outputs]',
+                  initialAriaExpanded,
+                  initialDrawerVisible,
+                  interactionTested: false,
+                }
+              } else {
+                toggleEl.click()
+                const afterToggleClickAriaExpanded = toggleEl.getAttribute('aria-expanded')
+                const afterToggleClickDrawerVisible = isVisible(drawerEl)
+                let afterCloseClickAriaExpanded: string | null | undefined
+                let afterCloseClickDrawerVisible: boolean | undefined
+                const closeVisible = Boolean(closeEl && isVisible(closeEl))
+                if (afterToggleClickDrawerVisible && closeEl && closeVisible) {
+                  closeEl.click()
+                  afterCloseClickAriaExpanded = toggleEl.getAttribute('aria-expanded')
+                  afterCloseClickDrawerVisible = isVisible(drawerEl)
+                  if (initialDrawerVisible) {
+                    toggleEl.click()
+                  }
+                } else if (afterToggleClickDrawerVisible !== initialDrawerVisible) {
                   toggleEl.click()
                 }
-              } else if (afterToggleClickDrawerVisible !== initialDrawerVisible) {
-                toggleEl.click()
-              }
-              agentOutputsToggle = {
-                toggleSelector: '[data-agent-outputs-toggle]',
-                drawerSelector: '[data-agent-outputs]',
-                initialAriaExpanded,
-                initialDrawerVisible,
-                afterToggleClickAriaExpanded,
-                afterToggleClickDrawerVisible,
-                closeSelector: closeVisible ? '[data-agent-outputs-close]' : null,
-                ...(afterCloseClickAriaExpanded !== undefined ? { afterCloseClickAriaExpanded } : {}),
-                ...(afterCloseClickDrawerVisible !== undefined ? { afterCloseClickDrawerVisible } : {}),
-                interactionTested: true,
+                agentOutputsToggle = {
+                  toggleSelector: '[data-agent-outputs-toggle]',
+                  drawerSelector: '[data-agent-outputs]',
+                  initialAriaExpanded,
+                  initialDrawerVisible,
+                  afterToggleClickAriaExpanded,
+                  afterToggleClickDrawerVisible,
+                  closeSelector: closeVisible ? '[data-agent-outputs-close]' : null,
+                  ...(afterCloseClickAriaExpanded !== undefined ? { afterCloseClickAriaExpanded } : {}),
+                  ...(afterCloseClickDrawerVisible !== undefined ? { afterCloseClickDrawerVisible } : {}),
+                  interactionTested: true,
+                }
               }
             }
 
@@ -1212,7 +1267,7 @@ export async function runPlaywrightWalkthrough(
             agentComposerTextareas,
           },
         }
-      })
+      }, prodInteractionBlocked)
 
       let horizontalOverflowDesktop = false
       let domCspViolations: string[] = []
@@ -1239,7 +1294,7 @@ export async function runPlaywrightWalkthrough(
         horizontalOverflowDesktop = Boolean(desktopEvalRaw)
       }
 
-      const slug = relPath.replace(/^\/+/, '').replace(/[^a-zA-Z0-9_-]+/g, '-') || 'root'
+      const slug = computeCollisionSafeSlug(relPath, claimedRouteSlugs)
       if (supportsDedicatedMobileContext) {
         await settlePageForScreenshot(page)
       } else if (options.screenshotsDir && typeof page.evaluate === 'function') {
@@ -1498,12 +1553,13 @@ export async function runPlaywrightWalkthrough(
             targetOrigin,
             screenshotPath: candidateMobilePath,
             route: relPath,
-            beforeClicks,
+            beforeClicks: prodInteractionBlocked ? [] : beforeClicks,
             beforeWaitMs,
             beforeClickTimeoutMs,
             timeoutMs: gotoTimeoutMs,
             maxRetries: gotoMaxRetries,
             retryBaseDelayMs: gotoRetryBaseDelayMs,
+            skipAgentToggleClick: prodInteractionBlocked,
             ...(authCookie ? { authCookie } : {}),
             ...(sharedMobile
               ? { reusedContext: sharedMobile.context, reusedPage: sharedMobile.page }
@@ -1520,48 +1576,54 @@ export async function runPlaywrightWalkthrough(
           if (typeof page.setViewportSize === 'function') {
             await page.setViewportSize(MOBILE_VIEWPORT)
           }
-          const mobileEvalRaw = await page.evaluate(() => {
-            const win = globalThis as unknown as { __AISAAS_CSP_VIOLATIONS__?: unknown }
-            const cspViolations = Array.isArray(win.__AISAAS_CSP_VIOLATIONS__)
-              ? win.__AISAAS_CSP_VIOLATIONS__.map(String)
-              : []
-            const vw = window.innerWidth
-            const vh = window.innerHeight
-            const docScrollWidth = document.documentElement.scrollWidth
-            const docClientWidth = document.documentElement.clientWidth
-            const overflow = docScrollWidth > vw + 1 || docScrollWidth > docClientWidth + 1
-            return {
-              overflow,
-              cspViolations,
-              visualSnapshot: {
-                viewport: 'mobile' as const,
-                viewportWidth: vw,
-                viewportHeight: vh,
-                documentScrollWidth: docScrollWidth,
-                documentClientWidth: docClientWidth,
-              },
+          try {
+            const mobileEvalRaw = await page.evaluate(() => {
+              const win = globalThis as unknown as { __AISAAS_CSP_VIOLATIONS__?: unknown }
+              const cspViolations = Array.isArray(win.__AISAAS_CSP_VIOLATIONS__)
+                ? win.__AISAAS_CSP_VIOLATIONS__.map(String)
+                : []
+              const vw = window.innerWidth
+              const vh = window.innerHeight
+              const docScrollWidth = document.documentElement.scrollWidth
+              const docClientWidth = document.documentElement.clientWidth
+              const overflow = docScrollWidth > vw + 1 || docScrollWidth > docClientWidth + 1
+              return {
+                overflow,
+                cspViolations,
+                visualSnapshot: {
+                  viewport: 'mobile' as const,
+                  viewportWidth: vw,
+                  viewportHeight: vh,
+                  documentScrollWidth: docScrollWidth,
+                  documentClientWidth: docClientWidth,
+                },
+              }
+            })
+            if (mobileEvalRaw && typeof mobileEvalRaw === 'object') {
+              const rec = mobileEvalRaw as {
+                overflow?: unknown
+                cspViolations?: unknown
+                visualSnapshot?: unknown
+              }
+              horizontalOverflowMobile = Boolean(rec.overflow)
+              if (Array.isArray(rec.cspViolations)) {
+                mobileDomCspViolations = rec.cspViolations.map(String)
+              }
+              if (rec.visualSnapshot && typeof rec.visualSnapshot === 'object') {
+                mobileVisualSnapshot = rec.visualSnapshot as VisualLayoutDomSnapshot
+              }
+            } else {
+              horizontalOverflowMobile = Boolean(mobileEvalRaw)
             }
-          })
-          if (mobileEvalRaw && typeof mobileEvalRaw === 'object') {
-            const rec = mobileEvalRaw as {
-              overflow?: unknown
-              cspViolations?: unknown
-              visualSnapshot?: unknown
+            if (typeof page.screenshot === 'function') {
+              mobileScreenshotPath = candidateMobilePath
+              await page.screenshot({ path: mobileScreenshotPath, fullPage: true, animations: 'disabled' })
+              allScreenshots.push(mobileScreenshotPath)
             }
-            horizontalOverflowMobile = Boolean(rec.overflow)
-            if (Array.isArray(rec.cspViolations)) {
-              mobileDomCspViolations = rec.cspViolations.map(String)
+          } finally {
+            if (typeof page.setViewportSize === 'function') {
+              await page.setViewportSize(viewport).catch(() => {})
             }
-            if (rec.visualSnapshot && typeof rec.visualSnapshot === 'object') {
-              mobileVisualSnapshot = rec.visualSnapshot as VisualLayoutDomSnapshot
-            }
-          } else {
-            horizontalOverflowMobile = Boolean(mobileEvalRaw)
-          }
-          if (typeof page.screenshot === 'function') {
-            mobileScreenshotPath = candidateMobilePath
-            await page.screenshot({ path: mobileScreenshotPath, fullPage: true, animations: 'disabled' })
-            allScreenshots.push(mobileScreenshotPath)
           }
         }
       }
@@ -1582,6 +1644,7 @@ export async function runPlaywrightWalkthrough(
         horizontalOverflowMobile = true
       }
       let zeroJsCheckFinding: VisualLayoutCheckFinding | null = null
+      let zeroJsSnapshot: ZeroJsDomSnapshot | undefined
       if (
         zeroJsCheck &&
         (supportsDedicatedMobileContext || options.zeroJsCheck === true) &&
@@ -1598,7 +1661,7 @@ export async function runPlaywrightWalkthrough(
           })
         }
         sharedZeroJsUsed = true
-        zeroJsCheckFinding = await captureZeroJsPageAudit({
+        const zeroJsAudit = await captureZeroJsPageAuditWithSnapshot({
           browser,
           pageUrlStr,
           targetOrigin,
@@ -1612,6 +1675,8 @@ export async function runPlaywrightWalkthrough(
             ? { reusedContext: sharedZeroJs.context, reusedPage: sharedZeroJs.page }
             : {}),
         })
+        zeroJsCheckFinding = zeroJsAudit?.finding ?? null
+        zeroJsSnapshot = zeroJsAudit?.snapshot
       }
 
       const visualLayoutChecks: VisualLayoutCheckFinding[] = [
@@ -1623,10 +1688,6 @@ export async function runPlaywrightWalkthrough(
         ...chk,
         details: { ...(chk.details ?? {}), path: relPath },
       }))
-
-      const cspViolations = Array.from(
-        new Set([...collectors.cspViolations, ...domCspViolations, ...mobileDomCspViolations]),
-      )
 
       let faviconFailure: string | null = null
       if (isRoot && role === 'public' && typeof page.request?.get === 'function') {
@@ -1651,6 +1712,134 @@ export async function runPlaywrightWalkthrough(
           }
         }
       }
+
+      const pageFindings: WalkthroughStructuredFinding[] = []
+      const probeFailures: string[] = []
+      let emptyHeroProbe: EmptyHeroSubmitProbeResult | undefined
+      if (role === 'public' && options.emptyHeroProbe !== false && !prodInteractionBlocked) {
+        const preEmptyHeroFailedReqCount = collectors.failedRequests.length
+        const probeResult = await probeEmptyHeroSubmitOnPage(page, () => collectors.apiRequestCount)
+        if (collectors.failedRequests.length > preEmptyHeroFailedReqCount) {
+          const postEmptyHeroReqs = collectors.failedRequests.splice(preEmptyHeroFailedReqCount)
+          for (const req of postEmptyHeroReqs) {
+            if (req.status >= 500) {
+              collectors.failedRequests.push(req)
+            }
+          }
+        }
+        if (probeResult.detected_hero_form) {
+          emptyHeroProbe = probeResult
+          const emptyHeroFinding = evaluateEmptyHeroSubmitProbe(probeResult, relPath)
+          if (emptyHeroFinding) {
+            pageFindings.push(emptyHeroFinding)
+            probeFailures.push(emptyHeroFinding.message)
+          }
+        }
+      }
+
+      let fourStateProbe: FourStateInteractionProbeResult | undefined
+      let deliverableScreenshotPath: string | undefined
+      if (role === 'public' && options.probeFourState) {
+        if (emptyHeroProbe?.clicked) {
+          const preReloadFailedCount = collectors.failedRequests.length
+          await gotoWithTransientRetry(page, pageUrlStr, {
+            waitUntil: 'domcontentloaded',
+            timeoutMs: gotoTimeoutMs,
+            maxRetries: gotoMaxRetries,
+            baseDelayMs: gotoRetryBaseDelayMs,
+            onRetry: () => {
+              collectors.failedRequests.length = preReloadFailedCount
+            },
+          })
+          if (typeof page.waitForLoadState === 'function') {
+            await page
+              .waitForLoadState('networkidle', { timeout: WALKTHROUGH_NETWORKIDLE_TIMEOUT_MS })
+              .catch(() => {})
+          }
+        }
+        const preProbeFailedReqs = collectors.failedRequests.length
+        const preProbePageErrors = collectors.pageErrors.length
+        const preProbeConsoleErrors = collectors.consoleErrors.length
+        fourStateProbe = await probeFourStateInteractionOnPage({
+          page,
+          route: relPath,
+          env: options.env ?? 'local',
+          screenshotDir: options.screenshotsDir ?? options.screenshotDir,
+          slug,
+          allowProdInteraction: options.allowProdInteraction,
+        })
+        const postProbeNewFailedReqs = collectors.failedRequests.slice(preProbeFailedReqs)
+        const postProbeNewPageErrors = collectors.pageErrors.slice(preProbePageErrors)
+        const postProbeNewConsoleErrors = collectors.consoleErrors.slice(preProbeConsoleErrors)
+        const postProbeHasRuntimeError =
+          postProbeNewFailedReqs.length > 0 || postProbeNewPageErrors.length > 0
+        if (postProbeHasRuntimeError && fourStateProbe.verification_status !== 'unverified') {
+          fourStateProbe = {
+            ...fourStateProbe,
+            verification_status: 'failed',
+          }
+        }
+        if (fourStateProbe.deliverable_screenshot_path) {
+          deliverableScreenshotPath = fourStateProbe.deliverable_screenshot_path
+          allScreenshots.push(deliverableScreenshotPath)
+        }
+        for (const slop of fourStateProbe.slop_microcopy_findings) {
+          pageFindings.push({
+            code: 'UI_SLOP_MICROCOPY',
+            severity: 'P1',
+            path: relPath,
+            message: slop.message,
+            details: {
+              raw_text: slop.raw_text,
+              matched_term: slop.matched_term,
+              match_kind: slop.match_kind,
+            },
+          })
+          probeFailures.push(slop.message)
+        }
+        if (fourStateProbe.false_ready_detected) {
+          const falseReadyMsg = `Interactive 4-state probe detected unresponsive or stuck loading state on ${relPath}`
+          pageFindings.push({
+            code: 'UX_FALSE_READY_OR_DEAD_ACTION',
+            severity: 'P1',
+            path: relPath,
+            message: falseReadyMsg,
+          })
+          probeFailures.push(falseReadyMsg)
+        } else if (fourStateProbe.verification_status === 'failed') {
+          const failCode =
+            fourStateProbe.skipped_reason === 'CTA_CLICK_FAILED'
+              ? 'UX_CTA_CLICK_FAILED'
+              : postProbeHasRuntimeError
+                ? 'UX_INTERACTION_RUNTIME_ERROR'
+                : 'UX_FOUR_STATE_PROBE_FAILED'
+          const failMsg =
+            fourStateProbe.skipped_reason === 'CTA_CLICK_FAILED'
+              ? `Interactive 4-state probe failed to click primary CTA on ${relPath} (CTA_CLICK_FAILED)`
+              : postProbeHasRuntimeError
+                ? `Interactive 4-state probe triggered runtime error on ${relPath} (${postProbeNewFailedReqs.length} failed request(s), ${postProbeNewPageErrors.length} page error(s))`
+                : `Interactive 4-state probe failed on ${relPath}${fourStateProbe.skipped_reason ? ` (${fourStateProbe.skipped_reason})` : ''}`
+          pageFindings.push({
+            code: failCode,
+            severity: 'P1',
+            path: relPath,
+            message: failMsg,
+            details: {
+              ...(fourStateProbe.skipped_reason
+                ? { skipped_reason: fourStateProbe.skipped_reason }
+                : {}),
+              failed_requests_during_probe: postProbeNewFailedReqs.length,
+              page_errors_during_probe: postProbeNewPageErrors.length,
+              console_errors_during_probe: postProbeNewConsoleErrors.length,
+            },
+          })
+          probeFailures.push(failMsg)
+        }
+      }
+
+      const cspViolations = Array.from(
+        new Set([...collectors.cspViolations, ...domCspViolations, ...mobileDomCspViolations]),
+      )
 
       const nonFaviconFailedRequests = collectors.failedRequests.filter(
         (r) => !(faviconFailure && /\/favicon\.ico(\?|$)/i.test(r.url)),
@@ -1715,20 +1904,7 @@ export async function runPlaywrightWalkthrough(
       if (faviconFailure) {
         pageFailures.push(faviconFailure)
       }
-
-      const pageFindings: WalkthroughStructuredFinding[] = []
-      let emptyHeroProbe: EmptyHeroSubmitProbeResult | undefined
-      if (role === 'public' && options.emptyHeroProbe !== false) {
-        const probeResult = await probeEmptyHeroSubmitOnPage(page, () => collectors.apiRequestCount)
-        if (probeResult.detected_hero_form) {
-          emptyHeroProbe = probeResult
-          const emptyHeroFinding = evaluateEmptyHeroSubmitProbe(probeResult, relPath)
-          if (emptyHeroFinding) {
-            pageFindings.push(emptyHeroFinding)
-            pageFailures.push(emptyHeroFinding.message)
-          }
-        }
-      }
+      pageFailures.push(...probeFailures)
 
       return {
         path: relPath,
@@ -1749,10 +1925,20 @@ export async function runPlaywrightWalkthrough(
         mobile_overflow: horizontalOverflowMobile,
         screenshot_path: screenshotPath,
         ...(mobileScreenshotPath ? { mobile_screenshot_path: mobileScreenshotPath } : {}),
+        ...(deliverableScreenshotPath
+          ? { deliverable_screenshot_path: deliverableScreenshotPath }
+          : {}),
         verdict: pageFailures.length > 0 ? 'failed' : 'passed',
         failures: pageFailures,
         ...(pageFindings.length > 0 ? { findings: pageFindings } : {}),
         ...(emptyHeroProbe ? { empty_hero_probe: emptyHeroProbe } : {}),
+        ...(fourStateProbe ? { four_state_probe: fourStateProbe } : {}),
+        ...(desktopVisualSnapshot ? { desktop_snapshot: desktopVisualSnapshot } : {}),
+        ...(compactDesktopVisualSnapshot
+          ? { compact_desktop_snapshot: compactDesktopVisualSnapshot }
+          : {}),
+        ...(mobileVisualSnapshot ? { mobile_snapshot: mobileVisualSnapshot } : {}),
+        ...(zeroJsSnapshot ? { zero_js_snapshot: zeroJsSnapshot } : {}),
         ...(desktopVisualSnapshot?.headerGeometry
           ? { header_geometry: desktopVisualSnapshot.headerGeometry }
           : {}),
@@ -1865,6 +2051,13 @@ export async function runPlaywrightWalkthrough(
         selected_routes: selectedRoutePaths,
         ...(allVisualChecks.length > 0 ? { visual_layout_checks: allVisualChecks } : {}),
         pages,
+        ...(pages.some((p) => p.four_state_probe)
+          ? {
+              four_state_probes: pages
+                .map((p) => p.four_state_probe)
+                .filter((x): x is FourStateInteractionProbeResult => Boolean(x)),
+            }
+          : {}),
         ...(skippedScopedNonHtml.length > 0
           ? { skipped_non_html_paths: skippedScopedNonHtml.sort() }
           : {}),
@@ -1916,6 +2109,8 @@ export async function runPlaywrightWalkthrough(
         ...(rootAudit.visual_layout_checks && rootAudit.visual_layout_checks.length > 0
           ? { visual_layout_checks: rootAudit.visual_layout_checks }
           : {}),
+        root_audit: rootAudit,
+        ...(rootAudit.four_state_probe ? { four_state_probes: [rootAudit.four_state_probe] } : {}),
         ...(rootAudit.before_click_actions
           ? {
               before_click_actions: rootAudit.before_click_actions,
@@ -2011,6 +2206,13 @@ export async function runPlaywrightWalkthrough(
       ...(allFindings.length > 0 ? { findings: allFindings } : {}),
       ...(allVisualChecks.length > 0 ? { visual_layout_checks: allVisualChecks } : {}),
       pages,
+      ...(pages.some((p) => p.four_state_probe)
+        ? {
+            four_state_probes: pages
+              .map((p) => p.four_state_probe)
+              .filter((x): x is FourStateInteractionProbeResult => Boolean(x)),
+          }
+        : {}),
       ...(skippedExtraNonHtml.length > 0
         ? { skipped_non_html_paths: skippedExtraNonHtml.sort() }
         : {}),

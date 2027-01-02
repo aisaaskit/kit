@@ -115,7 +115,7 @@ describe('v0.3.14 project add mcp-server & capability.mcp_server verification', 
     const mcpPkg = JSON.parse(readFileSync(join(appDir, 'package.json'), 'utf8')) as {
       dependencies?: Record<string, string>
     }
-    expect(mcpPkg.dependencies?.['@aisaaskit/agent']).toBe('^0.8.3')
+    expect(mcpPkg.dependencies?.['@aisaaskit/agent']).toBe('^0.8.4')
 
     // 3. Idempotent re-run
     const secondRes = await runCli(['project', 'add', 'mcp-server', '--dir', appDir, '--json'])

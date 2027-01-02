@@ -2101,12 +2101,12 @@ export function createCloudflareSandboxAdapter(
 }
 
 // ============================================================================
-// 3b. Generic HTTP / Remote Cluster Sandbox Adapter (hullwork / E2B-style)
+// 3b. Generic HTTP / Remote Cluster Sandbox Adapter
 // ============================================================================
 
 /**
- * Generic HTTP / Cluster sandbox adapter for remote container gateways (e.g. `hullwork/sandbox`
- * or E2B-style REST gateways) with strict secret redaction on all upstream/network errors.
+ * Generic HTTP / Cluster sandbox adapter for remote container REST gateways
+ * with strict secret redaction on all upstream/network errors.
  */
 export function createHttpSandboxAdapter(opts: HttpSandboxAdapterOptions): SandboxAdapter {
   const baseUrlRaw = opts.baseUrl?.trim().replace(/\/+$/, '')

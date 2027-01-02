@@ -997,6 +997,7 @@ export function resolveSmokeTargetUrl(
 export function inferSmokeTargetEnvFromUrl(
   urlStr: string,
   projectDir?: string,
+  appId?: string,
 ): TargetEnv | undefined {
   let parsed: URL
   try {
@@ -1010,7 +1011,7 @@ export function inferSmokeTargetEnvFromUrl(
   }
   if (projectDir) {
     for (const candidateEnv of ['sandbox', 'production'] as const) {
-      const configured = resolveSmokeTargetUrl(projectDir, candidateEnv)
+      const configured = resolveSmokeTargetUrl(projectDir, candidateEnv, appId)
       if (!configured?.url) continue
       try {
         if (new URL(configured.url).hostname.toLowerCase() === host) {
@@ -1025,4 +1026,24 @@ export function inferSmokeTargetEnvFromUrl(
     return 'sandbox'
   }
   return undefined
+}
+
+export function resolveFailClosedWalkthroughTargetEnv(
+  explicitEnv: TargetEnv | undefined,
+  baseUrl: string | undefined,
+  projectDir: string,
+  serveFlag: boolean,
+  appId?: string,
+): TargetEnv {
+  if (explicitEnv) return explicitEnv
+  if (serveFlag) return 'local'
+  if (baseUrl) {
+    const inferred = inferSmokeTargetEnvFromUrl(baseUrl, projectDir, appId)
+    if (inferred === 'local' || inferred === 'sandbox' || inferred === 'production') {
+      return inferred
+    }
+    // Fail closed for unknown remote non-loopback hosts so production guards activate by default.
+    return 'production'
+  }
+  return 'local'
 }

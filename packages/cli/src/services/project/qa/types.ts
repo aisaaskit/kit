@@ -326,6 +326,9 @@ export interface PlaywrightWalkthroughOptions {
   maxRetries?: number
   retryBaseDelayMs?: number
   emptyHeroProbe?: boolean
+  env?: 'local' | 'sandbox' | 'production'
+  probeFourState?: boolean
+  allowProdInteraction?: boolean
   playwrightLoader?: () => Promise<any>
 }
 
@@ -358,6 +361,12 @@ export interface PlaywrightPageAudit {
   failures: string[]
   findings?: WalkthroughStructuredFinding[]
   empty_hero_probe?: EmptyHeroSubmitProbeResult
+  four_state_probe?: import('./interaction-probe.js').FourStateInteractionProbeResult
+  deliverable_screenshot_path?: string
+  desktop_snapshot?: VisualLayoutDomSnapshot
+  compact_desktop_snapshot?: VisualLayoutDomSnapshot
+  mobile_snapshot?: VisualLayoutDomSnapshot
+  zero_js_snapshot?: ZeroJsDomSnapshot
   header_geometry?: HeaderGeometrySnapshot | null
   shell_geometry?: ShellGeometrySnapshot | null
   visual_layout_checks?: VisualLayoutCheckFinding[]
@@ -396,6 +405,8 @@ export type PlaywrightWalkthroughResult =
       selected_routes?: string[]
       visual_layout_checks?: VisualLayoutCheckFinding[]
       pages?: PlaywrightPageAudit[]
+      root_audit?: PlaywrightPageAudit
+      four_state_probes?: import('./interaction-probe.js').FourStateInteractionProbeResult[]
       skipped_non_html_paths?: string[]
       before_click_actions?: WalkthroughBeforeClickAction[]
       before_click_summary?: WalkthroughBeforeClickSummary
@@ -438,7 +449,7 @@ export interface PlaywrightPageLike {
   waitForLoadState?: (state: string, opts?: Record<string, unknown>) => Promise<void>
   waitForTimeout?: (timeout: number) => Promise<void>
   locator?: (selector: string) => PlaywrightLocatorLike
-  evaluate: <T = unknown>(fn: () => T) => Promise<T>
+  evaluate: <T = unknown, A = unknown>(fn: (arg: A) => T, arg?: A) => Promise<T>
   screenshot: (opts: { path: string; fullPage?: boolean; animations?: 'disabled' | 'allow' }) => Promise<unknown>
   content?: () => Promise<string>
   request?: {
@@ -558,14 +569,19 @@ export interface YamlJourneyStepResult {
   action: string
   target: string
   passed: boolean
+  verification_status?: 'passed' | 'failed' | 'unverified'
+  reason_code?: string
   status?: number
   detail: string
 }
 
 export interface YamlJourneyExecutionResult {
   passed: boolean
+  verification_status?: 'passed' | 'failed' | 'unverified'
+  reason_code?: string
   steps_executed: number
   steps_passed: number
+  steps_unverified?: number
   steps: YamlJourneyStepResult[]
   detail: string
 }

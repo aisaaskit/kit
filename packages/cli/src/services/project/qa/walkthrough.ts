@@ -32,6 +32,7 @@ import {
   type SampleDynamicPagesResult,
   type ServeDistFreshnessResult,
   type WalkthroughArtifactUploadReceipt,
+  type WalkthroughStructuredFinding,
   type YamlJourneyExecutionResult,
   type YamlJourneyStepResult,
 } from './types.js'
@@ -41,12 +42,12 @@ import {
   detectDeclaredProjectCapabilities,
   fetchWithTransientRetry,
   formatSmokeNetworkCause,
-  inferSmokeTargetEnvFromUrl,
   mapWithConcurrency,
   normalizeRoutePath,
   parseWalkthroughRoutes,
   resolveAppPagesForBrowserAudit,
   resolveAuthAppGraphPages,
+  resolveFailClosedWalkthroughTargetEnv,
   resolveQaProjectDir,
   resolveSmokeTargetUrl,
   sampleDynamicAuditPages,
@@ -71,6 +72,20 @@ import {
   summarizeBeforeClickActions,
 } from './walkthrough-browser.js'
 import { runPlaywrightWalkthrough } from './walkthrough-runner.js'
+import {
+  buildWalkthroughPassSummary,
+  evaluateWalkthroughProdGuard,
+  type WalkthroughUnverifiedReasonCode,
+  type WalkthroughVerificationStatus,
+} from './prod-guard.js'
+import {
+  reevaluateWalkthroughEvidenceBundle,
+  writeWalkthroughEvidenceBundle,
+  type BundleEvaluationResult,
+  type EvidenceBundlePageInput,
+  type EvidenceBundleScreenshotInput,
+  type WriteWalkthroughEvidenceBundleResult,
+} from './evidence-bundle.js'
 
 const JOURNEY_ERROR_PRIORITY_RE = /AssertionError|Error:|Expected\b|Received\b|\bFAIL\b|✗/i
 
@@ -156,6 +171,10 @@ export async function executeYamlJourneySteps(
   baseUrl: string,
   rawSteps: unknown,
   fetchImpl: typeof fetch = fetch,
+  opts?: {
+    env?: TargetEnv | string
+    allowProdWrite?: boolean
+  },
 ): Promise<YamlJourneyExecutionResult> {
   const stepEntries = Array.isArray(rawSteps)
     ? rawSteps.filter((s): s is Record<string, unknown> => Boolean(s && typeof s === 'object'))
@@ -163,8 +182,10 @@ export async function executeYamlJourneySteps(
   if (stepEntries.length === 0) {
     return {
       passed: true,
+      verification_status: 'passed',
       steps_executed: 0,
       steps_passed: 0,
+      steps_unverified: 0,
       steps: [],
       detail: 'All journey target nodes verified in AppGraph (no executable steps defined)',
     }
@@ -172,17 +193,57 @@ export async function executeYamlJourneySteps(
 
   const baseOrigin = new URL(baseUrl).origin
   const results: YamlJourneyStepResult[] = []
+  let upstreamProdGuardStopped = false
+  let upstreamFailedOrUnverified = false
 
   for (let i = 0; i < stepEntries.length; i++) {
     const step = stepEntries[i]!
     const action = String(step.action ?? '').trim().toLowerCase()
+    const risk = typeof step.risk === 'string' ? step.risk.trim() : undefined
+    const dependsOnPrevious = Boolean(step.depends_on_previous)
     const expectObj =
       step.expect && typeof step.expect === 'object'
         ? (step.expect as Record<string, unknown>)
         : {}
 
+    if (upstreamProdGuardStopped || (dependsOnPrevious && upstreamFailedOrUnverified)) {
+      const target = String(step.path ?? step.endpoint ?? '/')
+      results.push({
+        index: i + 1,
+        action: action || 'unknown',
+        target,
+        passed: false,
+        verification_status: 'unverified',
+        reason_code: 'DEPENDENT_STEP_UNVERIFIED',
+        detail: `Step ${i + 1} (${action || 'unknown'} ${target}) unverified because an upstream step did not complete`,
+      })
+      continue
+    }
+
     if (action === 'visit') {
       const stepPath = normalizeRoutePath(String(step.path ?? '/'))
+      const guard = evaluateWalkthroughProdGuard({
+        env: opts?.env,
+        action: 'visit',
+        method: 'GET',
+        endpointOrPath: stepPath,
+        risk,
+        allowProdWrite: opts?.allowProdWrite,
+      })
+      if (guard.blocked) {
+        upstreamProdGuardStopped = true
+        upstreamFailedOrUnverified = true
+        results.push({
+          index: i + 1,
+          action: 'visit',
+          target: stepPath,
+          passed: false,
+          verification_status: 'unverified',
+          reason_code: 'PROD_GUARD_STOPPED',
+          detail: guard.detail ?? `Step ${i + 1} (visit ${stepPath}) stopped by production guard`,
+        })
+        continue
+      }
       const targetUrl = new URL(stepPath, baseOrigin)
       if (!targetUrl.searchParams.has('utm_source')) {
         targetUrl.searchParams.set('utm_source', 'qa')
@@ -215,23 +276,28 @@ export async function executeYamlJourneySteps(
             issues.push(`expected ssr_words_min>=${expectObj.ssr_words_min}, got ${words}`)
           }
         }
+        const stepPassed = issues.length === 0
+        if (!stepPassed) upstreamFailedOrUnverified = true
         results.push({
           index: i + 1,
           action: 'visit',
           target: stepPath,
-          passed: issues.length === 0,
+          passed: stepPassed,
+          verification_status: stepPassed ? 'passed' : 'failed',
           status: res.status,
           detail:
-            issues.length === 0
+            stepPassed
               ? `visit ${stepPath} -> HTTP ${res.status}`
               : `Step ${i + 1} (visit ${stepPath}) failed: ${issues.join('; ')}`,
         })
       } catch (err) {
+        upstreamFailedOrUnverified = true
         results.push({
           index: i + 1,
           action: 'visit',
           target: stepPath,
           passed: false,
+          verification_status: 'failed',
           detail: `Step ${i + 1} (visit ${stepPath}) network error: ${formatSmokeNetworkCause(err)}`,
         })
       }
@@ -246,6 +312,31 @@ export async function executeYamlJourneySteps(
             : step.sample_payload !== undefined && step.sample_payload !== null
               ? step.sample_payload
               : undefined
+      const guard = evaluateWalkthroughProdGuard({
+        env: opts?.env,
+        action: 'submit',
+        method,
+        endpointOrPath: endpoint,
+        payload: rawBody,
+        risk,
+        allowProdWrite: opts?.allowProdWrite,
+      })
+      if (guard.blocked) {
+        upstreamProdGuardStopped = true
+        upstreamFailedOrUnverified = true
+        results.push({
+          index: i + 1,
+          action: 'submit',
+          target: endpoint,
+          passed: false,
+          verification_status: 'unverified',
+          reason_code: 'PROD_GUARD_STOPPED',
+          detail:
+            guard.detail ??
+            `Step ${i + 1} (submit ${method} ${endpoint}) stopped by production guard`,
+        })
+        continue
+      }
       const hasExplicitBody = rawBody !== undefined
       const bodyPayload = hasExplicitBody
         ? typeof rawBody === 'string'
@@ -281,47 +372,71 @@ export async function executeYamlJourneySteps(
           passed = false
           failMsg = `expected HTTP 2xx, got ${res.status}`
         }
+        if (!passed) upstreamFailedOrUnverified = true
         results.push({
           index: i + 1,
           action: 'submit',
           target: endpoint,
           passed,
+          verification_status: passed ? 'passed' : 'failed',
           status: res.status,
           detail: passed
             ? `submit ${method} ${endpoint} -> HTTP ${res.status}`
             : `Step ${i + 1} (submit ${method} ${endpoint}) failed: ${failMsg}`,
         })
       } catch (err) {
+        upstreamFailedOrUnverified = true
         results.push({
           index: i + 1,
           action: 'submit',
           target: endpoint,
           passed: false,
+          verification_status: 'failed',
           detail: `Step ${i + 1} (submit ${method} ${endpoint}) network error: ${formatSmokeNetworkCause(err)}`,
         })
       }
     } else {
+      upstreamFailedOrUnverified = true
+      const target = String(step.path ?? step.endpoint ?? '')
       results.push({
         index: i + 1,
         action: action || 'unknown',
-        target: String(step.path ?? step.endpoint ?? ''),
-        passed: true,
-        detail: `Step ${i + 1} (${action || 'unknown'}) skipped`,
+        target,
+        passed: false,
+        verification_status: 'unverified',
+        reason_code: 'UNSUPPORTED_STEP_ACTION',
+        detail: `Step ${i + 1} (${action || 'unknown'}) uses unsupported YAML action and cannot be marked passed`,
       })
     }
   }
 
   const stepsPassed = results.filter((r) => r.passed).length
-  const failedSteps = results.filter((r) => !r.passed)
+  const unverifiedSteps = results.filter((r) => r.verification_status === 'unverified')
+  const hardFailedSteps = results.filter((r) => r.verification_status === 'failed')
+  const nonPassingSteps = results.filter((r) => !r.passed)
+  const verificationStatus: 'passed' | 'failed' | 'unverified' =
+    hardFailedSteps.length > 0
+      ? 'failed'
+      : unverifiedSteps.length > 0
+        ? 'unverified'
+        : 'passed'
+  const primaryReasonCode =
+    verificationStatus === 'unverified'
+      ? unverifiedSteps.find((s) => s.reason_code === 'UNSUPPORTED_STEP_ACTION')?.reason_code ??
+        unverifiedSteps[0]?.reason_code
+      : undefined
   const detail =
-    failedSteps.length === 0
+    nonPassingSteps.length === 0
       ? `Executed ${results.length}/${results.length} journey step(s) (${results.map((r) => `${r.action} ${r.target}`).join(', ')})`
-      : failedSteps.map((f) => f.detail).join('; ')
+      : nonPassingSteps.map((f) => f.detail).join('; ')
 
   return {
-    passed: failedSteps.length === 0,
+    passed: nonPassingSteps.length === 0,
+    verification_status: verificationStatus,
+    ...(primaryReasonCode ? { reason_code: primaryReasonCode } : {}),
     steps_executed: results.length,
     steps_passed: stepsPassed,
+    steps_unverified: unverifiedSteps.length,
     steps: results,
     detail,
   }
@@ -670,6 +785,211 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
   const beforeClicks = parseBeforeClickSelectors(getArrayFlag(ctx.flags, 'before-click'))
   const beforeWaitMs = parseBeforeWaitMs(getStringFlag(ctx.flags, 'before-wait-ms'))
   const timeoutMs = parseWalkthroughTimeoutMs(getStringFlag(ctx.flags, 'timeout-ms'))
+  const modeRaw = (getStringFlag(ctx.flags, 'mode') ?? 'full').trim().toLowerCase()
+  if (modeRaw !== 'full' && modeRaw !== 'capture-only' && modeRaw !== 'reeval') {
+    throw new CliExecutionError({
+      code: 'INVALID_WALKTHROUGH_MODE',
+      category: 'args',
+      reason: `Invalid --mode "${modeRaw}". Expected "full", "capture-only", or "reeval".`,
+      exitCode: EXIT_CODES.INVALID_ARGS,
+    })
+  }
+  const walkthroughMode = modeRaw as 'full' | 'capture-only' | 'reeval'
+  const bundleDirArg = getStringFlag(ctx.flags, 'bundle-dir')?.trim() || undefined
+  const probe4StateFlag = getBooleanFlag(ctx.flags, 'probe-4state')
+  const allowProdWriteFlag = getBooleanFlag(ctx.flags, 'allow-prod-write')
+
+  if (walkthroughMode === 'reeval') {
+    if (!bundleDirArg) {
+      throw new CliExecutionError({
+        code: 'MISSING_BUNDLE_DIR',
+        category: 'args',
+        reason: 'project qa walkthrough --mode reeval requires --bundle-dir <path>.',
+        exitCode: EXIT_CODES.INVALID_ARGS,
+      })
+    }
+    const resolvedBundleDir = resolve(ctx.cwd, bundleDirArg)
+    if (!existsSync(resolvedBundleDir)) {
+      throw new CliExecutionError({
+        code: 'BUNDLE_DIR_NOT_FOUND',
+        category: 'args',
+        reason: `--bundle-dir "${bundleDirArg}" does not exist.`,
+        exitCode: EXIT_CODES.INVALID_ARGS,
+      })
+    }
+    let bundleDirIsDirectory = false
+    try {
+      bundleDirIsDirectory = statSync(resolvedBundleDir).isDirectory()
+    } catch {
+      bundleDirIsDirectory = false
+    }
+    if (!bundleDirIsDirectory) {
+      throw new CliExecutionError({
+        code: 'INVALID_BUNDLE_DIR',
+        category: 'args',
+        reason: `--bundle-dir "${bundleDirArg}" must be a directory containing capture_manifest.json, not a file.`,
+        exitCode: EXIT_CODES.INVALID_ARGS,
+      })
+    }
+
+    let manifestProjectId: string | null = null
+    let manifestEnv: string | null = null
+    let manifestArtifactsCount = 0
+    const manifestFilePath = join(resolvedBundleDir, 'capture_manifest.json')
+    if (existsSync(manifestFilePath)) {
+      try {
+        const parsedManifest = JSON.parse(readFileSync(manifestFilePath, 'utf8')) as {
+          project_id?: unknown
+          env?: unknown
+          artifacts?: unknown
+        }
+        if (typeof parsedManifest.project_id === 'string' && parsedManifest.project_id.trim()) {
+          manifestProjectId = parsedManifest.project_id.trim()
+        }
+        if (typeof parsedManifest.env === 'string' && parsedManifest.env.trim()) {
+          manifestEnv = parsedManifest.env.trim()
+        }
+        if (Array.isArray(parsedManifest.artifacts)) {
+          manifestArtifactsCount = parsedManifest.artifacts.length
+        }
+      } catch {
+        // Ignore parse failures here; reevaluateWalkthroughEvidenceBundle reports integrity error.
+      }
+    }
+
+    const evalRes: BundleEvaluationResult = reevaluateWalkthroughEvidenceBundle({
+      bundleDir: resolvedBundleDir,
+    })
+    const reevalJourneyStatus: 'passed' | 'failed' | 'skipped' =
+      evalRes.verdict === 'passed'
+        ? 'passed'
+        : evalRes.verdict === 'failed'
+          ? 'failed'
+          : 'skipped'
+    const reevalJourneys = [
+      {
+        id: 'bundle-reeval',
+        target_nodes: [] as string[],
+        status: reevalJourneyStatus,
+        verification_status: evalRes.verification_status,
+        ...(evalRes.reason_code === 'BUNDLE_INTEGRITY_UNVERIFIED'
+          ? { unverified_reason: 'BUNDLE_INTEGRITY_UNVERIFIED' as const }
+          : evalRes.reason_code === 'PROD_GUARD_STOPPED'
+            ? { unverified_reason: 'PROD_GUARD_STOPPED' as const }
+            : {}),
+        detail:
+          evalRes.verdict === 'passed'
+            ? `Offline bundle re-evaluation passed (${evalRes.evaluation_id})`
+            : evalRes.integrity_errors.length > 0
+              ? `Bundle integrity unverified: ${evalRes.integrity_errors.join('; ')}`
+              : evalRes.reason_code === 'PROD_GUARD_STOPPED'
+                ? `Bundle evaluation inconclusive due to production guard stop: ${evalRes.failures.join('; ')}`
+                : `Offline bundle re-evaluation failed: ${evalRes.failures.join('; ')}`,
+      },
+    ]
+    const reevalFindings: WalkthroughStructuredFinding[] = evalRes.failures.map((msg) => {
+      const m = /^\[([^\]]+)\]\s*(.*)$/.exec(msg)
+      return {
+        code: evalRes.integrity_verified
+          ? 'WALKTHROUGH_REEVAL_FAILURE'
+          : 'BUNDLE_INTEGRITY_UNVERIFIED',
+        severity: 'P1',
+        path: m?.[1] ?? '/',
+        message: m?.[2] ?? msg,
+      }
+    })
+    const reevalScreenshotsCount = evalRes.integrity_verified ? manifestArtifactsCount : 0
+    const reevalPassSummary = buildWalkthroughPassSummary({
+      journeys: reevalJourneys,
+      runtimeVerified: evalRes.integrity_verified && evalRes.verdict === 'passed',
+      executionCompleted: true,
+    })
+    const reevalPayload = {
+      mode: 'reeval' as const,
+      project_id: manifestProjectId,
+      env: manifestEnv,
+      bundle_dir: resolvedBundleDir,
+      bundle_evaluation: evalRes,
+      pass_summary: reevalPassSummary,
+      required: reevalPassSummary.selected_count,
+      passed: reevalPassSummary.passed_count,
+      failed: reevalPassSummary.failed_count,
+      skipped: reevalPassSummary.unverified_count + reevalPassSummary.not_evaluated_count,
+      verification_scope: 'offline_bundle_reeval',
+      runtime_verified: false,
+      browser_verified: false,
+      screenshots_count: reevalScreenshotsCount,
+      decision_scope: {
+        verification_scope: 'offline_bundle_reeval',
+        runtime_verified: false,
+        browser_verified: false,
+        screenshots_count: reevalScreenshotsCount,
+        graduation_eligible: false,
+        can_satisfy_decisions: [] as string[],
+        missing_for_graduation: ['live_runtime_walkthrough_required'],
+        human_visual_review_required: true,
+      },
+      remote_applied: false,
+      finding_ids: reevalFindings.map((f) => `${f.code}:${f.path}`),
+      ...(reevalFindings.length > 0 ? { findings: reevalFindings } : {}),
+      journeys: reevalJourneys,
+      visual_layout_checks: evalRes.visual_layout_checks,
+      checks: evalRes.visual_layout_checks,
+      evidence_refs: [`bundle:${evalRes.bundle_id}`, `evaluation:${evalRes.evaluation_id}`],
+    }
+    if (evalRes.verdict === 'failed') {
+      return gateFailedResult(
+        QA_WALKTHROUGH_SPEC.id,
+        reevalPayload,
+        `Offline bundle re-evaluation failed: ${evalRes.failures.slice(0, 3).join(' | ')}`,
+        'WALKTHROUGH_REEVAL_FAILED',
+      )
+    }
+    const reevalNotices: string[] = [
+      'Offline bundle re-evaluation does not substitute for a live runtime graduation receipt; run --env sandbox --browser before graduation.',
+    ]
+    if (evalRes.verdict === 'inconclusive') {
+      reevalNotices.unshift(
+        `Bundle "${evalRes.bundle_id}" integrity could not be verified (${evalRes.integrity_errors.join('; ')}); verdict is inconclusive.`,
+      )
+    }
+    const reevalOkRes = okResult(QA_WALKTHROUGH_SPEC.id, reevalPayload, {
+      verdict: evalRes.verdict === 'passed' ? 'passed' : 'inconclusive',
+      notices: reevalNotices,
+    })
+    reevalOkRes.envelope.can_proceed = false
+    return reevalOkRes
+  }
+
+  let parsedWalkthroughUrl: URL | null = null
+  if (urlArg) {
+    try {
+      parsedWalkthroughUrl = new URL(urlArg)
+      if (
+        (parsedWalkthroughUrl.protocol !== 'http:' && parsedWalkthroughUrl.protocol !== 'https:') ||
+        !parsedWalkthroughUrl.hostname
+      ) {
+        throw new Error('Expected http:// or https:// URL with hostname')
+      }
+    } catch {
+      throw new CliExecutionError({
+        code: 'INVALID_WALKTHROUGH_URL',
+        category: 'args',
+        reason: `Invalid --url "${urlArg}". Expected a full http:// or https:// URL (e.g. http://localhost:8787 or https://example.com).`,
+        exitCode: EXIT_CODES.INVALID_ARGS,
+      })
+    }
+  }
+
+  let resolvedWalkthroughEnv: TargetEnv = resolveFailClosedWalkthroughTargetEnv(
+    ctx.env,
+    urlArg,
+    dir,
+    serveFlag,
+    appFlag,
+  )
+
+  const effectiveBrowserFlag = browserFlag || walkthroughMode === 'capture-only'
 
   const journey = getStringFlag(ctx.flags, 'journey')
   const isYamlJourneyFilter = Boolean(
@@ -679,7 +999,7 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
         (!journey.includes('/') && !journey.endsWith('.mjs') && existsSync(resolve(dir, '.aisaas', 'journeys', `${journey}.yaml`)))),
   )
   const isBusinessScriptJourney = ctx.flags.journey !== undefined && !isYamlJourneyFilter
-  const parsedJourneyUrl = urlArg ? new URL(urlArg) : null
+  const parsedJourneyUrl = parsedWalkthroughUrl
   const isLocalJourneyHost = Boolean(
     parsedJourneyUrl && ['localhost', '127.0.0.1', '[::1]'].includes(parsedJourneyUrl.hostname),
   )
@@ -706,11 +1026,11 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
     })
   }
 
-  if (browserFlag && !urlArg && !serveFlag) {
+  if (effectiveBrowserFlag && !urlArg && !serveFlag) {
     throw new CliExecutionError({
       code: 'MISSING_WALKTHROUGH_URL',
       category: 'args',
-      reason: 'project qa walkthrough --browser requires --url <url> or --serve.',
+      reason: 'project qa walkthrough --browser (or --mode capture-only) requires --url <url> or --serve.',
       exitCode: EXIT_CODES.INVALID_ARGS,
     })
   }
@@ -756,6 +1076,8 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
     id: string
     target_nodes: string[]
     status: 'passed' | 'failed' | 'skipped'
+    verification_status?: WalkthroughVerificationStatus
+    unverified_reason?: WalkthroughUnverifiedReasonCode
     detail: string
     steps?: YamlJourneyStepResult[]
     exit_code?: number | null
@@ -786,7 +1108,13 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
         : ['page:/']
       const inScope = !affectedBy || targetNodes.some((id) => affectedNodeIds.includes(id))
       if (!inScope) {
-        journeys.push({ id: jId, target_nodes: targetNodes, status: 'skipped', detail: 'Not affected by diff' })
+        journeys.push({
+          id: jId,
+          target_nodes: targetNodes,
+          status: 'skipped',
+          verification_status: 'not_evaluated',
+          detail: 'Not affected by diff',
+        })
         continue
       }
       // Static AppGraph node verification
@@ -796,6 +1124,7 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
           id: jId,
           target_nodes: targetNodes,
           status: 'failed',
+          verification_status: 'failed',
           detail: `Missing graph nodes: ${missingNodes.join(', ')}`,
         })
       } else if (hasLiveTarget && (!selectedRoutes || isYamlJourneyFilter)) {
@@ -808,7 +1137,9 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
         journeys.push({
           id: jId,
           target_nodes: targetNodes,
-          status: 'passed',
+          status: 'skipped',
+          verification_status: 'unverified',
+          unverified_reason: 'ROUTES_SCOPE_SKIPPED',
           detail: 'AppGraph nodes verified (live step execution skipped due to --routes scope)',
         })
       } else {
@@ -816,6 +1147,8 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
           id: jId,
           target_nodes: targetNodes,
           status: 'passed',
+          verification_status: 'unverified',
+          unverified_reason: 'STATIC_ONLY_UNVERIFIED',
           detail: 'AppGraph nodes verified (static-only; pass --serve or --url to execute steps)',
         })
       }
@@ -842,6 +1175,7 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
       id: 'seo-geo-static-guard',
       target_nodes: ['page:/'],
       status: 'skipped',
+      verification_status: 'not_evaluated',
       detail:
         'Skipped local static SEO/GEO guard (--url passed without --dir outside an AISaaS project directory)',
     })
@@ -852,6 +1186,7 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
       id: 'seo-geo-static-guard',
       target_nodes: ['page:/'],
       status: seoAudit.passed ? 'passed' : 'failed',
+      verification_status: seoAudit.passed ? 'passed' : 'failed',
       detail: seoAudit.passed
         ? `All ${seoAudit.total} SEO/GEO static guards passed`
         : `${seoAudit.failed_count} SEO/GEO guard(s) failed (${failedSeoIds.join(', ')})`,
@@ -871,6 +1206,13 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
   let sampledDynamicResult: SampleDynamicPagesResult | undefined
 
   const runLiveChecks = async (effectiveBaseUrl: string, ephemeralAuthCookie?: string) => {
+    resolvedWalkthroughEnv = resolveFailClosedWalkthroughTargetEnv(
+      ctx.env,
+      effectiveBaseUrl,
+      dir,
+      serveFlag,
+      appFlag,
+    )
     const effectiveAuthCookie = authCookieFlag ?? ephemeralAuthCookie
     if (effectiveAuthCookie) {
       effectiveAuthCookieUsed = effectiveAuthCookie
@@ -892,10 +1234,7 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
             { headers: { 'X-AISaaS-QA': '1' } },
             { timeoutMs },
           )
-          const routePolicy = robotsPolicy(
-            routeUrl.toString(),
-            ctx.env ?? (serveFlag ? 'local' : inferSmokeTargetEnvFromUrl(routeUrl.toString(), dir)),
-          )
+          const routePolicy = robotsPolicy(routeUrl.toString(), resolvedWalkthroughEnv)
           const smoke = applyPrivateAppRouteSmokeExemptions(
             auditHtmlDocument(await res.text(), {
               url: routeUrl.toString(),
@@ -945,6 +1284,7 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
         id: 'live-smoke',
         target_nodes: selectedRoutes.map((r) => `page:${r}`),
         status: allSmokePassed ? 'passed' : 'failed',
+        verification_status: allSmokePassed ? 'passed' : 'failed',
         detail: allSmokePassed
           ? `Live smoke passed (${selectedRoutes.length} route(s): ${selectedRoutes.join(', ')})`
           : smokeFailures.join('; '),
@@ -956,10 +1296,7 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
           { headers: { 'X-AISaaS-QA': '1' } },
           { timeoutMs },
         )
-        const singlePolicy = robotsPolicy(
-          tagged.toString(),
-          ctx.env ?? (serveFlag ? 'local' : inferSmokeTargetEnvFromUrl(tagged.toString(), dir)),
-        )
+        const singlePolicy = robotsPolicy(tagged.toString(), resolvedWalkthroughEnv)
         const smoke = applyPrivateAppRouteSmokeExemptions(
           auditHtmlDocument(await res.text(), {
             url: tagged.toString(),
@@ -974,6 +1311,7 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
           id: 'live-smoke',
           target_nodes: ['page:/'],
           status: smoke.passed ? 'passed' : 'failed',
+          verification_status: smoke.passed ? 'passed' : 'failed',
           detail: smoke.passed ? 'Live smoke passed' : smoke.checks.filter((c) => !c.passed).map((c) => c.message).join('; '),
         })
       } catch (err) {
@@ -982,6 +1320,7 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
           id: 'live-smoke',
           target_nodes: ['page:/'],
           status: 'failed',
+          verification_status: 'failed',
           detail: `Network error fetching ${tagged.toString()}: ${cause}`,
         })
       }
@@ -989,14 +1328,40 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
 
     // Execute real YAML journey steps when live base URL is available
     for (const yj of executableYamlJourneys) {
-      const execRes = await executeYamlJourneySteps(effectiveBaseUrl, yj.steps)
-      journeys.push({
-        id: yj.id,
-        target_nodes: yj.targetNodes,
-        status: execRes.passed ? 'passed' : 'failed',
-        detail: execRes.detail,
-        ...(execRes.steps.length > 0 ? { steps: execRes.steps } : {}),
+      const execRes = await executeYamlJourneySteps(effectiveBaseUrl, yj.steps, fetch, {
+        env: resolvedWalkthroughEnv,
+        allowProdWrite: allowProdWriteFlag,
       })
+      if (
+        execRes.verification_status === 'unverified' &&
+        execRes.reason_code === 'PROD_GUARD_STOPPED'
+      ) {
+        journeys.push({
+          id: yj.id,
+          target_nodes: yj.targetNodes,
+          status: 'skipped',
+          verification_status: 'unverified',
+          unverified_reason: 'PROD_GUARD_STOPPED',
+          detail: execRes.detail,
+          ...(execRes.steps.length > 0 ? { steps: execRes.steps } : {}),
+        })
+      } else {
+        journeys.push({
+          id: yj.id,
+          target_nodes: yj.targetNodes,
+          status: execRes.passed ? 'passed' : 'failed',
+          verification_status: execRes.passed
+            ? 'passed'
+            : execRes.verification_status === 'unverified'
+              ? 'unverified'
+              : 'failed',
+          ...(execRes.verification_status === 'unverified' && execRes.reason_code
+            ? { unverified_reason: execRes.reason_code as WalkthroughUnverifiedReasonCode }
+            : {}),
+          detail: execRes.detail,
+          ...(execRes.steps.length > 0 ? { steps: execRes.steps } : {}),
+        })
+      }
     }
 
     // Non-HTML machine & verification endpoint HTTP 200 checks (redirect: 'manual' catches 307/308 redirects)
@@ -1011,6 +1376,7 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
           id: 'machine-endpoints',
           target_nodes: machineEndpoints.map((ep) => `endpoint:${ep}`),
           status: epReport.passed ? 'passed' : 'failed',
+          verification_status: epReport.passed ? 'passed' : 'failed',
           detail: epReport.passed
             ? `All ${epReport.checks.length} machine/verification endpoint(s) returned HTTP 200 (${machineEndpoints.join(', ')})`
             : epReport.failures.join('; '),
@@ -1027,13 +1393,14 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
         id: 'mcp-compliance',
         target_nodes: ['api:/api/mcp'],
         status: mcpProbeReport.passed ? 'passed' : 'failed',
+        verification_status: mcpProbeReport.passed ? 'passed' : 'failed',
         detail: mcpProbeReport.passed
           ? `MCP compliance probe passed (${mcpProbeReport.checks.length}/${mcpProbeReport.checks.length} checks, ${mcpProbeReport.tools_count} tool(s))`
           : `MCP compliance probe failed (${failedMcpChecks.map((c) => `${c.id}: ${c.message}`).join('; ')})`,
       })
     }
 
-    if (browserFlag) {
+    if (effectiveBrowserFlag) {
       const resolvedScreenshotsDir = screenshotsDirArg ? resolve(ctx.cwd, screenshotsDirArg) : undefined
       const screenshotDir = screenshotDirArg
         ? resolve(ctx.cwd, screenshotDirArg)
@@ -1078,6 +1445,9 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
         mobileCheck: true,
         zeroJsCheck: !skipZeroJsFlag,
         timeoutMs,
+        env: resolvedWalkthroughEnv,
+        probeFourState: probe4StateFlag,
+        allowProdInteraction: allowProdWriteFlag,
         ...(effectiveAuthCookie ? { authCookie: effectiveAuthCookie } : {}),
         ...(selectedRoutes ? { routes: selectedRoutes } : { extraPaths: auditPages }),
         ...(beforeClicks.length > 0 ? { beforeClick: beforeClicks, beforeWaitMs } : {}),
@@ -1087,6 +1457,8 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
           id: 'browser-walkthrough',
           target_nodes: browserTargetNodes,
           status: 'skipped',
+          verification_status: 'unverified',
+          unverified_reason: 'BROWSER_EVIDENCE_MISSING',
           detail: `${browserEvidence.reason}: ${browserEvidence.hint}`,
         })
       } else {
@@ -1102,15 +1474,51 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
           evidenceRefs.push(`screenshot:${sp}`)
         }
         const auditedCount = browserEvidence.pages ? browserEvidence.pages.length : 1
-        journeys.push({
-          id: 'browser-walkthrough',
-          target_nodes: browserTargetNodes,
-          status: browserEvidence.verdict === 'passed' ? 'passed' : 'failed',
-          detail:
-            browserEvidence.verdict === 'passed'
-              ? `Headless Chromium passed (${auditedCount} page(s), CLS=${browserEvidence.cls_score}, screenshot=${browserEvidence.screenshot_path})`
-              : `Headless Chromium failed: ${browserEvidence.failures.join('; ')}`,
-        })
+        const hasBrowserProdGuardStop = Boolean(
+          browserEvidence.four_state_probes?.some(
+            (p) => p.skipped_reason === 'PROD_GUARD_STOPPED',
+          ) ||
+            browserEvidence.before_click_actions?.some(
+              (a) => a.reason === 'PROD_GUARD_STOPPED',
+            ),
+        )
+        if (browserEvidence.verdict === 'failed') {
+          journeys.push({
+            id: 'browser-walkthrough',
+            target_nodes: browserTargetNodes,
+            status: 'failed',
+            verification_status: 'failed',
+            detail: `Headless Chromium failed: ${browserEvidence.failures.join('; ')}`,
+          })
+          if (hasBrowserProdGuardStop) {
+            journeys.push({
+              id: 'browser-prod-guard',
+              target_nodes: browserTargetNodes,
+              status: 'skipped',
+              verification_status: 'unverified',
+              unverified_reason: 'PROD_GUARD_STOPPED',
+              detail:
+                'Interactive browser probing was stopped by production guard (PROD_GUARD_STOPPED); pass --allow-prod-write to authorize production interaction',
+            })
+          }
+        } else if (hasBrowserProdGuardStop) {
+          journeys.push({
+            id: 'browser-walkthrough',
+            target_nodes: browserTargetNodes,
+            status: 'skipped',
+            verification_status: 'unverified',
+            unverified_reason: 'PROD_GUARD_STOPPED',
+            detail: `Headless Chromium passive audit completed (${auditedCount} page(s)), but interactive browser probing was stopped by production guard (PROD_GUARD_STOPPED); pass --allow-prod-write to authorize production interaction`,
+          })
+        } else {
+          journeys.push({
+            id: 'browser-walkthrough',
+            target_nodes: browserTargetNodes,
+            status: 'passed',
+            verification_status: 'passed',
+            detail: `Headless Chromium passed (${auditedCount} page(s), CLS=${browserEvidence.cls_score}, screenshot=${browserEvidence.screenshot_path})`,
+          })
+        }
       }
     }
     const defaultBusinessScriptPath = resolve(dir, 'tests', 'business.mjs')
@@ -1147,6 +1555,8 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
             id: 'business',
             target_nodes: [],
             status: 'skipped',
+            verification_status: 'unverified',
+            unverified_reason: 'BROWSER_EVIDENCE_MISSING',
             detail:
               'Auto-run tests/business.mjs skipped (playwright package or Chromium runtime unavailable in project; pass --skip-business-journey to suppress)',
           })
@@ -1166,6 +1576,7 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
             id: 'business:' + step.id,
             target_nodes: [],
             status: step.passed ? 'passed' : 'failed',
+            verification_status: step.passed ? 'passed' : 'failed',
             detail: businessScriptToRun,
           })
         }
@@ -1213,6 +1624,7 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
           id: 'business',
           target_nodes: [],
           status: 'failed',
+          verification_status: 'failed',
           detail,
           exit_code: exitCode,
           stderr_tail: stderrTail,
@@ -1236,6 +1648,7 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
           id: 'seo-geo-static-guard',
           target_nodes: ['page:/'],
           status: freshSeoAudit.passed ? 'passed' : 'failed',
+          verification_status: freshSeoAudit.passed ? 'passed' : 'failed',
           detail: freshSeoAudit.passed
             ? `All ${freshSeoAudit.total} SEO/GEO static guards passed`
             : `${freshSeoAudit.failed_count} SEO/GEO guard(s) failed (${freshFailedSeoIds.join(', ')})`,
@@ -1290,7 +1703,7 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
       ? browserEvidence.findings
       : []
 
-  const walkthroughEnv: TargetEnv = ctx.env ?? 'local'
+  const walkthroughEnv: TargetEnv = resolvedWalkthroughEnv
   const walkthroughProjectId = appFlag ?? headGraph.project_id
   const executedAt = new Date().toISOString()
   const commitSha = getGitHeadSha(dir)
@@ -1317,9 +1730,28 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
       )
     : []
   const screenshotsCount = collectedScreenshots.length
-  const missingBrowserEvidence = Boolean(browserFlag && browserEvidence && !browserEvidence.available)
+  const missingBrowserEvidence = Boolean(
+    effectiveBrowserFlag && browserEvidence && !browserEvidence.available,
+  )
+  const isPartialRoutesScope = Boolean(selectedRoutes)
+  const hasProdGuardStops =
+    journeys.some((j) => j.unverified_reason === 'PROD_GUARD_STOPPED') ||
+    Boolean(
+      browserEvidence?.available &&
+        (browserEvidence.four_state_probes?.some(
+          (p) => p.skipped_reason === 'PROD_GUARD_STOPPED',
+        ) ||
+          browserEvidence.before_click_actions?.some(
+            (a) => a.reason === 'PROD_GUARD_STOPPED',
+          )),
+    )
+  const hasUnverifiedJourneys = journeys.some(
+    (j) => j.verification_status === 'unverified' || Boolean(j.unverified_reason),
+  )
   const browserVerified = Boolean(
-    browserFlag &&
+    walkthroughMode !== 'capture-only' &&
+      !hasProdGuardStops &&
+      effectiveBrowserFlag &&
       browserEvidence?.available &&
       browserEvidence.verdict === 'passed' &&
       screenshotsCount > 0,
@@ -1330,29 +1762,34 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
       ? 'production_readback'
       : walkthroughEnv === 'sandbox' && !serveFlag
         ? 'sandbox_deployed'
-        : browserFlag && browserEvidence?.available
+        : effectiveBrowserFlag && browserEvidence?.available
           ? 'local_browser'
           : 'local_miniflare'
   const runtimeVerified = Boolean(
-    hasLiveTarget &&
+    walkthroughMode !== 'capture-only' &&
+      !hasProdGuardStops &&
+      hasLiveTarget &&
       failed === 0 &&
       required > 0 &&
-      (!browserFlag || browserVerified),
+      (!effectiveBrowserFlag || browserVerified),
   )
   const canSatisfyDecisions: string[] = []
-  if (failed === 0 && required > 0) {
+  if (failed === 0 && required > 0 && !hasProdGuardStops) {
     if (verificationScope === 'static') {
       canSatisfyDecisions.push('static_graph_check')
     } else if (verificationScope === 'local_miniflare') {
       canSatisfyDecisions.push('local_http_smoke')
     } else if (verificationScope === 'local_browser') {
-      canSatisfyDecisions.push('local_http_smoke', 'local_browser_walkthrough')
+      canSatisfyDecisions.push('local_http_smoke')
+      if (!isPartialRoutesScope && !hasUnverifiedJourneys) {
+        canSatisfyDecisions.push('local_browser_walkthrough')
+      }
     } else if (verificationScope === 'sandbox_deployed') {
       canSatisfyDecisions.push('sandbox_http_smoke')
-      if (browserVerified) {
+      if (browserVerified && !isPartialRoutesScope && !hasUnverifiedJourneys) {
         canSatisfyDecisions.push('sandbox_browser_walkthrough', 'sandbox_responsive_automated')
       }
-      if (mcpProbeReport?.passed) {
+      if (mcpProbeReport?.passed && !isPartialRoutesScope) {
         canSatisfyDecisions.push('sandbox_distribution_mcp')
       }
     } else if (verificationScope === 'production_readback') {
@@ -1365,6 +1802,8 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
     graduationMissingRequirements.push('sandbox_deployed_env_required')
   }
   if (!browserVerified) graduationMissingRequirements.push('browser_screenshots_required')
+  if (isPartialRoutesScope) graduationMissingRequirements.push('full_site_scope_required')
+  if (hasUnverifiedJourneys) graduationMissingRequirements.push('all_journeys_verified_required')
   const walkthroughEvidence = {
     project_id: walkthroughProjectId,
     env: walkthroughEnv,
@@ -1383,7 +1822,10 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
     runtime_verified: runtimeVerified,
     browser_verified: browserVerified,
     screenshots_count: screenshotsCount,
+    ...(isPartialRoutesScope ? { partial_scope: true } : {}),
     graduation_eligible:
+      !isPartialRoutesScope &&
+      !hasUnverifiedJourneys &&
       verificationScope === 'sandbox_deployed' &&
       runtimeVerified &&
       browserVerified &&
@@ -1413,8 +1855,104 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
     failures: [],
   }
 
+  let sealedBundleResult: WriteWalkthroughEvidenceBundleResult | undefined
+  if (
+    (walkthroughMode === 'capture-only' || Boolean(bundleDirArg)) &&
+    browserEvidence?.available
+  ) {
+    const resolvedOutBundleDir = bundleDirArg
+      ? resolve(ctx.cwd, bundleDirArg)
+      : resolve(dir, '.aisaas', 'bundles', `bundle-${Date.now()}`)
+    const rawPages = browserEvidence.pages ?? (browserEvidence.root_audit ? [browserEvidence.root_audit] : [])
+    const bundlePages: EvidenceBundlePageInput[] = rawPages.map((p) => {
+      const pageShots: EvidenceBundleScreenshotInput[] = []
+      if (p.screenshot_path) {
+        pageShots.push({ viewport: 'desktop', state: 'landing', file_path: p.screenshot_path })
+      }
+      if (p.mobile_screenshot_path) {
+        pageShots.push({ viewport: 'mobile', state: 'landing', file_path: p.mobile_screenshot_path })
+      }
+      if (p.deliverable_screenshot_path) {
+        pageShots.push({
+          viewport: 'desktop',
+          state: 'deliverable',
+          file_path: p.deliverable_screenshot_path,
+        })
+      }
+      return {
+        path: p.path,
+        role: p.role,
+        url: p.url,
+        status: p.status,
+        cls_score: p.cls_score,
+        console_errors: p.console_errors,
+        page_errors: p.page_errors,
+        failed_requests: p.failed_requests,
+        csp_violations: p.csp_violations,
+        ...(p.desktop_snapshot ? { desktop_snapshot: p.desktop_snapshot } : {}),
+        ...(p.compact_desktop_snapshot
+          ? { compact_desktop_snapshot: p.compact_desktop_snapshot }
+          : {}),
+        ...(p.mobile_snapshot ? { mobile_snapshot: p.mobile_snapshot } : {}),
+        ...(p.zero_js_snapshot ? { zero_js_snapshot: p.zero_js_snapshot } : {}),
+        ...(p.empty_hero_probe ? { empty_hero_probe: p.empty_hero_probe } : {}),
+        ...(p.hidden_override_selectors && p.hidden_override_selectors.length > 0
+          ? { hidden_override_selectors: p.hidden_override_selectors }
+          : {}),
+        ...(p.four_state_probe ? { four_state_probe: p.four_state_probe } : {}),
+        screenshots: pageShots,
+      }
+    })
+    const nonBrowserFailures = journeys
+      .filter(
+        (j) =>
+          j.id !== 'browser-walkthrough' &&
+          (j.verification_status === 'failed' ||
+            (j.verification_status === undefined && j.status === 'failed')),
+      )
+      .map((j) => `[${j.id}] ${j.detail}`)
+    const bundleProdGuardStops: Array<{ id: string; detail: string }> = journeys
+      .filter((j) => j.unverified_reason === 'PROD_GUARD_STOPPED')
+      .map((j) => ({ id: j.id, detail: j.detail }))
+    if (browserEvidence.before_click_actions) {
+      for (const action of browserEvidence.before_click_actions) {
+        if (action.reason === 'PROD_GUARD_STOPPED') {
+          bundleProdGuardStops.push({
+            id: `before-click:${action.route}`,
+            detail: `Production guard stopped --before-click "${action.selector}" on ${action.route}`,
+          })
+        }
+      }
+    }
+    sealedBundleResult = writeWalkthroughEvidenceBundle({
+      bundleDir: resolvedOutBundleDir,
+      projectId: walkthroughProjectId,
+      env: walkthroughEnv,
+      targetUrl: browserEvidence.url,
+      commitSha,
+      buildDigest,
+      appGraphDigest: headGraph.graph_digest,
+      capturedAt: executedAt,
+      ...(nonBrowserFailures.length > 0 ? { non_browser_failures: nonBrowserFailures } : {}),
+      ...(bundleProdGuardStops.length > 0 ? { prod_guard_stops: bundleProdGuardStops } : {}),
+      pages: bundlePages,
+    })
+    evidenceRefs.push(`bundle:${sealedBundleResult.manifest.bundle_id}`)
+  }
+
+  const passSummary = buildWalkthroughPassSummary({
+    journeys,
+    runtimeVerified,
+    extraIssuesCount: structuredFindings.length,
+    extraUnverifiedCount:
+      (walkthroughMode === 'capture-only' ? 1 : 0) +
+      (isPartialRoutesScope && !hasUnverifiedJourneys ? 1 : 0),
+    executionCompleted: walkthroughMode !== 'capture-only',
+  })
+
   const payload = {
     dir,
+    mode: walkthroughMode,
     project_id: walkthroughProjectId,
     env: walkthroughEnv,
     release_id: matchedReleaseId,
@@ -1425,6 +1963,19 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
     runtime_verified: runtimeVerified,
     browser_verified: browserVerified,
     screenshots_count: screenshotsCount,
+    pass_summary: passSummary,
+    ...(sealedBundleResult
+      ? {
+          evidence_bundle: {
+            bundle_id: sealedBundleResult.manifest.bundle_id,
+            schema_version: sealedBundleResult.manifest.schema_version,
+            manifest_path: sealedBundleResult.manifest_path,
+            blind_review_packet_path: sealedBundleResult.blind_review_packet_path,
+            artifacts_count: sealedBundleResult.manifest.artifacts.length,
+            redactions_count: sealedBundleResult.manifest.redactions_count,
+          },
+        }
+      : {}),
     evidence: walkthroughEvidence,
     decision_scope: decisionScope,
     targeted: Boolean(affectedBy),
@@ -1644,7 +2195,7 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
     remote_applied: payload.remote_applied,
   }
 
-  if (failed || (journey && missingBrowserEvidence)) {
+  if (walkthroughMode !== 'capture-only' && (failed || (journey && missingBrowserEvidence))) {
     const auditedPages =
       browserEvidence && browserEvidence.available && Array.isArray(browserEvidence.pages)
         ? browserEvidence.pages
@@ -1697,6 +2248,7 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
       receipt: {
         ...failRes.envelope,
         can_proceed: false,
+        ...(isPartialRoutesScope ? { partial_scope: true } : {}),
         project_id: walkthroughProjectId,
         env: walkthroughEnv,
         release_id: matchedReleaseId,
@@ -1714,9 +2266,18 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
 
   const staticOnlyInconclusive = !hasLiveTarget
   const browserWithoutScreenshots = Boolean(
-    browserFlag && !missingBrowserEvidence && screenshotsCount === 0,
+    effectiveBrowserFlag && !missingBrowserEvidence && screenshotsCount === 0,
   )
-  if (staticOnlyInconclusive) {
+  const captureOnlyInconclusive = walkthroughMode === 'capture-only'
+  if (captureOnlyInconclusive) {
+    notices.push(
+      `Capture-only mode sealed evidence bundle${sealedBundleResult ? ` (${sealedBundleResult.manifest.bundle_id} at ${sealedBundleResult.manifest_path})` : ''}; run --mode reeval --bundle-dir <dir> to evaluate without relaunching Chromium.`,
+    )
+  } else if (hasProdGuardStops) {
+    notices.push(
+      'One or more steps were stopped by production guard (PROD_GUARD_STOPPED -> unverified); marking verdict inconclusive.',
+    )
+  } else if (staticOnlyInconclusive) {
     notices.push(
       'Static-only walkthrough (verification_scope=static, runtime_verified=false, 0 screenshots): AppGraph node checks passed but live runtime and visual verification were not executed. Run with --serve --browser (local) or --env sandbox --browser (sandbox) before graduation.',
     )
@@ -1724,37 +2285,54 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
     notices.push(
       'Browser walkthrough produced 0 screenshots (browser_verified=false); marking verdict inconclusive.',
     )
+  } else if (isPartialRoutesScope) {
+    notices.push(
+      'Targeted --routes / --paths walkthrough covers a subset of routes and does not satisfy full-site graduation; verdict is inconclusive and existing full-site walkthrough receipt was preserved.',
+    )
+  } else if (hasUnverifiedJourneys) {
+    notices.push(
+      'One or more walkthrough journeys are unverified; marking verdict inconclusive.',
+    )
   }
 
   const isInconclusive =
     required === 0 ||
     missingBrowserEvidence ||
     staticOnlyInconclusive ||
-    browserWithoutScreenshots
+    browserWithoutScreenshots ||
+    captureOnlyInconclusive ||
+    hasProdGuardStops ||
+    isPartialRoutesScope ||
+    hasUnverifiedJourneys
 
   const okRes = okResult(QA_WALKTHROUGH_SPEC.id, payload, {
     verdict: isInconclusive ? 'inconclusive' : 'passed',
     notices,
   })
   okRes.envelope.execution = executionReceipt
-  persistProjectEvidenceReceipt({
-    dir,
-    fileName: `walkthrough-${walkthroughEnv}.json`,
-    dryRun: ctx.dryRun,
-    receipt: {
-      ...okRes.envelope,
-      can_proceed: !isInconclusive && runtimeVerified,
-      project_id: walkthroughProjectId,
-      env: walkthroughEnv,
-      release_id: matchedReleaseId,
-      commit_sha: commitSha,
-      build_digest: buildDigest,
-      executed_at: executedAt,
-      verification_scope: verificationScope,
-      runtime_verified: runtimeVerified,
-      browser_verified: browserVerified,
-      screenshots_count: screenshotsCount,
-    },
-  })
+  if (captureOnlyInconclusive || isInconclusive) {
+    okRes.envelope.can_proceed = false
+  }
+  if (!captureOnlyInconclusive && !isPartialRoutesScope) {
+    persistProjectEvidenceReceipt({
+      dir,
+      fileName: `walkthrough-${walkthroughEnv}.json`,
+      dryRun: ctx.dryRun,
+      receipt: {
+        ...okRes.envelope,
+        can_proceed: !isInconclusive && runtimeVerified,
+        project_id: walkthroughProjectId,
+        env: walkthroughEnv,
+        release_id: matchedReleaseId,
+        commit_sha: commitSha,
+        build_digest: buildDigest,
+        executed_at: executedAt,
+        verification_scope: verificationScope,
+        runtime_verified: runtimeVerified,
+        browser_verified: browserVerified,
+        screenshots_count: screenshotsCount,
+      },
+    })
+  }
   return okRes
 }
