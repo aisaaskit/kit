@@ -429,9 +429,9 @@ describe('`aisaaskit next` / `aisaaskit project guide` lifecycle state machine',
 
       const topHelp = await runCli([])
       expect(topHelp.exitCode).toBe(EXIT_CODES.OK)
-      expect(topHelp.stdout).toContain('QUICK START')
-      expect(topHelp.stdout).toContain('aisaaskit next')
-      expect(topHelp.stdout).toContain('discover -> project -> growth | console & ops | game, ml')
+      expect(topHelp.stdout).toContain('QUICKSTART')
+      expect(topHelp.stdout).toContain('aisaaskit next --json')
+      expect(topHelp.stdout).toContain('aisaaskit project guide')
 
       const allHelp = await runCli(['--help', '--all'])
       expect(allHelp.exitCode).toBe(EXIT_CODES.OK)

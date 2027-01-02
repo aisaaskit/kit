@@ -32,7 +32,7 @@ npm create aisaaskit@latest my-portal -- --template game-portal
 Already have a repo? Adopt AISaaS Kit without changing frameworks:
 
 ```bash
-npx aisaaskit project adopt
+npx aisaaskit project adopt --dir .
 npx aisaaskit project verify --json
 ```
 
@@ -40,7 +40,7 @@ npx aisaaskit project verify --json
 
 ## MIT Open Core (`$0` Forever) vs. Optional Console Cloud
 
-- **MIT Open Core (`$0` Forever)**: All 11 packages, starter templates, 14 AI coding-agent skills, local `qa seo` / `project verify` / `project adopt`, and `@aisaaskit/plugin-patrol` (Open-Source BYO Runner, `0 cr`).
+- **MIT Open Core (`$0` Forever)**: All 15 MIT packages, starter templates, 14 AI coding-agent skills, local `qa seo` / `project verify` / `project adopt`, and `@aisaaskit/plugin-patrol` (Open-Source BYO Runner, `0 cr`).
 - **Optional Console Cloud** ([aisaaskit.app/pricing](https://aisaaskit.app/pricing)):
   - **Pro Indie (`$29/mo`, `250 cr/mo`)** · **Studio Fleet (`$99/mo`, `1,200 cr/mo`)** · **Enterprise (`Contact Sales`)**
   - **Top-Up Packs**: `$10 / 250 cr` (never expire; FIFO deduction — monthly credits spend first & expire on renewal)

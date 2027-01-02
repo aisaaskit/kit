@@ -333,14 +333,30 @@ describe('v0.6.2 CLI & Release Governance Hardening Regressions', () => {
   })
 
   describe('[P0-10 / P1] CLI core defect regressions', () => {
-    it('doctor node_version requires Node >= 22.5.0 for node:sqlite', () => {
-      expect(evaluateDoctorNodeVersion('18.20.0')).toMatchObject({ ok: false, major: 18, minor: 20 })
-      expect(evaluateDoctorNodeVersion('20.11.1')).toMatchObject({ ok: false, major: 20, minor: 11 })
-      expect(evaluateDoctorNodeVersion('22.4.9')).toMatchObject({ ok: false, major: 22, minor: 4 })
+    it('doctor node_version accepts Node >= 20.0.0 LTS and notes Node >= 22.5.0 for node:sqlite', () => {
+      expect(evaluateDoctorNodeVersion('18.20.0')).toMatchObject({
+        ok: false,
+        major: 18,
+        minor: 20,
+        sqliteSupported: false,
+      })
+      expect(evaluateDoctorNodeVersion('20.11.1')).toMatchObject({
+        ok: true,
+        major: 20,
+        minor: 11,
+        sqliteSupported: false,
+      })
+      expect(evaluateDoctorNodeVersion('22.4.9')).toMatchObject({
+        ok: true,
+        major: 22,
+        minor: 4,
+        sqliteSupported: false,
+      })
       expect(evaluateDoctorNodeVersion('v22.4.0').detail).toContain('node:sqlite requires Node >=22.5.0')
 
       const ok225 = evaluateDoctorNodeVersion('22.5.0')
       expect(ok225.ok).toBe(true)
+      expect(ok225.sqliteSupported).toBe(true)
       expect(ok225.detail).toContain('node:sqlite requires Node >=22.5.0')
       expect(evaluateDoctorNodeVersion('v24.1.0').ok).toBe(true)
     })

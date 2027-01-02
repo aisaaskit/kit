@@ -56,6 +56,6 @@
     "url": "https://github.com/aisaaskit/kit/issues"
   },
   "engines": {
-    "node": ">=22.5.0"
+    "node": ">=20.0.0"
   }
 }

@@ -28,7 +28,7 @@ Load this reference during Loop 1 (`aisaaskit-loop-qa` / `L1_saas_qa_repair`) di
   aisaaskit project deploy push --env production --plan latest --verify --yes --json
   aisaaskit project qa walkthrough --env production --affected-by latest --json
   ```
-- **Patrol Daemon Isolated Worktrees (`/var/tmp/wt-*`, `scoped_repair`)**:
+- **Patrol Daemon Isolated Temp Worktrees (`/var/tmp/wt-*`, `scoped_repair`)**:
   - Run `aisaaskit project verify --json`, targeted regression tests, and local `--serve` QA walkthroughs, then commit locally (`git commit`) on the isolated worktree branch.
   - **NEVER run `project deploy push`, `project deploy ship`, `wrangler deploy`, or `git push`** inside a daemon worktree—sandbox/production publishing and post-deploy readback are executed exclusively by Orchestrator Host 2PC (`hostDeployRunner`).
   - Obey strict Vault & shell quoting rules: inject shared secrets via `aisaaskit console cred exec --keys <KEY> --env production --cmd '<cmd>'` (never echo plaintext tokens) and write multi-line ticket/QA Markdown via `cat <<'EOF' > ./note.md` (`--file`), never double-quoted `"..."` containing backticks or `$`.

@@ -25,7 +25,7 @@ Or run it in your browser at **[aisaaskit.app/audit](https://aisaaskit.app/audit
 ### 1. Adopt Into Any Existing Stack (Next.js / Vercel / Cloudflare / Astro)
 
 ```bash
-npx aisaaskit project adopt
+npx aisaaskit project adopt --dir .
 npx aisaaskit project verify --json
 npx aisaaskit skill install --global --agent all
 ```
@@ -50,7 +50,7 @@ aisaaskit project init my-app --template tool-first
 
 | Tier / Mode | Price | Included |
 | --- | --- | --- |
-| **MIT Open Core** | **`$0` Forever** | All 11 MIT packages, 2 starter templates, 14 AI agent skills, local `qa seo`/`project verify`/`project adopt`, and **`@aisaaskit/plugin-patrol`** Open-Source BYO Runner (`0 cr`) |
+| **MIT Open Core** | **`$0` Forever** | All 15 MIT packages, 2 starter templates, 14 AI agent skills, local `qa seo`/`project verify`/`project adopt`, and **`@aisaaskit/plugin-patrol`** Open-Source BYO Runner (`0 cr`) |
 | **Hobby** | `$0` | Console onboarding & local CLI sync |
 | **Pro Indie** | **`$29/mo`** | `250 cr/mo` included + BYO GSC/Bing `seo/collectors` & `seo/verify` (`0 cr`) |
 | **Studio Fleet** | **`$99/mo`** | `1,200 cr/mo` included + multi-site fleet economics, Wiki Eval & team RBAC |

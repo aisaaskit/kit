@@ -6,7 +6,7 @@ The analyzer accepts anonymous text, checks heading structure, links and length,
 
 ## Local verification
 
-Use Node 24 and pnpm 10. Run the commands below in the generated project. Re-running `project add` is safe. Billing enables auth automatically. The first dev start builds the Vite bundle, applies local D1 migrations, and starts the Worker.
+Use Node.js 20+ and pnpm 10. Run the commands below in the generated project. Re-running `project add` is safe. Billing enables auth automatically. The first dev start builds the Vite bundle, applies local D1 migrations, and starts the Worker.
 
 ```sh
 aisaaskit project add billing

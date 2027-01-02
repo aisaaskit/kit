@@ -61,9 +61,26 @@ export function buildGrowthWidgetsSchemaStatements(
   dialect: SqlDialect = 'sqlite',
 ): readonly string[] {
   const prefix = validateTablePrefix(tablePrefix)
-  const pkType = dialect === 'mysql' ? 'VARCHAR(255)' : 'TEXT'
-  const keyType = dialect === 'mysql' ? 'VARCHAR(255)' : 'TEXT'
+  const pkType = dialect === 'mysql' ? 'VARCHAR(191)' : 'TEXT'
+  const keyType = dialect === 'mysql' ? 'VARCHAR(191)' : 'TEXT'
   const shortType = dialect === 'mysql' ? 'VARCHAR(64)' : 'TEXT'
+
+  const waitlistMysqlIndexes =
+    dialect === 'mysql'
+      ? `,
+  INDEX idx_${prefix}waitlist_created (created_at_ms, id),
+  INDEX idx_${prefix}waitlist_referred_by (referred_by_code)`
+      : ''
+  const referralsMysqlIndexes =
+    dialect === 'mysql'
+      ? `,
+  INDEX idx_${prefix}referral_claims_code (referral_code)`
+      : ''
+  const feedbackMysqlIndexes =
+    dialect === 'mysql'
+      ? `,
+  INDEX idx_${prefix}feedback_created (created_at_ms)`
+      : ''
 
   const waitlistTable = `CREATE TABLE IF NOT EXISTS ${prefix}waitlist_entries (
   id ${pkType} PRIMARY KEY,
@@ -75,8 +92,8 @@ export function buildGrowthWidgetsSchemaStatements(
   utm_source TEXT,
   utm_medium TEXT,
   utm_campaign TEXT,
-  metadata_json TEXT NOT NULL DEFAULT '{}',
-  created_at_ms BIGINT NOT NULL
+  metadata_json TEXT NOT NULL,
+  created_at_ms BIGINT NOT NULL${waitlistMysqlIndexes}
 )`
 
   const referralsTable = `CREATE TABLE IF NOT EXISTS ${prefix}referral_claims (
@@ -90,9 +107,9 @@ export function buildGrowthWidgetsSchemaStatements(
   referrer_credits INTEGER NOT NULL DEFAULT 0,
   referee_credits INTEGER NOT NULL DEFAULT 0,
   status ${shortType} NOT NULL DEFAULT 'claimed',
-  metadata_json TEXT NOT NULL DEFAULT '{}',
+  metadata_json TEXT NOT NULL,
   created_at_ms BIGINT NOT NULL,
-  UNIQUE(referee_account_id, trigger_type)
+  UNIQUE(referee_account_id, trigger_type)${referralsMysqlIndexes}
 )`
 
   const feedbackTable = `CREATE TABLE IF NOT EXISTS ${prefix}feedback_submissions (
@@ -104,10 +121,10 @@ export function buildGrowthWidgetsSchemaStatements(
   rating INTEGER,
   account_id ${keyType},
   user_agent TEXT,
-  metadata_json TEXT NOT NULL DEFAULT '{}',
+  metadata_json TEXT NOT NULL,
   ticket_forwarded INTEGER NOT NULL DEFAULT 0,
   ticket_id TEXT,
-  created_at_ms BIGINT NOT NULL
+  created_at_ms BIGINT NOT NULL${feedbackMysqlIndexes}
 )`
 
   if (dialect === 'mysql') {

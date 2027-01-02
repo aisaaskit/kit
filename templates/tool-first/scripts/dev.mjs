@@ -28,8 +28,15 @@ const childEnv = {
 }
 delete childEnv.CLOUDFLARE_API_TOKEN
 
+const isWindows = process.platform === 'win32'
+const resolveBin = (bin) => (isWindows && bin !== 'node' && !bin.endsWith('.cmd') ? `${bin}.cmd` : bin)
+
 function runStep(bin, stepArgs) {
-  const result = spawnSync(bin, stepArgs, { stdio: 'inherit', env: childEnv })
+  const result = spawnSync(resolveBin(bin), stepArgs, {
+    stdio: 'inherit',
+    env: childEnv,
+    shell: isWindows,
+  })
   if (result.error) throw result.error
   if (result.status !== 0) process.exit(result.status ?? 1)
 }
@@ -81,13 +88,14 @@ if (!splitMode) {
 
 const children = [
   spawn(
-    'wrangler',
+    resolveBin('wrangler'),
     ['dev', '--local', '--port', apiPort, '--ip', ip, '--inspector-port', '0'],
-    { stdio: 'inherit', env: childEnv },
+    { stdio: 'inherit', env: childEnv, shell: isWindows },
   ),
-  spawn('vite', ['--host', ip, '--port', webPort], {
+  spawn(resolveBin('vite'), ['--host', ip, '--port', webPort], {
     stdio: 'inherit',
     env: childEnv,
+    shell: isWindows,
   }),
 ]
 

@@ -47,7 +47,7 @@ import {
   parseEnvFileKeys,
 } from './secrets.js'
 import { verifyPaddleCatalogAlignment } from './paddle.js'
-function scanClientDirsForSecrets(projectDir: string): EnvCheckFinding[] {
+export function scanClientDirsForSecrets(projectDir: string): EnvCheckFinding[] {
   const findings: EnvCheckFinding[] = []
   const clientDirs = [
     resolve(projectDir, 'web'),

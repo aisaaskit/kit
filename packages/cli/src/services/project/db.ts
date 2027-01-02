@@ -5,6 +5,7 @@ import { EXIT_CODES, TargetEnvSchema, type CommandSpec, type TargetEnv } from '@
 import { getBooleanFlag, getStringFlag } from '../../core/argv.js'
 import { writeFileAtomicSecure } from '../../core/atomic-fs.js'
 import { CliExecutionError, okResult } from '../../core/envelope.js'
+import { importNodeSqlite } from '../../core/sqlite.js'
 import { resolveWranglerConfigPath } from '../../core/project-paths.js'
 import { CommandRegistry } from '../../core/registry.js'
 import {
@@ -527,7 +528,7 @@ export async function readLocalD1AppliedMigrations(
     return { applied: [], db_path: resolved?.path ?? null, source: resolved?.source ?? null }
   }
   try {
-    const { DatabaseSync } = await import('node:sqlite')
+    const { DatabaseSync } = await importNodeSqlite()
     const db = new DatabaseSync(resolved.path, { readOnly: true })
     try {
       const tableRow = db
@@ -1654,7 +1655,7 @@ export function registerDbService(registry: CommandRegistry): void {
           const resolvedDb = resolveLocalSqliteTarget(dir)
           const dbPath = resolvedDb?.path ?? resolve(dir, '.aisaas', 'local.sqlite')
           mkdirSync(dirname(dbPath), { recursive: true })
-          const { DatabaseSync } = await import('node:sqlite')
+          const { DatabaseSync } = await importNodeSqlite()
           const db = new DatabaseSync(dbPath)
           try {
             applyLocalMigrationsBestEffort(db, dir, configFlag)
@@ -2054,7 +2055,7 @@ export function registerDbService(registry: CommandRegistry): void {
         })
       }
 
-      const { DatabaseSync } = await import('node:sqlite')
+      const { DatabaseSync } = await importNodeSqlite()
       const db = new DatabaseSync(dbPath, { readOnly: true })
       try {
         const stmt = db.prepare(sql)
@@ -2208,7 +2209,7 @@ export function registerDbService(registry: CommandRegistry): void {
       }
 
       mkdirSync(dirname(dbPath), { recursive: true })
-      const { DatabaseSync } = await import('node:sqlite')
+      const { DatabaseSync } = await importNodeSqlite()
       const db = new DatabaseSync(dbPath)
       let migrationsApplied: string[] = []
       try {
@@ -2360,7 +2361,7 @@ export function registerDbService(registry: CommandRegistry): void {
       let backupMethod: 'vacuum_into' | 'file_copy' = 'vacuum_into'
       try {
         if (existsSync(outPath)) rmSync(outPath, { force: true })
-        const { DatabaseSync } = await import('node:sqlite')
+        const { DatabaseSync } = await importNodeSqlite()
         const db = new DatabaseSync(dbPath, { readOnly: true })
         try {
           db.exec(`VACUUM INTO '${outPath.replace(/'/g, "''")}'`)

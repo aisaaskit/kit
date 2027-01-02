@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { createNodeSqliteAdapter } from '@aisaaskit/kit/adapters'
 import { createCreditsLedger } from '@aisaaskit/kit/credits'
 import {
+  buildGrowthWidgetsSchemaStatements,
   createGrowthWidgetsHandler,
   InMemoryGrowthWidgetsStore,
   registerGrowthWidgetsRoutes,
@@ -506,5 +507,19 @@ describe('@aisaaskit/plugin-growth-widgets', () => {
     expect(() =>
       renderFeedbackWidgetScript({ endpoint: 'javascript:alert(1)' }),
     ).toThrow()
+  })
+
+  it('generates MySQL-safe DDL without TEXT DEFAULT literals and with all 4 inline VARCHAR(191) secondary indexes', () => {
+    const mysqlStmts = buildGrowthWidgetsSchemaStatements('app_', 'mysql')
+    expect(mysqlStmts).toHaveLength(3)
+    for (const stmt of mysqlStmts) {
+      expect(stmt).not.toMatch(/\bTEXT\s+NOT\s+NULL\s+DEFAULT\b/i)
+    }
+    const joined = mysqlStmts.join('\n')
+    expect(joined).toContain('VARCHAR(191)')
+    expect(joined).toContain('INDEX idx_app_waitlist_created (created_at_ms, id)')
+    expect(joined).toContain('INDEX idx_app_waitlist_referred_by (referred_by_code)')
+    expect(joined).toContain('INDEX idx_app_referral_claims_code (referral_code)')
+    expect(joined).toContain('INDEX idx_app_feedback_created (created_at_ms)')
   })
 })

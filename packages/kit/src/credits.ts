@@ -378,7 +378,7 @@ export function buildCreditsLedgerSchemaStatements(
 ): readonly string[] {
   const prefix = validateCreditsTablePrefix(tablePrefix)
   const pkType = dialect === 'mysql' ? 'VARCHAR(255)' : 'TEXT'
-  const idxKeyType = dialect === 'mysql' ? 'VARCHAR(255)' : 'TEXT'
+  const idxKeyType = dialect === 'mysql' ? 'VARCHAR(191)' : 'TEXT'
 
   const grantsTable =
     dialect === 'mysql'

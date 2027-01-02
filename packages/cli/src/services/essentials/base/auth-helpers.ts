@@ -69,15 +69,14 @@ import {
 
 export function evaluateDoctorNodeVersion(
   rawNodeVersion: string = process.versions.node,
-): { ok: boolean; major: number; minor: number; detail: string } {
+): { ok: boolean; major: number; minor: number; sqliteSupported: boolean; detail: string } {
   const cleaned = rawNodeVersion.trim().replace(/^v/i, '')
   const [majorStr, minorStr] = cleaned.split('.')
   const major = Number(majorStr ?? 0)
   const minor = Number(minorStr ?? 0)
-  const ok =
-    Number.isFinite(major) &&
-    Number.isFinite(minor) &&
-    (major > 22 || (major === 22 && minor >= 5))
+  const validNumbers = Number.isFinite(major) && Number.isFinite(minor)
+  const ok = validNumbers && major >= 20
+  const sqliteSupported = validNumbers && (major > 22 || (major === 22 && minor >= 5))
   const display = rawNodeVersion.trim().startsWith('v')
     ? rawNodeVersion.trim()
     : `v${cleaned}`
@@ -85,9 +84,12 @@ export function evaluateDoctorNodeVersion(
     ok,
     major,
     minor,
-    detail: ok
-      ? `Node ${display} (node:sqlite requires Node >=22.5.0)`
-      : `Node ${display} is unsupported (node:sqlite requires Node >=22.5.0)`,
+    sqliteSupported,
+    detail: !ok
+      ? `Node ${display} is unsupported (requires Node >=20.0.0; node:sqlite requires Node >=22.5.0)`
+      : sqliteSupported
+        ? `Node ${display} (node:sqlite requires Node >=22.5.0)`
+        : `Node ${display} (Node >=20.0.0 LTS compatible; local node:sqlite requires Node >=22.5.0)`,
   }
 }
 

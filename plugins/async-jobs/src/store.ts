@@ -137,9 +137,16 @@ export function buildAsyncJobsSchemaStatements(
   dialect: SqlDialect = 'sqlite',
 ): readonly string[] {
   const prefix = validateTablePrefix(tablePrefix)
-  const pkType = dialect === 'mysql' ? 'VARCHAR(255)' : 'TEXT'
-  const keyType = dialect === 'mysql' ? 'VARCHAR(255)' : 'TEXT'
+  const pkType = dialect === 'mysql' ? 'VARCHAR(191)' : 'TEXT'
+  const keyType = dialect === 'mysql' ? 'VARCHAR(191)' : 'TEXT'
   const shortType = dialect === 'mysql' ? 'VARCHAR(64)' : 'TEXT'
+
+  const inlineMysqlIndexes =
+    dialect === 'mysql'
+      ? `,
+  INDEX idx_${prefix}async_jobs_status_lease (status, lease_expires_at_ms),
+  INDEX idx_${prefix}async_jobs_account (account_id, created_at_ms)`
+      : ''
 
   const jobsTable = `CREATE TABLE IF NOT EXISTS ${prefix}async_jobs (
   job_id ${pkType} PRIMARY KEY,
@@ -150,8 +157,8 @@ export function buildAsyncJobsSchemaStatements(
   status ${shortType} NOT NULL,
   progress DOUBLE PRECISION NOT NULL DEFAULT 0,
   progress_message TEXT,
-  preview_json TEXT NOT NULL DEFAULT '{}',
-  input_json TEXT NOT NULL DEFAULT '{}',
+  preview_json TEXT NOT NULL,
+  input_json TEXT NOT NULL,
   result_json TEXT,
   error_message TEXT,
   attempts INTEGER NOT NULL DEFAULT 0,
@@ -162,11 +169,11 @@ export function buildAsyncJobsSchemaStatements(
   credits_reserved INTEGER NOT NULL DEFAULT 0,
   credits_settled INTEGER,
   credits_refunded INTEGER NOT NULL DEFAULT 0,
-  metadata_json TEXT NOT NULL DEFAULT '{}',
+  metadata_json TEXT NOT NULL,
   created_at_ms BIGINT NOT NULL,
   started_at_ms BIGINT,
   completed_at_ms BIGINT,
-  updated_at_ms BIGINT NOT NULL
+  updated_at_ms BIGINT NOT NULL${inlineMysqlIndexes}
 )`
 
   if (dialect === 'mysql') {

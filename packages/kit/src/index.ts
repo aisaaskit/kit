@@ -222,7 +222,9 @@ export {
   createCloudflareD1Adapter,
   createNodeSqliteAdapter,
   createPostgresAdapter,
+  createPostgresDatabaseAdapter,
   createMysqlAdapter,
+  createMysqlDatabaseAdapter,
   createCloudflareKvStore,
   createRedisKvStore,
   type SqlDialect,
@@ -234,6 +236,9 @@ export {
   type MysqlResultSetHeaderLike,
   type MysqlExecuteResult,
   type MysqlPoolLike,
+  type IdempotencyBackingStore,
+  type WebhookDedupBackingStore,
+  type WebhookEventStore,
 } from './adapters.js'
 export {
   createCloudflareR2Storage,

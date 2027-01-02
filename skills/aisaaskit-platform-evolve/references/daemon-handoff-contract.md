@@ -15,7 +15,7 @@ Shared runtime contract referenced by AISaaS workflow, loop, and specialist skil
 
 ## 3. Execution Mode Split (Interactive CLI vs. Patrol Daemon Host-2PC)
 - **Interactive CLI Session**: Operators and interactive coding-agent sessions execute verified deployments directly (`project deploy plan` -> `project deploy push --plan latest --env <sandbox|production> --verify`) and read back live `release_id` + rollback version IDs.
-- **Patrol Daemon Isolated Worktree (`scoped_repair`)**: When running as a dispatched subagent inside an isolated daemon worktree (`/var/tmp/wt-*`), you MUST complete build, typecheck, regression tests, local QA gates, and a **local `git commit` on the worktree branch ONLY**.
+- **Patrol Daemon Isolated Worktree (`scoped_repair`)**: When running as a dispatched subagent inside an isolated temp worktree dir (`/var/tmp/wt-*`), you MUST complete build, typecheck, regression tests, local QA gates, and a **local `git commit` on the worktree branch ONLY**.
 - **Hard Daemon No-Deploy Redline**: Inside a Patrol Daemon worktree, **NEVER run `project deploy push`, `project deploy ship`, `wrangler deploy`, or `git push`**. Controlled sandbox/production publishing, `deploy:<project>:<env>` lock acquisition, and post-deploy readback are executed exclusively by the **Orchestrator Host 2PC (`hostDeployRunner`)**.
 
 ## 4. Shell Quoting & Heredoc Discipline (Zero Command-Injection)

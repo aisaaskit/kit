@@ -5,6 +5,7 @@ import {
   type FirstPartyEvent,
   type TargetEnv,
 } from '@aisaaskit/core'
+import type { SqlBatchStatement, SqlDatabaseAdapter, SqlDialect } from './adapters.js'
 import {
   ACQUISITION_TYPES,
   classifyTrafficEvent,
@@ -219,10 +220,13 @@ export interface TrackingStatementLike {
   run(): Promise<unknown>
 }
 
-export interface TrackingDatabaseLike {
+export interface TrackingPreparedDatabaseLike {
+  readonly dialect?: SqlDialect
   prepare(query: string): TrackingStatementLike
   batch?(statements: TrackingStatementLike[]): Promise<unknown>
 }
+
+export type TrackingDatabaseLike = TrackingPreparedDatabaseLike | SqlDatabaseAdapter
 
 /** Worker bindings read by the collector. */
 export interface TrackingEnvBindings {
@@ -384,6 +388,8 @@ export interface TrackingConfig {
   paths?: readonly string[]
   /** Optional custom 5-layer anti-bot & internal ASN classifier config. */
   trafficClassifier?: TrafficClassifierConfig
+  /** Optional SQL dialect override (`'sqlite' | 'postgres' | 'mysql'`; auto-detected from `DB.dialect` when omitted). */
+  dialect?: SqlDialect
 }
 
 export const DEFAULT_TRACKING_PATHS = ['/e', '/api/events'] as const
@@ -391,8 +397,16 @@ export const DEFAULT_TRACKING_PATHS = ['/e', '/api/events'] as const
 /** Prefix applied to client-supplied event ids so they never collide with server event ids. */
 export const CLIENT_EVENT_ID_PREFIX = 'client:'
 
-const INSERT_EVENT_SQL =
-  'INSERT OR IGNORE INTO first_party_events (event_id, event_name, visitor_id, path, is_internal, traffic, utm_source, props_json, occurred_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+export function buildInsertFirstPartyEventSql(dialect: SqlDialect = 'sqlite'): string {
+  if (dialect === 'mysql') {
+    return 'INSERT IGNORE INTO first_party_events (event_id, event_name, visitor_id, path, is_internal, traffic, utm_source, props_json, occurred_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+  }
+  return 'INSERT INTO first_party_events (event_id, event_name, visitor_id, path, is_internal, traffic, utm_source, props_json, occurred_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING'
+}
+
+function isPreparedTrackingDb(db: TrackingDatabaseLike): db is TrackingPreparedDatabaseLike {
+  return 'prepare' in db && typeof db.prepare === 'function'
+}
 
 function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -444,8 +458,11 @@ export async function handleCollectEvents(
 
   const envName = normalizeRuntimeEnv(env?.ENVIRONMENT)
   const projectId = env?.AISAAS_PROJECT_ID?.trim() || config.projectId
+  const resolvedDialect: SqlDialect = config.dialect ?? db?.dialect ?? 'sqlite'
+  const insertEventSql = buildInsertFirstPartyEventSql(resolvedDialect)
 
   const statements: TrackingStatementLike[] = []
+  const sqlStatements: SqlBatchStatement[] = []
   const accepted: string[] = []
   const rejected: Array<{ event_id: string; reason: string }> = []
   const forwardedEvents: FirstPartyEvent[] = []
@@ -592,19 +609,22 @@ export async function handleCollectEvents(
         ...(rawRefShareId ? { ref_share_id: rawRefShareId } : {}),
         ...(rawCrossDomainVid ? { cross_domain_vid: rawCrossDomainVid } : {}),
       }
-      statements.push(
-        db.prepare(INSERT_EVENT_SQL).bind(
-          eventId,
-          item.event_name,
-          item.visitor_id,
-          item.path,
-          isInternal ? 1 : 0,
-          traffic,
-          effectiveUtmSource ?? null,
-          JSON.stringify(d1Props),
-          occurredAt,
-        ),
-      )
+      const params = [
+        eventId,
+        item.event_name,
+        item.visitor_id,
+        item.path,
+        isInternal ? 1 : 0,
+        traffic,
+        effectiveUtmSource ?? null,
+        JSON.stringify(d1Props),
+        occurredAt,
+      ]
+      if (isPreparedTrackingDb(db)) {
+        statements.push(db.prepare(insertEventSql).bind(...params))
+      } else {
+        sqlStatements.push({ sql: insertEventSql, params })
+      }
     }
 
     accepted.push(eventId)
@@ -636,11 +656,17 @@ export async function handleCollectEvents(
     })
   }
 
-  if (db && statements.length > 0) {
+  if (db && statements.length > 0 && isPreparedTrackingDb(db)) {
     if (statements.length === 1 || !db.batch) {
       for (const stmt of statements) await stmt.run()
     } else {
       await db.batch(statements)
+    }
+  } else if (db && sqlStatements.length > 0 && !isPreparedTrackingDb(db)) {
+    if (sqlStatements.length === 1 || typeof db.batch !== 'function') {
+      for (const stmt of sqlStatements) await db.run(stmt.sql, stmt.params)
+    } else {
+      await db.batch(sqlStatements)
     }
   }
 

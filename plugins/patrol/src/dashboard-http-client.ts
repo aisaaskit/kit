@@ -58,6 +58,25 @@ const SECRET_PATTERNS: readonly RegExp[] = [
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/,
 ]
 
+export function redactPlaintextSecrets(text: string): string {
+  let out = text.replace(
+    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g,
+    '[REDACTED]',
+  )
+  for (const re of SECRET_PATTERNS) {
+    const flags = re.flags.includes('g') ? re.flags : `${re.flags}g`
+    out = out.replace(new RegExp(re.source, flags), '[REDACTED]')
+  }
+  out = out.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer [REDACTED]')
+  out = out.replace(/\bBasic\s+[A-Za-z0-9+/=]{8,}/gi, 'Basic [REDACTED]')
+  out = out.replace(
+    /(\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|secret[_-]?key|private[_-]?key|token|secret|password|passwd|pwd)\s*[:=]\s*['"]?)[^\s'",;)}\]]{4,}(['"]?)/gi,
+    '$1[REDACTED]$2',
+  )
+  out = out.replace(/(https?:\/\/[^/\s:@]+:)[^/\s@]+(@)/gi, '$1[REDACTED]$2')
+  return out
+}
+
 export type DashboardHttpErrorCode = 'OFFLINE' | 'UNAUTHORIZED' | 'HTTP_ERROR' | 'CONFLICT' | 'INVALID_CONFIG'
 
 export class DashboardHttpError extends Error {
@@ -936,6 +955,7 @@ export interface ClusterCategoryConfig {
   description?: string
   ticket_types?: string[]
   skill_id: string
+  skill_version?: string | null
   skill_prompt: string
   execution_mode: ClusterExecutionMode
   auto_close_on_pass: boolean
@@ -983,6 +1003,55 @@ export interface DispatchClusterTicketInput {
 export interface CompleteClusterDispatchInput {
   status: 'running' | 'completed' | 'failed' | 'blocked'
   note?: string
+}
+
+export const SKILL_INVOCATION_ADOPTION_STATUSES = [
+  'adopted',
+  'edited',
+  'rejected',
+  'abandoned',
+] as const
+export type SkillInvocationAdoptionStatus =
+  (typeof SKILL_INVOCATION_ADOPTION_STATUSES)[number]
+
+export const RecordSkillInvocationInputSchema = z.object({
+  skill_name: z.string().trim().min(1).max(120),
+  project_id: z.string().trim().min(1).nullable().optional(),
+  ticket_id: z.string().trim().min(1).nullable().optional(),
+  run_id: z.string().trim().min(1).max(120).nullable().optional(),
+  asset_id: z.string().trim().min(1).nullable().optional(),
+  actual_skill_version: z.string().trim().max(64).nullable().optional(),
+  registry_version: z.string().trim().max(64).nullable().optional(),
+  channel: z.string().trim().max(80).nullable().optional(),
+  adoption_status: z.enum(SKILL_INVOCATION_ADOPTION_STATUSES).optional(),
+  edit_minutes: z.number().finite().min(0).max(10_000).nullable().optional(),
+  has_factual_error: z.boolean().optional(),
+  error_category: z.string().trim().max(120).nullable().optional(),
+  notes: z.string().max(4000).nullable().optional(),
+  actor: z.string().trim().max(120).nullable().optional(),
+})
+
+export interface RecordSkillInvocationInput {
+  skill_name: string
+  project_id?: string | null
+  ticket_id?: string | null
+  run_id?: string | null
+  asset_id?: string | null
+  actual_skill_version?: string | null
+  registry_version?: string | null
+  channel?: string | null
+  adoption_status?: SkillInvocationAdoptionStatus
+  edit_minutes?: number | null
+  has_factual_error?: boolean
+  error_category?: string | null
+  notes?: string | null
+  actor?: string | null
+}
+
+export interface RecordSkillInvocationResult {
+  ok: true
+  invocation_id?: string
+  invocation?: Record<string, unknown>
 }
 
 export interface DashboardHttpClientOptions {
@@ -2053,6 +2122,9 @@ export class DashboardHttpClient {
       ...(typeof raw.description === 'string' ? { description: raw.description } : {}),
       ...(Array.isArray(raw.ticket_types) ? { ticket_types: raw.ticket_types.map(String) } : {}),
       skill_id: String(raw.skill_id ?? ''),
+      ...(typeof raw.skill_version === 'string' && raw.skill_version.trim()
+        ? { skill_version: raw.skill_version.trim() }
+        : {}),
       skill_prompt: String(raw.skill_prompt ?? ''),
       execution_mode: executionMode,
       auto_close_on_pass: toBool(
@@ -2705,6 +2777,39 @@ export class DashboardHttpClient {
       return null
     }
     return candidate as ConsoleSdkPolicyResponse
+  }
+
+  public async recordSkillInvocation(
+    input: RecordSkillInvocationInput,
+  ): Promise<RecordSkillInvocationResult> {
+    const validated = RecordSkillInvocationInputSchema.parse(input)
+    this.assertNoPlaintextSecrets(validated, 'SkillInvocation')
+    const path = controlApiPath('/skill-invocations')
+    const res = await this.request('POST', path, validated, { retryable: false })
+    const data = await this.readJsonSafe(res)
+    if (!res.ok) {
+      throw new DashboardHttpError(
+        'HTTP_ERROR',
+        `recordSkillInvocation failed (${res.status}): ${String(data.detail ?? data.error ?? res.statusText)}`,
+        res.status,
+        path,
+      )
+    }
+    const invocation =
+      data.invocation && typeof data.invocation === 'object' && !Array.isArray(data.invocation)
+        ? (data.invocation as Record<string, unknown>)
+        : undefined
+    const invocationId =
+      typeof invocation?.invocation_id === 'string' && invocation.invocation_id.trim()
+        ? invocation.invocation_id.trim()
+        : typeof data.invocation_id === 'string' && data.invocation_id.trim()
+          ? data.invocation_id.trim()
+          : undefined
+    return {
+      ok: true,
+      ...(invocationId ? { invocation_id: invocationId } : {}),
+      ...(invocation ? { invocation } : {}),
+    }
   }
 
   public async requestJson<T = Record<string, unknown>>(

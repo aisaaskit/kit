@@ -15,6 +15,7 @@ import { getLinkedApp } from '../../../core/app-links.js'
 import {
   auditHtmlDocument,
   auditProjectSeoGeo,
+  computeSeoGeoAuditScore,
   type HtmlSmokeReport,
   type SeoCheckResult,
 } from '../seo-audit.js'
@@ -1016,6 +1017,8 @@ export async function handleQaSmoke(ctx: CommandContext): Promise<CommandResult>
           url: effectiveUrl,
           status_code: 0,
           passed: false,
+          score: 0,
+          grade: 'F',
           checks: [
             {
               id: 'smoke.fetch',
@@ -1405,20 +1408,42 @@ export async function handleQaSeo(ctx: CommandContext): Promise<CommandResult> {
       }
     }
 
+    const explicitProjectId = (ctx.project ?? getStringFlag(ctx.flags, 'project'))?.trim()
+    const strictBing = getBooleanFlag(ctx.flags, 'strict-bing')
     const projectDirCandidate = resolveQaProjectDir(
       ctx,
       positionalIsUrl ? undefined : ctx.positionals[0],
     )
+    const hasLocalAisaasManifest =
+      existsSync(projectDirCandidate) &&
+      [
+        'aisaas.lock',
+        'aisaas.config.ts',
+        'aisaas.config.js',
+        'aisaas.config.mjs',
+        'aisaas.config.json',
+        '.aisaas/profile.yaml',
+      ].some((rel) => existsSync(resolve(projectDirCandidate, rel)))
+    const isBoundAisaasAudit = Boolean(explicitProjectId || hasLocalAisaasManifest)
     const explicitEnv = ctx.env ?? getStringFlag(ctx.flags, 'env')
     const inferredEnv = inferSmokeTargetEnvFromUrl(
       parsedUrl.toString(),
-      existsSync(projectDirCandidate) ? projectDirCandidate : undefined,
+      hasLocalAisaasManifest ? projectDirCandidate : undefined,
     )
-    const effectiveEnv = explicitEnv ?? inferredEnv
+    const isLoopbackHost = ['localhost', '127.0.0.1', '[::1]', '::1'].includes(
+      parsedUrl.hostname.toLowerCase(),
+    )
+    const effectiveEnv =
+      explicitEnv ??
+      inferredEnv ??
+      (!isLoopbackHost && parsedUrl.protocol === 'https:' ? 'production' : undefined)
     const explicitAllowNoindex =
       ctx.flags['allow-noindex'] !== undefined
         ? getBooleanFlag(ctx.flags, 'allow-noindex')
         : undefined
+    const requireBingVerification = strictBing || effectiveEnv === 'production'
+    const advisoryBingVerification =
+      !strictBing && !isBoundAisaasAudit && requireBingVerification
 
     const [pageRes, robotsRes, llmsRes, sitemapRes, bingRes] = await Promise.all([
       fetchTextSafe(parsedUrl.toString()),
@@ -1427,9 +1452,6 @@ export async function handleQaSeo(ctx: CommandContext): Promise<CommandResult> {
       fetchTextSafe(`${origin}/sitemap.xml`),
       fetchTextSafe(`${origin}/BingSiteAuth.xml`),
     ])
-    const isLoopbackHost = ['localhost', '127.0.0.1', '[::1]', '::1'].includes(
-      parsedUrl.hostname.toLowerCase(),
-    )
     const htmlReport = auditHtmlDocument(pageRes.text ?? '', {
       url: parsedUrl.toString(),
       statusCode: pageRes.status,
@@ -1443,7 +1465,8 @@ export async function handleQaSeo(ctx: CommandContext): Promise<CommandResult> {
       bingSiteAuthXml: bingRes.text,
       bingSiteAuthStatus: bingRes.status,
       bingSiteAuthProbeError: bingRes.transientError,
-      requireBingVerification: effectiveEnv === 'production',
+      requireBingVerification,
+      advisoryBingVerification,
       enforceUtf8StaticHeaders: !isLoopbackHost || explicitEnv === 'production',
       staticTextContentTypes: {
         robots: robotsRes.contentType,
@@ -1460,6 +1483,8 @@ export async function handleQaSeo(ctx: CommandContext): Promise<CommandResult> {
       url: parsedUrl.toString(),
       status_code: pageRes.status,
       passed: failedCount === 0,
+      score: htmlReport.score,
+      grade: htmlReport.grade,
       total: htmlReport.checks.length,
       passed_count: passedCount,
       failed_count: failedCount,
@@ -1524,9 +1549,12 @@ export async function handleQaSeo(ctx: CommandContext): Promise<CommandResult> {
   })
   const passedCount = checks.filter((c) => c.passed).length
   const failedCount = checks.length - passedCount
+  const { score, grade } = computeSeoGeoAuditScore(checks)
   const enrichedReport = {
     ...report,
     checks,
+    score,
+    grade,
     total: checks.length,
     passed_count: passedCount,
     failed_count: failedCount,

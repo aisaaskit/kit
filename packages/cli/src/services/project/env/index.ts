@@ -55,6 +55,7 @@ export {
   probeProjectTelemetry,
   runEnvCheck,
   runEnvCheckAsync,
+  scanClientDirsForSecrets,
 } from './audit.js'
 
 export {

@@ -431,19 +431,15 @@ function renderCatalog(
     }).join(', ')
 
     lines.push('')
-    lines.push(p.bold('QUICK START'))
+    lines.push(p.bold('QUICKSTART'))
     lines.push(
-      `  Single Project (S0-S5): ${p.cyan('`aisaaskit next`')} ${p.dim('(or `aisaaskit project guide`)')}`,
+      `  Audit URL:  ${p.cyan('npx aisaaskit project qa seo --url https://your-app.com')}`,
     )
-    if (isWide) {
-      lines.push(
-        `  Pipeline: ${p.cyan('discover')} -> ${p.cyan('project')} (${p.cyan('deploy')}/${p.cyan('qa')}) -> ${p.cyan('growth')} | ${p.cyan('console')} & ${p.cyan('ops')} | ${p.cyan('game')}, ${p.cyan('ml')}`,
-      )
-    } else {
-      lines.push(
-        `  Pipeline: ${p.cyan('discover')} -> ${p.cyan('project')} -> ${p.cyan('growth')} | ${p.cyan('console')} & ${p.cyan('ops')} | ${p.cyan('game')}, ${p.cyan('ml')}`,
-      )
-    }
+    lines.push(`  New app:    ${p.cyan('npm create aisaaskit@latest my-app')}`)
+    lines.push(`  Adopt repo: ${p.cyan('npx aisaaskit project adopt')}`)
+    lines.push(
+      `  Next step:  ${p.cyan('aisaaskit next --json')} ${p.dim('(or: aisaaskit project guide)')}`,
+    )
 
     lines.push('')
     lines.push(p.bold('DOMAINS'))
@@ -467,12 +463,9 @@ function renderCatalog(
     lines.push('')
     lines.push(p.bold('ESSENTIALS & CLI TOOLS'))
     lines.push(`  ${p.cyan(ESSENTIALS_LIST)}`)
-    lines.push(`  CLI tools: ${cliToolsLine}`)
+    lines.push(`  CLI tools: ${cliToolsLine} ${p.dim('| `<domain> --help` | `--json`')}`)
     lines.push(
       `More: ${p.cyan('`aisaaskit --help --all`')} ${p.dim('(expand sub-resources under all 7 domains)')}`,
-    )
-    lines.push(
-      p.dim('Tip: `aisaaskit <domain> --help` or `schema <domain>`. Add `--json` for JSON.'),
     )
     return lines
   }
@@ -487,8 +480,11 @@ function renderCatalog(
   }
 
   lines.push('')
-  lines.push(p.bold('QUICK START'))
-  pushWrappedIndented('Single Project (S0-S5): Run `aisaaskit next` (or `aisaaskit project guide`)')
+  lines.push(p.bold('QUICKSTART'))
+  pushWrappedIndented('Audit Live Site: npx aisaaskit project qa seo --url https://your-app.com')
+  pushWrappedIndented('Create New App:  npm create aisaaskit@latest my-app')
+  pushWrappedIndented('Adopt Existing:  npx aisaaskit project adopt')
+  pushWrappedIndented('Guided Lifecycle (S0-S5): aisaaskit next --json (or `aisaaskit project guide`)')
   pushWrappedIndented(
     '6-Stage Pipeline: discover -> project init -> project verify -> project deploy push -> project qa walkthrough -> growth diagnose',
   )
@@ -1819,11 +1815,30 @@ function renderQaReport(commandId: string, verdict: string, data: Record<string,
   const verdictBadge = formatStatusCell(verdict.toUpperCase(), p)
   const lines: string[] = [`${p.bold(commandId)}  ${verdictBadge}`]
 
+  const scoreDisplay =
+    typeof data.score === 'number'
+      ? `${data.score}/100${typeof data.grade === 'string' ? ` (Grade ${data.grade})` : ''}`
+      : undefined
   const metaFields: Array<[string, unknown]> = [
     ['URL', data.url ?? (isPlainObject(data.browser_evidence) ? data.browser_evidence.url : undefined)],
     ['Dir', data.dir],
-    ['Passed', data.passed !== undefined && data.required !== undefined ? `${data.passed}/${data.required}` : undefined],
-    ['Failed', typeof data.failed === 'number' && data.failed > 0 ? data.failed : undefined],
+    ['Score', scoreDisplay],
+    [
+      'Passed',
+      data.passed !== undefined && data.required !== undefined
+        ? `${data.passed}/${data.required}`
+        : typeof data.passed_count === 'number' && typeof data.total === 'number'
+          ? `${data.passed_count}/${data.total}`
+          : undefined,
+    ],
+    [
+      'Failed',
+      typeof data.failed === 'number' && data.failed > 0
+        ? data.failed
+        : typeof data.failed_count === 'number' && data.failed_count > 0
+          ? data.failed_count
+          : undefined,
+    ],
   ]
   for (const [label, val] of metaFields) {
     if (val !== undefined && val !== null && val !== '') {

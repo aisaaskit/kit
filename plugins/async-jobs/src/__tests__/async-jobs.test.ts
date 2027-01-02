@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { createNodeSqliteAdapter } from '@aisaaskit/kit/adapters'
 import { createCreditsLedger } from '@aisaaskit/kit/credits'
 import {
+  buildAsyncJobsSchemaStatements,
   createJobRunnerWithCredits,
   createJobSseStreamResponse,
   isJobLeaseLostError,
@@ -693,5 +694,18 @@ describe('@aisaaskit/plugin-async-jobs', () => {
     const persisted3 = (await store.getJobByIdempotencyKey('commit-retry-rethrow'))!
     expect(persisted3.status).toBe('completed')
     expect((await ledger.getBalance('acct_commit_guard')).reserved).toBe(15)
+  })
+
+  it('generates MySQL-safe DDL without TEXT DEFAULT literals and with inline VARCHAR(191) secondary indexes', () => {
+    const mysqlStmts = buildAsyncJobsSchemaStatements('app_', 'mysql')
+    expect(mysqlStmts).toHaveLength(1)
+    expect(mysqlStmts[0]).not.toMatch(/\bTEXT\s+NOT\s+NULL\s+DEFAULT\b/i)
+    expect(mysqlStmts[0]).toContain('VARCHAR(191)')
+    expect(mysqlStmts[0]).toContain('INDEX idx_app_async_jobs_status_lease (status, lease_expires_at_ms)')
+    expect(mysqlStmts[0]).toContain('INDEX idx_app_async_jobs_account (account_id, created_at_ms)')
+
+    const pgStmts = buildAsyncJobsSchemaStatements('app_', 'postgres')
+    expect(pgStmts).toHaveLength(3)
+    expect(pgStmts[0]).not.toMatch(/\bTEXT\s+NOT\s+NULL\s+DEFAULT\b/i)
   })
 })

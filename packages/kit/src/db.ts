@@ -82,8 +82,19 @@ export interface IdempotencyRecord<TResult = unknown> {
   createdAtMs: number
 }
 
+export interface IdempotencyStoreOptions {
+  /** Lease TTL in seconds for cross-isolate atomic `claim()` locks (default: `60`). */
+  claimTtlSeconds?: number
+}
+
+const DEFAULT_CLAIM_TTL_SECONDS = 60
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
 /**
- * Payload-aware idempotency store with concurrent in-flight claim guard:
+ * Payload-aware idempotency store with concurrent in-flight & cross-isolate claim guard:
  * - Same key + same payload (stored or in-flight) -> returns single execution result without re-running `fn()`.
  * - Same key + different payload (stored or in-flight) -> throws `IDEMPOTENCY_CONFLICT`.
  */
@@ -93,8 +104,17 @@ export class IdempotencyStore {
     string,
     { payloadHash: string; promise: Promise<unknown> }
   >()
+  private readonly claimTtlSeconds: number
 
-  constructor(private readonly backingStore?: IdempotencyBackingStore) {}
+  constructor(
+    private readonly backingStore?: IdempotencyBackingStore,
+    options?: IdempotencyStoreOptions,
+  ) {
+    this.claimTtlSeconds = Math.max(
+      1,
+      Math.floor(options?.claimTtlSeconds ?? DEFAULT_CLAIM_TTL_SECONDS),
+    )
+  }
 
   private assertMatchingPayload(
     expectedHash: string,
@@ -136,12 +156,114 @@ export class IdempotencyStore {
       return { result: existing.result as TResult, replayed: true }
     }
 
-    // Re-check inflight after async backingStore.get() in case a concurrent caller claimed the key
+    // Re-check inflight after async backingStore.get() in case a same-isolate caller claimed the key
     const activeAfterRead = this.inflight.get(compositeKey)
     if (activeAfterRead) {
       this.assertMatchingPayload(activeAfterRead.payloadHash, payloadHash, scope, idempotencyKey)
       const shared = (await activeAfterRead.promise) as TResult
       return { result: shared, replayed: true }
+    }
+
+    const hasAtomicClaim =
+      this.backingStore !== undefined && typeof this.backingStore.claim === 'function'
+
+    if (hasAtomicClaim) {
+      const store = this.backingStore!
+      const deadlineMs = Date.now() + this.claimTtlSeconds * 1000
+      let delayMs = 5
+
+      while (true) {
+        const activeNow = this.inflight.get(compositeKey)
+        if (activeNow) {
+          this.assertMatchingPayload(activeNow.payloadHash, payloadHash, scope, idempotencyKey)
+          const shared = (await activeNow.promise) as TResult
+          return { result: shared, replayed: true }
+        }
+
+        const claimPromise = (async (): Promise<
+          { kind: 'executed'; result: TResult } | { kind: 'wait' }
+        > => {
+          const claimStatus = await store.claim!(compositeKey, this.claimTtlSeconds)
+          if (claimStatus !== 'claimed') {
+            return { kind: 'wait' }
+          }
+          try {
+            const result = await fn()
+            const record: IdempotencyRecord<TResult> = {
+              key: compositeKey,
+              payloadHash,
+              result,
+              createdAtMs: Date.now(),
+            }
+            await store.set(compositeKey, record)
+            return { kind: 'executed', result }
+          } catch (err) {
+            if (typeof store.releaseClaim === 'function') {
+              await store.releaseClaim(compositeKey)
+            }
+            throw err
+          }
+        })()
+
+        // Guard same-isolate callers arriving during claim + fn execution
+        const unwrappedForInflight = claimPromise.then(async (outcome) => {
+          if (outcome.kind === 'executed') {
+            return outcome.result
+          }
+          const settled = await store.get<TResult>(compositeKey)
+          if (settled) return settled.result
+          throw new AisaasError(
+            'INTERNAL_ERROR',
+            `Idempotency key "${idempotencyKey}" is currently claimed by another worker`,
+          )
+        })
+        // Attach no-op rejection handler so unwrappedForInflight never triggers unhandledRejection
+        unwrappedForInflight.catch(() => {})
+        this.inflight.set(compositeKey, { payloadHash, promise: unwrappedForInflight })
+
+        let outcome: { kind: 'executed'; result: TResult } | { kind: 'wait' }
+        try {
+          outcome = await claimPromise
+        } finally {
+          const current = this.inflight.get(compositeKey)
+          if (current?.promise === unwrappedForInflight) {
+            this.inflight.delete(compositeKey)
+          }
+        }
+
+        if (outcome.kind === 'executed') {
+          return { result: outcome.result, replayed: false }
+        }
+
+        // Another isolate holds the claim or already wrote the result
+        const settled = await store.get<TResult>(compositeKey)
+        if (settled) {
+          this.assertMatchingPayload(settled.payloadHash, payloadHash, scope, idempotencyKey)
+          return { result: settled.result, replayed: true }
+        }
+
+        if (Date.now() >= deadlineMs) {
+          throw new AisaasError(
+            'INTERNAL_ERROR',
+            `Timed out waiting for concurrent idempotency execution of "${idempotencyKey}"`,
+            { details: { scope, idempotencyKey } },
+          )
+        }
+
+        await sleepMs(delayMs)
+        delayMs = Math.min(50, delayMs * 2)
+
+        const settledAfterWait = await store.get<TResult>(compositeKey)
+        if (settledAfterWait) {
+          this.assertMatchingPayload(
+            settledAfterWait.payloadHash,
+            payloadHash,
+            scope,
+            idempotencyKey,
+          )
+          return { result: settledAfterWait.result, replayed: true }
+        }
+      }
     }
 
     const executionPromise = (async (): Promise<TResult> => {

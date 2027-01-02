@@ -974,7 +974,7 @@ describe('Autonomy A1-A4, Cross-Loop Arbitration, LoopLog, EvalEngine & CLI Plug
 
     for (const rule of SPECIALIST_RULES) {
       expect(realSkills.has(rule.skill_id)).toBe(true)
-      expect(rule.version).toBe('3.0.1')
+      expect(rule.version).toBe('3.0.2')
     }
     expect(SPECIALIST_RULES.some((r) => r.skill_id === 'aisaaskit-ui-craft')).toBe(true)
     expect(SPECIALIST_RULES.some((r) => r.skill_id === 'aisaaskit-research')).toBe(true)
@@ -1026,7 +1026,7 @@ describe('Autonomy A1-A4, Cross-Loop Arbitration, LoopLog, EvalEngine & CLI Plug
     })
     expect(uiResolved.matched).toBe(true)
     expect(uiResolved.skill_id).toBe('aisaaskit-ui-craft')
-    expect(uiResolved.skill_version).toBe('3.0.1')
+    expect(uiResolved.skill_version).toBe('3.0.2')
 
     const researchResolved = resolveSpecialistSkill({
       category: 'research',
@@ -1035,7 +1035,7 @@ describe('Autonomy A1-A4, Cross-Loop Arbitration, LoopLog, EvalEngine & CLI Plug
     })
     expect(researchResolved.matched).toBe(true)
     expect(researchResolved.skill_id).toBe('aisaaskit-research')
-    expect(researchResolved.skill_version).toBe('3.0.1')
+    expect(researchResolved.skill_version).toBe('3.0.2')
 
     const customSkillsRoot = mkdtempSync(join(tmpdir(), 'patrol-dyn-skills-'))
     try {

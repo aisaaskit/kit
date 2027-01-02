@@ -1,6 +1,6 @@
 ---
 name: aisaaskit-seo-geo
-description: "[L2 Guard] Enforces Section 3.6 SEO/GEO standards: technical SEO audit, zero-JS SSR first paint, canonical/hreflang, Schema/JSON-LD FAQ parity, CLS guards, GSC indexing, AI search citations, OpenSEO, and IndexNow. Not for visual styling (use aisaaskit-ui-craft)."
+description: "[L2 Guard] Enforces 2026 SEO & GEO readiness checks: technical SEO audit, zero-JS SSR first paint, canonical/hreflang, Schema/JSON-LD FAQ parity, CLS guards, GSC indexing, AI search citations, OpenSEO, and IndexNow. Not for visual styling (use aisaaskit-ui-craft)."
 ---
 
 # AISaaS SEO & GEO Component Guard (`aisaaskit-seo-geo`)
@@ -8,7 +8,7 @@ description: "[L2 Guard] Enforces Section 3.6 SEO/GEO standards: technical SEO a
 > Layer: **L2** · Role: `specialist` · Stage: **S2–S4 (SEO/GEO Static & Launch Guard)** · Kind: `guard` · Entry: `aisaaskit-project-lifecycle`
 
 ## 1. When to Use
-- Enforcing Section 3.6 SEO/GEO invariants (SSR, Schema, IndexNow, Bing, OpenSEO) during S2–S5 builds or search visibility optimization.
+- Enforcing 2026 SEO & GEO readiness checks (SSR, Schema, IndexNow, Bing, OpenSEO) during S2–S5 builds or search visibility optimization.
 
 ## 2. When NOT to Use (Routing)
 - Visual design & 8-dim critique → `aisaaskit-ui-craft`; 8D funnel/experiments → `aisaaskit-loop-growth`; S0 niche discovery → `aisaaskit-site-discovery`.

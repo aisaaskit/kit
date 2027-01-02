@@ -33,7 +33,7 @@ import {
   inspectAgentWildcardRouting,
   probeCapabilities,
 } from './capabilities/index.js'
-import { inspectWranglerEnvironments, runEnvCheck } from './env/index.js'
+import { inspectWranglerEnvironments, runEnvCheck, scanClientDirsForSecrets } from './env/index.js'
 import { inspectProjectSdkVersions } from './version-policy.js'
 import type {
   HeaderContainerConsistencyAudit,
@@ -753,6 +753,164 @@ export async function handleProjectVerify(ctx: CommandContext): Promise<CommandR
   const isTier1LegacyTracking = adoptionTier === 'tier1' && !trackingHasDefineTracking
 
   const resolvedWrangler = resolveWranglerConfigPath(dir)
+  const detectNonCloudflareAdoptedStack = (): { nonWorker: boolean; label: string } => {
+    if (resolvedWrangler) return { nonWorker: false, label: '' }
+
+    const cfgFilePath = resolve(dir, 'aisaas.config.ts')
+    const cfgRaw = existsSync(cfgFilePath) ? readFileSync(cfgFilePath, 'utf8') : ''
+    // Explicit workerConfig / wranglerConfig or standard Worker template -> strictly enforce wrangler
+    if (/\b(?:workerConfig|wranglerConfig)\s*:/.test(cfgRaw)) {
+      return { nonWorker: false, label: '' }
+    }
+    if (/\btemplate\s*:\s*['"](?:tool-first|game-portal)['"]/.test(cfgRaw)) {
+      return { nonWorker: false, label: '' }
+    }
+    if (/\bruntime\s*:\s*['"](?:cloudflare|cloudflare-workers|workers)['"]/i.test(cfgRaw)) {
+      return { nonWorker: false, label: '' }
+    }
+
+    const lockFilePath = resolve(dir, 'aisaas.lock')
+    if (existsSync(lockFilePath)) {
+      try {
+        const lockParsed = parseYaml(readFileSync(lockFilePath, 'utf8'))
+        if (lockParsed.template === 'tool-first' || lockParsed.template === 'game-portal') {
+          return { nonWorker: false, label: '' }
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    const profFilePath = resolve(dir, '.aisaas', 'profile.yaml')
+    const profParsed = existsSync(profFilePath)
+      ? (() => {
+          try {
+            return parseYaml(readFileSync(profFilePath, 'utf8'))
+          } catch {
+            return {} as Record<string, unknown>
+          }
+        })()
+      : ({} as Record<string, unknown>)
+
+    const profRuntime =
+      typeof profParsed.runtime === 'string' ? profParsed.runtime.trim().toLowerCase() : ''
+    if (
+      profRuntime === 'cloudflare' ||
+      profRuntime === 'cloudflare-workers' ||
+      profRuntime === 'workers'
+    ) {
+      return { nonWorker: false, label: '' }
+    }
+
+    const pkgPath = resolve(dir, 'package.json')
+    let pkgDeps: Record<string, string> = {}
+    let hasNodePkgEntry = false
+    if (existsSync(pkgPath)) {
+      try {
+        const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as {
+          main?: string
+          bin?: unknown
+          exports?: unknown
+          dependencies?: Record<string, string>
+          devDependencies?: Record<string, string>
+        }
+        pkgDeps = { ...pkg.dependencies, ...pkg.devDependencies }
+        hasNodePkgEntry = Boolean(pkg.main || pkg.bin || pkg.exports)
+      } catch {
+        // ignore
+      }
+    }
+    if (
+      pkgDeps.wrangler ||
+      pkgDeps['@cloudflare/workers-types'] ||
+      pkgDeps['@cloudflare/vite-plugin'] ||
+      pkgDeps['@opennextjs/cloudflare'] ||
+      pkgDeps['@astrojs/cloudflare'] ||
+      pkgDeps.miniflare
+    ) {
+      return { nonWorker: false, label: '' }
+    }
+
+    const NON_WORKER_RUNTIMES = new Set([
+      'node',
+      'nodejs',
+      'vercel',
+      'netlify',
+      'fly',
+      'docker',
+      'railway',
+      'aws',
+      'bun',
+      'deno',
+      'static',
+    ])
+    const NON_WORKER_FRAMEWORKS = new Set([
+      'next',
+      'nextjs',
+      'astro',
+      'nuxt',
+      'remix',
+      'sveltekit',
+      'node',
+      'express',
+      'fastify',
+      'nestjs',
+      'react-vite',
+      'vite',
+    ])
+
+    const cfgRuntime = /\bruntime\s*:\s*['"]([^'"]+)['"]/.exec(cfgRaw)?.[1]?.trim().toLowerCase() ?? ''
+    if (profRuntime && NON_WORKER_RUNTIMES.has(profRuntime)) {
+      return { nonWorker: true, label: profRuntime }
+    }
+    if (cfgRuntime && NON_WORKER_RUNTIMES.has(cfgRuntime)) {
+      return { nonWorker: true, label: cfgRuntime }
+    }
+
+    const profFramework =
+      typeof profParsed.framework === 'string' ? profParsed.framework.trim().toLowerCase() : ''
+    const cfgFramework =
+      /\bframework\s*:\s*['"]([^'"]+)['"]/.exec(cfgRaw)?.[1]?.trim().toLowerCase() ?? ''
+    if (profFramework && NON_WORKER_FRAMEWORKS.has(profFramework)) {
+      return { nonWorker: true, label: profFramework }
+    }
+    if (cfgFramework && NON_WORKER_FRAMEWORKS.has(cfgFramework)) {
+      return { nonWorker: true, label: cfgFramework }
+    }
+
+    let detectedPkgFramework = ''
+    if (pkgDeps.next) detectedPkgFramework = 'next'
+    else if (pkgDeps.astro) detectedPkgFramework = 'astro'
+    else if (pkgDeps.nuxt) detectedPkgFramework = 'nuxt'
+    else if (
+      pkgDeps['@remix-run/react'] ||
+      pkgDeps['@remix-run/node'] ||
+      pkgDeps['@react-router/dev'] ||
+      pkgDeps['@react-router/node'] ||
+      pkgDeps.remix
+    )
+      detectedPkgFramework = 'remix'
+    else if (pkgDeps['@sveltejs/kit']) detectedPkgFramework = 'sveltekit'
+    else if (
+      pkgDeps.express ||
+      pkgDeps.fastify ||
+      pkgDeps.koa ||
+      pkgDeps['@nestjs/core'] ||
+      pkgDeps['@hono/node-server'] ||
+      (adoptionTier === 'tier1' && hasNodePkgEntry)
+    )
+      detectedPkgFramework = 'node'
+
+    if (detectedPkgFramework) {
+      return { nonWorker: true, label: detectedPkgFramework }
+    }
+    if (adoptionTier === 'tier1' && (profFramework === 'unknown' || cfgFramework === 'unknown')) {
+      return { nonWorker: true, label: 'adopted-non-worker' }
+    }
+
+    return { nonWorker: false, label: '' }
+  }
+  const nonCloudflareStack = detectNonCloudflareAdoptedStack()
   const hasTier1SameOriginOr1p = (() => {
     if (adoptionTier !== 'tier1') return false
     const wranglerDir = resolvedWrangler ? dirname(resolvedWrangler.absolute) : null
@@ -812,11 +970,24 @@ export async function handleProjectVerify(ctx: CommandContext): Promise<CommandR
 
   checks.push({
     id: 'manifest.wrangler_jsonc',
-    passed: Boolean(resolvedWrangler),
+    passed: Boolean(resolvedWrangler) || nonCloudflareStack.nonWorker,
+    ...(!resolvedWrangler && nonCloudflareStack.nonWorker ? { status: 'warn' as const } : {}),
     message: resolvedWrangler
       ? `${resolvedWrangler.relative} exists.`
-      : 'Missing required wrangler config (checked workerConfig/wranglerConfig in aisaas.config.ts, wrangler.jsonc/json/toml, worker/wrangler.*, apps/*/wrangler.*, infra/*/wrangler.*).',
-    ...(resolvedWrangler ? { details: { path: resolvedWrangler.relative } } : {}),
+      : nonCloudflareStack.nonWorker
+        ? `Non-Cloudflare stack detected (${nonCloudflareStack.label}); wrangler config is optional (non-blocking).`
+        : 'Missing required wrangler config (checked workerConfig/wranglerConfig in aisaas.config.ts, wrangler.jsonc/json/toml, worker/wrangler.*, apps/*/wrangler.*, infra/*/wrangler.*).',
+    ...(resolvedWrangler
+      ? { details: { path: resolvedWrangler.relative } }
+      : nonCloudflareStack.nonWorker
+        ? {
+            details: {
+              non_cloudflare_stack: true,
+              stack: nonCloudflareStack.label,
+              advisory: true,
+            },
+          }
+        : {}),
   })
 
   // 2. AppGraph + tracking funnel consistency
@@ -880,14 +1051,28 @@ export async function handleProjectVerify(ctx: CommandContext): Promise<CommandR
   // 3. Env isolation & secret leakage
   const envResult = runEnvCheck(dir, targetEnv)
   const inferredSuffix = inferredEnvNotice ? ' (inferred from top-level wrangler vars)' : ''
-  checks.push({
-    id: 'env.isolation',
-    passed: envResult.passed,
-    message: envResult.passed
-      ? `Environment "${targetEnv}"${inferredSuffix} isolation & secret leakage checks passed.`
-      : `Environment "${targetEnv}"${inferredSuffix} check failed (${envResult.findings.length} finding(s)).`,
-    details: envResult.findings,
-  })
+  if (!resolvedWrangler && nonCloudflareStack.nonWorker) {
+    const clientSecretLeaks = scanClientDirsForSecrets(dir)
+    const nonWorkerEnvPassed = clientSecretLeaks.length === 0
+    checks.push({
+      id: 'env.isolation',
+      passed: nonWorkerEnvPassed,
+      ...(nonWorkerEnvPassed ? { status: 'warn' as const } : {}),
+      message: nonWorkerEnvPassed
+        ? `Non-Cloudflare stack (${nonCloudflareStack.label}): Wrangler binding isolation check skipped; 0 client bundle secret leaks detected.`
+        : `Client bundle secret leak check failed (${clientSecretLeaks.length} finding(s)).`,
+      details: clientSecretLeaks,
+    })
+  } else {
+    checks.push({
+      id: 'env.isolation',
+      passed: envResult.passed,
+      message: envResult.passed
+        ? `Environment "${targetEnv}"${inferredSuffix} isolation & secret leakage checks passed.`
+        : `Environment "${targetEnv}"${inferredSuffix} check failed (${envResult.findings.length} finding(s)).`,
+      details: envResult.findings,
+    })
+  }
 
   // 4. SEO/GEO static guards
   const seoResult = auditProjectSeoGeo(dir)

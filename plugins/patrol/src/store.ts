@@ -1,6 +1,38 @@
-import { DatabaseSync } from 'node:sqlite'
+import type { DatabaseSync } from 'node:sqlite'
 import { randomUUID } from 'node:crypto'
+import { createRequire } from 'node:module'
 import { StateEvent, StateEventSchema } from '@aisaaskit/contracts'
+
+let cachedPatrolSqlite: typeof import('node:sqlite') | null = null
+
+export async function loadPatrolSqliteModule(): Promise<typeof import('node:sqlite')> {
+  if (cachedPatrolSqlite) return cachedPatrolSqlite
+  try {
+    cachedPatrolSqlite = await import('node:sqlite')
+    return cachedPatrolSqlite
+  } catch (err) {
+    throw new Error(
+      `Local Patrol SQLite state store requires Node.js >= 22.5.0 for built-in node:sqlite (detected ${process.version}). ${err instanceof Error ? err.message : String(err)}`,
+    )
+  }
+}
+
+function requirePatrolSqliteSync(): typeof import('node:sqlite') {
+  if (cachedPatrolSqlite) return cachedPatrolSqlite
+  try {
+    const req = createRequire(import.meta.url)
+    const mod = req('node:sqlite') as typeof import('node:sqlite')
+    if (!mod || typeof mod.DatabaseSync !== 'function') {
+      throw new Error('node:sqlite DatabaseSync unavailable')
+    }
+    cachedPatrolSqlite = mod
+    return mod
+  } catch (err) {
+    throw new Error(
+      `Local Patrol SQLite state store requires Node.js >= 22.5.0 for built-in node:sqlite (detected ${process.version}). ${err instanceof Error ? err.message : String(err)}`,
+    )
+  }
+}
 
 export interface AuditLogRecord {
   audit_id: string
@@ -40,7 +72,8 @@ export class OrchestratorStore {
   private inTransaction = false
 
   constructor(dbPath = ':memory:') {
-    this.db = new DatabaseSync(dbPath)
+    const { DatabaseSync: SqliteDatabaseSync } = requirePatrolSqliteSync()
+    this.db = new SqliteDatabaseSync(dbPath)
     this.db.exec('PRAGMA foreign_keys = ON;')
     if (dbPath !== ':memory:') {
       this.db.exec('PRAGMA journal_mode = WAL;')

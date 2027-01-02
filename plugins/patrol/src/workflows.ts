@@ -315,7 +315,7 @@ export interface SpecialistRule {
 export const SPECIALIST_RULES: readonly SpecialistRule[] = [
   {
     skill_id: 'aisaaskit-dev',
-    version: '3.0.1',
+    version: '3.0.2',
     categories: ['billing', 'entitlement'],
     symptoms: ['paid_but_not_activated', 'webhook_duplicate', 'webhook_out_of_order'],
     required_permissions: ['logs.read', 'db.read', 'workspace.write'],
@@ -323,7 +323,7 @@ export const SPECIALIST_RULES: readonly SpecialistRule[] = [
   },
   {
     skill_id: 'aisaaskit-dev',
-    version: '3.0.1',
+    version: '3.0.2',
     categories: ['auth'],
     symptoms: ['lost_anonymous_result_after_login', 'oauth_callback_failed'],
     required_permissions: ['logs.read', 'workspace.write'],
@@ -331,7 +331,7 @@ export const SPECIALIST_RULES: readonly SpecialistRule[] = [
   },
   {
     skill_id: 'aisaaskit-project-walkthrough',
-    version: '3.0.1',
+    version: '3.0.2',
     categories: ['ux', 'layout'],
     symptoms: ['mobile_button_occluded', 'horizontal_overflow', 'cls_shift'],
     required_permissions: ['browser.playwright', 'workspace.write'],
@@ -339,7 +339,7 @@ export const SPECIALIST_RULES: readonly SpecialistRule[] = [
   },
   {
     skill_id: 'aisaaskit-ui-craft',
-    version: '3.0.1',
+    version: '3.0.2',
     categories: ['ui', 'design', 'frontend', 'ux', 'visual_qa', 'branding'],
     symptoms: [
       'header_overlap',
@@ -356,7 +356,7 @@ export const SPECIALIST_RULES: readonly SpecialistRule[] = [
   },
   {
     skill_id: 'aisaaskit-seo-geo',
-    version: '3.0.1',
+    version: '3.0.2',
     categories: ['seo', 'cwv', 'frontend'],
     symptoms: [
       'impressions_drop',
@@ -374,7 +374,7 @@ export const SPECIALIST_RULES: readonly SpecialistRule[] = [
   },
   {
     skill_id: 'aisaaskit-seo-geo',
-    version: '3.0.1',
+    version: '3.0.2',
     categories: ['geo'],
     symptoms: ['citation_rate_drop', 'missing_llms_txt', 'faq_mismatch', 'indexing_lag'],
     required_permissions: ['analytics.read'],
@@ -382,7 +382,7 @@ export const SPECIALIST_RULES: readonly SpecialistRule[] = [
   },
   {
     skill_id: 'aisaaskit-research',
-    version: '3.0.1',
+    version: '3.0.2',
     categories: [
       'research',
       'competitor_research',
@@ -408,7 +408,7 @@ export const SPECIALIST_RULES: readonly SpecialistRule[] = [
   },
   {
     skill_id: 'aisaaskit-game-release',
-    version: '3.0.1',
+    version: '3.0.2',
     categories: ['game', 'minigame', 'portal', 'ads', 'compliance'],
     symptoms: [
       'asset_budget_exceeded',
@@ -425,7 +425,7 @@ export const SPECIALIST_RULES: readonly SpecialistRule[] = [
   },
   {
     skill_id: 'aisaaskit-loop-sdk',
-    version: '3.0.1',
+    version: '3.0.2',
     categories: ['sdk', 'cli', 'sdk_bug', 'contract', 'plugin', 'audit', 'skills'],
     symptoms: [
       'schema_contract_drift',
@@ -443,7 +443,7 @@ export const SPECIALIST_RULES: readonly SpecialistRule[] = [
   },
   {
     skill_id: 'aisaaskit-ml-loop',
-    version: '3.0.1',
+    version: '3.0.2',
     categories: ['ml', 'model_routing', 'model', 'dataset', 'routing', 'distillation', 'gpu'],
     symptoms: [
       'rule_parity_drift',
@@ -537,7 +537,7 @@ export function loadDynamicSpecialistRules(skillsDir?: string): SpecialistRule[]
       const outputs = Array.isArray(raw.outputs)
         ? raw.outputs.map((o) => String(o).trim()).filter(Boolean)
         : []
-      const version = String(raw.version ?? '3.0.1').trim() || '3.0.1'
+      const version = String(raw.version ?? '3.0.2').trim() || '3.0.2'
       rules.push({
         skill_id: (INSTALLED_SKILL_SET.has(id) ? id : entry) as InstalledAisaasSkill,
         version,

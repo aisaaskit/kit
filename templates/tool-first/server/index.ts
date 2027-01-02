@@ -464,7 +464,7 @@ app.post('/api/tool/analyze', async (c) => {
   })
 })
 
-// Same-origin first-party event collector (Section 3.5); env/project are stamped server-side by kit
+// Same-origin first-party event collector; env/project are stamped server-side by kit
 const collectEvents = createCollectHandler({
   projectId: '{{APP_SLUG}}',
   events: tracking.events,

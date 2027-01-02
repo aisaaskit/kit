@@ -6,6 +6,7 @@ import {
   createCloudflareD1Adapter,
   createCloudflareKvStore,
   createKvRateLimitStore,
+  createMysqlAdapter,
   createPostgresAdapter,
   createRedisKvStore,
   createSqlIdempotencyStore,
@@ -14,12 +15,25 @@ import {
   type D1DatabaseLike,
   type D1PreparedStatementLike,
   type KvNamespaceLike,
+  type MysqlPoolLike,
   type PostgresPoolLike,
   type RedisLike,
 } from '../adapters.js'
+import { buildApiKeysSchemaStatements } from '../api-keys.js'
 import { BillingWebhookProcessor } from '../billing.js'
+import { buildCreditsLedgerSchemaStatements } from '../credits.js'
 import { IdempotencyStore } from '../db.js'
-import { DualBucketRateLimiter, EntitlementEngine, defineEntitlements } from '../entitlements.js'
+import {
+  buildEmailSubscribersSchemaStatements,
+  createEmailSender,
+  runLifecycleDripBatch,
+} from '../email.js'
+import {
+  buildEntitlementPassSchemaStatements,
+  DualBucketRateLimiter,
+  EntitlementEngine,
+  defineEntitlements,
+} from '../entitlements.js'
 import { ResumableJobRunner } from '../jobs.js'
 import { InMemoryAtomicQuotaStore, QuotaLedger } from '../usage.js'
 
@@ -382,5 +396,273 @@ describe('@aisaaskit/kit/adapters — SQL & KV persistent storage', () => {
     expect(redisCalls[0]).toEqual(['k1', 'v1', 'EX', 30])
     await redisKv.delete('k1')
     expect(await redisKv.get('k1')).toBeNull()
+  })
+
+  it('fails closed on transaction() and batch() when stateless PostgreSQL or MySQL pools lack connect()/getConnection()', async () => {
+    const pgIssued: string[] = []
+    const statelessPgPool: PostgresPoolLike = {
+      async query<T = Record<string, unknown>>(text: string) {
+        pgIssued.push(text)
+        return { rows: [] as T[], rowCount: 1 }
+      },
+    }
+    const statelessPg = createPostgresAdapter(statelessPgPool)
+    await expect(
+      statelessPg.transaction!(async (tx) => {
+        await tx.run('INSERT INTO demo VALUES (?)', ['x'])
+      }),
+    ).rejects.toThrow(/connect\(\)/i)
+    await expect(
+      statelessPg.batch!([
+        { sql: 'INSERT INTO demo VALUES (?)', params: ['x'] },
+        { sql: 'UPDATE demo SET v = ?', params: [2] },
+      ]),
+    ).rejects.toThrow(/connect\(\)/i)
+    // Must NEVER silently issue BEGIN across stateless pool queries
+    expect(pgIssued).toEqual([])
+
+    const mysqlIssued: string[] = []
+    const statelessMysqlPool: MysqlPoolLike = {
+      async execute(sql: string) {
+        mysqlIssued.push(sql)
+        return [{ affectedRows: 1 }, undefined]
+      },
+    }
+    const statelessMysql = createMysqlAdapter(statelessMysqlPool)
+    await expect(
+      statelessMysql.transaction!(async (tx) => {
+        await tx.run('INSERT INTO demo VALUES (?)', ['x'])
+      }),
+    ).rejects.toThrow(/getConnection\(\)/i)
+    await expect(
+      statelessMysql.batch!([
+        { sql: 'INSERT INTO demo VALUES (?)', params: ['x'] },
+        { sql: 'UPDATE demo SET v = ?', params: [2] },
+      ]),
+    ).rejects.toThrow(/getConnection\(\)/i)
+    expect(mysqlIssued).toEqual([])
+  })
+
+  it('prevents cross-isolate TOCTOU double-execution on IdempotencyStore and BillingWebhookProcessor sharing one SQL backing store', async () => {
+    const { d1, db, close } = await createMockD1OverSqlite()
+    try {
+      db.exec(KIT_STATE_SCHEMA_SQL)
+      const sql = createCloudflareD1Adapter(d1)
+
+      // 1. Concurrent cross-instance IdempotencyStore sharing one SQL backing store
+      const idemBacking = createSqlIdempotencyStore(sql)
+      const isolateA = new IdempotencyStore(idemBacking)
+      const isolateB = new IdempotencyStore(idemBacking)
+      const isolateC = new IdempotencyStore(idemBacking)
+
+      let sideEffects = 0
+      const [rA, rB, rC] = await Promise.all([
+        isolateA.execute('billing', 'idem-concurrent-1', { plan: 'pro', seats: 2 }, async () => {
+          sideEffects += 1
+          await new Promise((r) => setTimeout(r, 35))
+          return { invoiceId: 'inv_single' }
+        }),
+        isolateB.execute('billing', 'idem-concurrent-1', { seats: 2, plan: 'pro' }, async () => {
+          sideEffects += 1
+          return { invoiceId: 'inv_duplicate_b' }
+        }),
+        isolateC.execute('billing', 'idem-concurrent-1', { plan: 'pro', seats: 2 }, async () => {
+          sideEffects += 1
+          return { invoiceId: 'inv_duplicate_c' }
+        }),
+      ])
+
+      expect(sideEffects).toBe(1)
+      expect(rA.result).toEqual({ invoiceId: 'inv_single' })
+      expect(rB.result).toEqual({ invoiceId: 'inv_single' })
+      expect(rC.result).toEqual({ invoiceId: 'inv_single' })
+      expect([rA.replayed, rB.replayed, rC.replayed].sort()).toEqual([false, true, true])
+
+      // Throwing fn() releases the SQL claim so subsequent retry succeeds cleanly
+      let flakyAttempts = 0
+      await expect(
+        isolateA.execute('billing', 'idem-flaky', { plan: 'pro' }, async () => {
+          flakyAttempts += 1
+          throw new Error('upstream_gateway_502')
+        }),
+      ).rejects.toThrow('upstream_gateway_502')
+
+      const recovered = await isolateB.execute('billing', 'idem-flaky', { plan: 'pro' }, async () => {
+        flakyAttempts += 1
+        return { ok: true }
+      })
+      expect(flakyAttempts).toBe(2)
+      expect(recovered).toEqual({ result: { ok: true }, replayed: false })
+
+      // 2. Concurrent cross-instance BillingWebhookProcessor sharing one SQL backing store
+      const whBacking = createSqlWebhookStore(sql)
+      const whIsolateA = new BillingWebhookProcessor(whBacking)
+      const whIsolateB = new BillingWebhookProcessor(whBacking)
+
+      const concurrentEvt = {
+        project_id: 'proj',
+        env: 'production' as const,
+        provider: 'stripe',
+        event_id: 'evt_race_1',
+        event_type: 'invoice.paid',
+        entity_id: 'sub_race_1',
+        occurred_at: '2026-12-26T10:00:00Z',
+        order_id: 'ord_race_1',
+        benefit_key: 'pro_credits',
+        period_key: '2026-12',
+        payload: {},
+      }
+
+      let applyCalls = 0
+      const [wh1, wh2] = await Promise.all([
+        whIsolateA.processEvent(concurrentEvt, async () => {
+          applyCalls += 1
+          await new Promise((r) => setTimeout(r, 30))
+          return { status: 'active' }
+        }),
+        whIsolateB.processEvent(concurrentEvt, async () => {
+          applyCalls += 1
+          return { status: 'double_applied' }
+        }),
+      ])
+
+      expect(applyCalls).toBe(1)
+      expect([wh1.status, wh2.status].sort()).toEqual(['applied', 'duplicate'])
+
+      // If onApply throws after claimEvent, unclaimEvent deletes the claim so webhook retry runs
+      const retryEvt = {
+        ...concurrentEvt,
+        event_id: 'evt_race_retry',
+        entity_id: 'sub_race_retry',
+        order_id: 'ord_race_retry',
+      }
+      let retryCalls = 0
+      await expect(
+        whIsolateA.processEvent(retryEvt, async () => {
+          retryCalls += 1
+          throw new Error('transient_d1_error')
+        }),
+      ).rejects.toThrow('transient_d1_error')
+
+      const retryOk = await whIsolateB.processEvent(retryEvt, async () => {
+        retryCalls += 1
+        return { status: 'recovered' }
+      })
+      expect(retryCalls).toBe(2)
+      expect(retryOk.status).toBe('applied')
+    } finally {
+      close()
+    }
+  })
+
+  it('produces MySQL & PostgreSQL portable DDL (no TEXT DEFAULT, inline MySQL indexes) and dialect-aware email drip claims', async () => {
+    const allMysqlDdl = [
+      ...buildEmailSubscribersSchemaStatements('mysql'),
+      ...buildApiKeysSchemaStatements('mysql'),
+      ...buildCreditsLedgerSchemaStatements('app_', 'mysql'),
+      ...buildEntitlementPassSchemaStatements('app_', 'mysql'),
+    ]
+
+    for (const stmt of allMysqlDdl) {
+      expect(stmt).not.toMatch(/\bTEXT\s+NOT\s+NULL\s+DEFAULT\b/i)
+      expect(stmt).not.toMatch(/\bCREATE\s+INDEX\s+IF\s+NOT\s+EXISTS\b/i)
+    }
+
+    // Verify inline MySQL secondary indexes are present
+    expect(buildEmailSubscribersSchemaStatements('mysql').join('\n')).toContain(
+      'INDEX idx_email_subscribers_status',
+    )
+    expect(buildApiKeysSchemaStatements('mysql')[0]).toContain('INDEX idx_api_keys_account_id')
+    expect(buildCreditsLedgerSchemaStatements('app_', 'mysql').join('\n')).toContain(
+      'INDEX idx_app_credit_grants_account',
+    )
+    expect(buildEntitlementPassSchemaStatements('app_', 'mysql')[0]).toContain(
+      'INDEX idx_app_entitlement_passes_subject',
+    )
+
+    // Verify runLifecycleDripBatch uses INSERT IGNORE on MySQL and ON CONFLICT DO NOTHING on Postgres
+    const mysqlQueries: string[] = []
+    const mysqlEmailAdapter = createMysqlAdapter({
+      async execute(sql) {
+        mysqlQueries.push(sql)
+        if (sql.includes('FROM email_subscribers')) {
+          return [
+            [
+              {
+                id: 'sub_1',
+                email: 'a@example.com',
+                status: 'active',
+                source: 'web',
+                utm_source: null,
+                utm_medium: null,
+                utm_campaign: null,
+                unsubscribe_token: 'tok_1',
+                metadata_json: '{}',
+                subscribed_at: '2026-12-20T00:00:00Z',
+                unsubscribed_at: null,
+                updated_at: '2026-12-20T00:00:00Z',
+              },
+            ],
+            [],
+          ]
+        }
+        return [{ affectedRows: 1 }, undefined]
+      },
+    })
+    await runLifecycleDripBatch({
+      db: mysqlEmailAdapter,
+      sender: createEmailSender({ provider: 'dry_run', from: 'hello@example.com' }),
+      step: 'welcome_0',
+      kind: 'welcome',
+      appName: 'Demo',
+      baseUrl: 'https://example.com',
+    })
+    expect(mysqlQueries.some((q) => q.includes('INSERT IGNORE INTO email_sends'))).toBe(true)
+    expect(mysqlQueries.some((q) => q.includes('INSERT OR IGNORE'))).toBe(false)
+
+    const pgQueries: string[] = []
+    const pgEmailAdapter = createPostgresAdapter({
+      async query<T = Record<string, unknown>>(text: string) {
+        pgQueries.push(text)
+        if (text.includes('FROM email_subscribers')) {
+          return {
+            rows: [
+              {
+                id: 'sub_1',
+                email: 'a@example.com',
+                status: 'active',
+                source: 'web',
+                utm_source: null,
+                utm_medium: null,
+                utm_campaign: null,
+                unsubscribe_token: 'tok_1',
+                metadata_json: '{}',
+                subscribed_at: '2026-12-20T00:00:00Z',
+                unsubscribed_at: null,
+                updated_at: '2026-12-20T00:00:00Z',
+              } as unknown as T,
+            ],
+            rowCount: 1,
+          }
+        }
+        return { rows: [] as T[], rowCount: 1 }
+      },
+    })
+    await runLifecycleDripBatch({
+      db: pgEmailAdapter,
+      sender: createEmailSender({ provider: 'dry_run', from: 'hello@example.com' }),
+      step: 'welcome_0',
+      kind: 'welcome',
+      appName: 'Demo',
+      baseUrl: 'https://example.com',
+    })
+    expect(
+      pgQueries.some(
+        (q) =>
+          q.includes('INSERT INTO email_sends') &&
+          q.includes('ON CONFLICT (subscriber_id, sequence_step) DO NOTHING'),
+      ),
+    ).toBe(true)
+    expect(pgQueries.some((q) => q.includes('INSERT OR IGNORE'))).toBe(false)
   })
 })

@@ -56,6 +56,7 @@ export interface PostgresPoolLike {
     values?: readonly unknown[],
   ): Promise<{ rows: T[]; rowCount?: number | null }>
   connect?: () => Promise<PostgresClientLike>
+  transaction?: <T>(fn: (tx: PostgresClientLike) => Promise<T>) => Promise<T>
 }
 
 export interface MysqlResultSetHeaderLike {
@@ -80,6 +81,7 @@ export interface MysqlPoolLike {
   execute?(sql: string, values?: any): Promise<MysqlExecuteResult>
   query?(sql: string, values?: any): Promise<MysqlExecuteResult>
   getConnection?(): Promise<MysqlConnectionLike>
+  transaction?: <T>(fn: (tx: MysqlConnectionLike) => Promise<T>) => Promise<T>
 }
 
 export interface RedisLike {
@@ -104,6 +106,7 @@ export interface SqlDatabaseAdapter {
   first<T = Record<string, unknown>>(sql: string, params?: readonly unknown[]): Promise<T | null>
   run(sql: string, params?: readonly unknown[]): Promise<SqlRunResult>
   batch?(statements: readonly SqlBatchStatement[]): Promise<SqlRunResult[]>
+  transaction?<T>(fn: (tx: SqlDatabaseAdapter) => Promise<T>): Promise<T>
 }
 
 export interface KeyValueStore {
@@ -115,6 +118,8 @@ export interface KeyValueStore {
 export interface IdempotencyBackingStore {
   get<TResult = unknown>(compositeKey: string): Promise<IdempotencyRecord<TResult> | null>
   set<TResult = unknown>(compositeKey: string, record: IdempotencyRecord<TResult>): Promise<void>
+  claim?(key: string, ttlSeconds?: number): Promise<'claimed' | 'existing'>
+  releaseClaim?(key: string): Promise<void>
 }
 
 export interface WebhookEntityStateRecord {
@@ -127,11 +132,15 @@ export interface WebhookEntityStateRecord {
 export interface WebhookDedupBackingStore {
   hasEvent(eventDedupKey: string): Promise<boolean>
   markEvent(eventDedupKey: string): Promise<void>
+  claimEvent?(eventId: string, provider?: string, eventType?: string): Promise<boolean>
+  unclaimEvent?(eventId: string): Promise<void>
   hasBenefit(benefitDedupKey: string): Promise<boolean>
   markBenefit(benefitDedupKey: string): Promise<void>
   getEntityState(entityId: string): Promise<WebhookEntityStateRecord | null>
   setEntityState(entityId: string, record: WebhookEntityStateRecord): Promise<void>
 }
+
+export type WebhookEventStore = WebhookDedupBackingStore
 
 export interface SerializedRateLimitWindow {
   windowStartMs: number
@@ -408,6 +417,72 @@ export function createNodeSqliteAdapter(db: NodeSqliteDatabaseLike): SqlDatabase
 }
 
 export function createPostgresAdapter(pool: PostgresPoolLike): SqlDatabaseAdapter {
+  const createClientAdapter = (client: PostgresClientLike): SqlDatabaseAdapter => ({
+    dialect: 'postgres',
+    async query<T = Record<string, unknown>>(
+      sql: string,
+      params: readonly unknown[] = [],
+    ): Promise<T[]> {
+      const pgSql = convertQuestionMarksToPostgresParams(sql)
+      const res = await client.query<T>(pgSql, params)
+      return res.rows
+    },
+    async first<T = Record<string, unknown>>(
+      sql: string,
+      params: readonly unknown[] = [],
+    ): Promise<T | null> {
+      const pgSql = convertQuestionMarksToPostgresParams(sql)
+      const res = await client.query<T>(pgSql, params)
+      return res.rows[0] ?? null
+    },
+    async run(sql: string, params: readonly unknown[] = []): Promise<SqlRunResult> {
+      const pgSql = convertQuestionMarksToPostgresParams(sql)
+      const res = await client.query(pgSql, params)
+      return { changes: Number(res?.rowCount ?? 0) }
+    },
+    async batch(statements: readonly SqlBatchStatement[]): Promise<SqlRunResult[]> {
+      const out: SqlRunResult[] = []
+      for (const s of statements) {
+        const pgSql = convertQuestionMarksToPostgresParams(s.sql)
+        const res = await client.query(pgSql, s.params ?? [])
+        out.push({ changes: Number(res?.rowCount ?? 0) })
+      }
+      return out
+    },
+  })
+
+  const runTransaction = async <T>(
+    fn: (tx: SqlDatabaseAdapter) => Promise<T>,
+  ): Promise<T> => {
+    if (typeof pool.connect === 'function') {
+      const client = await pool.connect()
+      try {
+        await client.query('BEGIN')
+        const result = await fn(createClientAdapter(client))
+        await client.query('COMMIT')
+        return result
+      } catch (err) {
+        try {
+          await client.query('ROLLBACK')
+        } catch {
+          // ignore rollback errors
+        }
+        throw err
+      } finally {
+        client.release?.()
+      }
+    }
+
+    if (typeof pool.transaction === 'function') {
+      return pool.transaction((txClient) => fn(createClientAdapter(txClient)))
+    }
+
+    throw new AisaasError(
+      'VALIDATION_ERROR',
+      'PostgreSQL transaction() requires a client-checkout pool providing connect() or a native transaction() callback; stateless pools cannot execute BEGIN/COMMIT atomically across separate queries',
+    )
+  }
+
   return {
     dialect: 'postgres',
     async query<T = Record<string, unknown>>(
@@ -433,51 +508,19 @@ export function createPostgresAdapter(pool: PostgresPoolLike): SqlDatabaseAdapte
     },
     async batch(statements: readonly SqlBatchStatement[]): Promise<SqlRunResult[]> {
       if (statements.length === 0) return []
-      if (typeof pool.connect === 'function') {
-        const client = await pool.connect()
-        try {
-          await client.query('BEGIN')
-          const out: SqlRunResult[] = []
-          for (const s of statements) {
-            const pgSql = convertQuestionMarksToPostgresParams(s.sql)
-            const res = await client.query(pgSql, s.params ?? [])
-            out.push({ changes: Number(res?.rowCount ?? 0) })
-          }
-          await client.query('COMMIT')
-          return out
-        } catch (err) {
-          try {
-            await client.query('ROLLBACK')
-          } catch {
-            // ignore rollback errors
-          }
-          throw err
-        } finally {
-          client.release?.()
-        }
-      }
-
-      await pool.query('BEGIN')
-      try {
+      return runTransaction(async (tx) => {
         const out: SqlRunResult[] = []
         for (const s of statements) {
-          const pgSql = convertQuestionMarksToPostgresParams(s.sql)
-          const res = await pool.query(pgSql, s.params ?? [])
-          out.push({ changes: Number(res?.rowCount ?? 0) })
+          out.push(await tx.run(s.sql, s.params ?? []))
         }
-        await pool.query('COMMIT')
         return out
-      } catch (err) {
-        try {
-          await pool.query('ROLLBACK')
-        } catch {
-          // ignore rollback errors
-        }
-        throw err
-      }
+      })
     },
+    transaction: runTransaction,
   }
 }
+
+export const createPostgresDatabaseAdapter = createPostgresAdapter
 
 function normalizeMysqlRows<T>(raw: MysqlExecuteResult): T[] {
   if (Array.isArray(raw)) {
@@ -581,6 +624,69 @@ export function createMysqlAdapter(pool: MysqlPoolLike): SqlDatabaseAdapter {
     }
   }
 
+  const createConnectionAdapter = (conn: MysqlConnectionLike): SqlDatabaseAdapter => ({
+    dialect: 'mysql',
+    async query<T = Record<string, unknown>>(
+      sql: string,
+      params: readonly unknown[] = [],
+    ): Promise<T[]> {
+      const raw = await execOn(conn, sql, params)
+      return normalizeMysqlRows<T>(raw)
+    },
+    async first<T = Record<string, unknown>>(
+      sql: string,
+      params: readonly unknown[] = [],
+    ): Promise<T | null> {
+      const raw = await execOn(conn, sql, params)
+      const rows = normalizeMysqlRows<T>(raw)
+      return rows[0] ?? null
+    },
+    async run(sql: string, params: readonly unknown[] = []): Promise<SqlRunResult> {
+      const raw = await execOn(conn, sql, params)
+      return { changes: normalizeMysqlChanges(raw) }
+    },
+    async batch(statements: readonly SqlBatchStatement[]): Promise<SqlRunResult[]> {
+      const out: SqlRunResult[] = []
+      for (const s of statements) {
+        const raw = await execOn(conn, s.sql, s.params ?? [])
+        out.push({ changes: normalizeMysqlChanges(raw) })
+      }
+      return out
+    },
+  })
+
+  const runTransaction = async <T>(
+    fn: (tx: SqlDatabaseAdapter) => Promise<T>,
+  ): Promise<T> => {
+    if (typeof pool.getConnection === 'function') {
+      const conn = await pool.getConnection()
+      try {
+        await runTxControl(conn, 'BEGIN')
+        const result = await fn(createConnectionAdapter(conn))
+        await runTxControl(conn, 'COMMIT')
+        return result
+      } catch (err) {
+        try {
+          await runTxControl(conn, 'ROLLBACK')
+        } catch {
+          // ignore rollback errors
+        }
+        throw err
+      } finally {
+        conn.release?.()
+      }
+    }
+
+    if (typeof pool.transaction === 'function') {
+      return pool.transaction((txConn) => fn(createConnectionAdapter(txConn)))
+    }
+
+    throw new AisaasError(
+      'VALIDATION_ERROR',
+      'MySQL transaction() requires a connection-checkout pool providing getConnection() or a native transaction() callback; stateless pools cannot execute BEGIN/COMMIT atomically across separate queries',
+    )
+  }
+
   return {
     dialect: 'mysql',
     async query<T = Record<string, unknown>>(
@@ -604,49 +710,19 @@ export function createMysqlAdapter(pool: MysqlPoolLike): SqlDatabaseAdapter {
     },
     async batch(statements: readonly SqlBatchStatement[]): Promise<SqlRunResult[]> {
       if (statements.length === 0) return []
-      if (typeof pool.getConnection === 'function') {
-        const conn = await pool.getConnection()
-        try {
-          await runTxControl(conn, 'BEGIN')
-          const out: SqlRunResult[] = []
-          for (const s of statements) {
-            const raw = await execOn(conn, s.sql, s.params ?? [])
-            out.push({ changes: normalizeMysqlChanges(raw) })
-          }
-          await runTxControl(conn, 'COMMIT')
-          return out
-        } catch (err) {
-          try {
-            await runTxControl(conn, 'ROLLBACK')
-          } catch {
-            // ignore rollback errors
-          }
-          throw err
-        } finally {
-          conn.release?.()
-        }
-      }
-
-      await runTxControl(pool, 'BEGIN')
-      try {
+      return runTransaction(async (tx) => {
         const out: SqlRunResult[] = []
         for (const s of statements) {
-          const raw = await execOn(pool, s.sql, s.params ?? [])
-          out.push({ changes: normalizeMysqlChanges(raw) })
+          out.push(await tx.run(s.sql, s.params ?? []))
         }
-        await runTxControl(pool, 'COMMIT')
         return out
-      } catch (err) {
-        try {
-          await runTxControl(pool, 'ROLLBACK')
-        } catch {
-          // ignore rollback errors
-        }
-        throw err
-      }
+      })
     },
+    transaction: runTransaction,
   }
 }
+
+export const createMysqlDatabaseAdapter = createMysqlAdapter
 
 export function createCloudflareKvStore(kv: KvNamespaceLike): KeyValueStore {
   return {
@@ -689,6 +765,9 @@ export function createRedisKvStore(redis: RedisLike): KeyValueStore {
   }
 }
 
+const IDEMPOTENCY_PENDING_PREFIX = '__AISAAS_IDEMPOTENCY_PENDING__:'
+const IDEMPOTENCY_UNDEFINED_SENTINEL = '__AISAAS_IDEMPOTENCY_UNDEFINED__'
+
 export function createSqlIdempotencyStore(
   sql: SqlDatabaseAdapter,
   tablePrefix = 'aisaas_',
@@ -698,10 +777,61 @@ export function createSqlIdempotencyStore(
   const resolvedDialect: SqlDialect = dialect ?? sql.dialect ?? 'sqlite'
   const table = `${prefix}idempotency`
 
+  const insertClaimSql =
+    resolvedDialect === 'mysql'
+      ? `INSERT IGNORE INTO ${table} (composite_key, payload_hash, result_json, created_at_ms)
+         VALUES (?, ?, ?, ?)`
+      : `INSERT INTO ${table} (composite_key, payload_hash, result_json, created_at_ms)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT (composite_key) DO NOTHING`
+
   return {
     async init(): Promise<void> {
       const [stmt] = buildKitStateSchemaStatements(prefix, resolvedDialect)
       await sql.run(stmt)
+    },
+    async claim(compositeKey: string, ttlSeconds = 60): Promise<'claimed' | 'existing'> {
+      const nowMs = Date.now()
+      const ttlMs = Math.max(1, Math.floor(ttlSeconds)) * 1000
+      const pendingMarker = `${IDEMPOTENCY_PENDING_PREFIX}${nowMs + ttlMs}`
+      const inserted = await sql.run(insertClaimSql, [compositeKey, '', pendingMarker, nowMs])
+      if (inserted.changes > 0) {
+        return 'claimed'
+      }
+
+      const existing = await sql.first<{ result_json: string }>(
+        `SELECT result_json FROM ${table} WHERE composite_key = ?`,
+        [compositeKey],
+      )
+      if (!existing) {
+        const retried = await sql.run(insertClaimSql, [compositeKey, '', pendingMarker, nowMs])
+        return retried.changes > 0 ? 'claimed' : 'existing'
+      }
+
+      if (existing.result_json.startsWith(IDEMPOTENCY_PENDING_PREFIX)) {
+        const expiresAtMs = Number(
+          existing.result_json.slice(IDEMPOTENCY_PENDING_PREFIX.length),
+        )
+        if (Number.isFinite(expiresAtMs) && expiresAtMs <= nowMs) {
+          const reclaimed = await sql.run(
+            `UPDATE ${table}
+             SET result_json = ?, created_at_ms = ?
+             WHERE composite_key = ? AND result_json = ?`,
+            [pendingMarker, nowMs, compositeKey, existing.result_json],
+          )
+          if (reclaimed.changes > 0) {
+            return 'claimed'
+          }
+        }
+      }
+
+      return 'existing'
+    },
+    async releaseClaim(compositeKey: string): Promise<void> {
+      await sql.run(
+        `DELETE FROM ${table} WHERE composite_key = ? AND result_json LIKE ?`,
+        [compositeKey, `${IDEMPOTENCY_PENDING_PREFIX}%`],
+      )
     },
     async get<TResult = unknown>(compositeKey: string): Promise<IdempotencyRecord<TResult> | null> {
       const row = await sql.first<{
@@ -713,11 +843,13 @@ export function createSqlIdempotencyStore(
         `SELECT composite_key, payload_hash, result_json, created_at_ms FROM ${table} WHERE composite_key = ?`,
         [compositeKey],
       )
-      if (!row) return null
+      if (!row || row.result_json.startsWith(IDEMPOTENCY_PENDING_PREFIX)) return null
       return {
         key: row.composite_key,
         payloadHash: row.payload_hash,
-        result: JSON.parse(row.result_json) as TResult,
+        result: (row.result_json === IDEMPOTENCY_UNDEFINED_SENTINEL
+          ? undefined
+          : JSON.parse(row.result_json)) as TResult,
         createdAtMs: Number(row.created_at_ms),
       }
     },
@@ -740,10 +872,15 @@ export function createSqlIdempotencyStore(
            result_json = excluded.result_json,
            created_at_ms = excluded.created_at_ms`
 
+      const serializedResult =
+        record.result === undefined
+          ? IDEMPOTENCY_UNDEFINED_SENTINEL
+          : JSON.stringify(record.result)
+
       await sql.run(upsertSql, [
         compositeKey,
         record.payloadHash,
-        JSON.stringify(record.result),
+        serializedResult,
         record.createdAtMs,
       ])
     },
@@ -781,6 +918,21 @@ export function createSqlWebhookStore(
           ? `INSERT IGNORE INTO ${eventsTable} (dedup_key, created_at_ms) VALUES (?, ?)`
           : `INSERT INTO ${eventsTable} (dedup_key, created_at_ms) VALUES (?, ?) ON CONFLICT (dedup_key) DO NOTHING`
       await sql.run(insertSql, [eventDedupKey, Date.now()])
+    },
+    async claimEvent(
+      eventDedupKey: string,
+      _provider?: string,
+      _eventType?: string,
+    ): Promise<boolean> {
+      const insertSql =
+        resolvedDialect === 'mysql'
+          ? `INSERT IGNORE INTO ${eventsTable} (dedup_key, created_at_ms) VALUES (?, ?)`
+          : `INSERT INTO ${eventsTable} (dedup_key, created_at_ms) VALUES (?, ?) ON CONFLICT (dedup_key) DO NOTHING`
+      const res = await sql.run(insertSql, [eventDedupKey, Date.now()])
+      return res.changes > 0
+    },
+    async unclaimEvent(eventDedupKey: string): Promise<void> {
+      await sql.run(`DELETE FROM ${eventsTable} WHERE dedup_key = ?`, [eventDedupKey])
     },
     async hasBenefit(benefitDedupKey: string): Promise<boolean> {
       const row = await sql.first<{ dedup_key: string }>(

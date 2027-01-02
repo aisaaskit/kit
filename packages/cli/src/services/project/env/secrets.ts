@@ -1,6 +1,6 @@
 import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { relative, resolve } from 'node:path'
-import { parseEnv } from 'node:util'
+import * as nodeUtil from 'node:util'
 import { EXIT_CODES, TargetEnvSchema, type TargetEnv } from '@aisaaskit/contracts'
 import { getBooleanFlag, getStringFlag } from '../../../core/argv.js'
 import type { VaultResolveResponse } from '../../../core/credential-vault.js'
@@ -28,10 +28,44 @@ import {
   inspectWranglerEnvironments,
   resolveWranglerEnvArgs,
 } from './wrangler-jsonc.js'
+function parseEnvCompat(content: string): Record<string, string | undefined> {
+  const nativeParseEnv = (
+    nodeUtil as unknown as { parseEnv?: (raw: string) => Record<string, string | undefined> }
+  ).parseEnv
+  if (typeof nativeParseEnv === 'function') {
+    return nativeParseEnv(content)
+  }
+  const out: Record<string, string | undefined> = {}
+  for (const rawLine of content.split(/\r?\n/)) {
+    const trimmed = rawLine.trim()
+    if (!trimmed || trimmed.startsWith('#')) continue
+    const line = trimmed.startsWith('export ') ? trimmed.slice(7).trim() : trimmed
+    const eqIdx = line.indexOf('=')
+    if (eqIdx <= 0) continue
+    const key = line.slice(0, eqIdx).trim()
+    if (!key) continue
+    let val = line.slice(eqIdx + 1).trim()
+    if (val.length >= 2) {
+      const q = val[0]
+      if ((q === "'" || q === '"' || q === '`') && val.endsWith(q)) {
+        val = val.slice(1, -1)
+        if (q === '"') {
+          val = val.replace(/\\n/g, '\n').replace(/\\r/g, '\r').replace(/\\"/g, '"').replace(/\\\\/g, '\\')
+        }
+      } else {
+        const hashIdx = val.indexOf(' #')
+        if (hashIdx >= 0) val = val.slice(0, hashIdx).trim()
+      }
+    }
+    out[key] = val
+  }
+  return out
+}
+
 export function parseEnvFileEntries(filePath: string): Array<{ key: string; value: string }> {
   if (!existsSync(filePath)) return []
   const content = readFileSync(filePath, 'utf8')
-  const parsed = parseEnv(content)
+  const parsed = parseEnvCompat(content)
   const entries: Array<{ key: string; value: string }> = []
   for (const [key, value] of Object.entries(parsed)) {
     if (typeof value === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
@@ -234,7 +268,7 @@ export function formatEnvValue(key: string, value: string): string {
 
   for (const candidate of candidates) {
     const formattedLine = `${key}=${candidate}`
-    const parsed = parseEnv(formattedLine)
+    const parsed = parseEnvCompat(formattedLine)
     if (Object.prototype.hasOwnProperty.call(parsed, key) && parsed[key] === value) {
       return candidate
     }

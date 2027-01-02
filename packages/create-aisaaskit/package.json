@@ -32,7 +32,7 @@
     "prepublishOnly": "node ../../scripts/assert-clean-publish.mjs"
   },
   "engines": {
-    "node": ">=22.5.0"
+    "node": ">=20.0.0"
   },
   "dependencies": {
     "@aisaaskit/cli": "workspace:*"

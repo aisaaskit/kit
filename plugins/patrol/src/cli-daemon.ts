@@ -50,7 +50,10 @@ import {
   DashboardHttpError,
   DashboardTicketContext,
   OpportunityWikiQueryPage,
+  RecordSkillInvocationInput,
+  redactPlaintextSecrets,
   RunnerSkillHeartbeatItem,
+  SkillInvocationAdoptionStatus,
 } from './dashboard-http-client.js'
 import {
   deliverTenantBranchAsPullRequest,
@@ -190,9 +193,10 @@ export interface RemoteApiOpsVerificationResult {
 }
 
 const WIKI_EVAL_JUDGE_TITLE_RE = /\[Wiki Eval Judge\]/i
-const WEEKLY_WIKI_GOVERNANCE_TITLE_RE = /\[周度知识库治理\]/i
-const OPPORTUNITY_PRE_RESEARCH_TITLE_RE = /\[机会预研/i
-const WIKI_CURATE_TITLE_RE = /(?:wiki[_\s-]?curate|知识库治理|wiki\s+lint)/i
+const WEEKLY_WIKI_GOVERNANCE_TITLE_RE = /\[(?:Weekly\s+(?:Knowledge|Wiki)\s+Governance|周度知识库治理)\]/i
+const OPPORTUNITY_PRE_RESEARCH_TITLE_RE = /\[(?:Opportunity\s+Pre[-_\s]?Research|机会预研)/i
+const WIKI_CURATE_TITLE_RE =
+  /(?:wiki[_\s-]?curate|weekly\s+knowledge\s+governance|知识库治理|wiki\s+lint)/i
 
 export function classifyRemoteApiOpsWorkItem(params: {
   executionMode?: string | null
@@ -4560,10 +4564,10 @@ export function cleanupEphemeralReadOnlyConfigDir(
 }
 
 const WIKI_QUERY_NOISY_BRACKET_TAG_RE =
-  /^(?:daily\s+(?:report|patrol|check|audit|digest|brief|summary)|weekly\s+(?:report|patrol|check|audit|digest|governance|review)|monthly\s+(?:report|patrol|audit)|(?:geo|seo|growth|qa|ops|patrol|site)\s+auto[-_\s]?evo|auto[-_\s]?(?:evo|patrol|heal|monitor|triage|report|alert|audit)|patrol(?:\s+alert)?|uptime(?:\s+alert)?|console\s+uptime|cron(?:\s+job)?|monitor(?:ing)?|alert|p[0-3]|sev[0-3]|自动化监控|自动监控|自动巡检|每日巡检|每日报告|日报|周报|周度(?:知识库治理|巡检|报告|复盘)|机会预研(?:\s*[a-z0-9#_-]+)?|站点巡检|wiki\s+eval(?:\s+judge)?)$/i
+  /^(?:daily\s+(?:report|patrol|check|audit|digest|brief|summary)|weekly\s+(?:report|patrol|check|audit|digest|governance|review|knowledge\s+governance)|monthly\s+(?:report|patrol|audit)|opportunity\s+pre[-_\s]?research(?:\s*[a-z0-9#_-]+)?|(?:geo|seo|growth|qa|ops|patrol|site)\s+auto[-_\s]?evo|auto[-_\s]?(?:evo|patrol|heal|monitor|triage|report|alert|audit)|patrol(?:\s+alert)?|uptime(?:\s+alert)?|console\s+uptime|cron(?:\s+job)?|monitor(?:ing)?|alert|p[0-3]|sev[0-3]|自动化监控|自动监控|自动巡检|每日巡检|每日报告|日报|周报|周度(?:知识库治理|巡检|报告|复盘)|机会预研(?:\s*[a-z0-9#_-]+)?|站点巡检|wiki\s+eval(?:\s+judge)?)$/i
 
 const WIKI_QUERY_NOISY_PLAIN_PREFIX_RE =
-  /^(?:daily\s+(?:report|patrol)|weekly\s+(?:report|patrol)|(?:geo|seo|growth|qa)\s+auto[-_\s]?evo|自动化监控|自动监控|自动巡检|每日巡检|每日报告|机会预研(?:\s*[a-z0-9#_-]+)?)\s*[:：\-—–|]*\s+/i
+  /^(?:daily\s+(?:report|patrol)|weekly\s+(?:report|patrol|knowledge\s+governance)|opportunity\s+pre[-_\s]?research(?:\s*[a-z0-9#_-]+)?|(?:geo|seo|growth|qa)\s+auto[-_\s]?evo|自动化监控|自动监控|自动巡检|每日巡检|每日报告|机会预研(?:\s*[a-z0-9#_-]+)?)\s*[:：\-—–|]*\s+/i
 
 const WIKI_QUERY_GENERIC_PROJECT_IDS = new Set([
   '_platform',
@@ -5173,12 +5177,12 @@ export function buildAgyDaemonInvocation(
             ...(input.isolatedWorktree
               ? [
                   input.isolatedWorktree.deliveryMode === 'pull_request'
-                    ? `- EPHEMERAL TENANT REPO CLONE: 当前已位于基于 GitHub App 短效令牌克隆的临时目录（${workdir}，修复分支 ${input.isolatedWorktree.worktreeBranch ?? `aisaas/tk-${input.ticketId ?? 'work'}`}，目标仓库 ${input.isolatedWorktree.githubRepo ?? 'tenant repo'}，基于 ${input.isolatedWorktree.baseRef}）。请直接在当前分支完成改码、本地测试与 git commit，严禁自行 git push 或修改远端 URL（推送与 Pull Request 交付由 Orchestrator Host 统一通过 GIT_ASKPASS 完成）。`
-                    : `- ISOLATED GIT WORKTREE: 当前已位于隔离 worktree（${workdir}，隔离分支 ${input.isolatedWorktree.worktreeBranch ?? `patrol/tk-${input.ticketId ?? 'work'}`}，基于 ${input.isolatedWorktree.baseRef}）。请直接在当前隔离分支完成改码、本地测试与 git commit，严禁修改原主仓目录（${input.isolatedWorktree.mainRepoPath}）。`,
+                    ? `- EPHEMERAL TENANT REPO CLONE: You are operating inside a temporary repository cloned via a short-lived GitHub App token (${workdir}, repair branch '${input.isolatedWorktree.worktreeBranch ?? `aisaas/tk-${input.ticketId ?? 'work'}`}', target repository '${input.isolatedWorktree.githubRepo ?? 'tenant repo'}', based on ${input.isolatedWorktree.baseRef}). Complete all code edits, local tests, and \`git commit\` directly on the current branch. NEVER run \`git push\` or alter remote URLs (pushing and Pull Request delivery are handled exclusively by the Orchestrator Host via GIT_ASKPASS).`
+                    : `- ISOLATED GIT WORKTREE: You are operating inside an isolated git worktree (${workdir}, isolated branch '${input.isolatedWorktree.worktreeBranch ?? `patrol/tk-${input.ticketId ?? 'work'}`}', based on ${input.isolatedWorktree.baseRef}). Complete all code edits, local tests, and \`git commit\` directly on this isolated branch, and NEVER modify the main repository directory (${input.isolatedWorktree.mainRepoPath}).`,
                 ]
               : []),
             '- ACTION-FIRST DEFAULT: Execute safe local edits, builds, tests, and worktree branch commits autonomously without pausing for routine confirmation.',
-            `- HOST 2PC RELEASE GUARDRAIL (CRITICAL): 严禁在子代理内直接运行生产部署（FORBIDDEN: \`wrangler deploy --env production\`）或直接推送主分支（FORBIDDEN: \`git push origin HEAD:${input.isolatedWorktree?.defaultBranch || 'main'}\` / \`git push\`）。请将通过测试的修复 commit 到当前隔离 worktree 分支（\`${input.isolatedWorktree?.worktreeBranch ?? `patrol/tk-${input.ticketId ?? 'ticket'}`}\`），确定性验收、串行 Merge Queue（fetch + rebase）与受控部署/对账由 Orchestrator Host 统一执行！`,
+            `- HOST 2PC RELEASE GUARDRAIL (CRITICAL): NEVER run production deployments inside a subagent (FORBIDDEN: \`wrangler deploy --env production\`) and NEVER push directly to the default branch (FORBIDDEN: \`git push origin HEAD:${input.isolatedWorktree?.defaultBranch || 'main'}\` / \`git push\`). Commit verified fixes locally onto the isolated worktree branch (\`${input.isolatedWorktree?.worktreeBranch ?? `patrol/tk-${input.ticketId ?? 'ticket'}`}\`); deterministic verification, serial Merge Queue (fetch + rebase), and controlled deployment/reconciliation are executed exclusively by the Orchestrator Host.`,
             '- ESCALATE (`resolution: "needs_review"`) ONLY on Objective Blockers (O1 no-API login-only web console, O2 CAPTCHA/2FA, O3 missing/expired API or MCP auth — attach a ready OAuth link if available, O4 hard external quota/circuit breaker) or Subjective Gates (S1 real-money spend/live pricing, S2 destructive DB/DNS/official filings, S3 public posting/sending emails — prepare full drafts first, S4 strategic Go/No-Go or L4 protected guardrails).',
             '- NEVER modify protected L0 gates, A4 ALWAYS_REQUIRE_HUMAN guardrails, orchestrator runtime/tests, or hidden eval answers.',
             '- Return structured JSON: { "verdict": "passed"|"failed"|"inconclusive", "resolution": "fixed"|"needs_review"|"blocked", "summary": string, "verified_facts": string[], "completed_steps": string[], "dead_ends": string[], "next_actions": string[], "open_blockers": string[], "evidence_refs": string[] }.',
@@ -10593,6 +10597,14 @@ export async function runDaemonTick(opts: RunDaemonTickOptions): Promise<DaemonT
     } catch {
       // Keep default unknown skills payload if host inspection fails
     }
+    const localSkillVersions = new Map<string, string>()
+    for (const s of localSkills.skills) {
+      const sid = (s.skill_id ?? s.id ?? '').trim()
+      const ver = s.version?.trim()
+      if (sid && ver && s.installed !== false && ver !== '0.0.0') {
+        localSkillVersions.set(sid, ver)
+      }
+    }
     try {
       await opts.client.reportRunnerSkillsHeartbeat({
         runner_id: opts.runnerId,
@@ -11224,6 +11236,7 @@ export async function runDaemonTick(opts: RunDaemonTickOptions): Promise<DaemonT
                     shutdownSignal: opts.shutdownSignal,
                     onIncurredCost,
                     onWikiRagLog: opts.onWikiRagLog,
+                    localSkillVersions,
                   })
                 : await processStandaloneTicket({
                     ticket: entry.ticket,
@@ -11272,6 +11285,7 @@ export async function runDaemonTick(opts: RunDaemonTickOptions): Promise<DaemonT
                     shutdownSignal: opts.shutdownSignal,
                     onIncurredCost,
                     onWikiRagLog: opts.onWikiRagLog,
+                    localSkillVersions,
                   })
 
             const incurredCost = Math.max(summary.agy_execution?.cost_usd ?? 0, trackedIncurredCost)
@@ -11597,6 +11611,286 @@ export function resolveInReviewHumanHandoff(params: {
   }
 }
 
+export interface BuildSkillInvocationPayloadInput {
+  skillId?: string | null
+  projectId?: string | null
+  ticketId?: string | null
+  runId?: string | null
+  actualSkillVersion?: string | null
+  actor?: string | null
+  channel?: string
+  ticketStatus?: string | null
+  verdict?: Verdict | string | null
+  ok?: boolean
+  resolution?: string | null
+  aborted?: boolean
+  timedOut?: boolean
+  leaseLost?: boolean
+  verificationFailed?: boolean
+  verificationErrorCategory?: string | null
+  inReviewReason?: string | null
+  summary?: string | null
+  error?: string | null
+  hasFactualError?: boolean
+  errorCategory?: string | null
+}
+
+export interface ReportPatrolSkillInvocationResult {
+  reported: boolean
+  skipped?: boolean
+  invocation_id?: string
+  error?: string
+}
+
+const SKILL_INVOCATION_MAX_NOTES_CHARS = 240
+
+const VERIFICATION_CONTRACT_FAILURE_REASONS = new Set<string>([
+  'host_verify_failed',
+  'evidence_gate_failed',
+  'walkthrough_unverified',
+  'zero_new_commits',
+])
+
+const NON_FACTUAL_REJECTED_IN_REVIEW_REASONS = new Set<string>([
+  'host_deploy_failed',
+  'missing_local_repo',
+  'remote_release_drifted',
+])
+
+function truncateTelemetryText(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text
+  if (maxChars <= 3) return text.slice(0, maxChars)
+  return `${text.slice(0, maxChars - 3).trimEnd()}...`
+}
+
+function sanitizeSkillInvocationText(raw: string | null | undefined, maxChars: number): string {
+  if (!raw) return ''
+  const scrubbed = redactPlaintextSecrets(redactGitHubTokens(String(raw)))
+  const collapsed = scrubbed.replace(/\s+/g, ' ').trim()
+  if (!collapsed) return ''
+  return truncateTelemetryText(collapsed, maxChars)
+}
+
+function isAbortOrTimeoutError(err: unknown): boolean {
+  if (err instanceof LeaseLostError) return true
+  const name = err instanceof Error ? err.name : ''
+  const msg = err instanceof Error ? err.message : String(err ?? '')
+  return (
+    name === 'AbortError' ||
+    name === 'TimeoutError' ||
+    /\b(?:LeaseLostError|lease[_\s-]?lost|timed[_\s-]?out|timeout|AbortError|aborted)\b/i.test(msg)
+  )
+}
+
+function resolveRoutedSkillId(
+  clusterCategory: ClusterCategoryConfig | null | undefined,
+  payload: Record<string, unknown> | null | undefined,
+): string | undefined {
+  const fromCategory = clusterCategory?.skill_id?.trim()
+  if (fromCategory) return fromCategory
+  const fromAssigned =
+    typeof payload?.assigned_skill_id === 'string' ? payload.assigned_skill_id.trim() : ''
+  if (fromAssigned) return fromAssigned
+  const fromPayloadSkill =
+    typeof payload?.skill_id === 'string' ? payload.skill_id.trim() : ''
+  return fromPayloadSkill || undefined
+}
+
+function resolveInstalledSkillVersion(
+  skillId: string,
+  localSkillVersions?: ReadonlyMap<string, string>,
+  payload?: Record<string, unknown> | null,
+  clusterCategory?: ClusterCategoryConfig | null,
+): string | undefined {
+  const cleanId = skillId.trim()
+  if (!cleanId) return undefined
+  const cached = localSkillVersions?.get(cleanId)?.trim()
+  if (cached && cached !== '0.0.0') return cached
+  try {
+    const mdPath = resolveLocalSkillMdPath(cleanId)
+    if (!mdPath.startsWith('~') && existsSync(mdPath)) {
+      const parsed = parseSkillFrontmatterVersion(readFileSync(mdPath, 'utf8'))
+      if (parsed) return parsed
+      const manifestPath = join(dirname(mdPath), 'manifest.yaml')
+      if (existsSync(manifestPath)) {
+        const manifest = parseYaml(readFileSync(manifestPath, 'utf8')) as Record<
+          string,
+          unknown
+        > | null
+        if (manifest && typeof manifest.version === 'string' && manifest.version.trim()) {
+          return manifest.version.trim()
+        }
+        if (manifest && typeof manifest.version === 'number') {
+          return String(manifest.version)
+        }
+      }
+    }
+  } catch {
+    // Best-effort version lookup
+  }
+  const fromPayload =
+    (typeof payload?.actual_skill_version === 'string' && payload.actual_skill_version.trim()) ||
+    (typeof payload?.skill_version === 'string' && payload.skill_version.trim()) ||
+    ''
+  if (fromPayload) return fromPayload
+  const fromCategory = clusterCategory?.skill_version?.trim()
+  return fromCategory || undefined
+}
+
+export function buildSkillInvocationPayload(
+  input: BuildSkillInvocationPayloadInput,
+): RecordSkillInvocationInput | null {
+  const skillName = typeof input.skillId === 'string' ? input.skillId.trim() : ''
+  if (!skillName) return null
+
+  const projectId =
+    typeof input.projectId === 'string' && input.projectId.trim()
+      ? input.projectId.trim()
+      : undefined
+  const ticketId =
+    typeof input.ticketId === 'string' && input.ticketId.trim()
+      ? input.ticketId.trim()
+      : undefined
+  const runId =
+    typeof input.runId === 'string' && input.runId.trim()
+      ? input.runId.trim().slice(0, 120)
+      : undefined
+  const actualSkillVersion =
+    typeof input.actualSkillVersion === 'string' && input.actualSkillVersion.trim()
+      ? input.actualSkillVersion.trim().slice(0, 64)
+      : undefined
+  const actor =
+    typeof input.actor === 'string' && input.actor.trim()
+      ? input.actor.trim().slice(0, 120)
+      : undefined
+  const channel =
+    typeof input.channel === 'string' && input.channel.trim()
+      ? input.channel.trim().slice(0, 80)
+      : 'patrol_daemon'
+
+  const ticketStatus = typeof input.ticketStatus === 'string' ? input.ticketStatus.trim().toLowerCase() : ''
+  const verdict = typeof input.verdict === 'string' ? input.verdict.trim().toLowerCase() : ''
+  const resolution = typeof input.resolution === 'string' ? input.resolution.trim().toLowerCase() : ''
+  const inReviewReason = typeof input.inReviewReason === 'string' ? input.inReviewReason.trim() : ''
+
+  const errText = `${input.error ?? ''} ${input.summary ?? ''}`
+  const isAbandoned =
+    input.aborted === true ||
+    input.timedOut === true ||
+    input.leaseLost === true ||
+    (input.ok === false &&
+      /(?:LeaseLostError|\blease[_\s-]?lost\b|\btimed[_\s-]?out\b|\bAbortError\b|\bexecution\s+aborted\b)/i.test(
+        errText,
+      ))
+
+  const isInReviewVerificationFailure =
+    VERIFICATION_CONTRACT_FAILURE_REASONS.has(inReviewReason) ||
+    (inReviewReason.startsWith('remote_evidence_unverified') &&
+      inReviewReason !== 'remote_evidence_unverified:research_analysis')
+  const isInReviewNonFactualReject =
+    NON_FACTUAL_REJECTED_IN_REVIEW_REASONS.has(inReviewReason)
+  const isVerificationFailure =
+    input.verificationFailed === true || isInReviewVerificationFailure
+  const hasFactualError =
+    !isAbandoned && (input.hasFactualError === true || isVerificationFailure)
+
+  const rawErrorCategory =
+    input.errorCategory ??
+    input.verificationErrorCategory ??
+    (isInReviewVerificationFailure ? inReviewReason : undefined) ??
+    (hasFactualError ? 'verification_failed' : undefined)
+  const errorCategory = hasFactualError
+    ? sanitizeSkillInvocationText(rawErrorCategory || 'verification_failed', 120) ||
+      'verification_failed'
+    : undefined
+
+  let adoptionStatus: SkillInvocationAdoptionStatus
+  if (isAbandoned) {
+    adoptionStatus = 'abandoned'
+  } else if (
+    isVerificationFailure ||
+    isInReviewNonFactualReject ||
+    input.hasFactualError === true ||
+    ticketStatus === 'rejected' ||
+    ticketStatus === 'blocked' ||
+    ticketStatus === 'failed' ||
+    ticketStatus === 'ready' ||
+    resolution === 'blocked' ||
+    verdict === 'failed' ||
+    input.ok === false
+  ) {
+    adoptionStatus = 'rejected'
+  } else if (ticketStatus === 'done') {
+    adoptionStatus = 'adopted'
+  } else if (ticketStatus === 'in_review' || resolution === 'needs_review') {
+    adoptionStatus = 'edited'
+  } else if (input.ok === true || verdict === 'passed') {
+    adoptionStatus = 'adopted'
+  } else {
+    adoptionStatus = 'edited'
+  }
+
+  const prefixParts: string[] = [`status=${ticketStatus || adoptionStatus}`]
+  if (verdict) {
+    prefixParts.push(`verdict=${verdict}`)
+  }
+  const reasonTag = errorCategory || inReviewReason
+  if (reasonTag) {
+    prefixParts.push(`reason=${reasonTag}`)
+  }
+  const cleanPrefix = sanitizeSkillInvocationText(prefixParts.join(' '), 120)
+  const rawDetail =
+    adoptionStatus === 'abandoned' || adoptionStatus === 'rejected'
+      ? input.error || input.summary || ''
+      : input.summary || input.error || ''
+  const cleanDetail = sanitizeSkillInvocationText(rawDetail, SKILL_INVOCATION_MAX_NOTES_CHARS)
+  const combinedNotes = cleanDetail ? `${cleanPrefix}: ${cleanDetail}` : cleanPrefix
+  const notes = truncateTelemetryText(combinedNotes, SKILL_INVOCATION_MAX_NOTES_CHARS)
+
+  return {
+    skill_name: skillName.slice(0, 120),
+    ...(projectId ? { project_id: projectId } : {}),
+    ...(ticketId ? { ticket_id: ticketId } : {}),
+    ...(runId ? { run_id: runId } : {}),
+    ...(actualSkillVersion ? { actual_skill_version: actualSkillVersion } : {}),
+    channel,
+    adoption_status: adoptionStatus,
+    has_factual_error: hasFactualError,
+    ...(errorCategory ? { error_category: errorCategory } : {}),
+    ...(notes ? { notes } : {}),
+    ...(actor ? { actor } : {}),
+  }
+}
+
+export async function reportPatrolSkillInvocation(
+  client:
+    | Pick<DashboardHttpClient, 'recordSkillInvocation'>
+    | DashboardHttpClient
+    | null
+    | undefined,
+  input: BuildSkillInvocationPayloadInput,
+): Promise<ReportPatrolSkillInvocationResult> {
+  const payload = buildSkillInvocationPayload(input)
+  if (!payload) {
+    return { reported: false, skipped: true }
+  }
+  if (!client || typeof client.recordSkillInvocation !== 'function') {
+    return { reported: false, skipped: true, error: 'client_unavailable' }
+  }
+  try {
+    const res = await client.recordSkillInvocation(payload)
+    return {
+      reported: true,
+      ...(res?.invocation_id ? { invocation_id: res.invocation_id } : {}),
+    }
+  } catch (err) {
+    return {
+      reported: false,
+      error: err instanceof Error ? err.message : String(err),
+    }
+  }
+}
+
 export async function finalizeAgyTicketStatus(params: {
   client: DashboardHttpClient
   store?: OrchestratorStore
@@ -11618,6 +11912,9 @@ export async function finalizeAgyTicketStatus(params: {
   leaseReleased: boolean
   remoteUpdateOk: boolean
   statusUpdateError?: string
+  inReviewReason?: string
+  verificationFailed?: boolean
+  verificationErrorCategory?: string
 }> {
   const {
     client,
@@ -11840,6 +12137,44 @@ export async function finalizeAgyTicketStatus(params: {
       handoff.assigneeAgentId === 'human-owner'
         ? `[in_review_reason=${handoff.inReviewReason}] ${note}`
         : note
+    const hostVerifyFailed = Boolean(
+      evidenceCheck &&
+        !evidenceCheck.hostVerifyInfraBlocked &&
+        evidenceCheck.hostVerifyExitCode != null &&
+        evidenceCheck.hostVerifyExitCode !== 0,
+    )
+    const evidenceGateContractFailed = Boolean(
+      !evidenceGate.verified &&
+        !evidenceGate.routeToHumanOwner &&
+        evidenceGate.errorCode !== 'missing_local_repo' &&
+        !(evidenceGate.reason ?? '').includes('missing_local_repo'),
+    )
+    const remoteEvidenceFailed = Boolean(
+      remoteEvidence &&
+        !remoteEvidence.verified &&
+        remoteEvidence.kind !== 'research_analysis' &&
+        (DETERMINISTIC_ZERO_DIFF_REMOTE_KINDS.has(remoteEvidence.kind) ||
+          (isRemoteApiOpsMode && agyRes.resolution === 'fixed')),
+    )
+    const verificationFailed =
+      hostVerifyFailed || evidenceGateContractFailed || remoteEvidenceFailed
+    const verificationErrorCategory = hostVerifyFailed
+      ? 'host_verify_failed'
+      : evidenceGateContractFailed
+        ? (evidenceGate.reason ?? '').includes('[Unverified Walkthrough]')
+          ? 'walkthrough_unverified'
+          : (evidenceGate.reason ?? '').includes('zero new commits')
+            ? 'zero_new_commits'
+            : 'evidence_gate_failed'
+        : remoteEvidenceFailed && remoteEvidence
+          ? `remote_evidence_unverified:${remoteEvidence.kind}`
+          : undefined
+    const verificationFields = {
+      inReviewReason: handoff.inReviewReason,
+      ...(verificationFailed
+        ? { verificationFailed: true, verificationErrorCategory }
+        : {}),
+    }
     try {
       await client.updateTicket(ticketId, {
         status: 'in_review',
@@ -11852,16 +12187,27 @@ export async function finalizeAgyTicketStatus(params: {
         author_role: 'agent',
         ...fencingFields,
       })
-      return { ticketStatus: 'in_review', leaseReleased: false, remoteUpdateOk: true }
+      return {
+        ticketStatus: 'in_review',
+        leaseReleased: false,
+        remoteUpdateOk: true,
+        ...verificationFields,
+      }
     } catch (err) {
       if (err instanceof DashboardHttpError && err.status === 404) {
-        return { ticketStatus: 'in_review', leaseReleased: false, remoteUpdateOk: true }
+        return {
+          ticketStatus: 'in_review',
+          leaseReleased: false,
+          remoteUpdateOk: true,
+          ...verificationFields,
+        }
       }
       return {
         ticketStatus: 'in_review',
         leaseReleased: false,
         remoteUpdateOk: false,
         statusUpdateError: err instanceof Error ? err.message : String(err),
+        ...verificationFields,
       }
     }
   }
@@ -11871,6 +12217,8 @@ export async function finalizeAgyTicketStatus(params: {
   if (reconcileResult && reconcileResult.state !== 'clean') {
     const reconcileTag = `[Reconcile Guard: state=${reconcileResult.state}${reconcileResult.remote_version_id ? ` remote_version=${reconcileResult.remote_version_id}` : ''}] ${reconcileResult.detail ?? 'Remote release state unconfirmed after failed/timed-out run.'}`
     const nextStatus = reconcileResult.state === 'drifted' ? 'in_review' : 'blocked'
+    const reconcileReason =
+      reconcileResult.state === 'drifted' ? { inReviewReason: 'remote_release_drifted' } : {}
     try {
       await client.updateTicket(ticketId, {
         status: nextStatus,
@@ -11887,16 +12235,17 @@ export async function finalizeAgyTicketStatus(params: {
         author_role: 'agent',
         ...fencingFields,
       })
-      return { ticketStatus: nextStatus, leaseReleased: false, remoteUpdateOk: true }
+      return { ticketStatus: nextStatus, leaseReleased: false, remoteUpdateOk: true, ...reconcileReason }
     } catch (err) {
       if (err instanceof DashboardHttpError && err.status === 404) {
-        return { ticketStatus: nextStatus, leaseReleased: false, remoteUpdateOk: true }
+        return { ticketStatus: nextStatus, leaseReleased: false, remoteUpdateOk: true, ...reconcileReason }
       }
       return {
         ticketStatus: nextStatus,
         leaseReleased: false,
         remoteUpdateOk: false,
         statusUpdateError: err instanceof Error ? err.message : String(err),
+        ...reconcileReason,
       }
     }
   }
@@ -12016,6 +12365,7 @@ async function processActionItem(ctx: {
   shutdownSignal?: AbortSignal
   onIncurredCost?: (costUsd: number) => void
   onWikiRagLog?: (line: string) => void
+  localSkillVersions?: ReadonlyMap<string, string>
 }): Promise<TickItemSummary> {
   const { item, store, stateMachine, loopLogEmitter, runnerId, agentId, modelProfileId } = ctx
   let wikiEvalRole = inferWikiEvalRoleFromWorkItem(item)
@@ -12570,11 +12920,40 @@ async function processActionItem(ctx: {
   const clusterDispatchId = clusterDispatch?.dispatch_id?.trim() || undefined
   const clusterCategory = clusterDispatch?.category ?? null
   const clusterSelectedAgent = clusterDispatch?.selected_agent ?? null
+  const routedSkillId = resolveRoutedSkillId(clusterCategory, effectiveItem.payload)
+  const routedSkillVersion = routedSkillId
+    ? resolveInstalledSkillVersion(
+        routedSkillId,
+        ctx.localSkillVersions,
+        effectiveItem.payload,
+        clusterCategory,
+      )
+    : undefined
   wikiEvalRole = inferWikiEvalRoleFromWorkItem(effectiveItem, undefined, clusterCategory)
   client = withWikiEvalRoleClient(ctx.client, wikiEvalRole)
   let dispatchTerminalReported = false
+  let skillInvocationReported = false
+  let skillExecutionStarted = false
   let finalDispatchStatus: 'completed' | 'failed' | 'blocked' = 'failed'
   let finalDispatchNote: string | undefined
+
+  const reportSkillInvocationOnce = async (
+    params: Omit<
+      BuildSkillInvocationPayloadInput,
+      'skillId' | 'projectId' | 'ticketId' | 'runId' | 'actualSkillVersion'
+    >,
+  ): Promise<void> => {
+    if (skillInvocationReported || !routedSkillId) return
+    skillInvocationReported = true
+    await reportPatrolSkillInvocation(client, {
+      skillId: routedSkillId,
+      projectId: effectiveItem.project_id,
+      ticketId,
+      runId,
+      actualSkillVersion: routedSkillVersion,
+      ...params,
+    })
+  }
 
   const reportClusterDispatchBestEffort = async (
     status: 'running' | 'completed' | 'failed' | 'blocked',
@@ -12697,6 +13076,7 @@ async function processActionItem(ctx: {
 
   const lease: GlobalLockLease = lockRes.lease
   let lockReleased = false
+  let activeActorId = effectiveAgentId
   const ephemeralConfigDirs = new Set<string>()
 
   try {
@@ -12870,6 +13250,8 @@ async function processActionItem(ctx: {
         })
       }
       ctx.onAgentLeaseChange?.(invocation.agent_id, 1)
+      activeActorId = invocation.agent_id
+      skillExecutionStarted = true
       let leasedActionResult!: {
         emittedLogs: LoopLogEntry[]
         batchRes: { accepted: string[]; duplicates: string[] }
@@ -13925,6 +14307,9 @@ async function processActionItem(ctx: {
       // never overwrite its closed status back to in_review/blocked/done.
       let finalTicketStatus: string
       let statusUpdateError: string | undefined
+      let finalInReviewReason: string | undefined
+      let finalVerificationFailed = false
+      let finalVerificationErrorCategory: string | undefined
       if (externalClosedStatus) {
         finalTicketStatus = externalClosedStatus
       } else {
@@ -14015,6 +14400,9 @@ async function processActionItem(ctx: {
           reconcileResult: finalReconcileResult,
         })
         finalTicketStatus = transition.ticketStatus
+        finalInReviewReason = transition.inReviewReason
+        finalVerificationFailed = Boolean(transition.verificationFailed)
+        finalVerificationErrorCategory = transition.verificationErrorCategory
         if (!transition.remoteUpdateOk && transition.statusUpdateError) {
           statusUpdateError = transition.statusUpdateError
         }
@@ -14084,6 +14472,19 @@ async function processActionItem(ctx: {
         ? 'Ticket already closed externally during run'
         : statusUpdateError || agyRes.summary || agyRes.error
       await reportClusterDispatchBestEffort(finalDispatchStatus, finalDispatchNote)
+      await reportSkillInvocationOnce({
+        ticketStatus: finalTicketStatus,
+        verdict: agyRes.verdict,
+        ok: agyRes.ok,
+        resolution: agyRes.resolution,
+        timedOut: Boolean(agyRes.timed_out),
+        verificationFailed: finalVerificationFailed,
+        verificationErrorCategory: finalVerificationErrorCategory,
+        inReviewReason: finalInReviewReason,
+        summary: agyRes.summary || finalDispatchNote,
+        error: agyRes.error || statusUpdateError,
+        actor: invocation.agent_id,
+      })
 
       const shouldSyncMainRepo = Boolean(
         finalIsolatedWorktree &&
@@ -14165,6 +14566,7 @@ async function processActionItem(ctx: {
       }
     }
 
+    skillExecutionStarted = true
     const smoke = await withLeaseRenewal(
       client,
       lease,
@@ -14383,6 +14785,14 @@ async function processActionItem(ctx: {
     finalDispatchStatus = smoke.data.passed ? 'completed' : 'failed'
     finalDispatchNote = `project.qa.smoke ${smoke.verdict} (${passedChecks.length}/${smoke.data.checks.length} checks passed)`
     await reportClusterDispatchBestEffort(finalDispatchStatus, finalDispatchNote)
+    await reportSkillInvocationOnce({
+      verdict: smoke.verdict,
+      ok: smoke.data.passed,
+      verificationFailed: !smoke.data.passed,
+      verificationErrorCategory: smoke.data.passed ? undefined : 'qa_smoke_failed',
+      summary: finalDispatchNote,
+      actor: effectiveAgentId,
+    })
 
     return {
       item_id: item.item_id,
@@ -14436,6 +14846,16 @@ async function processActionItem(ctx: {
     finalDispatchStatus = 'failed'
     finalDispatchNote = err instanceof Error ? err.message : String(err)
     await reportClusterDispatchBestEffort(finalDispatchStatus, finalDispatchNote)
+    if (skillExecutionStarted && !skillInvocationReported) {
+      await reportSkillInvocationOnce({
+        ok: false,
+        verdict: 'failed',
+        aborted: Boolean(ctx.shutdownSignal?.aborted) || isAbortOrTimeoutError(err),
+        leaseLost: err instanceof LeaseLostError,
+        error: finalDispatchNote,
+        actor: activeActorId,
+      })
+    }
 
     // Always release cloud lock on error!
     if (!lockReleased) {
@@ -14573,6 +14993,7 @@ async function processStandaloneTicket(ctx: {
   shutdownSignal?: AbortSignal
   onIncurredCost?: (costUsd: number) => void
   onWikiRagLog?: (line: string) => void
+  localSkillVersions?: ReadonlyMap<string, string>
 }): Promise<TickItemSummary> {
   const { ticket, store, stateMachine, loopLogEmitter, runnerId, agentId, modelProfileId } = ctx
   let wikiEvalRole = inferWikiEvalRoleFromControlTicket(ticket)
@@ -14908,11 +15329,40 @@ async function processStandaloneTicket(ctx: {
   const clusterDispatchId = clusterDispatch?.dispatch_id?.trim() || undefined
   const clusterCategory = clusterDispatch?.category ?? null
   const clusterSelectedAgent = clusterDispatch?.selected_agent ?? null
+  const routedSkillId = resolveRoutedSkillId(clusterCategory, ticket.payload)
+  const routedSkillVersion = routedSkillId
+    ? resolveInstalledSkillVersion(
+        routedSkillId,
+        ctx.localSkillVersions,
+        ticket.payload,
+        clusterCategory,
+      )
+    : undefined
   wikiEvalRole = inferWikiEvalRoleFromControlTicket(ticket, clusterCategory)
   client = withWikiEvalRoleClient(ctx.client, wikiEvalRole)
   let dispatchTerminalReported = false
+  let skillInvocationReported = false
+  let skillExecutionStarted = false
   let finalDispatchStatus: 'completed' | 'failed' | 'blocked' = 'failed'
   let finalDispatchNote: string | undefined
+
+  const reportSkillInvocationOnce = async (
+    params: Omit<
+      BuildSkillInvocationPayloadInput,
+      'skillId' | 'projectId' | 'ticketId' | 'runId' | 'actualSkillVersion'
+    >,
+  ): Promise<void> => {
+    if (skillInvocationReported || !routedSkillId) return
+    skillInvocationReported = true
+    await reportPatrolSkillInvocation(client, {
+      skillId: routedSkillId,
+      projectId: ticket.project_id,
+      ticketId,
+      runId,
+      actualSkillVersion: routedSkillVersion,
+      ...params,
+    })
+  }
 
   const reportClusterDispatchBestEffort = async (
     status: 'running' | 'completed' | 'failed' | 'blocked',
@@ -15255,6 +15705,7 @@ async function processStandaloneTicket(ctx: {
   }
 
   let lockReleased = false
+  let activeActorId = effectiveAgentId
   const initialGitMeta = await probeGitMetadata(resolvedWorkdir)
   const runMetadata: Record<string, unknown> = {
     ticket_id: ticketId,
@@ -15464,6 +15915,8 @@ async function processStandaloneTicket(ctx: {
         })
       }
       ctx.onAgentLeaseChange?.(invocation.agent_id, 1)
+      activeActorId = invocation.agent_id
+      skillExecutionStarted = true
       let leasedTicketResult!: {
         emittedLogs: LoopLogEntry[]
         batchRes: { accepted: string[]; duplicates: string[] }
@@ -16500,6 +16953,9 @@ async function processStandaloneTicket(ctx: {
       // never overwrite its closed status back to in_review/blocked/done.
       let finalTicketStatus: string
       let statusUpdateError: string | undefined
+      let finalInReviewReason: string | undefined
+      let finalVerificationFailed = false
+      let finalVerificationErrorCategory: string | undefined
       if (externalClosedStatus) {
         finalTicketStatus = externalClosedStatus
       } else {
@@ -16587,6 +17043,9 @@ async function processStandaloneTicket(ctx: {
           reconcileResult: finalReconcileResult,
         })
         finalTicketStatus = transition.ticketStatus
+        finalInReviewReason = transition.inReviewReason
+        finalVerificationFailed = Boolean(transition.verificationFailed)
+        finalVerificationErrorCategory = transition.verificationErrorCategory
         if (!transition.remoteUpdateOk && transition.statusUpdateError) {
           statusUpdateError = transition.statusUpdateError
         }
@@ -16656,6 +17115,19 @@ async function processStandaloneTicket(ctx: {
         ? 'Ticket already closed externally during run'
         : statusUpdateError || agyRes.summary || agyRes.error
       await reportClusterDispatchBestEffort(finalDispatchStatus, finalDispatchNote)
+      await reportSkillInvocationOnce({
+        ticketStatus: finalTicketStatus,
+        verdict: agyRes.verdict,
+        ok: agyRes.ok,
+        resolution: agyRes.resolution,
+        timedOut: Boolean(agyRes.timed_out),
+        verificationFailed: finalVerificationFailed,
+        verificationErrorCategory: finalVerificationErrorCategory,
+        inReviewReason: finalInReviewReason,
+        summary: agyRes.summary || finalDispatchNote,
+        error: agyRes.error || statusUpdateError,
+        actor: invocation.agent_id,
+      })
 
       const shouldSyncMainRepo = Boolean(
         finalIsolatedWorktree &&
@@ -16738,6 +17210,7 @@ async function processStandaloneTicket(ctx: {
     }
 
     // Smoke executor fallback for standalone tickets (protected by lease renewal)
+    skillExecutionStarted = true
     const smoke = await withLeaseRenewal(
       client,
       lease,
@@ -16895,6 +17368,16 @@ async function processStandaloneTicket(ctx: {
       ? 'Ticket already closed externally during run'
       : `project.qa.smoke ${smoke.verdict} (${passedChecks.length}/${smoke.data.checks.length} checks passed)`
     await reportClusterDispatchBestEffort(finalDispatchStatus, finalDispatchNote)
+    await reportSkillInvocationOnce({
+      ticketStatus: nextStatus,
+      verdict: smoke.verdict,
+      ok: smoke.data.passed,
+      verificationFailed: !externalClosedStatus && !smoke.data.passed,
+      verificationErrorCategory:
+        !externalClosedStatus && !smoke.data.passed ? 'qa_smoke_failed' : undefined,
+      summary: finalDispatchNote,
+      actor: effectiveAgentId,
+    })
 
     return {
       item_id: syntheticItemId,
@@ -16949,6 +17432,16 @@ async function processStandaloneTicket(ctx: {
     finalDispatchStatus = 'failed'
     finalDispatchNote = err instanceof Error ? err.message : String(err)
     await reportClusterDispatchBestEffort(finalDispatchStatus, finalDispatchNote)
+    if (skillExecutionStarted && !skillInvocationReported) {
+      await reportSkillInvocationOnce({
+        ok: false,
+        verdict: 'failed',
+        aborted: Boolean(ctx.shutdownSignal?.aborted) || isAbortOrTimeoutError(err),
+        leaseLost: err instanceof LeaseLostError,
+        error: finalDispatchNote,
+        actor: activeActorId,
+      })
+    }
     if (!lockReleased && lease) {
       const rel = await client.releaseGlobalLock({
         lock_key: lease.lock_key,

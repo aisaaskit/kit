@@ -118,7 +118,7 @@ Visual layout alone does not make a product feel professional. Every interactive
 
 ### Concrete Art-Direction Prompt Templates
 
-#### Runtime 1: Antigravity (`agy` — invoke `image-generator` subagent / Nano Banana)
+#### Runtime 1: Antigravity (`agy` — invoke `image-generator` subagent / image generation tool)
 Pass a crisp, negative-constrained brief to `invoke_subagent(TypeName="image-generator", Role="Brand Visual Designer", Prompt=...)`.
 
 > **Important AGY Subagent Constraint**: The Antigravity `image-generator` subagent only writes `.jpg` files into the conversation artifact directory and has **no** shell or file-copy tools. Do **not** instruct it to save directly to `<repo>/assets-src/*.png` or `/tmp/...`. Instead, let it reply with the saved artifact `.jpg` paths, copy those files into `<repo>/assets-src/`, and run `aisaaskit project assets optimize` to convert them into `public/og-image.png` + `.webp`, PNG favicons, and WebP in-page visuals.

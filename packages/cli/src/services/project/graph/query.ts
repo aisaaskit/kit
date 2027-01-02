@@ -81,7 +81,7 @@ export function diffAppGraphs(base: AppGraph, head: AppGraph): GraphDiff {
   for (const n of removedNodes) markAffected(n.id)
   for (const m of modifiedNodes) markAffected(m.after.id)
 
-  // Detect breaking changes per Section 3.9
+  // Detect breaking AppGraph contract changes
   for (const removed of removedNodes) {
     if (removed.kind === 'tracking_event') {
       const fedFunnels = base.edges

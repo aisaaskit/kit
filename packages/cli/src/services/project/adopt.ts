@@ -70,15 +70,7 @@ export function handleProjectAdopt(ctx: CommandContext): CommandResult {
     return runModuleAdopt(APP_ADOPT_SPEC.id, ctx, moduleFlag ?? pos0)
   }
 
-  const dirArg = pos0 ?? dirFlag
-  if (!dirArg) {
-    throw new CliExecutionError({
-      code: 'MISSING_DIR',
-      category: 'args',
-      reason: 'project adopt requires --dir <path>.',
-      exitCode: EXIT_CODES.INVALID_ARGS,
-    })
-  }
+  const dirArg = pos0 ?? dirFlag ?? '.'
   const targetDir = resolve(ctx.cwd, dirArg)
   if (!existsSync(targetDir) || !statSync(targetDir).isDirectory()) {
     throw new CliExecutionError({
@@ -92,25 +84,69 @@ export function handleProjectAdopt(ctx: CommandContext): CommandResult {
   const allFiles = walkRepoFiles(targetDir)
   const relFiles = allFiles.map((f) => relative(targetDir, f))
 
-  // Detect framework
+  // Detect framework & runtime target
   let framework = 'unknown'
+  let hasCloudflareRuntimeDep = false
   const pkgPath = resolve(targetDir, 'package.json')
   if (existsSync(pkgPath)) {
     try {
       const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as {
+        main?: string
+        bin?: string | Record<string, string>
+        exports?: unknown
         dependencies?: Record<string, string>
         devDependencies?: Record<string, string>
       }
       const deps = { ...pkg.dependencies, ...pkg.devDependencies }
+      hasCloudflareRuntimeDep = Boolean(
+        deps.wrangler ||
+          deps['@cloudflare/workers-types'] ||
+          deps['@cloudflare/vite-plugin'] ||
+          deps['@opennextjs/cloudflare'] ||
+          deps['@astrojs/cloudflare'] ||
+          deps.miniflare,
+      )
       if (deps.astro) framework = 'astro'
       else if (deps.next) framework = 'next'
+      else if (deps.nuxt) framework = 'nuxt'
+      else if (
+        deps['@remix-run/react'] ||
+        deps['@remix-run/node'] ||
+        deps['@react-router/dev'] ||
+        deps['@react-router/node'] ||
+        deps.remix
+      )
+        framework = 'remix'
+      else if (deps['@sveltejs/kit']) framework = 'sveltekit'
       else if (deps.react && deps.vite) framework = 'react-vite'
       else if (deps.hono) framework = 'hono'
       else if (deps.vite) framework = 'vite'
+      else if (
+        deps.express ||
+        deps.fastify ||
+        deps.koa ||
+        deps['@nestjs/core'] ||
+        deps['@hono/node-server'] ||
+        pkg.main ||
+        pkg.bin ||
+        pkg.exports
+      )
+        framework = 'node'
     } catch {
       // ignore
     }
   }
+  const NON_CLOUDFLARE_FRAMEWORKS = new Set([
+    'next',
+    'nextjs',
+    'astro',
+    'nuxt',
+    'remix',
+    'sveltekit',
+    'node',
+    'react-vite',
+    'vite',
+  ])
 
   // Detect routes/pages
   const routeFiles = relFiles.filter(
@@ -281,11 +317,17 @@ export function handleProjectAdopt(ctx: CommandContext): CommandResult {
       })
     }
     if (!wranglerFile) {
+      const isNonCloudflareFramework =
+        !hasCloudflareRuntimeDep && NON_CLOUDFLARE_FRAMEWORKS.has(framework)
       nextGaps.push({
         area: 'wrangler',
-        severity: 'high',
-        message: 'No wrangler.jsonc or wrangler.toml found.',
-        action: 'Add wrangler.jsonc with isolated sandbox and production bindings.',
+        severity: isNonCloudflareFramework ? 'low' : 'high',
+        message: isNonCloudflareFramework
+          ? `No wrangler.jsonc or wrangler.toml found (optional for non-Cloudflare ${framework} stack).`
+          : 'No wrangler.jsonc or wrangler.toml found.',
+        action: isNonCloudflareFramework
+          ? 'Optional: add wrangler.jsonc only if deploying on Cloudflare Workers.'
+          : 'Add wrangler.jsonc with isolated sandbox and production bindings.',
       })
     } else if (!wranglerEnvs.includes('sandbox') || !wranglerEnvs.includes('production')) {
       nextGaps.push({
@@ -324,7 +366,7 @@ export function handleProjectAdopt(ctx: CommandContext): CommandResult {
         area: 'lockfile',
         severity: 'low',
         message: 'Missing aisaas.lock lockfile.',
-        action: 'Run `aisaaskit project adopt --dir <path>` (without --dry-run) to generate an initial aisaas.lock.',
+        action: 'Run `npx aisaaskit project adopt` (without --dry-run) to generate an initial aisaas.lock.',
       })
     }
     if (miniflareRawWorkerWarning) {

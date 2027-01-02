@@ -175,24 +175,46 @@ export function buildApiKeysSchemaStatements(
 ): readonly string[] {
   const table = validateTableName(tableName)
   const pkType = dialect === 'mysql' ? 'VARCHAR(255)' : 'TEXT'
+  const accountType = dialect === 'mysql' ? 'VARCHAR(191)' : 'TEXT'
   const hashType = dialect === 'mysql' ? 'VARCHAR(64)' : 'TEXT'
   const prefixType = dialect === 'mysql' ? 'VARCHAR(64)' : 'TEXT'
   const tsType = dialect === 'sqlite' ? 'INTEGER' : 'BIGINT'
 
-  return [
-    `CREATE TABLE IF NOT EXISTS ${table} (
+  if (dialect === 'mysql') {
+    return [
+      `CREATE TABLE IF NOT EXISTS ${table} (
   id ${pkType} PRIMARY KEY,
-  account_id ${pkType} NOT NULL,
-  name TEXT NOT NULL DEFAULT '',
+  account_id ${accountType} NOT NULL,
+  name TEXT NOT NULL,
   key_prefix ${prefixType} NOT NULL,
   key_hash ${hashType} NOT NULL UNIQUE,
-  scopes_json TEXT NOT NULL DEFAULT '[]',
+  scopes_json TEXT NOT NULL,
   rate_limit_rpm INTEGER NOT NULL DEFAULT 60,
   expires_at_ms ${tsType},
   revoked_at_ms ${tsType},
   last_used_at_ms ${tsType},
   created_at_ms ${tsType} NOT NULL,
-  metadata_json TEXT NOT NULL DEFAULT '{}'
+  metadata_json TEXT NOT NULL,
+  INDEX idx_${table}_account_id (account_id, created_at_ms),
+  INDEX idx_${table}_prefix (key_prefix)
+)`,
+    ]
+  }
+
+  return [
+    `CREATE TABLE IF NOT EXISTS ${table} (
+  id ${pkType} PRIMARY KEY,
+  account_id ${accountType} NOT NULL,
+  name TEXT NOT NULL,
+  key_prefix ${prefixType} NOT NULL,
+  key_hash ${hashType} NOT NULL UNIQUE,
+  scopes_json TEXT NOT NULL,
+  rate_limit_rpm INTEGER NOT NULL DEFAULT 60,
+  expires_at_ms ${tsType},
+  revoked_at_ms ${tsType},
+  last_used_at_ms ${tsType},
+  created_at_ms ${tsType} NOT NULL,
+  metadata_json TEXT NOT NULL
 )`,
     `CREATE INDEX IF NOT EXISTS idx_${table}_account_id ON ${table}(account_id, created_at_ms)`,
     `CREATE INDEX IF NOT EXISTS idx_${table}_prefix ON ${table}(key_prefix)`,

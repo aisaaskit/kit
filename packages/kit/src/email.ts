@@ -3,6 +3,7 @@ import {
   type D1DatabaseLike,
   type KeyValueStore,
   type SqlDatabaseAdapter,
+  type SqlDialect,
 } from './adapters.js'
 import type {
   CommerceAccountCreatedEvent,
@@ -97,7 +98,43 @@ interface RawSubscriberRow {
   updated_at: string
 }
 
-export function buildEmailSubscribersSchemaStatements(): readonly string[] {
+export function buildEmailSubscribersSchemaStatements(
+  dialect: SqlDialect = 'sqlite',
+): readonly string[] {
+  if (dialect === 'mysql') {
+    return [
+      `CREATE TABLE IF NOT EXISTS email_subscribers (
+  id VARCHAR(191) PRIMARY KEY,
+  email VARCHAR(191) NOT NULL UNIQUE,
+  status VARCHAR(32) NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'unsubscribed', 'bounced')),
+  source TEXT,
+  utm_source TEXT,
+  utm_medium TEXT,
+  utm_campaign TEXT,
+  unsubscribe_token VARCHAR(191) NOT NULL UNIQUE,
+  metadata_json TEXT NOT NULL,
+  subscribed_at VARCHAR(64) NOT NULL,
+  unsubscribed_at VARCHAR(64),
+  updated_at VARCHAR(64) NOT NULL,
+  INDEX idx_email_subscribers_status (status, subscribed_at)
+)`,
+      `CREATE TABLE IF NOT EXISTS email_sends (
+  send_id VARCHAR(191) PRIMARY KEY,
+  subscriber_id VARCHAR(191) NOT NULL,
+  sequence_step VARCHAR(191) NOT NULL,
+  kind VARCHAR(64) NOT NULL,
+  provider VARCHAR(64) NOT NULL,
+  provider_message_id VARCHAR(191),
+  status VARCHAR(32) NOT NULL,
+  error TEXT,
+  attempts INTEGER NOT NULL DEFAULT 1,
+  sent_at VARCHAR(64) NOT NULL,
+  UNIQUE(subscriber_id, sequence_step),
+  INDEX idx_email_sends_step (sequence_step, status)
+)`,
+    ]
+  }
+
   return [
     `CREATE TABLE IF NOT EXISTS email_subscribers (
   id TEXT PRIMARY KEY,
@@ -108,7 +145,7 @@ export function buildEmailSubscribersSchemaStatements(): readonly string[] {
   utm_medium TEXT,
   utm_campaign TEXT,
   unsubscribe_token TEXT NOT NULL UNIQUE,
-  metadata_json TEXT NOT NULL DEFAULT '{}',
+  metadata_json TEXT NOT NULL,
   subscribed_at TEXT NOT NULL,
   unsubscribed_at TEXT,
   updated_at TEXT NOT NULL
@@ -540,8 +577,21 @@ export function createEmailCaptureHandler(opts: EmailCaptureHandlerOptions): Ema
       const unsubscribeToken = generateToken()
       const metadataJson = JSON.stringify(incomingMetadata)
 
-      await adapter.run(
-        `INSERT INTO email_subscribers (
+      const upsertSubscriberSql =
+        adapter.dialect === 'mysql'
+          ? `INSERT INTO email_subscribers (
+          id, email, status, source, utm_source, utm_medium, utm_campaign,
+          unsubscribe_token, metadata_json, subscribed_at, unsubscribed_at, updated_at
+        ) VALUES (?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, NULL, ?) AS new_row
+        ON DUPLICATE KEY UPDATE
+          status = 'active',
+          source = COALESCE(new_row.source, email_subscribers.source),
+          utm_source = COALESCE(new_row.utm_source, email_subscribers.utm_source),
+          utm_medium = COALESCE(new_row.utm_medium, email_subscribers.utm_medium),
+          utm_campaign = COALESCE(new_row.utm_campaign, email_subscribers.utm_campaign),
+          unsubscribed_at = NULL,
+          updated_at = new_row.updated_at`
+          : `INSERT INTO email_subscribers (
           id, email, status, source, utm_source, utm_medium, utm_campaign,
           unsubscribe_token, metadata_json, subscribed_at, unsubscribed_at, updated_at
         ) VALUES (?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, NULL, ?)
@@ -552,20 +602,20 @@ export function createEmailCaptureHandler(opts: EmailCaptureHandlerOptions): Ema
           utm_medium = COALESCE(excluded.utm_medium, email_subscribers.utm_medium),
           utm_campaign = COALESCE(excluded.utm_campaign, email_subscribers.utm_campaign),
           unsubscribed_at = NULL,
-          updated_at = excluded.updated_at`,
-        [
-          id,
-          email,
-          source,
-          utmSource,
-          utmMedium,
-          utmCampaign,
-          unsubscribeToken,
-          metadataJson,
-          nowIso,
-          nowIso,
-        ],
-      )
+          updated_at = excluded.updated_at`
+
+      await adapter.run(upsertSubscriberSql, [
+        id,
+        email,
+        source,
+        utmSource,
+        utmMedium,
+        utmCampaign,
+        unsubscribeToken,
+        metadataJson,
+        nowIso,
+        nowIso,
+      ])
 
       const inserted = await adapter.first<RawSubscriberRow>(
         `SELECT id, email, status, source, utm_source, utm_medium, utm_campaign,
@@ -2090,21 +2140,37 @@ export async function runLifecycleDripBatch(
 
     // Atomically claim `(subscriber_id, sequence_step)` before dispatching to the email provider
     // so concurrent workers can never double-send the same lifecycle step.
-    const insertClaim = hasAttemptsColumn
-      ? await adapter.run(
-          `INSERT OR IGNORE INTO email_sends (
+    const isMysql = adapter.dialect === 'mysql'
+    const insertClaimSql = hasAttemptsColumn
+      ? isMysql
+        ? `INSERT IGNORE INTO email_sends (
             send_id, subscriber_id, sequence_step, kind, provider,
             provider_message_id, status, error, attempts, sent_at
-          ) VALUES (?, ?, ?, ?, ?, NULL, 'sending', NULL, 0, ?)`,
-          [candidateSendId, subscriber.id, step, opts.kind, opts.sender.provider, claimStartedAt],
-        )
-      : await adapter.run(
-          `INSERT OR IGNORE INTO email_sends (
+          ) VALUES (?, ?, ?, ?, ?, NULL, 'sending', NULL, 0, ?)`
+        : `INSERT INTO email_sends (
+            send_id, subscriber_id, sequence_step, kind, provider,
+            provider_message_id, status, error, attempts, sent_at
+          ) VALUES (?, ?, ?, ?, ?, NULL, 'sending', NULL, 0, ?)
+          ON CONFLICT (subscriber_id, sequence_step) DO NOTHING`
+      : isMysql
+        ? `INSERT IGNORE INTO email_sends (
             send_id, subscriber_id, sequence_step, kind, provider,
             provider_message_id, status, error, sent_at
-          ) VALUES (?, ?, ?, ?, ?, NULL, 'sending', NULL, ?)`,
-          [candidateSendId, subscriber.id, step, opts.kind, opts.sender.provider, claimStartedAt],
-        )
+          ) VALUES (?, ?, ?, ?, ?, NULL, 'sending', NULL, ?)`
+        : `INSERT INTO email_sends (
+            send_id, subscriber_id, sequence_step, kind, provider,
+            provider_message_id, status, error, sent_at
+          ) VALUES (?, ?, ?, ?, ?, NULL, 'sending', NULL, ?)
+          ON CONFLICT (subscriber_id, sequence_step) DO NOTHING`
+
+    const insertClaim = await adapter.run(insertClaimSql, [
+      candidateSendId,
+      subscriber.id,
+      step,
+      opts.kind,
+      opts.sender.provider,
+      claimStartedAt,
+    ])
 
     let claimed = insertClaim.changes > 0
     let sendId = candidateSendId

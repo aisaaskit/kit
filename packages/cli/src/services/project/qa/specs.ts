@@ -234,7 +234,7 @@ export const QA_SEO_SPEC: CommandSpec = {
   id: 'project.qa.seo',
   path: ['project', 'qa', 'seo'],
   summary:
-    'Audit a project directory or live URL (--url) for Section 3.6 + 2025-2026 SEO/GEO gates (max-image-preview:large, SERP thumbnail, AI crawlers, llms.txt, Answer Capsule/table, hreflang/image sitemap)',
+    'Audit a project directory or live URL (--url) for 2026 SEO & GEO readiness checks (0-100 score & A+..F grade, max-image-preview:large, SERP thumbnail, AI crawlers, llms.txt, Answer Capsule/table, hreflang/image sitemap)',
   inputSchema: {
     type: 'object',
     properties: {
@@ -243,6 +243,12 @@ export const QA_SEO_SPEC: CommandSpec = {
       url: { type: 'string', description: 'Optional live URL to probe (fetches HTML + /robots.txt + /llms.txt + /sitemap.xml)' },
       env: { type: 'string', enum: ['local', 'sandbox', 'production'], description: 'Target environment for live URL noindex policy (auto-inferred when omitted)' },
       'allow-noindex': { type: 'boolean', description: 'Explicitly allow noindex during live URL SEO/GEO probe' },
+      'strict-bing': {
+        type: 'boolean',
+        default: false,
+        description:
+          'Enforce Bing dual permanent verification (/BingSiteAuth.xml + msvalidate.01) as a blocking error even on standalone external --url audits',
+      },
     },
   },
   outputSchema: {
@@ -251,7 +257,11 @@ export const QA_SEO_SPEC: CommandSpec = {
       dir: { type: 'string' },
       url: { type: 'string' },
       passed: { type: 'boolean' },
+      score: { type: 'number' },
+      grade: { type: 'string', enum: ['A+', 'A', 'B', 'C', 'D', 'F'] },
       total: { type: 'number' },
+      passed_count: { type: 'number' },
+      failed_count: { type: 'number' },
       checks: { type: 'array' },
     },
   },

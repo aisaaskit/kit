@@ -498,7 +498,7 @@ export function stripTrailingPeriod(raw: string): string {
 
 const TEMPLATE_BOILERPLATE_PATTERNS: readonly RegExp[] = [
   /^the analyzer accepts anonymous text\b/i,
-  /^use node \d+ and pnpm \d+/i,
+  /^use node(?:\.js)? \d+\+? and pnpm \d+/i,
   /^fast,\s*zero-login instant web analyzer built with astro ssr and cloudflare workers\.?$/i,
   /^run fast,\s*login-free structured analysis with zero-js ssr first paint/i,
   /^run fast,\s*login-free structured analysis with clear metrics and privacy-first reporting\.?$/i,

@@ -4,7 +4,7 @@ import { MANAGED_MODULE_IDS } from './managed-modules.js'
 export const APP_INIT_SPEC: CommandSpec = {
   id: 'project.init',
   path: ['project', 'init'],
-  summary: 'Scaffold a Section 3.2 standard AISaaS project from an official template (tool-first or game-portal)',
+  summary: 'Scaffold a standard Cloudflare Workers + D1 project from an official template (tool-first or game-portal)',
   inputSchema: {
     type: 'object',
     properties: {
@@ -99,7 +99,7 @@ export const APP_ADOPT_SPEC: CommandSpec = {
   id: 'project.adopt',
   path: ['project', 'adopt'],
   summary:
-    'Adopt an existing repository into AISaaS (`--dir <path>`) or migrate an ejected kit module back onto @aisaaskit/kit (`<module> [--dry-run|--apply]`)',
+    'Adopt an existing repository into AISaaS (defaults to current directory, or `--dir <path>`) or migrate an ejected kit module back onto @aisaaskit/kit (`<module> [--dry-run|--apply]`)',
   inputSchema: {
     type: 'object',
     properties: {
@@ -112,7 +112,8 @@ export const APP_ADOPT_SPEC: CommandSpec = {
       project: { type: 'string', description: 'Target project ID (resolved via ~/.config/aisaas/apps.json or cwd)' },
       dir: {
         type: 'string',
-        description: 'Path to repository (required for whole-repo adoption; defaults to cwd when adopting a module)',
+        default: '.',
+        description: 'Path to repository (defaults to current working directory `.`)',
       },
       apply: {
         type: 'boolean',
@@ -165,7 +166,8 @@ export const APP_ADOPT_SPEC: CommandSpec = {
   ],
   avoidWhen: ['Creating a brand new project from scratch (use `aisaaskit project init`)'],
   examples: [
-    'aisaaskit project adopt --dir ./existing-site --dry-run --json',
+    'npx aisaaskit project adopt',
+    'aisaaskit project adopt --dry-run --json',
     'aisaaskit project adopt --dir ./existing-site --tier1 --dry-run --json',
     'aisaaskit project adopt --dir ./existing-site --tier1 --json',
     'aisaaskit project adopt commerce --dry-run --json',

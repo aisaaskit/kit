@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, globSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
 import {
@@ -20,6 +20,7 @@ import {
   resolveBootstrapContext,
 } from '../../core/context-store.js'
 import { CliExecutionError } from '../../core/envelope.js'
+import { importNodeSqlite } from '../../core/sqlite.js'
 import { resolveWranglerBin } from '../../core/wrangler.js'
 import { parseJsonc, parseYaml } from '../../core/yaml.js'
 import { resolveTargetContext } from '../../core/app-links.js'
@@ -244,11 +245,25 @@ async function readRemoteRows(dir: string, project: string) {
   }
 }
 
+function findLocalWranglerD1SqliteFiles(dir: string): string[] {
+  const d1Root = join(dir, '.wrangler', 'state', 'v3', 'd1')
+  if (!existsSync(d1Root)) return []
+  const found: string[] = []
+  for (const sub of readdirSync(d1Root, { withFileTypes: true })) {
+    if (!sub.isDirectory()) continue
+    const subAbs = join(d1Root, sub.name)
+    for (const entry of readdirSync(subAbs, { withFileTypes: true })) {
+      if (entry.isFile() && entry.name.endsWith('.sqlite') && entry.name !== 'metadata.sqlite') {
+        found.push(join('.wrangler', 'state', 'v3', 'd1', sub.name, entry.name))
+      }
+    }
+  }
+  return found.sort()
+}
+
 async function readLocalRows(dir: string) {
-  const { DatabaseSync } = await import('node:sqlite')
-  const databases = globSync('.wrangler/state/v3/d1/*/*.sqlite', { cwd: dir }).filter(
-    (path) => !path.endsWith('/metadata.sqlite'),
-  )
+  const { DatabaseSync } = await importNodeSqlite()
+  const databases = findLocalWranglerD1SqliteFiles(dir)
   const matches = []
   for (const path of databases) {
     const db = new DatabaseSync(join(dir, path), { readOnly: true })

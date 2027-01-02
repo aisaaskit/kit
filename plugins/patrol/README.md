@@ -14,7 +14,7 @@ Run your own Coding Agent CLI (**Claude Code**, **OpenAI Codex CLI**, or **Antig
 
 ### Prerequisites
 
-- **Node.js `>= 22.5.0`** (uses built-in `node:sqlite` for local crash-safe state)
+- **Node.js `>= 20.0.0`** (CLI & commands; local Patrol daemon SQLite state store uses built-in `node:sqlite` on Node.js `>= 22.5.0`)
 - **`git`**
 - At least one authenticated Coding Agent CLI on `PATH`:
   - **Claude Code**: `npm install -g @anthropic-ai/claude-code && claude`

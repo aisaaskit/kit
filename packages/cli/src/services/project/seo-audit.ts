@@ -13,9 +13,106 @@ export interface SeoCheckResult {
   details?: Record<string, unknown>
 }
 
+export type SeoAuditGrade = 'A+' | 'A' | 'B' | 'C' | 'D' | 'F'
+
+export function scoreToSeoGrade(score: number): SeoAuditGrade {
+  if (score >= 95) return 'A+'
+  if (score >= 85) return 'A'
+  if (score >= 75) return 'B'
+  if (score >= 60) return 'C'
+  if (score >= 45) return 'D'
+  return 'F'
+}
+
+const SEO_GEO_CHECK_WEIGHTS: Readonly<Record<string, number>> = {
+  'smoke.ssr_word_count': 12,
+  'smoke.llms_txt_present': 8,
+  'geo.llms_txt_present': 8,
+  'geo.discovery_files': 8,
+  'smoke.geo_answer_capsule_or_table': 8,
+  'geo.geo_answer_capsule_or_table': 8,
+  'geo.answer_card': 8,
+  'smoke.ai_crawler_policy': 7,
+  'geo.ai_crawler_policy': 7,
+  'smoke.http_ok': 6,
+  'smoke.canonical': 6,
+  'seo.canonical': 6,
+  'smoke.title': 6,
+  'seo.title_budget': 6,
+  'seo.meta_description': 6,
+  'seo.h1_single': 6,
+  'smoke.noindex': 6,
+  'seo.robots_policy': 6,
+  'smoke.faq_jsonld_parity': 6,
+  'geo.faq_jsonld_parity': 6,
+  'geo.json_ld': 6,
+  'smoke.og_image': 5,
+  'seo.og_image': 5,
+  'seo.no_placeholder_og': 5,
+  'smoke.serp_thumbnail_ready': 5,
+  'seo.serp_thumbnail_ready': 5,
+  'smoke.max_image_preview_large': 5,
+  'seo.max_image_preview_large': 5,
+  'smoke.zero_undefined': 5,
+  'seo.zero_undefined_leak': 5,
+  'geo.zero_login_wall': 5,
+  'geo.utf8_static_text_headers': 4,
+  'seo.bing_permanent_verification': 4,
+  'geo.llms_txt_sync': 4,
+  'geo.comparison_table': 4,
+  'geo.faq_details_semantic_alignment': 4,
+  'seo.related_links_native_anchor': 4,
+  'smoke.favicon': 3,
+  'seo.favicon': 3,
+  'smoke.font_display': 3,
+  'seo.font_display': 3,
+  'smoke.image_sitemap_and_hreflang': 3,
+  'seo.image_sitemap_and_hreflang': 3,
+}
+
+export function computeSeoGeoAuditScore(checks: readonly SeoCheckResult[]): {
+  score: number
+  grade: SeoAuditGrade
+} {
+  let totalWeight = 0
+  let earnedWeight = 0
+  for (const c of checks) {
+    if (
+      c.severity === 'info' ||
+      c.details?.not_applicable === true ||
+      c.details?.external_url_advisory === true
+    ) {
+      continue
+    }
+    const weight = SEO_GEO_CHECK_WEIGHTS[c.id] ?? 5
+    totalWeight += weight
+    if (!c.passed) {
+      continue
+    }
+    if (c.status === 'warn' || c.severity === 'warning') {
+      if (
+        (c.id === 'smoke.og_image' || c.id === 'seo.og_image') &&
+        c.details?.present === true &&
+        !c.details?.placeholder
+      ) {
+        earnedWeight += weight * 0.5
+      }
+      continue
+    }
+    earnedWeight += weight
+  }
+  const score =
+    totalWeight > 0
+      ? Math.max(0, Math.min(100, Math.round((earnedWeight / totalWeight) * 100)))
+      : 100
+  return { score, grade: scoreToSeoGrade(score) }
+}
+
 export interface SeoAuditReport {
   dir: string
   passed: boolean
+  score: number
+  grade: SeoAuditGrade
   total: number
   passed_count: number
   failed_count: number
@@ -1737,9 +1834,12 @@ function tryAuditWorkerSsrSeoGeo(root: string, auditDirs?: ResolvedStaticAuditDi
   const normalizedChecks = withNormalizedCheckStatus(checks, { treatPassedWarningAsWarn: true })
   const passedCount = normalizedChecks.filter((c) => c.passed).length
   const failedCount = normalizedChecks.length - passedCount
+  const { score, grade } = computeSeoGeoAuditScore(normalizedChecks)
   return {
     dir: root,
     passed: failedCount === 0,
+    score,
+    grade,
     total: normalizedChecks.length,
     passed_count: passedCount,
     failed_count: failedCount,
@@ -2219,9 +2319,12 @@ export function auditProjectSeoGeo(projectDir: string): SeoAuditReport {
   const normalizedChecks = withNormalizedCheckStatus(checks, { treatPassedWarningAsWarn: true })
   const passedCount = normalizedChecks.filter((c) => c.passed).length
   const failedCount = normalizedChecks.length - passedCount
+  const { score, grade } = computeSeoGeoAuditScore(normalizedChecks)
   return {
     dir: root,
     passed: failedCount === 0,
+    score,
+    grade,
     total: normalizedChecks.length,
     passed_count: passedCount,
     failed_count: failedCount,
@@ -2233,6 +2336,8 @@ export interface HtmlSmokeReport {
   url: string
   status_code: number
   passed: boolean
+  score: number
+  grade: SeoAuditGrade
   checks: SeoCheckResult[]
   metrics: {
     title: string
@@ -2303,6 +2408,8 @@ export function auditHtmlDocument(
     bingSiteAuthStatus?: number | null
     bingSiteAuthProbeError?: string | null
     requireBingVerification?: boolean
+    /** When true (standalone external --url without --project, local AISaaS manifest, or --strict-bing), missing Bing verification downgrades to non-blocking warning. */
+    advisoryBingVerification?: boolean
     /** When false (e.g. local loopback mock servers without --env production), missing charset=utf-8 is advisory warning instead of hard fail. Defaults to true. */
     enforceUtf8StaticHeaders?: boolean
     staticTextContentTypes?: {
@@ -2828,15 +2935,19 @@ export function auditHtmlDocument(
         },
       })
     } else if (opts.bingSiteAuthProbeError) {
+      const isAdvisory = Boolean(opts.advisoryBingVerification)
       checks.push({
         id: 'seo.bing_permanent_verification',
-        passed: false,
-        severity: 'error',
-        message: `Bing permanent verification check failed: transient error probing /BingSiteAuth.xml (${opts.bingSiteAuthProbeError}).`,
+        passed: isAdvisory,
+        severity: isAdvisory ? 'warning' : 'error',
+        message: isAdvisory
+          ? `Warning: Bing permanent verification probe encountered transient error on /BingSiteAuth.xml (${opts.bingSiteAuthProbeError}); non-blocking for standalone --url audit (pass --strict-bing or --project to enforce).`
+          : `Bing permanent verification check failed: transient error probing /BingSiteAuth.xml (${opts.bingSiteAuthProbeError}).`,
         details: {
           transient_error: true,
           error: opts.bingSiteAuthProbeError,
           msvalidate_present: Boolean(msValidateMeta),
+          ...(isAdvisory ? { warning: true, external_url_advisory: true } : {}),
         },
       })
     } else {
@@ -2855,13 +2966,16 @@ export function auditHtmlDocument(
         )
       }
       const bingPassed = reasons.length === 0
+      const isAdvisory = !bingPassed && Boolean(opts.advisoryBingVerification)
       checks.push({
         id: 'seo.bing_permanent_verification',
-        passed: bingPassed,
-        severity: 'error',
+        passed: bingPassed || isAdvisory,
+        severity: bingPassed ? 'error' : isAdvisory ? 'warning' : 'error',
         message: bingPassed
           ? `Bing dual permanent verification passed (/BingSiteAuth.xml + <meta name="msvalidate.01"> matched: ${bingXmlCode}).`
-          : `Bing permanent verification failed: ${reasons.join('; ')}.`,
+          : isAdvisory
+            ? `Warning: Bing permanent verification not configured (${reasons.join('; ')}); non-blocking for standalone --url audit (pass --strict-bing or --project to enforce).`
+            : `Bing permanent verification failed: ${reasons.join('; ')}.`,
         details: {
           bing_xml_ok: bingXmlOk,
           bing_xml_status: opts.bingSiteAuthStatus ?? null,
@@ -2869,6 +2983,7 @@ export function auditHtmlDocument(
           msvalidate_present: Boolean(msValidateMeta),
           msvalidate_code: msValidateMeta,
           codes_conflict: codesConflict,
+          ...(isAdvisory ? { warning: true, external_url_advisory: true } : {}),
         },
       })
     }
@@ -2943,10 +3058,13 @@ export function auditHtmlDocument(
   }
 
   const normalizedChecks = withNormalizedCheckStatus(checks, { treatPassedWarningAsWarn: true })
+  const { score, grade } = computeSeoGeoAuditScore(normalizedChecks)
   return {
     url: opts.url,
     status_code: opts.statusCode,
     passed: normalizedChecks.every((c) => c.passed),
+    score,
+    grade,
     checks: normalizedChecks,
     metrics: {
       title,

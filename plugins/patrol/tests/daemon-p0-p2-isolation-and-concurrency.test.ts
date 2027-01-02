@@ -447,8 +447,8 @@ describe('Daemon P0-1, P0-2, P1-5, P2-6 upgrades', () => {
       expect(wtCwd).not.toBe(repoDir)
       expect(existsSync(wtCwd)).toBe(true)
       expect(inv.env.TMPDIR).toBe('/var/tmp')
-      expect(inv.prompt).toContain('隔离 worktree')
-      expect(inv.prompt).toContain('严禁修改原主仓目录')
+      expect(inv.prompt).toContain('isolated git worktree')
+      expect(inv.prompt).toContain('NEVER modify the main repository directory')
 
       // Safe symlink of node_modules is active inside worktree
       const wtNm = join(wtCwd, 'node_modules')

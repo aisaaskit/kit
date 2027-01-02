@@ -1,5 +1,6 @@
 import { AisaasError, TargetEnv } from '@aisaaskit/core'
-import type { WebhookDedupBackingStore } from './adapters.js'
+import type { WebhookDedupBackingStore, WebhookEventStore } from './adapters.js'
+export type { WebhookDedupBackingStore, WebhookEventStore }
 import { hmacSha256Hex, timingSafeEqualHex, timingSafeEqualString } from './_crypto.js'
 
 export type BillingProvider = 'stripe' | 'paddle' | 'polar' | 'creem'
@@ -1191,6 +1192,7 @@ function isWebhookDedupBackingStore(value: unknown): value is WebhookDedupBackin
 
 export class BillingWebhookProcessor {
   private readonly processedEventKeys = new Set<string>()
+  private readonly inflightEventKeys = new Set<string>()
   private readonly grantedBenefitKeys = new Set<string>()
   private readonly latestEntityState = new Map<
     string,
@@ -1228,25 +1230,52 @@ export class BillingWebhookProcessor {
     options?: BillingWebhookProcessOptions,
   ): Promise<BillingWebhookProcessResult> {
     const eventDedupKey = `${event.project_id}:${event.env}:${event.provider}:${event.event_id}`
-    const alreadyProcessed = this.backingStore
-      ? await this.backingStore.hasEvent(eventDedupKey)
-      : this.processedEventKeys.has(eventDedupKey)
+    const hasAtomicClaim =
+      this.backingStore !== undefined && typeof this.backingStore.claimEvent === 'function'
 
-    if (alreadyProcessed) {
-      return {
-        status: 'duplicate',
-        applied: false,
-        benefitGranted: false,
-        needsReconcile: false,
+    if (hasAtomicClaim) {
+      const claimed = await this.backingStore!.claimEvent!(
+        eventDedupKey,
+        event.provider,
+        event.event_type,
+      )
+      if (!claimed) {
+        return {
+          status: 'duplicate',
+          applied: false,
+          benefitGranted: false,
+          needsReconcile: false,
+        }
       }
-    }
-
-    const occurredAtMs = Date.parse(event.occurred_at)
-    if (Number.isNaN(occurredAtMs)) {
-      throw new AisaasError('VALIDATION_ERROR', `Invalid occurred_at timestamp "${event.occurred_at}"`)
+    } else if (this.backingStore) {
+      const alreadyProcessed = await this.backingStore.hasEvent(eventDedupKey)
+      if (alreadyProcessed) {
+        return {
+          status: 'duplicate',
+          applied: false,
+          benefitGranted: false,
+          needsReconcile: false,
+        }
+      }
+    } else {
+      if (
+        this.processedEventKeys.has(eventDedupKey) ||
+        this.inflightEventKeys.has(eventDedupKey)
+      ) {
+        return {
+          status: 'duplicate',
+          applied: false,
+          benefitGranted: false,
+          needsReconcile: false,
+        }
+      }
+      this.inflightEventKeys.add(eventDedupKey)
     }
 
     const markEventProcessed = async () => {
+      if (hasAtomicClaim) {
+        return
+      }
       if (this.backingStore) {
         await this.backingStore.markEvent(eventDedupKey)
       } else {
@@ -1254,88 +1283,108 @@ export class BillingWebhookProcessor {
       }
     }
 
-    const existing = this.backingStore
-      ? await this.backingStore.getEntityState(event.entity_id)
-      : this.latestEntityState.get(event.entity_id)
-    if (existing) {
-      if (occurredAtMs < existing.occurredAtMs) {
-        await markEventProcessed()
-        return {
-          status: 'stale_ignored',
-          applied: false,
-          benefitGranted: false,
-          needsReconcile: false,
+    let result: BillingWebhookProcessResult
+    try {
+      const occurredAtMs = Date.parse(event.occurred_at)
+      if (Number.isNaN(occurredAtMs)) {
+        throw new AisaasError(
+          'VALIDATION_ERROR',
+          `Invalid occurred_at timestamp "${event.occurred_at}"`,
+        )
+      }
+
+      const existing = this.backingStore
+        ? await this.backingStore.getEntityState(event.entity_id)
+        : this.latestEntityState.get(event.entity_id)
+      if (existing) {
+        if (occurredAtMs < existing.occurredAtMs) {
+          await markEventProcessed()
+          return {
+            status: 'stale_ignored',
+            applied: false,
+            benefitGranted: false,
+            needsReconcile: false,
+          }
+        }
+        const existingIsTerminalCancel =
+          existing.eventType === 'subscription.canceled' ||
+          existing.eventType === 'customer.subscription.deleted' ||
+          existing.eventType === 'subscription.revoked'
+        const incomingIsInitialActivation =
+          event.event_type === 'subscription.created' ||
+          event.event_type === 'subscription.activated' ||
+          event.event_type === 'customer.subscription.created'
+        if (
+          occurredAtMs === existing.occurredAtMs &&
+          event.event_id !== existing.eventId &&
+          existingIsTerminalCancel &&
+          incomingIsInitialActivation
+        ) {
+          await markEventProcessed()
+          return {
+            status: 'stale_ignored',
+            applied: false,
+            benefitGranted: false,
+            needsReconcile: true,
+          }
         }
       }
-      const existingIsTerminalCancel =
-        existing.eventType === 'subscription.canceled' ||
-        existing.eventType === 'customer.subscription.deleted' ||
-        existing.eventType === 'subscription.revoked'
-      const incomingIsInitialActivation =
-        event.event_type === 'subscription.created' ||
-        event.event_type === 'subscription.activated' ||
-        event.event_type === 'customer.subscription.created'
-      if (
-        occurredAtMs === existing.occurredAtMs &&
-        event.event_id !== existing.eventId &&
-        existingIsTerminalCancel &&
-        incomingIsInitialActivation
-      ) {
-        await markEventProcessed()
-        return {
-          status: 'stale_ignored',
-          applied: false,
-          benefitGranted: false,
-          needsReconcile: true,
+
+      let benefitDedupKey: string | null = null
+      if (event.order_id && event.benefit_key && event.period_key) {
+        benefitDedupKey = `${event.project_id}:${event.env}:${event.order_id}:${event.benefit_key}:${event.period_key}`
+        const alreadyGranted = this.backingStore
+          ? await this.backingStore.hasBenefit(benefitDedupKey)
+          : this.grantedBenefitKeys.has(benefitDedupKey)
+        if (alreadyGranted) {
+          await markEventProcessed()
+          return {
+            status: 'benefit_already_granted',
+            applied: false,
+            benefitGranted: false,
+            needsReconcile: false,
+          }
         }
       }
-    }
 
-    let benefitDedupKey: string | null = null
-    if (event.order_id && event.benefit_key && event.period_key) {
-      benefitDedupKey = `${event.project_id}:${event.env}:${event.order_id}:${event.benefit_key}:${event.period_key}`
-      const alreadyGranted = this.backingStore
-        ? await this.backingStore.hasBenefit(benefitDedupKey)
-        : this.grantedBenefitKeys.has(benefitDedupKey)
-      if (alreadyGranted) {
-        await markEventProcessed()
-        return {
-          status: 'benefit_already_granted',
-          applied: false,
-          benefitGranted: false,
-          needsReconcile: false,
+      // Apply business state; if it throws, atomic claim is rolled back in catch so webhook retries re-run
+      const nextState = await onApply(event)
+      const stateRecord = {
+        occurredAtMs,
+        eventId: event.event_id,
+        eventType: event.event_type,
+        state: nextState,
+      }
+
+      if (this.backingStore) {
+        await this.backingStore.setEntityState(event.entity_id, stateRecord)
+        if (benefitDedupKey) {
+          await this.backingStore.markBenefit(benefitDedupKey)
         }
+        await markEventProcessed()
+      } else {
+        this.latestEntityState.set(event.entity_id, stateRecord)
+        if (benefitDedupKey) {
+          this.grantedBenefitKeys.add(benefitDedupKey)
+        }
+        this.processedEventKeys.add(eventDedupKey)
       }
-    }
 
-    // Apply business state BEFORE marking event/benefit so transient failures allow clean webhook retries
-    const nextState = await onApply(event)
-    const stateRecord = {
-      occurredAtMs,
-      eventId: event.event_id,
-      eventType: event.event_type,
-      state: nextState,
-    }
-
-    if (this.backingStore) {
-      await this.backingStore.setEntityState(event.entity_id, stateRecord)
-      if (benefitDedupKey) {
-        await this.backingStore.markBenefit(benefitDedupKey)
+      result = {
+        status: 'applied',
+        applied: true,
+        benefitGranted: benefitDedupKey !== null,
+        needsReconcile: false,
       }
-      await this.backingStore.markEvent(eventDedupKey)
-    } else {
-      this.latestEntityState.set(event.entity_id, stateRecord)
-      if (benefitDedupKey) {
-        this.grantedBenefitKeys.add(benefitDedupKey)
+    } catch (err) {
+      if (hasAtomicClaim && typeof this.backingStore!.unclaimEvent === 'function') {
+        await this.backingStore!.unclaimEvent(eventDedupKey)
       }
-      this.processedEventKeys.add(eventDedupKey)
-    }
-
-    const result: BillingWebhookProcessResult = {
-      status: 'applied',
-      applied: true,
-      benefitGranted: benefitDedupKey !== null,
-      needsReconcile: false,
+      throw err
+    } finally {
+      if (!this.backingStore) {
+        this.inflightEventKeys.delete(eventDedupKey)
+      }
     }
 
     const hooks: BillingWebhookAfterCommitHook[] = []

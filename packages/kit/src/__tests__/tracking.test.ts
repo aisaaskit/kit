@@ -287,9 +287,65 @@ describe('@aisaaskit/kit/tracking — batching, validation & dedup', () => {
     const body = (await res.json()) as { accepted: string[] }
     expect(body.accepted).toEqual(['client:dup', 'client:other'])
     expect(db.rows).toHaveLength(2)
-    expect(db.prepared[0]).toContain('INSERT OR IGNORE INTO first_party_events')
+    expect(db.prepared[0]).toContain('INSERT INTO first_party_events')
+    expect(db.prepared[0]).toContain('ON CONFLICT DO NOTHING')
     await Promise.all(pending)
     expect(forwarded[0]!.events.map((e) => e.event_id)).toEqual(['client:dup', 'client:other'])
+  })
+
+  it('uses dialect-aware insert-ignore SQL across mysql (INSERT IGNORE) and postgres/sqlite (ON CONFLICT DO NOTHING)', async () => {
+    const mysqlSqls: string[] = []
+    const mysqlAdapter = {
+      dialect: 'mysql' as const,
+      async query<T = Record<string, unknown>>() {
+        return [] as T[]
+      },
+      async first<T = Record<string, unknown>>() {
+        return null as T | null
+      },
+      async run(sql: string) {
+        mysqlSqls.push(sql)
+        return { changes: 1 }
+      },
+    }
+    const { env: mysqlEnv, pending: mysqlPending, ctx: mysqlCtx } = makeEnv({ DB: mysqlAdapter })
+    const mysqlRes = await handleCollectEvents(
+      post('https://a.app/e', { event_id: 'my1', event_name: 'page_view', visitor_id: 'v_1' }),
+      mysqlEnv,
+      config,
+      mysqlCtx,
+    )
+    expect(mysqlRes.status).toBe(200)
+    expect(mysqlSqls[0]).toContain('INSERT IGNORE INTO first_party_events')
+    expect(mysqlSqls[0]).not.toContain('ON CONFLICT')
+    await Promise.all(mysqlPending)
+
+    const pgSqls: string[] = []
+    const pgAdapter = {
+      dialect: 'postgres' as const,
+      async query<T = Record<string, unknown>>() {
+        return [] as T[]
+      },
+      async first<T = Record<string, unknown>>() {
+        return null as T | null
+      },
+      async run(sql: string) {
+        pgSqls.push(sql)
+        return { changes: 1 }
+      },
+    }
+    const { env: pgEnv, pending: pgPending, ctx: pgCtx } = makeEnv({ DB: pgAdapter })
+    const pgRes = await handleCollectEvents(
+      post('https://a.app/e', { event_id: 'pg1', event_name: 'page_view', visitor_id: 'v_1' }),
+      pgEnv,
+      config,
+      pgCtx,
+    )
+    expect(pgRes.status).toBe(200)
+    expect(pgSqls[0]).toContain('INSERT INTO first_party_events')
+    expect(pgSqls[0]).toContain('ON CONFLICT DO NOTHING')
+    expect(pgSqls[0]).not.toContain('INSERT OR IGNORE')
+    await Promise.all(pgPending)
   })
 
   it('rejects unknown, server-only and invalid-prop events (400 single, rejected[] in batch)', async () => {

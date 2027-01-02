@@ -453,12 +453,13 @@ export function buildEntitlementPassSchemaStatements(
   dialect: SqlDialect = 'sqlite',
 ): readonly string[] {
   const prefix = validatePassTablePrefix(tablePrefix)
-  const keyType = dialect === 'mysql' ? 'VARCHAR(255)' : 'TEXT'
+  const pkType = dialect === 'mysql' ? 'VARCHAR(255)' : 'TEXT'
+  const idxKeyType = dialect === 'mysql' ? 'VARCHAR(191)' : 'TEXT'
   const passTableSql =
     dialect === 'mysql'
       ? `CREATE TABLE IF NOT EXISTS ${prefix}entitlement_passes (
-  pass_id ${keyType} PRIMARY KEY,
-  subject_key ${keyType} NOT NULL,
+  pass_id ${pkType} PRIMARY KEY,
+  subject_key ${idxKeyType} NOT NULL,
   plan TEXT NOT NULL,
   features_json TEXT,
   granted_at_ms BIGINT NOT NULL,
@@ -469,8 +470,8 @@ export function buildEntitlementPassSchemaStatements(
   INDEX idx_${prefix}entitlement_passes_subject (subject_key, expires_at_ms)
 )`
       : `CREATE TABLE IF NOT EXISTS ${prefix}entitlement_passes (
-  pass_id ${keyType} PRIMARY KEY,
-  subject_key ${keyType} NOT NULL,
+  pass_id ${pkType} PRIMARY KEY,
+  subject_key ${idxKeyType} NOT NULL,
   plan TEXT NOT NULL,
   features_json TEXT,
   granted_at_ms BIGINT NOT NULL,
@@ -481,8 +482,8 @@ export function buildEntitlementPassSchemaStatements(
 )`
 
   const welcomeTableSql = `CREATE TABLE IF NOT EXISTS ${prefix}welcome_unlocks (
-  subject_key ${keyType} NOT NULL,
-  feature ${keyType} NOT NULL,
+  subject_key ${idxKeyType} NOT NULL,
+  feature ${idxKeyType} NOT NULL,
   granted_at_ms BIGINT NOT NULL,
   consumed_at_ms BIGINT,
   resource_key TEXT,
