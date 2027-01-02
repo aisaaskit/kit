@@ -1,6 +1,6 @@
 {
   "name": "@aisaaskit/kit",
-  "version": "0.8.4",
+  "version": "0.8.5",
   "description": "Edge-first full-stack runtime SDK for Cloudflare Workers AI SaaS apps — auth, billing (Paddle/Stripe/Polar/Creem), credits ledger, D1/R2 adapters, AI routing, SSRF guards, and SEO/GEO helpers",
   "type": "module",
   "sideEffects": false,

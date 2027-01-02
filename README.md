@@ -1,4 +1,4 @@
-# AISaaS Kit (`v0.8.4`)
+# AISaaS Kit (`v0.8.5`)
 
 **The Stack-Agnostic AI SaaS Operating Kit** — plus a **$5/mo Cloudflare Workers** official starter — for auditing, verifying, monetizing, deploying, and operating AI SaaS apps & HTML5 game portals.
 
@@ -84,7 +84,7 @@ npx aisaaskit discover wiki eval run --split all --dispatch-judge --dry-run --js
 
 ---
 
-## Packages (15 MIT Packages · `v0.8.4`)
+## Packages (15 MIT Packages · `v0.8.5`)
 
 AISaaS Kit follows a strict **4-Tier Architecture** keeping Edge/browser runtime packages completely free of `node:*` builtins and platform CLI coupling:
 

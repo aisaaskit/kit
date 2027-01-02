@@ -187,6 +187,21 @@ export const QA_WALKTHROUGH_SPEC: CommandSpec = {
         description:
           'Explicit Console destination environment for --upload-artifacts (must match --env; never silently defaults to production)',
       },
+      'critique-receipt': {
+        type: 'string',
+        description:
+          'Path to an 8-Dimension independent blind critique JSON receipt to validate against the sealed capture_manifest.json in --bundle-dir (blocks author self-review and scores < 4/5 as P1)',
+      },
+      'author-session-id': {
+        type: 'string',
+        description:
+          'Author/generator session ID used with --critique-receipt to reject author self-review (AUTHOR_SELF_REVIEW_FORBIDDEN)',
+      },
+      'author-agent-id': {
+        type: 'string',
+        description:
+          'Author/generator agent ID used with --critique-receipt to reject author self-review (AUTHOR_SELF_REVIEW_FORBIDDEN)',
+      },
     },
   },
   outputSchema: {
@@ -209,6 +224,7 @@ export const QA_WALKTHROUGH_SPEC: CommandSpec = {
       pass_summary: { type: 'object' },
       evidence_bundle: { type: 'object' },
       bundle_evaluation: { type: 'object' },
+      blind_critique: { type: 'object' },
       verification_scope: { type: 'string' },
       runtime_verified: { type: 'boolean' },
       browser_verified: { type: 'boolean' },

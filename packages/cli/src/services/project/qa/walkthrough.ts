@@ -80,8 +80,12 @@ import {
 } from './prod-guard.js'
 import {
   reevaluateWalkthroughEvidenceBundle,
+  validateBlindCritiqueReceipt,
   writeWalkthroughEvidenceBundle,
+  type BlindCritiqueReceipt,
+  type BlindCritiqueValidationResult,
   type BundleEvaluationResult,
+  type CaptureManifestV1,
   type EvidenceBundlePageInput,
   type EvidenceBundleScreenshotInput,
   type WriteWalkthroughEvidenceBundleResult,
@@ -738,6 +742,143 @@ function resolveWalkthroughMatchedReleaseId(
   return matched[0]!.release_id
 }
 
+function loadBlindCritiqueReceiptArg(opts: {
+  cwd: string
+  walkthroughMode: 'full' | 'capture-only' | 'reeval'
+  bundleDirArg?: string
+  critiqueReceiptProvided: boolean
+  critiqueReceiptArg?: string
+}): BlindCritiqueReceipt | undefined {
+  if (!opts.critiqueReceiptProvided) {
+    return undefined
+  }
+  if (opts.walkthroughMode === 'capture-only') {
+    throw new CliExecutionError({
+      code: 'INVALID_WALKTHROUGH_FLAGS',
+      category: 'args',
+      reason:
+        '--critique-receipt cannot be combined with --mode capture-only; run --mode reeval --bundle-dir <dir> --critique-receipt <file> after an independent reviewer completes blind scoring.',
+      exitCode: EXIT_CODES.INVALID_ARGS,
+    })
+  }
+  if (!opts.bundleDirArg) {
+    throw new CliExecutionError({
+      code: 'MISSING_BUNDLE_DIR',
+      category: 'args',
+      reason:
+        '--critique-receipt requires --bundle-dir <path> containing capture_manifest.json.',
+      exitCode: EXIT_CODES.INVALID_ARGS,
+    })
+  }
+  if (!opts.critiqueReceiptArg) {
+    throw new CliExecutionError({
+      code: 'INVALID_CRITIQUE_RECEIPT',
+      category: 'args',
+      reason: '--critique-receipt requires a non-empty path to a JSON receipt file.',
+      exitCode: EXIT_CODES.INVALID_ARGS,
+    })
+  }
+  const resolvedReceiptPath = resolve(opts.cwd, opts.critiqueReceiptArg)
+  if (!existsSync(resolvedReceiptPath)) {
+    throw new CliExecutionError({
+      code: 'INVALID_CRITIQUE_RECEIPT',
+      category: 'args',
+      reason: `--critique-receipt "${opts.critiqueReceiptArg}" does not exist.`,
+      exitCode: EXIT_CODES.INVALID_ARGS,
+    })
+  }
+  let isRegularFile = false
+  try {
+    isRegularFile = statSync(resolvedReceiptPath).isFile()
+  } catch {
+    isRegularFile = false
+  }
+  if (!isRegularFile) {
+    throw new CliExecutionError({
+      code: 'INVALID_CRITIQUE_RECEIPT',
+      category: 'args',
+      reason: `--critique-receipt "${opts.critiqueReceiptArg}" must be a JSON file, not a directory.`,
+      exitCode: EXIT_CODES.INVALID_ARGS,
+    })
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(readFileSync(resolvedReceiptPath, 'utf8')) as unknown
+  } catch (err) {
+    throw new CliExecutionError({
+      code: 'INVALID_CRITIQUE_RECEIPT',
+      category: 'args',
+      reason: `Failed to parse --critique-receipt "${opts.critiqueReceiptArg}" as JSON: ${err instanceof Error ? err.message : String(err)}`,
+      exitCode: EXIT_CODES.INVALID_ARGS,
+    })
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new CliExecutionError({
+      code: 'INVALID_CRITIQUE_RECEIPT',
+      category: 'args',
+      reason: `--critique-receipt "${opts.critiqueReceiptArg}" must contain a JSON object.`,
+      exitCode: EXIT_CODES.INVALID_ARGS,
+    })
+  }
+  return parsed as BlindCritiqueReceipt
+}
+
+function buildBlindCritiqueJourneyAndFindings(
+  blindCritique: BlindCritiqueValidationResult,
+  manifest: CaptureManifestV1,
+): {
+  journey: {
+    id: string
+    target_nodes: string[]
+    status: 'passed' | 'failed'
+    verification_status: 'passed' | 'failed'
+    detail: string
+  }
+  findings: WalkthroughStructuredFinding[]
+} {
+  const journey = {
+    id: 'blind-critique',
+    target_nodes: [] as string[],
+    status: (blindCritique.passed ? 'passed' : 'failed') as 'passed' | 'failed',
+    verification_status: (blindCritique.passed ? 'passed' : 'failed') as 'passed' | 'failed',
+    detail: blindCritique.passed
+      ? `8-Dimension blind critique passed (average ${blindCritique.average_score ?? 0}/5)`
+      : `8-Dimension blind critique failed (${blindCritique.reason_code}): ${blindCritique.errors.slice(0, 3).join('; ')}`,
+  }
+  const findings: WalkthroughStructuredFinding[] = []
+  if (!blindCritique.passed) {
+    if (blindCritique.p1_blocking_findings.length > 0) {
+      for (const f of blindCritique.p1_blocking_findings) {
+        const matchedArtifact = manifest.artifacts.find(
+          (a) => a.rel_path === f.artifact_ref || a.sha256 === f.artifact_ref,
+        )
+        findings.push({
+          code: f.code,
+          severity: f.severity,
+          path: matchedArtifact?.route || '/',
+          message: f.message,
+          details: {
+            dimension_id: f.dimension_id,
+            score: f.score,
+            artifact_ref: f.artifact_ref,
+            observed_evidence: f.observed_evidence,
+          },
+        })
+      }
+    } else {
+      for (const message of blindCritique.errors) {
+        findings.push({
+          code: blindCritique.reason_code,
+          severity: 'P1',
+          path: '/',
+          message,
+        })
+      }
+    }
+  }
+  return { journey, findings }
+}
+
 export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandResult> {
   const dir = resolveQaProjectDir(ctx)
   const affectedBy = getStringFlag(ctx.flags, 'affected-by')
@@ -798,6 +939,17 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
   const bundleDirArg = getStringFlag(ctx.flags, 'bundle-dir')?.trim() || undefined
   const probe4StateFlag = getBooleanFlag(ctx.flags, 'probe-4state')
   const allowProdWriteFlag = getBooleanFlag(ctx.flags, 'allow-prod-write')
+  const critiqueReceiptProvided = ctx.flags['critique-receipt'] !== undefined
+  const critiqueReceiptArg = getStringFlag(ctx.flags, 'critique-receipt')?.trim() || undefined
+  const authorSessionIdArg = getStringFlag(ctx.flags, 'author-session-id')?.trim() || undefined
+  const authorAgentIdArg = getStringFlag(ctx.flags, 'author-agent-id')?.trim() || undefined
+  const parsedCritiqueReceipt = loadBlindCritiqueReceiptArg({
+    cwd: ctx.cwd,
+    walkthroughMode,
+    bundleDirArg,
+    critiqueReceiptProvided,
+    critiqueReceiptArg,
+  })
 
   if (walkthroughMode === 'reeval') {
     if (!bundleDirArg) {
@@ -835,6 +987,7 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
     let manifestProjectId: string | null = null
     let manifestEnv: string | null = null
     let manifestArtifactsCount = 0
+    let parsedManifestObj: CaptureManifestV1 | null = null
     const manifestFilePath = join(resolvedBundleDir, 'capture_manifest.json')
     if (existsSync(manifestFilePath)) {
       try {
@@ -842,6 +995,9 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
           project_id?: unknown
           env?: unknown
           artifacts?: unknown
+        }
+        if (parsedManifest && typeof parsedManifest === 'object' && !Array.isArray(parsedManifest)) {
+          parsedManifestObj = parsedManifest as unknown as CaptureManifestV1
         }
         if (typeof parsedManifest.project_id === 'string' && parsedManifest.project_id.trim()) {
           manifestProjectId = parsedManifest.project_id.trim()
@@ -866,7 +1022,14 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
         : evalRes.verdict === 'failed'
           ? 'failed'
           : 'skipped'
-    const reevalJourneys = [
+    const reevalJourneys: Array<{
+      id: string
+      target_nodes: string[]
+      status: 'passed' | 'failed' | 'skipped'
+      verification_status: WalkthroughVerificationStatus
+      unverified_reason?: WalkthroughUnverifiedReasonCode
+      detail: string
+    }> = [
       {
         id: 'bundle-reeval',
         target_nodes: [] as string[],
@@ -898,10 +1061,33 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
         message: m?.[2] ?? msg,
       }
     })
+    const reevalEvidenceRefs = [`bundle:${evalRes.bundle_id}`, `evaluation:${evalRes.evaluation_id}`]
+
+    let blindCritique: BlindCritiqueValidationResult | undefined
+    if (parsedCritiqueReceipt && evalRes.integrity_verified) {
+      const manifestForCritique =
+        parsedManifestObj ??
+        (JSON.parse(readFileSync(manifestFilePath, 'utf8')) as CaptureManifestV1)
+      blindCritique = validateBlindCritiqueReceipt(parsedCritiqueReceipt, manifestForCritique, {
+        authorSessionId: authorSessionIdArg,
+        authorAgentId: authorAgentIdArg,
+      })
+      const { journey: blindJourney, findings: blindFindings } =
+        buildBlindCritiqueJourneyAndFindings(blindCritique, manifestForCritique)
+      reevalJourneys.push(blindJourney)
+      reevalFindings.push(...blindFindings)
+      if (blindCritique.passed) {
+        reevalEvidenceRefs.push('blind-critique:passed')
+      }
+    }
+
     const reevalScreenshotsCount = evalRes.integrity_verified ? manifestArtifactsCount : 0
     const reevalPassSummary = buildWalkthroughPassSummary({
       journeys: reevalJourneys,
-      runtimeVerified: evalRes.integrity_verified && evalRes.verdict === 'passed',
+      runtimeVerified:
+        evalRes.integrity_verified &&
+        evalRes.verdict === 'passed' &&
+        (!blindCritique || blindCritique.passed),
       executionCompleted: true,
     })
     const reevalPayload = {
@@ -910,6 +1096,7 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
       env: manifestEnv,
       bundle_dir: resolvedBundleDir,
       bundle_evaluation: evalRes,
+      ...(blindCritique ? { blind_critique: blindCritique } : {}),
       pass_summary: reevalPassSummary,
       required: reevalPassSummary.selected_count,
       passed: reevalPassSummary.passed_count,
@@ -927,7 +1114,8 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
         graduation_eligible: false,
         can_satisfy_decisions: [] as string[],
         missing_for_graduation: ['live_runtime_walkthrough_required'],
-        human_visual_review_required: true,
+        human_visual_review_required: blindCritique?.passed ? false : true,
+        ...(blindCritique ? { blind_critique_verified: blindCritique.passed } : {}),
       },
       remote_applied: false,
       finding_ids: reevalFindings.map((f) => `${f.code}:${f.path}`),
@@ -935,7 +1123,7 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
       journeys: reevalJourneys,
       visual_layout_checks: evalRes.visual_layout_checks,
       checks: evalRes.visual_layout_checks,
-      evidence_refs: [`bundle:${evalRes.bundle_id}`, `evaluation:${evalRes.evaluation_id}`],
+      evidence_refs: reevalEvidenceRefs,
     }
     if (evalRes.verdict === 'failed') {
       return gateFailedResult(
@@ -945,12 +1133,27 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
         'WALKTHROUGH_REEVAL_FAILED',
       )
     }
+    if (blindCritique && !blindCritique.passed) {
+      return gateFailedResult(
+        QA_WALKTHROUGH_SPEC.id,
+        reevalPayload,
+        `Blind critique gate failed (${blindCritique.reason_code}): ${blindCritique.errors.slice(0, 3).join(' | ')}`,
+        'WALKTHROUGH_BLIND_CRITIQUE_FAILED',
+      )
+    }
     const reevalNotices: string[] = [
       'Offline bundle re-evaluation does not substitute for a live runtime graduation receipt; run --env sandbox --browser before graduation.',
     ]
+    if (parsedCritiqueReceipt && !evalRes.integrity_verified) {
+      reevalNotices.unshift(
+        'Blind critique receipt was not accepted because bundle integrity verification failed (BUNDLE_INTEGRITY_UNVERIFIED).',
+      )
+    }
     if (evalRes.verdict === 'inconclusive') {
       reevalNotices.unshift(
-        `Bundle "${evalRes.bundle_id}" integrity could not be verified (${evalRes.integrity_errors.join('; ')}); verdict is inconclusive.`,
+        evalRes.integrity_verified
+          ? `Bundle "${evalRes.bundle_id}" evaluation is inconclusive (${evalRes.reason_code}).`
+          : `Bundle "${evalRes.bundle_id}" integrity could not be verified (${evalRes.integrity_errors.join('; ')}); verdict is inconclusive.`,
       )
     }
     const reevalOkRes = okResult(QA_WALKTHROUGH_SPEC.id, reevalPayload, {
@@ -1662,10 +1865,6 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
     )
   }
 
-  const required = journeys.filter((j) => j.status !== 'skipped').length
-  const passed = journeys.filter((j) => j.status === 'passed').length
-  const failed = journeys.filter((j) => j.status === 'failed').length
-  const skipped = journeys.filter((j) => j.status === 'skipped').length
   const notices = serveBuildInfo?.warning ? [serveBuildInfo.warning] : []
   const beforeClickActions =
     browserEvidence?.available && browserEvidence.before_click_actions
@@ -1698,9 +1897,9 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
     notices.push(...visualWarnings.notices)
   }
 
-  const structuredFindings =
+  const structuredFindings: WalkthroughStructuredFinding[] =
     browserEvidence?.available && Array.isArray(browserEvidence.findings)
-      ? browserEvidence.findings
+      ? [...browserEvidence.findings]
       : []
 
   const walkthroughEnv: TargetEnv = resolvedWalkthroughEnv
@@ -1714,6 +1913,130 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
     walkthroughEnv,
     urlArg,
   )
+
+  let sealedBundleResult: WriteWalkthroughEvidenceBundleResult | undefined
+  if (
+    (walkthroughMode === 'capture-only' || Boolean(bundleDirArg)) &&
+    browserEvidence?.available
+  ) {
+    const resolvedOutBundleDir = bundleDirArg
+      ? resolve(ctx.cwd, bundleDirArg)
+      : resolve(dir, '.aisaas', 'bundles', `bundle-${Date.now()}`)
+    const rawPages = browserEvidence.pages ?? (browserEvidence.root_audit ? [browserEvidence.root_audit] : [])
+    const bundlePages: EvidenceBundlePageInput[] = rawPages.map((p) => {
+      const pageShots: EvidenceBundleScreenshotInput[] = []
+      if (p.screenshot_path) {
+        pageShots.push({ viewport: 'desktop', state: 'landing', file_path: p.screenshot_path })
+      }
+      if (p.mobile_screenshot_path) {
+        pageShots.push({ viewport: 'mobile', state: 'landing', file_path: p.mobile_screenshot_path })
+      }
+      if (p.deliverable_screenshot_path) {
+        pageShots.push({
+          viewport: 'desktop',
+          state: 'deliverable',
+          file_path: p.deliverable_screenshot_path,
+        })
+      }
+      return {
+        path: p.path,
+        role: p.role,
+        url: p.url,
+        status: p.status,
+        cls_score: p.cls_score,
+        console_errors: p.console_errors,
+        page_errors: p.page_errors,
+        failed_requests: p.failed_requests,
+        csp_violations: p.csp_violations,
+        ...(p.desktop_snapshot ? { desktop_snapshot: p.desktop_snapshot } : {}),
+        ...(p.compact_desktop_snapshot
+          ? { compact_desktop_snapshot: p.compact_desktop_snapshot }
+          : {}),
+        ...(p.mobile_snapshot ? { mobile_snapshot: p.mobile_snapshot } : {}),
+        ...(p.zero_js_snapshot ? { zero_js_snapshot: p.zero_js_snapshot } : {}),
+        ...(p.empty_hero_probe ? { empty_hero_probe: p.empty_hero_probe } : {}),
+        ...(p.hidden_override_selectors && p.hidden_override_selectors.length > 0
+          ? { hidden_override_selectors: p.hidden_override_selectors }
+          : {}),
+        ...(p.four_state_probe ? { four_state_probe: p.four_state_probe } : {}),
+        screenshots: pageShots,
+      }
+    })
+    const nonBrowserFailures = journeys
+      .filter(
+        (j) =>
+          j.id !== 'browser-walkthrough' &&
+          (j.verification_status === 'failed' ||
+            (j.verification_status === undefined && j.status === 'failed')),
+      )
+      .map((j) => `[${j.id}] ${j.detail}`)
+    const bundleProdGuardStops: Array<{ id: string; detail: string }> = journeys
+      .filter((j) => j.unverified_reason === 'PROD_GUARD_STOPPED')
+      .map((j) => ({ id: j.id, detail: j.detail }))
+    if (browserEvidence.before_click_actions) {
+      for (const action of browserEvidence.before_click_actions) {
+        if (action.reason === 'PROD_GUARD_STOPPED') {
+          bundleProdGuardStops.push({
+            id: `before-click:${action.route}`,
+            detail: `Production guard stopped --before-click "${action.selector}" on ${action.route}`,
+          })
+        }
+      }
+    }
+    sealedBundleResult = writeWalkthroughEvidenceBundle({
+      bundleDir: resolvedOutBundleDir,
+      projectId: walkthroughProjectId,
+      env: walkthroughEnv,
+      targetUrl: browserEvidence.url,
+      commitSha,
+      buildDigest,
+      appGraphDigest: headGraph.graph_digest,
+      capturedAt: executedAt,
+      ...(nonBrowserFailures.length > 0 ? { non_browser_failures: nonBrowserFailures } : {}),
+      ...(bundleProdGuardStops.length > 0 ? { prod_guard_stops: bundleProdGuardStops } : {}),
+      pages: bundlePages,
+    })
+    evidenceRefs.push(`bundle:${sealedBundleResult.manifest.bundle_id}`)
+  }
+
+  let blindCritiqueResult: BlindCritiqueValidationResult | undefined
+  if (parsedCritiqueReceipt) {
+    if (sealedBundleResult) {
+      blindCritiqueResult = validateBlindCritiqueReceipt(
+        parsedCritiqueReceipt,
+        sealedBundleResult.manifest,
+        {
+          authorSessionId: authorSessionIdArg,
+          authorAgentId: authorAgentIdArg,
+        },
+      )
+      const { journey: blindJourney, findings: blindFindings } =
+        buildBlindCritiqueJourneyAndFindings(blindCritiqueResult, sealedBundleResult.manifest)
+      journeys.push(blindJourney)
+      structuredFindings.push(...blindFindings)
+      if (blindCritiqueResult.passed) {
+        evidenceRefs.push('blind-critique:passed')
+      }
+    } else {
+      journeys.push({
+        id: 'blind-critique',
+        target_nodes: [],
+        status: 'skipped',
+        verification_status: 'unverified',
+        unverified_reason: 'BROWSER_EVIDENCE_MISSING',
+        detail:
+          'Blind critique receipt was not evaluated because no browser evidence bundle was sealed in this run (pass --browser or run --mode reeval --bundle-dir <dir> --critique-receipt <file>).',
+      })
+      notices.push(
+        'Blind critique receipt was not evaluated because no browser evidence bundle was sealed in this run.',
+      )
+    }
+  }
+
+  const required = journeys.filter((j) => j.status !== 'skipped').length
+  const passed = journeys.filter((j) => j.status === 'passed').length
+  const failed = journeys.filter((j) => j.status === 'failed').length
+  const skipped = journeys.filter((j) => j.status === 'skipped').length
   const collectedScreenshots = browserEvidence?.available
     ? Array.from(
         new Set(
@@ -1833,7 +2156,8 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
       Boolean(matchedReleaseId),
     can_satisfy_decisions: canSatisfyDecisions,
     missing_for_graduation: graduationMissingRequirements,
-    human_visual_review_required: true,
+    human_visual_review_required: blindCritiqueResult?.passed ? false : true,
+    ...(blindCritiqueResult ? { blind_critique_verified: blindCritiqueResult.passed } : {}),
   }
 
   const artifactUpload: WalkthroughArtifactUploadReceipt = {
@@ -1853,91 +2177,6 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
     total_bytes_uploaded: 0,
     skipped_reason: null,
     failures: [],
-  }
-
-  let sealedBundleResult: WriteWalkthroughEvidenceBundleResult | undefined
-  if (
-    (walkthroughMode === 'capture-only' || Boolean(bundleDirArg)) &&
-    browserEvidence?.available
-  ) {
-    const resolvedOutBundleDir = bundleDirArg
-      ? resolve(ctx.cwd, bundleDirArg)
-      : resolve(dir, '.aisaas', 'bundles', `bundle-${Date.now()}`)
-    const rawPages = browserEvidence.pages ?? (browserEvidence.root_audit ? [browserEvidence.root_audit] : [])
-    const bundlePages: EvidenceBundlePageInput[] = rawPages.map((p) => {
-      const pageShots: EvidenceBundleScreenshotInput[] = []
-      if (p.screenshot_path) {
-        pageShots.push({ viewport: 'desktop', state: 'landing', file_path: p.screenshot_path })
-      }
-      if (p.mobile_screenshot_path) {
-        pageShots.push({ viewport: 'mobile', state: 'landing', file_path: p.mobile_screenshot_path })
-      }
-      if (p.deliverable_screenshot_path) {
-        pageShots.push({
-          viewport: 'desktop',
-          state: 'deliverable',
-          file_path: p.deliverable_screenshot_path,
-        })
-      }
-      return {
-        path: p.path,
-        role: p.role,
-        url: p.url,
-        status: p.status,
-        cls_score: p.cls_score,
-        console_errors: p.console_errors,
-        page_errors: p.page_errors,
-        failed_requests: p.failed_requests,
-        csp_violations: p.csp_violations,
-        ...(p.desktop_snapshot ? { desktop_snapshot: p.desktop_snapshot } : {}),
-        ...(p.compact_desktop_snapshot
-          ? { compact_desktop_snapshot: p.compact_desktop_snapshot }
-          : {}),
-        ...(p.mobile_snapshot ? { mobile_snapshot: p.mobile_snapshot } : {}),
-        ...(p.zero_js_snapshot ? { zero_js_snapshot: p.zero_js_snapshot } : {}),
-        ...(p.empty_hero_probe ? { empty_hero_probe: p.empty_hero_probe } : {}),
-        ...(p.hidden_override_selectors && p.hidden_override_selectors.length > 0
-          ? { hidden_override_selectors: p.hidden_override_selectors }
-          : {}),
-        ...(p.four_state_probe ? { four_state_probe: p.four_state_probe } : {}),
-        screenshots: pageShots,
-      }
-    })
-    const nonBrowserFailures = journeys
-      .filter(
-        (j) =>
-          j.id !== 'browser-walkthrough' &&
-          (j.verification_status === 'failed' ||
-            (j.verification_status === undefined && j.status === 'failed')),
-      )
-      .map((j) => `[${j.id}] ${j.detail}`)
-    const bundleProdGuardStops: Array<{ id: string; detail: string }> = journeys
-      .filter((j) => j.unverified_reason === 'PROD_GUARD_STOPPED')
-      .map((j) => ({ id: j.id, detail: j.detail }))
-    if (browserEvidence.before_click_actions) {
-      for (const action of browserEvidence.before_click_actions) {
-        if (action.reason === 'PROD_GUARD_STOPPED') {
-          bundleProdGuardStops.push({
-            id: `before-click:${action.route}`,
-            detail: `Production guard stopped --before-click "${action.selector}" on ${action.route}`,
-          })
-        }
-      }
-    }
-    sealedBundleResult = writeWalkthroughEvidenceBundle({
-      bundleDir: resolvedOutBundleDir,
-      projectId: walkthroughProjectId,
-      env: walkthroughEnv,
-      targetUrl: browserEvidence.url,
-      commitSha,
-      buildDigest,
-      appGraphDigest: headGraph.graph_digest,
-      capturedAt: executedAt,
-      ...(nonBrowserFailures.length > 0 ? { non_browser_failures: nonBrowserFailures } : {}),
-      ...(bundleProdGuardStops.length > 0 ? { prod_guard_stops: bundleProdGuardStops } : {}),
-      pages: bundlePages,
-    })
-    evidenceRefs.push(`bundle:${sealedBundleResult.manifest.bundle_id}`)
   }
 
   const passSummary = buildWalkthroughPassSummary({
@@ -1976,6 +2215,7 @@ export async function handleQaWalkthrough(ctx: CommandContext): Promise<CommandR
           },
         }
       : {}),
+    ...(blindCritiqueResult ? { blind_critique: blindCritiqueResult } : {}),
     evidence: walkthroughEvidence,
     decision_scope: decisionScope,
     targeted: Boolean(affectedBy),

@@ -15,9 +15,9 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@aisaaskit/core": "^0.8.4",
-    "@aisaaskit/game-sdk": "^0.8.4",
-    "@aisaaskit/kit": "^0.8.4",
+    "@aisaaskit/core": "^0.8.5",
+    "@aisaaskit/game-sdk": "^0.8.5",
+    "@aisaaskit/kit": "^0.8.5",
     "hono": "^4.7.0",
     "lucide-react": "^0.487.0",
     "react": "^19.1.0",

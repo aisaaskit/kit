@@ -255,7 +255,7 @@ describe('v0.2.17 aisaas project add agent [--with-sandbox] & capability.agent v
     const pkgJson = JSON.parse(readFileSync(join(appDir, 'package.json'), 'utf8')) as {
       dependencies?: Record<string, string>
     }
-    expect(pkgJson.dependencies?.['@aisaaskit/agent']).toBe('^0.8.4')
+    expect(pkgJson.dependencies?.['@aisaaskit/agent']).toBe('^0.8.5')
 
     // 2. Verify server/index.ts mounts registerAgentRoutes(app) and wires /copilot SEO/prerender
     const serverIndexSrc = readFileSync(join(appDir, 'server', 'index.ts'), 'utf8')

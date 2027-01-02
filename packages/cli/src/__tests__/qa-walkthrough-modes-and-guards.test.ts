@@ -16,6 +16,7 @@ import { EXIT_CODES } from '@aisaaskit/contracts'
 import { runCli } from '../index.js'
 import {
   executeYamlJourneySteps,
+  REQUIRED_BLIND_CRITIQUE_DIMENSIONS,
   runPlaywrightWalkthrough,
   writeWalkthroughEvidenceBundle,
 } from '../services/project/qa/index.js'
@@ -58,10 +59,14 @@ describe('qa walkthrough tri-state guards, production write guard, and sealed bu
     expect(inProps).toHaveProperty('bundle-dir')
     expect(inProps).toHaveProperty('probe-4state')
     expect(inProps).toHaveProperty('allow-prod-write')
+    expect(inProps).toHaveProperty('critique-receipt')
+    expect(inProps).toHaveProperty('author-session-id')
+    expect(inProps).toHaveProperty('author-agent-id')
     expect(outProps).toHaveProperty('mode')
     expect(outProps).toHaveProperty('pass_summary')
     expect(outProps).toHaveProperty('evidence_bundle')
     expect(outProps).toHaveProperty('bundle_evaluation')
+    expect(outProps).toHaveProperty('blind_critique')
   })
 
   it('never marks unsupported YAML journey actions as passed, and blocks production mutations as PROD_GUARD_STOPPED -> unverified', async () => {
@@ -1257,5 +1262,609 @@ module.exports = {
     expect(new Set(desktopShotPaths).size).toBe(4)
     expect(desktopShotPaths[0]).toMatch(/desktop-root\.png$/)
     expect(desktopShotPaths[1]).toMatch(/desktop-route-root\.png$/)
+  })
+
+  it('hard-gates --critique-receipt on --mode reeval (valid independent receipt passes, author self-review and <4/5 block as GATE_FAILED, bad args return INVALID_ARGS, tampered bundle stays inconclusive)', async () => {
+    const bundleDir = makeTempDir('aisaas-cli-blind-bundle-')
+    const shotsSrcDir = makeTempDir('aisaas-cli-blind-shots-')
+    const receiptsDir = makeTempDir('aisaas-cli-blind-receipts-')
+    const desktopShot = join(shotsSrcDir, 'desktop-root.png')
+    const mobileShot = join(shotsSrcDir, 'mobile-root.png')
+    writeFileSync(desktopShot, TINY_PNG)
+    writeFileSync(mobileShot, TINY_PNG)
+
+    const sealed = writeWalkthroughEvidenceBundle({
+      bundleDir,
+      bundleId: 'bundle-blind-cli-001',
+      projectId: 'blind-demo',
+      env: 'sandbox',
+      targetUrl: 'https://blind-demo.example.com/?utm_source=qa',
+      commitSha: 'abcdef1',
+      pages: [
+        {
+          path: '/',
+          role: 'public',
+          url: 'https://blind-demo.example.com/?utm_source=qa',
+          status: 200,
+          cls_score: 0.01,
+          console_errors: [],
+          page_errors: [],
+          failed_requests: [],
+          csp_violations: [],
+          desktop_snapshot: {
+            viewport: 'desktop',
+            viewportWidth: 1280,
+            viewportHeight: 800,
+            documentScrollWidth: 1280,
+            documentClientWidth: 1280,
+          },
+          mobile_snapshot: {
+            viewport: 'mobile',
+            viewportWidth: 390,
+            viewportHeight: 844,
+            documentScrollWidth: 390,
+            documentClientWidth: 390,
+          },
+          screenshots: [
+            { viewport: 'desktop', state: 'landing', file_path: desktopShot },
+            { viewport: 'mobile', state: 'landing', file_path: mobileShot },
+          ],
+        },
+      ],
+    })
+
+    const desktopRelPath = sealed.manifest.artifacts[0]!.rel_path
+    const mobileSha256 = sealed.manifest.artifacts[1]!.sha256
+
+    const makeDimensions = (overrideScores?: Partial<Record<string, number>>) =>
+      REQUIRED_BLIND_CRITIQUE_DIMENSIONS.map((dimId, idx) => ({
+        dimension_id: dimId,
+        score: overrideScores?.[dimId] ?? (idx % 2 === 0 ? 5 : 4),
+        artifact_ref: idx === 7 ? mobileSha256 : desktopRelPath,
+        observed_evidence: `Observed concrete visual layout and copy cues on ${dimId} across captured PNGs.`,
+      }))
+
+    // 1. Valid 8-dim independent receipt on valid sealed bundle -> OK + verdict=passed + blind_critique_verified=true
+    const validReceiptPath = join(receiptsDir, 'valid-receipt.json')
+    writeFileSync(
+      validReceiptPath,
+      JSON.stringify(
+        {
+          bundle_id: sealed.manifest.bundle_id,
+          reviewer_agent_id: 'independent-critic-agent',
+          reviewer_session_id: 'sess-critic-999',
+          reviewed_at: '2027-01-02T00:00:00Z',
+          dimensions: makeDimensions(),
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    )
+    const passRes = await runCli([
+      'project',
+      'qa',
+      'walkthrough',
+      '--mode',
+      'reeval',
+      '--bundle-dir',
+      bundleDir,
+      '--critique-receipt',
+      validReceiptPath,
+      '--author-agent-id',
+      'generator-agent-001',
+      '--author-session-id',
+      'sess-generator-001',
+      '--json',
+    ])
+    expect(passRes.exitCode).toBe(EXIT_CODES.OK)
+    const passEnv = JSON.parse(passRes.stdout) as {
+      ok: boolean
+      verdict: string
+      can_proceed: boolean
+      data: {
+        blind_critique: { passed: boolean; reason_code: string; average_score: number }
+        decision_scope: { blind_critique_verified: boolean; human_visual_review_required: boolean }
+        pass_summary: { business_verdict: string; business_passed: boolean; passed_count: number }
+        evidence_refs: string[]
+      }
+    }
+    expect(passEnv.ok).toBe(true)
+    expect(passEnv.verdict).toBe('passed')
+    expect(passEnv.can_proceed).toBe(false)
+    expect(passEnv.data.blind_critique.passed).toBe(true)
+    expect(passEnv.data.blind_critique.reason_code).toBe('BLIND_CRITIQUE_PASSED')
+    expect(passEnv.data.blind_critique.average_score).toBeGreaterThanOrEqual(4)
+    expect(passEnv.data.decision_scope.blind_critique_verified).toBe(true)
+    expect(passEnv.data.decision_scope.human_visual_review_required).toBe(false)
+    expect(passEnv.data.pass_summary.business_verdict).toBe('passed')
+    expect(passEnv.data.pass_summary.business_passed).toBe(true)
+    expect(passEnv.data.pass_summary.passed_count).toBe(2)
+    expect(passEnv.data.evidence_refs).toContain('blind-critique:passed')
+
+    // 2a. Author self-review via matching --author-agent-id -> GATE_FAILED
+    const selfReviewAgentRes = await runCli([
+      'project',
+      'qa',
+      'walkthrough',
+      '--mode',
+      'reeval',
+      '--bundle-dir',
+      bundleDir,
+      '--critique-receipt',
+      validReceiptPath,
+      '--author-agent-id',
+      'independent-critic-agent',
+      '--json',
+    ])
+    expect(selfReviewAgentRes.exitCode).toBe(EXIT_CODES.GATE_FAILED)
+    const selfAgentEnv = JSON.parse(selfReviewAgentRes.stdout) as {
+      ok: boolean
+      error?: { code: string }
+      data: {
+        blind_critique: { passed: boolean; reason_code: string }
+        pass_summary: { business_passed: boolean; business_verdict: string }
+      }
+    }
+    expect(selfAgentEnv.ok).toBe(false)
+    expect(selfAgentEnv.error?.code).toBe('WALKTHROUGH_BLIND_CRITIQUE_FAILED')
+    expect(selfAgentEnv.data.blind_critique.passed).toBe(false)
+    expect(selfAgentEnv.data.blind_critique.reason_code).toBe('AUTHOR_SELF_REVIEW_FORBIDDEN')
+    expect(selfAgentEnv.data.pass_summary.business_passed).toBe(false)
+
+    // 2b. Author self-review via matching --author-session-id -> GATE_FAILED
+    const selfReviewSessionRes = await runCli([
+      'project',
+      'qa',
+      'walkthrough',
+      '--mode',
+      'reeval',
+      '--bundle-dir',
+      bundleDir,
+      '--critique-receipt',
+      validReceiptPath,
+      '--author-session-id',
+      'sess-critic-999',
+      '--json',
+    ])
+    expect(selfReviewSessionRes.exitCode).toBe(EXIT_CODES.GATE_FAILED)
+    const selfSessionEnv = JSON.parse(selfReviewSessionRes.stdout) as {
+      error?: { code: string }
+      data: { blind_critique: { reason_code: string }; pass_summary: { business_passed: boolean } }
+    }
+    expect(selfSessionEnv.error?.code).toBe('WALKTHROUGH_BLIND_CRITIQUE_FAILED')
+    expect(selfSessionEnv.data.blind_critique.reason_code).toBe('AUTHOR_SELF_REVIEW_FORBIDDEN')
+    expect(selfSessionEnv.data.pass_summary.business_passed).toBe(false)
+
+    // 2c. Missing reviewer_agent_id while --author-agent-id is enforced -> GATE_FAILED
+    const anonReceiptPath = join(receiptsDir, 'anon-receipt.json')
+    writeFileSync(
+      anonReceiptPath,
+      JSON.stringify(
+        {
+          bundle_id: sealed.manifest.bundle_id,
+          dimensions: makeDimensions(),
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    )
+    const anonRes = await runCli([
+      'project',
+      'qa',
+      'walkthrough',
+      '--mode',
+      'reeval',
+      '--bundle-dir',
+      bundleDir,
+      '--critique-receipt',
+      anonReceiptPath,
+      '--author-agent-id',
+      'generator-agent-001',
+      '--json',
+    ])
+    expect(anonRes.exitCode).toBe(EXIT_CODES.GATE_FAILED)
+    const anonEnv = JSON.parse(anonRes.stdout) as {
+      error?: { code: string }
+      data: { blind_critique: { reason_code: string }; pass_summary: { business_passed: boolean } }
+    }
+    expect(anonEnv.error?.code).toBe('WALKTHROUGH_BLIND_CRITIQUE_FAILED')
+    expect(anonEnv.data.blind_critique.reason_code).toBe('AUTHOR_SELF_REVIEW_FORBIDDEN')
+    expect(anonEnv.data.pass_summary.business_passed).toBe(false)
+
+    // 3. Any dimension scored < 4 (3/5) -> GATE_FAILED + UI_CRAFT_BLIND_CRITIQUE_P1 finding
+    const lowScoreReceiptPath = join(receiptsDir, 'low-score-receipt.json')
+    writeFileSync(
+      lowScoreReceiptPath,
+      JSON.stringify(
+        {
+          bundle_id: sealed.manifest.bundle_id,
+          reviewer_agent_id: 'independent-critic-agent',
+          dimensions: makeDimensions({ above_the_fold_focus_and_cta_gravity: 3 }),
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    )
+    const lowScoreRes = await runCli([
+      'project',
+      'qa',
+      'walkthrough',
+      '--mode',
+      'reeval',
+      '--bundle-dir',
+      bundleDir,
+      '--critique-receipt',
+      lowScoreReceiptPath,
+      '--author-agent-id',
+      'generator-agent-001',
+      '--json',
+    ])
+    expect(lowScoreRes.exitCode).toBe(EXIT_CODES.GATE_FAILED)
+    const lowScoreEnv = JSON.parse(lowScoreRes.stdout) as {
+      ok: boolean
+      error?: { code: string }
+      data: {
+        blind_critique: { passed: boolean; reason_code: string; failing_dimensions: string[] }
+        findings: Array<{ code: string; severity: string; path: string; message: string }>
+        pass_summary: { business_passed: boolean }
+      }
+    }
+    expect(lowScoreEnv.ok).toBe(false)
+    expect(lowScoreEnv.error?.code).toBe('WALKTHROUGH_BLIND_CRITIQUE_FAILED')
+    expect(lowScoreEnv.data.blind_critique.passed).toBe(false)
+    expect(lowScoreEnv.data.blind_critique.reason_code).toBe('DIMENSION_SCORE_BELOW_THRESHOLD')
+    expect(lowScoreEnv.data.blind_critique.failing_dimensions).toEqual([
+      'above_the_fold_focus_and_cta_gravity',
+    ])
+    expect(lowScoreEnv.data.findings).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: 'UI_CRAFT_BLIND_CRITIQUE_P1',
+          severity: 'P1',
+        }),
+      ]),
+    )
+    expect(lowScoreEnv.data.pass_summary.business_passed).toBe(false)
+
+    // 4. Invalid args: missing --bundle-dir, directory as --critique-receipt, invalid JSON, capture-only combo
+    const missingBundleRes = await runCli([
+      'project',
+      'qa',
+      'walkthrough',
+      '--critique-receipt',
+      validReceiptPath,
+      '--json',
+    ])
+    expect(missingBundleRes.exitCode).toBe(EXIT_CODES.INVALID_ARGS)
+    expect(JSON.parse(missingBundleRes.stdout).error?.code).toBe('MISSING_BUNDLE_DIR')
+
+    const dirAsReceiptRes = await runCli([
+      'project',
+      'qa',
+      'walkthrough',
+      '--mode',
+      'reeval',
+      '--bundle-dir',
+      bundleDir,
+      '--critique-receipt',
+      receiptsDir,
+      '--json',
+    ])
+    expect(dirAsReceiptRes.exitCode).toBe(EXIT_CODES.INVALID_ARGS)
+    expect(JSON.parse(dirAsReceiptRes.stdout).error?.code).toBe('INVALID_CRITIQUE_RECEIPT')
+
+    const badJsonPath = join(receiptsDir, 'bad-json.json')
+    writeFileSync(badJsonPath, '{not valid json', 'utf8')
+    const badJsonRes = await runCli([
+      'project',
+      'qa',
+      'walkthrough',
+      '--mode',
+      'reeval',
+      '--bundle-dir',
+      bundleDir,
+      '--critique-receipt',
+      badJsonPath,
+      '--json',
+    ])
+    expect(badJsonRes.exitCode).toBe(EXIT_CODES.INVALID_ARGS)
+    expect(JSON.parse(badJsonRes.stdout).error?.code).toBe('INVALID_CRITIQUE_RECEIPT')
+
+    const arrayJsonPath = join(receiptsDir, 'array-json.json')
+    writeFileSync(arrayJsonPath, '[]', 'utf8')
+    const arrayJsonRes = await runCli([
+      'project',
+      'qa',
+      'walkthrough',
+      '--mode',
+      'reeval',
+      '--bundle-dir',
+      bundleDir,
+      '--critique-receipt',
+      arrayJsonPath,
+      '--json',
+    ])
+    expect(arrayJsonRes.exitCode).toBe(EXIT_CODES.INVALID_ARGS)
+    expect(JSON.parse(arrayJsonRes.stdout).error?.code).toBe('INVALID_CRITIQUE_RECEIPT')
+
+    const missingFileRes = await runCli([
+      'project',
+      'qa',
+      'walkthrough',
+      '--mode',
+      'reeval',
+      '--bundle-dir',
+      bundleDir,
+      '--critique-receipt',
+      join(receiptsDir, 'does-not-exist.json'),
+      '--json',
+    ])
+    expect(missingFileRes.exitCode).toBe(EXIT_CODES.INVALID_ARGS)
+    expect(JSON.parse(missingFileRes.stdout).error?.code).toBe('INVALID_CRITIQUE_RECEIPT')
+
+    const captureOnlyComboRes = await runCli([
+      'project',
+      'qa',
+      'walkthrough',
+      '--mode',
+      'capture-only',
+      '--bundle-dir',
+      bundleDir,
+      '--critique-receipt',
+      validReceiptPath,
+      '--json',
+    ])
+    expect(captureOnlyComboRes.exitCode).toBe(EXIT_CODES.INVALID_ARGS)
+    expect(JSON.parse(captureOnlyComboRes.stdout).error?.code).toBe('INVALID_WALKTHROUGH_FLAGS')
+
+    // 4b. Failing deterministic bundle + passing blind critique receipt MUST still return GATE_FAILED (WALKTHROUGH_REEVAL_FAILED)
+    const failingBundleDir = makeTempDir('aisaas-cli-blind-fail-bundle-')
+    const failingSealed = writeWalkthroughEvidenceBundle({
+      bundleDir: failingBundleDir,
+      bundleId: 'bundle-blind-fail-001',
+      projectId: 'blind-fail-demo',
+      env: 'sandbox',
+      targetUrl: 'https://blind-fail.example.com/?utm_source=qa',
+      pages: [
+        {
+          path: '/',
+          role: 'public',
+          url: 'https://blind-fail.example.com/?utm_source=qa',
+          status: 200,
+          cls_score: 0.3,
+          console_errors: [],
+          page_errors: [],
+          failed_requests: [],
+          csp_violations: [],
+          screenshots: [{ viewport: 'desktop', state: 'landing', file_path: desktopShot }],
+        },
+      ],
+    })
+    const failingBundleReceiptPath = join(receiptsDir, 'passing-for-failing-bundle.json')
+    writeFileSync(
+      failingBundleReceiptPath,
+      JSON.stringify(
+        {
+          bundle_id: failingSealed.manifest.bundle_id,
+          reviewer_agent_id: 'independent-critic-agent',
+          dimensions: REQUIRED_BLIND_CRITIQUE_DIMENSIONS.map((dimId) => ({
+            dimension_id: dimId,
+            score: 5,
+            artifact_ref: failingSealed.manifest.artifacts[0]!.rel_path,
+            observed_evidence: `Verified visual craft on ${dimId} with crisp spacing and typography.`,
+          })),
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    )
+    const failBundleWithPassCritiqueRes = await runCli([
+      'project',
+      'qa',
+      'walkthrough',
+      '--mode',
+      'reeval',
+      '--bundle-dir',
+      failingBundleDir,
+      '--critique-receipt',
+      failingBundleReceiptPath,
+      '--author-agent-id',
+      'generator-agent-001',
+      '--json',
+    ])
+    expect(failBundleWithPassCritiqueRes.exitCode).toBe(EXIT_CODES.GATE_FAILED)
+    const failBundleEnv = JSON.parse(failBundleWithPassCritiqueRes.stdout) as {
+      error?: { code: string }
+      data: {
+        blind_critique: { passed: boolean }
+        pass_summary: { business_passed: boolean }
+      }
+    }
+    expect(failBundleEnv.error?.code).toBe('WALKTHROUGH_REEVAL_FAILED')
+    expect(failBundleEnv.data.blind_critique.passed).toBe(true)
+    expect(failBundleEnv.data.pass_summary.business_passed).toBe(false)
+
+    // 5. Tampered screenshot bundle + valid receipt -> still inconclusive (BUNDLE_INTEGRITY_UNVERIFIED), never bypassed!
+    writeFileSync(join(bundleDir, desktopRelPath), Buffer.from('tampered-png-bytes'))
+    const tamperedWithReceiptRes = await runCli([
+      'project',
+      'qa',
+      'walkthrough',
+      '--mode',
+      'reeval',
+      '--bundle-dir',
+      bundleDir,
+      '--critique-receipt',
+      validReceiptPath,
+      '--author-agent-id',
+      'generator-agent-001',
+      '--json',
+    ])
+    expect(tamperedWithReceiptRes.exitCode).toBe(EXIT_CODES.OK)
+    const tamperedEnv = JSON.parse(tamperedWithReceiptRes.stdout) as {
+      verdict: string
+      can_proceed: boolean
+      notices: string[]
+      data: {
+        blind_critique?: unknown
+        decision_scope: { human_visual_review_required: boolean; blind_critique_verified?: boolean }
+        bundle_evaluation: { integrity_verified: boolean; reason_code: string }
+        pass_summary: { business_verdict: string; business_passed: boolean }
+      }
+    }
+    expect(tamperedEnv.verdict).toBe('inconclusive')
+    expect(tamperedEnv.can_proceed).toBe(false)
+    expect(tamperedEnv.data.bundle_evaluation.integrity_verified).toBe(false)
+    expect(tamperedEnv.data.bundle_evaluation.reason_code).toBe('BUNDLE_INTEGRITY_UNVERIFIED')
+    expect(tamperedEnv.data.blind_critique).toBeUndefined()
+    expect(tamperedEnv.data.decision_scope.human_visual_review_required).toBe(true)
+    expect(tamperedEnv.data.decision_scope.blind_critique_verified).toBeUndefined()
+    expect(tamperedEnv.data.pass_summary.business_verdict).toBe('unverified')
+    expect(tamperedEnv.data.pass_summary.business_passed).toBe(false)
+    expect(tamperedEnv.notices.join(' ')).toContain('Blind critique receipt was not accepted')
+  })
+
+  it('validates --critique-receipt in --mode full when --bundle-dir seals a bundle and gates failed critique as WALKTHROUGH_FAILED', async () => {
+    const appDir = makeTempDir('aisaas-full-blind-app-')
+    const bundleDir = makeTempDir('aisaas-full-blind-bundle-')
+    const receiptsDir = makeTempDir('aisaas-full-blind-receipt-')
+    await runCli(['project', 'init', 'Full Blind Demo', '--template', 'tool-first', '--dir', appDir, '--json'], {
+      cwd: appDir,
+    })
+
+    const mockPwPath = join(appDir, 'mock-pw-full-blind.cjs')
+    writeFileSync(
+      mockPwPath,
+      `const fs = require('node:fs');
+module.exports = {
+  chromium: {
+    async launch() {
+      return {
+        async newContext() {
+          return {
+            async route() {},
+            async newPage() {
+              return {
+                on() {},
+                async addInitScript() {},
+                async setViewportSize() {},
+                async goto() { return { status: () => 200 }; },
+                async waitForLoadState() {},
+                async evaluate(fn) {
+                  const src = fn.toString();
+                  if (src.includes('__AISAAS_CLS__')) return { score: 0.01, sources: [] };
+                  return { overflow: false, cspViolations: [], hiddenOverrides: [] };
+                },
+                async screenshot(o) { fs.writeFileSync(o.path, Buffer.from(${JSON.stringify(TINY_PNG.toString('base64'))}, 'base64')); },
+                async content() { return '<html><head><link rel="icon" href="/favicon.svg" /></head><body>ok</body></html>'; },
+                request: { async get() { return { status: () => 200 }; } },
+              };
+            },
+            async close() {},
+          };
+        },
+        async close() {},
+      };
+    },
+  },
+};`,
+      'utf8',
+    )
+
+    const srv = createServer((req, res) => {
+      const u = new URL(req.url ?? '/', 'http://127.0.0.1')
+      if (u.pathname === '/api/tool/analyze') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end('{"ok":true}')
+        return
+      }
+      if (u.pathname === '/robots.txt') {
+        res.writeHead(200, { 'content-type': 'text/plain' })
+        res.end('User-agent: *\nDisallow: /\n')
+        return
+      }
+      if (u.pathname === '/llms.txt') {
+        res.writeHead(200, { 'content-type': 'text/plain' })
+        res.end('# Demo\n')
+        return
+      }
+      if (u.pathname === '/sitemap.xml') {
+        res.writeHead(200, { 'content-type': 'application/xml' })
+        res.end('<?xml version="1.0"?><urlset></urlset>')
+        return
+      }
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end(
+        `<!doctype html><html lang="en"><head><title>Full Blind Demo</title><meta name="robots" content="noindex, nofollow" /><link rel="canonical" href="http://127.0.0.1/" /><link rel="icon" href="/favicon.svg" /></head><body><h1>Full Blind Demo</h1><p>${'word '.repeat(75)}</p></body></html>`,
+      )
+    })
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()))
+    const srvUrl = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`
+
+    const staleReceiptPath = join(receiptsDir, 'stale-receipt.json')
+    writeFileSync(
+      staleReceiptPath,
+      JSON.stringify({
+        bundle_id: 'stale-bundle-from-earlier-run',
+        reviewer_agent_id: 'independent-critic-agent',
+        dimensions: [],
+      }),
+      'utf8',
+    )
+
+    const prevPw = process.env.AISAAS_PLAYWRIGHT_PATH
+    try {
+      process.env.AISAAS_PLAYWRIGHT_PATH = mockPwPath
+      const fullRes = await runCli([
+        'project',
+        'qa',
+        'walkthrough',
+        '--dir',
+        appDir,
+        '--env',
+        'sandbox',
+        '--url',
+        srvUrl,
+        '--browser',
+        '--skip-zero-js',
+        '--bundle-dir',
+        bundleDir,
+        '--critique-receipt',
+        staleReceiptPath,
+        '--author-agent-id',
+        'generator-agent-001',
+        '--json',
+      ])
+      expect(fullRes.exitCode).toBe(EXIT_CODES.GATE_FAILED)
+      const fullEnv = JSON.parse(fullRes.stdout) as {
+        ok: boolean
+        error?: { code: string }
+        data: {
+          blind_critique: { passed: boolean; reason_code: string }
+          findings: Array<{ code: string; severity: string }>
+          journeys: Array<{ id: string; status: string }>
+          pass_summary: { business_passed: boolean }
+        }
+      }
+      expect(fullEnv.ok).toBe(false)
+      expect(fullEnv.error?.code).toBe('WALKTHROUGH_FAILED')
+      expect(fullEnv.data.blind_critique.passed).toBe(false)
+      expect(fullEnv.data.blind_critique.reason_code).toBe('BUNDLE_ID_MISMATCH')
+      expect(fullEnv.data.journeys).toEqual(
+        expect.arrayContaining([expect.objectContaining({ id: 'blind-critique', status: 'failed' })]),
+      )
+      expect(fullEnv.data.findings).toEqual(
+        expect.arrayContaining([expect.objectContaining({ code: 'BUNDLE_ID_MISMATCH', severity: 'P1' })]),
+      )
+      expect(fullEnv.data.pass_summary.business_passed).toBe(false)
+    } finally {
+      if (prevPw === undefined) delete process.env.AISAAS_PLAYWRIGHT_PATH
+      else process.env.AISAAS_PLAYWRIGHT_PATH = prevPw
+      await new Promise<void>((r) => srv.close(() => r()))
+    }
   })
 })

@@ -927,12 +927,12 @@ describe('ops audit fixes 1227', () => {
       mkdirSync(join(verRepo, 'packages', 'extra-sdk'), { recursive: true })
       writeFileSync(
         join(verRepo, 'packages', 'extra-sdk', 'package.json'),
-        JSON.stringify({ name: '@aisaaskit/extra-sdk', version: '0.8.4' }),
+        JSON.stringify({ name: '@aisaaskit/extra-sdk', version: '0.8.5' }),
       )
       mkdirSync(join(verRepo, 'templates', 'saas-starter'), { recursive: true })
       writeFileSync(
         join(verRepo, 'templates', 'saas-starter', 'aisaas.lock'),
-        'cli_version: 0.9.0\nsdk:\n  core: 0.9.0\n  agent: 0.8.4\n',
+        'cli_version: 0.9.0\nsdk:\n  core: 0.9.0\n  agent: 0.8.5\n',
       )
       const verAudit = auditDualLineVersionConsistency(verRepo)
       expect(verAudit.ok).toBe(false)

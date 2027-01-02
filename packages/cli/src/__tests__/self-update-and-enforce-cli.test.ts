@@ -469,7 +469,7 @@ describe('CLI auto-self-update, 15m policy TTL & --enforce-cli dual-line policy 
               cli_api: '2.0.0',
               updated_at: '2026-12-26T00:00:00.000Z',
               packages: {
-                '@aisaaskit/cli': { latest: '9.9.9', recommended: '9.9.9', min_required: '0.1.0', blocked_versions: ['0.8.4'] },
+                '@aisaaskit/cli': { latest: '9.9.9', recommended: '9.9.9', min_required: '0.1.0', blocked_versions: ['0.8.5'] },
                 '@aisaaskit/core': { latest: '9.9.9', recommended: '9.9.9', min_required: '0.1.0', blocked_versions: [] },
                 '@aisaaskit/kit': { latest: '9.9.9', recommended: '9.9.9', min_required: '0.1.0', blocked_versions: [] },
               },

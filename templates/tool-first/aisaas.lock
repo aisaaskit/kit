@@ -1,6 +1,6 @@
 lock_version: 1
-cli_version: 0.8.4
-sdk_version: 0.8.4
+cli_version: 0.8.5
+sdk_version: 0.8.5
 cli_api: 2.0.0
 template: tool-first
 project_id: {{APP_SLUG}}
