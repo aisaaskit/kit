@@ -289,7 +289,7 @@ export function extractExpiringSoonCredentials(
   for (const item of credentials) {
     if (!item || typeof item !== 'object') continue
     const rec = item as Record<string, unknown>
-    if (rec.auto_renewable === true) continue
+    if (rec.auto_renewable === true || rec.expiring_soon === false) continue
     const credKey = typeof rec.cred_key === 'string' ? rec.cred_key.trim() : ''
     const rawExpires = typeof rec.expires_at === 'string' ? rec.expires_at.trim() : ''
     if (!credKey || !rawExpires) continue
