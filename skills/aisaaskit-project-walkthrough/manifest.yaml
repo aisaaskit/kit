@@ -1,5 +1,5 @@
 id: aisaaskit-project-walkthrough
-version: 3.0.2
+version: 3.0.3
 layer: L1
 role_group: project_pipeline
 stage: S3-S4

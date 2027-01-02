@@ -1,5 +1,5 @@
 id: aisaaskit-loop-sdk
-version: 3.0.2
+version: 3.0.3
 layer: L1
 role_group: platform_ops
 stage: Ops (Loop 2)
