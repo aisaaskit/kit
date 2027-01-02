@@ -184,6 +184,8 @@ export function evaluatePublishContentQa(input: ContentQaInput): ContentQaResult
 
   const gates: ContentQaGateResult[] = []
   const isX = platform === 'x_official' || platform === 'x' || platform === 'twitter'
+  const isYouTube = platform === 'youtube' || platform === 'youtube_draft'
+  const maxTitleLen = isYouTube ? 100 : 140
 
   // Gate 1: Title length
   if (isX && !title) {
@@ -194,13 +196,13 @@ export function evaluatePublishContentQa(input: ContentQaInput): ContentQaResult
       status: 'pass',
       message: 'X post allows omitting standalone title',
     })
-  } else if (title.length < 4 || title.length > 140) {
+  } else if (title.length < 4 || title.length > maxTitleLen) {
     gates.push({
       id: 'title_length',
       code: 'gate_1_title_length',
       name: 'Title length',
       status: 'fail',
-      message: `Title must be 4..140 chars (got ${title.length})`,
+      message: `Title must be 4..${maxTitleLen} chars (got ${title.length})`,
     })
   } else {
     gates.push({

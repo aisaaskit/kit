@@ -370,13 +370,16 @@ describe('2b. promote kit (--register, X cold-start, github_rules_repo), radar (
     }
 
     expect(data.registered).toBe(true)
-    expect(data.registered_assets.length).toBe(6)
+    expect(data.registered_assets.length).toBe(7)
     expect(data.utm_links.x).toContain('utm_content=dist_x_')
     expect(data.utm_links.x).toContain('ak_pl=social_x_post')
     expect(data.utm_links.x_reply_1).toContain('utm_content=dist_x_')
     expect(data.utm_links.x_reply_1).toContain('ak_pl=reply_x_1')
     expect(data.utm_links.github_rules_repo).toContain('utm_content=dist_github_rules_repo_')
     expect(data.utm_links.github_rules_repo).toContain('ak_pl=readme_rules_cta')
+    expect(data.utm_links.youtube).toContain('utm_source=youtube')
+    expect(data.utm_links.youtube).toContain('utm_content=dist_youtube_')
+    expect(data.utm_links.youtube).toContain('ak_pl=sched_youtube')
 
     // X cold-start template: 0-link main post + Reply #1/#2 with UTM + ak_pl
     const xThread = data.assets.x_thread as {

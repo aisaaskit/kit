@@ -1135,6 +1135,7 @@ export function generatePromotionKit(
     'producthunt',
     'newsletter',
     'github_rules_repo',
+    'youtube',
   ]
   const requestedChannels = new Set(
     (opts?.channels ?? defaultChannels).map((c) => c.trim().toLowerCase()),
@@ -1205,6 +1206,20 @@ export function generatePromotionKit(
       campaign,
       content: assetIds.github_rules_repo,
       placement: placements.github_rules_repo ?? 'readme_rules_cta',
+    }),
+    youtube: buildTrackedUrl(app.base_url, {
+      source: 'youtube',
+      medium: 'video',
+      campaign,
+      content: assetIds.youtube,
+      placement: placements.youtube ?? 'sched_youtube',
+    }),
+    youtube_shorts: buildTrackedUrl(app.base_url, {
+      source: 'youtube',
+      medium: 'video',
+      campaign,
+      content: assetIds.youtube_shorts ?? assetIds.youtube,
+      placement: placements.youtube_shorts ?? placements.youtube ?? 'sched_youtube',
     }),
   }
 
@@ -1399,6 +1414,95 @@ export function generatePromotionKit(
     }
   }
 
+  const ytTitle = smartTrimCopy(`${app.name}: ${shortTaglineClean}`, 95)
+  const ytShortsTitle = `${smartTrimCopy(`${app.name} in 20s — ${shortTaglineClean}`, 86)} #shorts`
+  const ytHook = smartTrimCopy(`Stop doing this manually — ${shortTaglineClean}`, 90)
+  const ytCta = smartTrimCopy(`Try ${app.name} free in your browser (no login required)`, 90)
+  const ytTags = Array.from(
+    new Set([
+      slugifyCampaign(app.app_id),
+      app.site_type === 'ai_tool'
+        ? 'aitools'
+        : app.site_type === 'game_portal'
+          ? 'browsergames'
+          : 'webtools',
+      'saas',
+      'demo',
+      'workflow',
+    ]),
+  )
+  const ytTitleEsc = ytTitle.replace(/"/g, '\\"')
+  const ytShortsTitleEsc = ytShortsTitle.replace(/"/g, '\\"')
+  const ytHookEsc = ytHook.replace(/"/g, '\\"')
+  const ytRender16x9Cmd = `aisaaskit growth promote video --url ${app.base_url} --project ${app.app_id} --title "${ytTitleEsc}" --hook "${ytHookEsc}" --aspect 16:9 --render --json`
+  const ytRender9x16Cmd = `aisaaskit growth promote video --url ${app.base_url} --project ${app.app_id} --title "${ytShortsTitleEsc}" --hook "${ytHookEsc}" --aspect 9:16 --render --json`
+  const ytPublish16x9Cmd = `aisaaskit growth publish schedule --project ${app.app_id} --platform youtube --title "${ytTitleEsc}" --tracked-url "${links.youtube}" --media <public_https_mp4_url> --env production --json`
+  const ytPublish9x16Cmd = `aisaaskit growth publish schedule --project ${app.app_id} --platform youtube --title "${ytShortsTitleEsc}" --tracked-url "${links.youtube_shorts}" --media <public_https_mp4_url> --env production --json`
+
+  if (
+    requestedChannels.has('youtube') ||
+    requestedChannels.has('youtube_shorts') ||
+    requestedChannels.has('video')
+  ) {
+    const ytDescription = [
+      `${app.name} — ${ensureSentenceEnding(mediumTagline)}`,
+      '',
+      `Try it free right in your browser (zero login required): ${links.youtube}`,
+      '',
+      summaryClean,
+      capabilitiesSection,
+      '',
+      `#${ytTags.join(' #')}`,
+    ].join('\n')
+
+    const ytShortsDescription = [
+      `${shortTaglineClean}.`,
+      '',
+      `Try ${app.name} free (no login): ${links.youtube_shorts}`,
+      '',
+      `#shorts #${ytTags.join(' #')}`,
+    ].join('\n')
+
+    assets.youtube = {
+      ...(assetIds.youtube ? { asset_id: assetIds.youtube } : {}),
+      platform: 'youtube',
+      aspect: '16:9',
+      resolution: '1280x720',
+      title: ytTitle,
+      title_char_count: ytTitle.length,
+      within_95: ytTitle.length <= 95,
+      hook: ytHook,
+      cta: ytCta,
+      tracked_url: links.youtube,
+      description: ytDescription,
+      tags: ytTags,
+      render_command: ytRender16x9Cmd,
+      publish_command: ytPublish16x9Cmd,
+      publish_draft_command: ytPublish16x9Cmd.replace('--platform youtube ', '--platform youtube_draft '),
+    }
+
+    assets.youtube_shorts = {
+      ...(assetIds.youtube_shorts || assetIds.youtube
+        ? { asset_id: assetIds.youtube_shorts ?? assetIds.youtube }
+        : {}),
+      platform: 'youtube',
+      format: 'shorts',
+      aspect: '9:16',
+      resolution: '1080x1920',
+      title: ytShortsTitle,
+      title_char_count: ytShortsTitle.length,
+      within_95: ytShortsTitle.length <= 95,
+      hook: ytHook,
+      cta: ytCta,
+      tracked_url: links.youtube_shorts,
+      description: ytShortsDescription,
+      tags: ['shorts', ...ytTags],
+      render_command: ytRender9x16Cmd,
+      publish_command: ytPublish9x16Cmd,
+      publish_draft_command: ytPublish9x16Cmd.replace('--platform youtube ', '--platform youtube_draft '),
+    }
+  }
+
   return {
     app_id: app.app_id,
     campaign,
@@ -1409,6 +1513,8 @@ export function generatePromotionKit(
     next_steps: [
       `Track submissions with \`aisaaskit growth distribution add --project ${app.app_id} --env production --channel directory --target-name "<name>" --submitted-url "${links.directory}" --status submitted --json\``,
       `Find live high-intent conversations via \`aisaaskit growth promote radar --project ${app.app_id} --json\``,
+      `Render YouTube promo videos via \`${ytRender16x9Cmd}\` (16:9 demo) or \`${ytRender9x16Cmd}\` (9:16 Shorts)`,
+      `Publish rendered MP4 to YouTube via \`${ytPublish16x9Cmd}\``,
     ],
   }
 }

@@ -1152,10 +1152,18 @@ function renderMetaNext(data: Record<string, unknown>, p: Palette): string[] {
   const locks = isPlainObject(signals.locks) ? signals.locks : {}
   const local = isPlainObject(signals.local) ? signals.local : {}
 
+  const lockActive = Number(locks.active ?? 0)
+  const lockExpCount = Number(locks.experiment_window_count ?? 0)
+  const lockOpCount = Number(locks.operational_count ?? lockActive)
+  const lockSummary =
+    lockExpCount > 0
+      ? `${String(lockActive)} (${String(lockOpCount)} op, ${String(lockExpCount)} exp)`
+      : String(lockActive)
+
   lines.push(
     '',
     p.bold('SIGNAL SNAPSHOT'),
-    `  Remote: breakers=${String(breakers.tripped ?? 0)}/${String(breakers.total ?? 0)} tripped · crons=${String(crons.failed ?? 0)} failed/${String(crons.stale ?? 0)} stale · in_review=${String(tickets.in_review_count ?? 0)} · locks=${String(locks.active ?? 0)}`,
+    `  Remote: breakers=${String(breakers.tripped ?? 0)}/${String(breakers.total ?? 0)} tripped · crons=${String(crons.failed ?? 0)} failed/${String(crons.stale ?? 0)} stale · in_review=${String(tickets.in_review_count ?? 0)} · locks=${lockSummary}`,
     `  Local:  skills=${String(local.skills_total ?? 0)} (${String(local.skills_invalid ?? 0)} invalid) · edge_violations=${String(local.edge_compat_violations ?? 0)} · version_mismatches=${String(local.version_mismatches ?? 0)}`,
   )
 

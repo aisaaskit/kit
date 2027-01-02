@@ -57,19 +57,21 @@ describe('1. growth publish <subcommand> (Phase 2 multi-platform publishing orch
       'hashnode',
       'github_rules_repo',
       'x_official',
+      'youtube',
       'reddit_draft',
       'hn_draft',
       'directory_draft',
+      'youtube_draft',
     ])
 
-    for (const p of ['devto', 'hashnode', 'github_rules_repo', 'x_official'] as const) {
+    for (const p of ['devto', 'hashnode', 'github_rules_repo', 'x_official', 'youtube'] as const) {
       const policy = resolvePublishPlatformPolicy(p)
       expect(policy.autonomy_level).toBe('L1_delayed')
       expect(policy.requires_human_approval).toBe(false)
       expect(policy.is_official_api).toBe(true)
     }
 
-    for (const p of ['reddit_draft', 'hn_draft', 'directory_draft'] as const) {
+    for (const p of ['reddit_draft', 'hn_draft', 'directory_draft', 'youtube_draft'] as const) {
       const policy = resolvePublishPlatformPolicy(p)
       expect(policy.autonomy_level).toBe('A4_human_approval')
       expect(policy.requires_human_approval).toBe(true)

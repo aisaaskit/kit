@@ -340,6 +340,122 @@ export interface PackageArchitectureBoundaryAuditResult {
   violations: string[]
 }
 
+export interface MetaLockEntry {
+  lock_key: string
+  kind?: string | null
+  project_id?: string | null
+  env?: string | null
+  holder_runner_id?: string | null
+  holder_agent_id?: string | null
+  experiment_id?: string | null
+  expires_at?: string | null
+}
+
+export function isExperimentWindowLock(lock: Record<string, unknown>): boolean {
+  const holderRunnerId =
+    typeof lock.holder_runner_id === 'string' ? lock.holder_runner_id.trim() : ''
+  const holderAgentId =
+    typeof lock.holder_agent_id === 'string'
+      ? lock.holder_agent_id.trim()
+      : typeof lock.holder_id === 'string'
+        ? lock.holder_id.trim()
+        : ''
+  const lockKey = String(lock.lock_key ?? lock.resource_key ?? lock.key ?? lock.id ?? '').trim()
+  const kind = typeof lock.kind === 'string' ? lock.kind.trim() : ''
+  const meta =
+    lock.metadata && typeof lock.metadata === 'object' && !Array.isArray(lock.metadata)
+      ? (lock.metadata as Record<string, unknown>)
+      : null
+  const hasMetaExperimentId =
+    typeof meta?.experiment_id === 'string' && meta.experiment_id.trim().length > 0
+
+  if (holderRunnerId === 'experiment-lifecycle' || holderAgentId.startsWith('experiment:')) {
+    return true
+  }
+  if ((lockKey.startsWith('canary_mutex:') || kind === 'canary_mutex') && hasMetaExperimentId) {
+    return true
+  }
+  if (
+    lockKey.startsWith('canary_mutex:') &&
+    !holderRunnerId &&
+    !holderAgentId &&
+    !(typeof lock.holder === 'string' && lock.holder.trim())
+  ) {
+    return true
+  }
+  return false
+}
+
+export function classifyActiveLocks(locks: Array<Record<string, unknown>>): {
+  active: number
+  experiment_window_count: number
+  operational_count: number
+  keys: string[]
+  experiment_window_locks: MetaLockEntry[]
+  operational_locks: MetaLockEntry[]
+} {
+  const activeLocks = locks.filter((l) => l.is_active !== false)
+  const experiment_window_locks: MetaLockEntry[] = []
+  const operational_locks: MetaLockEntry[] = []
+  const keys: string[] = []
+
+  for (const l of activeLocks) {
+    const lock_key = String(l.lock_key ?? l.resource_key ?? l.key ?? l.id ?? 'unknown')
+    keys.push(lock_key)
+    const holder_runner_id =
+      typeof l.holder_runner_id === 'string' && l.holder_runner_id.trim()
+        ? l.holder_runner_id.trim()
+        : typeof l.holder === 'string' && l.holder.trim()
+          ? l.holder.trim()
+          : null
+    const holder_agent_id =
+      typeof l.holder_agent_id === 'string' && l.holder_agent_id.trim()
+        ? l.holder_agent_id.trim()
+        : typeof l.holder_id === 'string' && l.holder_id.trim()
+          ? l.holder_id.trim()
+          : null
+    const meta =
+      l.metadata && typeof l.metadata === 'object' && !Array.isArray(l.metadata)
+        ? (l.metadata as Record<string, unknown>)
+        : null
+    const experiment_id =
+      typeof meta?.experiment_id === 'string' && meta.experiment_id.trim()
+        ? meta.experiment_id.trim()
+        : holder_agent_id?.startsWith('experiment:')
+          ? holder_agent_id.slice('experiment:'.length)
+          : null
+    const entry: MetaLockEntry = {
+      lock_key,
+      ...(typeof l.kind === 'string' && l.kind.trim() ? { kind: l.kind.trim() } : {}),
+      ...(typeof l.project_id === 'string' && l.project_id.trim()
+        ? { project_id: l.project_id.trim() }
+        : {}),
+      ...(typeof l.env === 'string' && l.env.trim() ? { env: l.env.trim() } : {}),
+      ...(holder_runner_id ? { holder_runner_id } : {}),
+      ...(holder_agent_id ? { holder_agent_id } : {}),
+      ...(experiment_id ? { experiment_id } : {}),
+      ...(typeof l.expires_at === 'string' && l.expires_at.trim()
+        ? { expires_at: l.expires_at.trim() }
+        : {}),
+    }
+
+    if (isExperimentWindowLock(l)) {
+      experiment_window_locks.push(entry)
+    } else {
+      operational_locks.push(entry)
+    }
+  }
+
+  return {
+    active: activeLocks.length,
+    experiment_window_count: experiment_window_locks.length,
+    operational_count: operational_locks.length,
+    keys,
+    experiment_window_locks,
+    operational_locks,
+  }
+}
+
 export interface MetaNextSignals {
   mode: MetaNextMode
   configured: boolean
@@ -375,7 +491,11 @@ export interface MetaNextSignals {
   }
   locks: {
     active: number
+    experiment_window_count: number
+    operational_count: number
     keys: string[]
+    experiment_window_locks: MetaLockEntry[]
+    operational_locks: MetaLockEntry[]
   }
   evolution_proposals?: {
     available: boolean
@@ -2226,20 +2346,29 @@ function buildPlatformProposals(
     )
   }
 
-  // P2: Active cloud locks (exclude normal bounded experiment observation-window canary_mutex locks)
-  const frictionLockKeys = signals.locks.keys.filter(
-    (k) => !String(k ?? '').startsWith('canary_mutex:'),
-  )
-  const frictionLockCount =
-    signals.locks.keys.length > 0 ? frictionLockKeys.length : signals.locks.active
-  if (frictionLockCount > 0) {
+  // P2: Active operational cloud locks (exclude routine active experiment observation-window locks)
+  const operationalLockKeys =
+    signals.locks.operational_locks && signals.locks.operational_locks.length > 0
+      ? signals.locks.operational_locks.map((l) => l.lock_key)
+      : signals.locks.keys.filter((k) => !String(k ?? '').startsWith('canary_mutex:'))
+  const operationalLockCount =
+    typeof signals.locks.operational_count === 'number'
+      ? signals.locks.operational_count
+      : signals.locks.keys.length > 0
+        ? operationalLockKeys.length
+        : signals.locks.active
+  if (operationalLockCount > 0) {
+    const expNote =
+      signals.locks.experiment_window_count > 0
+        ? ` (${signals.locks.experiment_window_count} active experiment observation-window lock(s) excluded)`
+        : ''
     candidates.push(
       makeProposal({
         priority: 'P2',
         id: 'active_cloud_locks',
-        title: `Inspect ${frictionLockCount} active cloud repo/deploy lock(s)`,
-        symptom: `Active cloud lock(s): ${frictionLockKeys.slice(0, 4).join(', ')}`,
-        evidence_count: frictionLockCount,
+        title: `Inspect ${operationalLockCount} active operational cloud lock(s)`,
+        symptom: `Active operational cloud lock(s): ${operationalLockKeys.slice(0, 4).join(', ')}${expNote}`,
+        evidence_count: operationalLockCount,
         channel: 'daemon_console',
         command: `aisaaskit ops lock list --env ${targetEnv} --json`,
         skill: 'aisaaskit-loop-sdk',
@@ -2571,7 +2700,14 @@ export async function runMetaNext(
     recurring_categories: [] as Array<{ category: string; projects: string[]; count: number }>,
     shared_root_causes: [] as SharedRootCauseCluster[],
   }
-  const locksSignal = { active: 0, keys: [] as string[] }
+  let locksSignal: MetaNextSignals['locks'] = {
+    active: 0,
+    experiment_window_count: 0,
+    operational_count: 0,
+    keys: [],
+    experiment_window_locks: [],
+    operational_locks: [],
+  }
   let evolutionProposalsSignal: MetaNextSignals['evolution_proposals'] | undefined
 
   if (!offline) {
@@ -2876,8 +3012,7 @@ export async function runMetaNext(
           items: locks,
           requestedLimit: null,
         })
-        locksSignal.active = locks.length
-        locksSignal.keys = locks.map((l) => String(l.lock_key ?? l.key ?? l.id ?? 'unknown'))
+        locksSignal = classifyActiveLocks(locks)
 
         const sourceEntries = Object.values(sources)
         const okSourceCount = sourceEntries.filter((s) => s.status === 'ok').length

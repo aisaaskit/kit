@@ -22,9 +22,11 @@ export const PUBLISH_PLATFORMS = [
   'hashnode',
   'github_rules_repo',
   'x_official',
+  'youtube',
   'reddit_draft',
   'hn_draft',
   'directory_draft',
+  'youtube_draft',
 ] as const
 
 export type PublishPlatform = (typeof PUBLISH_PLATFORMS)[number]
@@ -33,6 +35,7 @@ export const HUMAN_APPROVAL_PLATFORMS: ReadonlySet<PublishPlatform> = new Set<Pu
   'reddit_draft',
   'hn_draft',
   'directory_draft',
+  'youtube_draft',
 ])
 
 export const OFFICIAL_API_PLATFORMS: ReadonlySet<PublishPlatform> = new Set<PublishPlatform>([
@@ -40,6 +43,7 @@ export const OFFICIAL_API_PLATFORMS: ReadonlySet<PublishPlatform> = new Set<Publ
   'hashnode',
   'github_rules_repo',
   'x_official',
+  'youtube',
 ])
 
 export type PublishAutonomyLevel = 'A4_human_approval' | 'L1_delayed'
@@ -78,6 +82,45 @@ export function parseCsvList(raw: string | undefined): string[] {
     out.push(trimmed)
   }
   return out
+}
+
+export function validatePublicHttpsMediaUrls(
+  urls: string[],
+  platform: PublishPlatform,
+): void {
+  if (platform !== 'youtube' && platform !== 'youtube_draft') return
+  for (const raw of urls) {
+    let parsed: URL
+    try {
+      parsed = new URL(raw)
+    } catch {
+      throw new CliExecutionError({
+        code: 'INVALID_MEDIA_URL',
+        category: 'args',
+        reason: `Invalid media URL "${raw}" for --platform ${platform}. Expected a public HTTPS URL (e.g. https://cdn.example.com/demo.mp4).`,
+        exitCode: EXIT_CODES.INVALID_ARGS,
+        hint: 'Upload your rendered .mp4 video to public HTTPS storage (e.g. R2/CDN) before scheduling via --media / --media-urls.',
+      })
+    }
+    const host = parsed.hostname.toLowerCase()
+    const isPrivateHost =
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '0.0.0.0' ||
+      host === '::1' ||
+      host === '[::1]' ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal')
+    if (parsed.protocol !== 'https:' || isPrivateHost) {
+      throw new CliExecutionError({
+        code: 'INVALID_MEDIA_URL',
+        category: 'args',
+        reason: `Media URL "${raw}" for --platform ${platform} must be a public HTTPS URL (not http:// or localhost).`,
+        exitCode: EXIT_CODES.INVALID_ARGS,
+        hint: 'Provide a publicly accessible https://.../*.mp4 URL via --media or --media-urls.',
+      })
+    }
+  }
 }
 
 export function validateIsoTimestamp(raw: string, flagName = 'scheduled-for'): string {
@@ -184,7 +227,7 @@ export const GROWTH_PUBLISH_ADAPTERS_SPEC: CommandSpec = {
   id: 'growth.publish.adapters',
   path: ['growth', 'publish', 'adapters'],
   summary:
-    'Inspect which official multi-platform publishing adapters (devto, hashnode, github_rules_repo, x_official) have configured credentials vs missing Vault keys',
+    'Inspect which official multi-platform publishing adapters (devto, hashnode, github_rules_repo, x_official, youtube) have configured credentials vs missing Vault keys',
   inputSchema: {
     type: 'object',
     properties: {
@@ -228,7 +271,7 @@ export const GROWTH_PUBLISH_SCHEDULE_SPEC: CommandSpec = {
   id: 'growth.publish.schedule',
   path: ['growth', 'publish', 'schedule'],
   summary:
-    'Schedule a deduplicated multi-platform post in Console (enforces A4_human_approval for reddit_draft/hn_draft and L1_delayed for official API platforms)',
+    'Schedule a deduplicated multi-platform post in Console (enforces A4_human_approval for reddit_draft/hn_draft/directory_draft/youtube_draft and L1_delayed for official API platforms including youtube)',
   inputSchema: {
     type: 'object',
     properties: {
@@ -237,15 +280,22 @@ export const GROWTH_PUBLISH_SCHEDULE_SPEC: CommandSpec = {
         type: 'string',
         enum: [...PUBLISH_PLATFORMS],
         description:
-          'Target publishing platform (official API L1_delayed: devto, hashnode, github_rules_repo, x_official; human-gated A4_human_approval: reddit_draft, hn_draft)',
+          'Target publishing platform (official API L1_delayed: devto, hashnode, github_rules_repo, x_official, youtube; human-gated A4_human_approval: reddit_draft, hn_draft, directory_draft, youtube_draft)',
       },
-      title: { type: 'string', description: 'Post title or thread headline' },
-      'body-file': { type: 'string', description: 'Path to UTF-8 markdown or text file for post body' },
-      body: { type: 'string', description: 'Inline post body text (mutually exclusive with --body-file)' },
+      title: { type: 'string', description: 'Post title, video title (<=95 chars for YouTube), or thread headline' },
+      'body-file': { type: 'string', description: 'Path to UTF-8 markdown or text file for post body / video description' },
+      body: { type: 'string', description: 'Inline post body / video description text (mutually exclusive with --body-file)' },
       'canonical-url': { type: 'string', description: 'Canonical article/landing URL for SEO attribution' },
       'tracked-url': { type: 'string', description: 'Tracked URL carrying utm_content=<asset_id>&ak_pl=<placement>' },
       tags: { type: 'string', description: 'Comma-separated platform tags (e.g. webdev,typescript,saas)' },
-      'media-urls': { type: 'string', description: 'Comma-separated public image/media URLs to attach' },
+      media: {
+        type: 'string',
+        description: 'Alias for --media-urls: comma-separated public HTTPS image or .mp4 video URL(s) to attach',
+      },
+      'media-urls': {
+        type: 'string',
+        description: 'Comma-separated public HTTPS image/video media URLs to attach (e.g. .png, .mp4 for youtube)',
+      },
       'scheduled-for': { type: 'string', description: 'Optional ISO-8601 scheduled publish timestamp (UTC)' },
       'angle-key': { type: 'string', description: 'Optional deduplication angle key for this campaign/post' },
       'asset-id': { type: 'string', description: 'Optional Console distribution_assets asset_id for attribution linkage' },
@@ -277,6 +327,7 @@ export const GROWTH_PUBLISH_SCHEDULE_SPEC: CommandSpec = {
   examples: [
     'aisaaskit growth publish schedule --project my-app --platform devto --title "Zero-Login CSV Validation" --body-file ./post.md --canonical-url https://my-app.com/blog/csv --tags webdev,csv --env production --json',
     'aisaaskit growth publish schedule --project my-app --platform reddit_draft --title "Built a fast CSV reconciler" --body "Feedback welcome" --tracked-url "https://my-app.com/?utm_source=reddit&utm_content=dist_1&ak_pl=reply_reddit_launch" --env production --json',
+    'aisaaskit growth publish schedule --project my-app --platform youtube --title "MyApp 20s Demo" --body "Try it free: https://my-app.com/?utm_source=youtube&ak_pl=sched_youtube" --media https://cdn.my-app.com/demo.mp4 --env production --json',
   ],
 }
 
@@ -343,7 +394,12 @@ export async function handleGrowthPublishSchedule(ctx: CommandContext): Promise<
   const canonicalUrl = getStringFlag(ctx.flags, 'canonical-url')?.trim() || undefined
   const trackedUrl = getStringFlag(ctx.flags, 'tracked-url')?.trim() || undefined
   const tags = parseCsvList(getStringFlag(ctx.flags, 'tags'))
-  const mediaUrls = parseCsvList(getStringFlag(ctx.flags, 'media-urls'))
+  const mediaUrls = parseCsvList(
+    [getStringFlag(ctx.flags, 'media-urls'), getStringFlag(ctx.flags, 'media')]
+      .filter((s): s is string => Boolean(s && s.trim()))
+      .join(','),
+  )
+  validatePublicHttpsMediaUrls(mediaUrls, platformRaw)
   const scheduledForRaw = getStringFlag(ctx.flags, 'scheduled-for')?.trim() || undefined
   const scheduledFor = scheduledForRaw
     ? validateIsoTimestamp(scheduledForRaw, 'scheduled-for')
@@ -968,7 +1024,7 @@ export const GROWTH_PUBLISH_QA_CHECK_SPEC: CommandSpec = {
       },
       platform: {
         type: 'string',
-        description: 'Target platform (e.g. devto, x_official, reddit_draft, hn_draft, hashnode)',
+        description: 'Target platform (e.g. devto, x_official, youtube, youtube_draft, reddit_draft, hn_draft, hashnode)',
       },
       title: {
         type: 'string',
@@ -981,6 +1037,10 @@ export const GROWTH_PUBLISH_QA_CHECK_SPEC: CommandSpec = {
       'tracked-url': {
         type: 'string',
         description: 'Optional tracked attribution URL to validate Asset-First utm_content hygiene',
+      },
+      media: {
+        type: 'string',
+        description: 'Alias for --media-urls: comma-separated attached visual/video media URLs',
       },
       'media-urls': {
         type: 'string',
@@ -1048,13 +1108,11 @@ export async function handleGrowthPublishQaCheck(ctx: CommandContext): Promise<C
   let body = getStringFlag(ctx.flags, 'body') ?? ''
   let platform = getStringFlag(ctx.flags, 'platform')?.trim() ?? ''
   let trackedUrl = getStringFlag(ctx.flags, 'tracked-url')?.trim() || null
-  const rawMediaUrls = getStringFlag(ctx.flags, 'media-urls')?.trim() ?? ''
-  let mediaUrls = rawMediaUrls
-    ? rawMediaUrls
-        .split(',')
-        .map((u) => u.trim())
-        .filter(Boolean)
-    : []
+  let mediaUrls = parseCsvList(
+    [getStringFlag(ctx.flags, 'media-urls'), getStringFlag(ctx.flags, 'media')]
+      .filter((s): s is string => Boolean(s && s.trim()))
+      .join(','),
+  )
   const mediaCount = parseOptionalBoundedInt(getStringFlag(ctx.flags, 'media-count'), 'media-count', 0, 50)
   const minWords = parseOptionalBoundedInt(getStringFlag(ctx.flags, 'min-words'), 'min-words', 1, 10000)
   const requireMedia = getBooleanFlag(ctx.flags, 'require-media')

@@ -78,7 +78,7 @@ const PROMOTE_KIT_SPEC: CommandSpec = {
   id: 'growth.promote.kit',
   path: ['growth', 'promote', 'kit'],
   summary:
-    'Generate multi-channel launch & creator promo kit (Directory card, X thread, Reddit post, Product Hunt, Newsletter) with standardized UTM links',
+    'Generate multi-channel launch & creator promo kit (Directory card, X thread, Reddit post, Product Hunt, Newsletter, GitHub rules repo, YouTube / YouTube Shorts video metadata) with standardized UTM links',
   risk: 'low',
   effects: { local: 'read', remote: 'none' },
   auth: 'optional',
@@ -97,7 +97,7 @@ const PROMOTE_KIT_SPEC: CommandSpec = {
       campaign: { type: 'string', description: 'UTM campaign slug (default: <project>-launch)' },
       channels: {
         type: 'string',
-        description: 'Comma-separated channels: directory,x,reddit,producthunt,newsletter,github_rules_repo',
+        description: 'Comma-separated channels: directory,x,reddit,producthunt,newsletter,github_rules_repo,youtube,youtube_shorts',
       },
       register: {
         type: 'boolean',
@@ -333,6 +333,7 @@ export function registerPromoteService(registry: CommandRegistry): void {
         { key: 'producthunt', channel: 'producthunt', kind: 'directory', placement: 'directory_producthunt', title: `${app.name} Product Hunt Launch` },
         { key: 'newsletter', channel: 'newsletter', kind: 'newsletter', placement: 'outreach_newsletter', title: `${app.name} Newsletter Blurb` },
         { key: 'github_rules_repo', channel: 'github_rules_repo', kind: 'github_rules_repo', placement: 'readme_rules_cta', title: `${app.name} Open-Source Rules Repo` },
+        { key: 'youtube', channel: 'youtube', kind: 'short_video', placement: 'sched_youtube', title: `${app.name} YouTube Demo Video` },
       ]
       const activeSet = new Set(
         (channels ?? channelSpecs.map((c) => c.key)).map((c) => c.trim().toLowerCase()),
@@ -343,7 +344,8 @@ export function registerPromoteService(registry: CommandRegistry): void {
         const matched =
           activeSet.has(spec.key) ||
           (spec.key === 'x' && activeSet.has('twitter')) ||
-          (spec.key === 'github_rules_repo' && (activeSet.has('github') || activeSet.has('rules_repo')))
+          (spec.key === 'github_rules_repo' && (activeSet.has('github') || activeSet.has('rules_repo'))) ||
+          (spec.key === 'youtube' && (activeSet.has('youtube_shorts') || activeSet.has('video')))
         if (!matched) continue
 
         placements[spec.key] = spec.placement

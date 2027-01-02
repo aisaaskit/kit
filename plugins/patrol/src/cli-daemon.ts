@@ -253,10 +253,22 @@ export function classifyRemoteApiOpsWorkItem(params: {
 const WER_RUN_ID_RE = /\b(wer-[a-zA-Z0-9_-]{3,})\b/i
 const WIKI_SLUG_REF_RE =
   /(?:wiki(?:_page)?|slug)\s*[:=]\s*([a-z0-9][a-z0-9/_-]{2,120})/gi
-const WIKI_PREFIXED_SLUG_RE =
-  /\b((?:site|competitor|niche|opportunity|research|playbook|guide|trend|brief|market|incident|eval)\/[a-z0-9][a-z0-9/_-]{1,100})\b/gi
+export const WIKI_PREFIXED_SLUG_RE =
+  /\b((?:site|competitor|niche|opportunity|research|playbook|guide|trend|brief|market|incident_log|incident|eval|topic|synthesis|pitfall|partner)\/[a-z0-9][a-z0-9/_-]{1,100})\b/gi
 
-function extractCandidateWikiSlugs(texts: string[]): string[] {
+const SERVER_SIDE_WIKI_INGEST_HINT_RE =
+  /\b(?:opportunity_weekly_brief|new_site_idea_brief|opportunity_topic:[a-z0-9_-]+|DO\s+NOT\s+attempt\s+to\s+run\s+`?wiki\s+write`?|automatically\s+ingests?\s+(?:your\s+)?(?:structured\s+)?handoff\s+into\s+the\s+Opportunity\s+Wiki|ticket[-_\s]close\s+hook\s+automatically\s+ingests?|Console'?s?\s+ticket[-_\s]close\s+hook)\b/i
+
+export function isSystemOrVirtualProjectId(projectId?: string | null): boolean {
+  return (projectId ?? '').trim().startsWith('_')
+}
+
+export function isVirtualNonRepoProjectId(projectId?: string | null): boolean {
+  const clean = (projectId ?? '').trim().toLowerCase()
+  return clean.startsWith('_') && clean !== '_platform' && clean !== '_console'
+}
+
+export function extractCandidateWikiSlugs(texts: string[]): string[] {
   const found = new Set<string>()
   for (const text of texts) {
     if (!text) continue
@@ -295,6 +307,7 @@ export async function verifyRemoteApiOpsEvidence(params: {
   ticketTitle?: string
   ticketDescription?: string
   ticketType?: string
+  ticketSymptoms?: string[]
   assignedSkillId?: string
   payload?: Record<string, unknown> | null
   agyRes: AgyExecutionResult
@@ -495,6 +508,50 @@ export async function verifyRemoteApiOpsEvidence(params: {
         autoCloseEligible: true,
         reason: `Substantial research report verified with fresh Console Wiki page '${recentlyWritten[0]!.slug}'.`,
         verifiedEvidenceRefs: [`remote_verify:wiki_research:${recentlyWritten[0]!.slug}`],
+      }
+    }
+
+    // Console's `dispatchWeeklyOpportunityBriefTickets` instructs agents NOT to run `wiki write`
+    // directly because Console's `ingestTicketOutcomeToWiki` hook writes the synthesis/competitor
+    // page automatically when the ticket transitions to `done`. Accept a complete structured
+    // handoff so closing `done` triggers server-side Wiki ingestion without a Catch-22 deadlock.
+    const normalizedTicketType = (
+      params.ticketType ??
+      (typeof params.payload?.ticket_type === 'string' ? params.payload.ticket_type : '')
+    )
+      .trim()
+      .toLowerCase()
+    const combinedSymptoms = [
+      ...(params.ticketSymptoms ?? []),
+      ...(Array.isArray(params.payload?.symptoms)
+        ? params.payload.symptoms.map((s) => String(s))
+        : []),
+    ]
+    const researchPromptContext = [
+      params.ticketTitle ?? '',
+      params.ticketDescription ?? '',
+      ...combinedSymptoms,
+    ].join('\n')
+    const indicatesServerSideWikiIngestion =
+      SERVER_SIDE_WIKI_INGEST_HINT_RE.test(researchPromptContext) ||
+      OPPORTUNITY_PRE_RESEARCH_TITLE_RE.test(params.ticketTitle ?? '') ||
+      (typeof params.payload?.opportunity_topic_id === 'string' &&
+        params.payload.opportunity_topic_id.trim().length > 0) ||
+      RESEARCH_TICKET_TYPES.has(normalizedTicketType)
+    const isCompleteStructuredHandoff =
+      summaryLen >= 120 &&
+      params.agyRes.verified_facts.length >= 2 &&
+      params.agyRes.completed_steps.length >= 2 &&
+      openBlockers.length === 0
+
+    if (indicatesServerSideWikiIngestion && isCompleteStructuredHandoff) {
+      return {
+        verified: true,
+        kind,
+        autoCloseEligible: true,
+        reason:
+          'Complete structured research handoff verified for Console server-side Wiki ingestion on done closure (ingestTicketOutcomeToWiki).',
+        verifiedEvidenceRefs: ['remote_verify:research_handoff_complete:server_wiki_ingest'],
       }
     }
 
@@ -3726,6 +3783,12 @@ export function resolveProjectLocalDir(
     }
   }
 
+  // System/virtual project IDs (`_*` such as `_new_opportunity`, `_platform`, `_console`) must NEVER
+  // fall through to `apps.json` or probe `<reposRoot>/_*` for a nonexistent local Git checkout.
+  if (isSystemOrVirtualProjectId(cleanId)) {
+    return undefined
+  }
+
   const appsConfigPath =
     opts?.appsConfigPath ?? process.env.AISAAS_APPS_CONFIG?.trim() ?? DEFAULT_APPS_CONFIG_PATH
   if (appsConfigPath && existsSync(appsConfigPath)) {
@@ -4822,7 +4885,11 @@ function extractCoreBusinessEntities(
 export function buildWikiQueryForWorkItem(projectId: string, title: string): string {
   const rawProject = projectId.trim()
   const normalizedProject =
-    rawProject && !WIKI_QUERY_GENERIC_PROJECT_IDS.has(rawProject.toLowerCase()) ? rawProject : ''
+    rawProject &&
+    !isSystemOrVirtualProjectId(rawProject) &&
+    !WIKI_QUERY_GENERIC_PROJECT_IDS.has(rawProject.toLowerCase())
+      ? rawProject
+      : ''
   const cleanedTitle = stripNoisyWikiTitlePrefixes(title)
 
   const parts: string[] = []
@@ -5139,8 +5206,7 @@ export function buildAgyDaemonInvocation(
     (typeof item.source_ref === 'string' && item.source_ref.trim()) ||
     ''
   const shouldUseFallbackSmokeUrl =
-    item.project_id !== '_platform' &&
-    item.project_id !== '_console' &&
+    !isSystemOrVirtualProjectId(item.project_id) &&
     mode !== 'research_analysis' &&
     mode !== 'remote_api_ops'
   const targetUrl =
@@ -13007,7 +13073,7 @@ async function processActionItem(ctx: {
       ? 'read_only_diagnose'
       : actionRemoteClass.isRemoteApiOps
         ? 'remote_api_ops'
-        : actionRemoteClass.isResearch
+        : actionRemoteClass.isResearch || isVirtualNonRepoProjectId(effectiveItem.project_id)
           ? 'research_analysis'
           : clusterCategory?.execution_mode
             ? clusterCategory.execution_mode === 'scoped_repair' && effectivePolicyLevel === 'A1'
@@ -13091,8 +13157,7 @@ async function processActionItem(ctx: {
       (typeof effectiveItem.source_ref === 'string' && effectiveItem.source_ref.trim()) ||
       ''
     const isPlatformOrResearch =
-      effectiveItem.project_id === '_platform' ||
-      effectiveItem.project_id === '_console' ||
+      isSystemOrVirtualProjectId(effectiveItem.project_id) ||
       effectiveExecutionMode === 'research_analysis' ||
       effectiveExecutionMode === 'remote_api_ops' ||
       effectiveItem.payload?.execution_mode === 'research_analysis' ||
@@ -13126,14 +13191,15 @@ async function processActionItem(ctx: {
             : undefined,
         },
       })
+      let usedFallbackResearchDir = false
       if (
         !resolvedWorkdir &&
         (effectiveExecutionMode === 'research_analysis' ||
           effectiveExecutionMode === 'remote_api_ops' ||
-          effectiveItem.project_id === '_platform' ||
-          effectiveItem.project_id === '_console')
+          isSystemOrVirtualProjectId(effectiveItem.project_id))
       ) {
         resolvedWorkdir = ctx.defaultResearchCwd ?? resolveDaemonHomeDir()
+        usedFallbackResearchDir = true
       }
       let hydratedTicketContext: DashboardTicketContext | null = null
       try {
@@ -13311,7 +13377,11 @@ async function processActionItem(ctx: {
               const preferEphemeralPrClone = Boolean(
                 tenantRepoUrl && effectiveDeliveryMode === 'pull_request',
               )
-              if (invocation.mode === 'scoped_repair') {
+              if (
+                invocation.mode === 'scoped_repair' &&
+                !usedFallbackResearchDir &&
+                !isVirtualNonRepoProjectId(effectiveItem.project_id)
+              ) {
                 if (preferEphemeralPrClone && tenantRepoUrl) {
                   const cloneRes = await prepareEphemeralTenantClone({
                     client,
@@ -13474,6 +13544,9 @@ async function processActionItem(ctx: {
                     ticketTitle: effectiveItem.title,
                     ticketDescription: effectiveItem.summary,
                     ticketType: actionItemTicketType,
+                    ticketSymptoms: Array.isArray(effectiveItem.payload?.symptoms)
+                      ? effectiveItem.payload.symptoms.map((s) => String(s))
+                      : undefined,
                     assignedSkillId:
                       clusterCategory?.skill_id ||
                       (typeof effectiveItem.payload?.assigned_skill_id === 'string'
@@ -14357,6 +14430,7 @@ async function processActionItem(ctx: {
               invocation.mode === 'scoped_repair' &&
                 effectiveItem.project_id &&
                 effectiveItem.project_id !== '_platform' &&
+                !isVirtualNonRepoProjectId(effectiveItem.project_id) &&
                 !(finalIsolatedWorktree?.deliveryMode === 'pull_request' && !finalPrAutoMerged),
             ),
             hostDeployInvoked: finalHostDeployInvoked,
@@ -15412,7 +15486,7 @@ async function processStandaloneTicket(ctx: {
       ? 'read_only_diagnose'
       : ticketRemoteClass.isRemoteApiOps
         ? 'remote_api_ops'
-        : ticketRemoteClass.isResearch
+        : ticketRemoteClass.isResearch || isVirtualNonRepoProjectId(ticket.project_id)
           ? 'research_analysis'
           : clusterCategory?.execution_mode
             ? clusterCategory.execution_mode === 'scoped_repair' && effectivePolicyLevel === 'A1'
@@ -15445,16 +15519,17 @@ async function processStandaloneTicket(ctx: {
       symptoms: ticket.symptoms,
     },
   })
+  let usedFallbackResearchDir = false
   if (
     !resolvedWorkdir &&
     (effectiveIsResearch ||
       effectiveIsRemoteApiOps ||
       isResearchTicket ||
-      ticket.project_id === '_platform' ||
-      ticket.project_id === '_console')
+      isSystemOrVirtualProjectId(ticket.project_id))
   ) {
     const fallbackResearchDir = ctx.defaultResearchCwd ?? resolveDaemonHomeDir()
     resolvedWorkdir = fallbackResearchDir
+    usedFallbackResearchDir = true
   }
 
   const requiredRole: StandardRoleId =
@@ -15522,8 +15597,7 @@ async function processStandaloneTicket(ctx: {
     (typeof syntheticItem.source_ref === 'string' && syntheticItem.source_ref.trim()) ||
     ''
   const shouldFallbackSmokeUrl =
-    ticket.project_id !== '_platform' &&
-    ticket.project_id !== '_console' &&
+    !isSystemOrVirtualProjectId(ticket.project_id) &&
     effectiveExecutionMode !== 'research_analysis' &&
     effectiveExecutionMode !== 'remote_api_ops'
   const agyTargetUrl =
@@ -15976,7 +16050,11 @@ async function processStandaloneTicket(ctx: {
               const preferEphemeralPrClone = Boolean(
                 tenantRepoUrl && effectiveDeliveryMode === 'pull_request',
               )
-              if (invocation.mode === 'scoped_repair') {
+              if (
+                invocation.mode === 'scoped_repair' &&
+                !usedFallbackResearchDir &&
+                !isVirtualNonRepoProjectId(ticket.project_id)
+              ) {
                 if (preferEphemeralPrClone && tenantRepoUrl) {
                   const cloneRes = await prepareEphemeralTenantClone({
                     client,
@@ -16128,6 +16206,7 @@ async function processStandaloneTicket(ctx: {
                     ticketTitle: ticket.title,
                     ticketDescription: ticket.description,
                     ticketType: ticket.type,
+                    ticketSymptoms: ticket.symptoms,
                     assignedSkillId:
                       clusterCategory?.skill_id ||
                       (typeof ticket.payload?.assigned_skill_id === 'string'
@@ -17000,6 +17079,7 @@ async function processStandaloneTicket(ctx: {
               invocation.mode === 'scoped_repair' &&
                 ticket.project_id &&
                 ticket.project_id !== '_platform' &&
+                !isVirtualNonRepoProjectId(ticket.project_id) &&
                 !(finalIsolatedWorktree?.deliveryMode === 'pull_request' && !finalPrAutoMerged),
             ),
             hostDeployInvoked: finalHostDeployInvoked,
