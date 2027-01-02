@@ -18,6 +18,11 @@ export interface ExperimentScopeConflict {
   matched_files: string[]
 }
 
+export interface ExperimentLedgerParseError {
+  file: string
+  message: string
+}
+
 export interface ActiveExperimentScopeGuardResult {
   id: 'deploy.active_experiment_scope_guard'
   passed: boolean
@@ -26,7 +31,8 @@ export interface ActiveExperimentScopeGuardResult {
   active_experiments_count: number
   changed_files: string[]
   conflicts: ExperimentScopeConflict[]
-  code?: 'ACTIVE_EXPERIMENT_SCOPE_CONFLICT'
+  parse_errors?: ExperimentLedgerParseError[]
+  code?: 'ACTIVE_EXPERIMENT_SCOPE_CONFLICT' | 'EXPERIMENT_LEDGER_CORRUPT'
   message: string
   hint?: string
 }
@@ -34,8 +40,49 @@ export interface ActiveExperimentScopeGuardResult {
 const BACKEND_OR_INFRA_PATH_RE =
   /^(?:server\/|worker\/(?!public\/)|migrations\/|database\/|scripts\/|\.github\/|\.aisaas\/|wrangler\.[^/]+$|package\.json$|pnpm-lock\.yaml$|package-lock\.json$|aisaas\.lock$|tsconfig[^/]*\.json$)/i
 
+function normalizeRepoRelPath(raw: string): string {
+  return raw
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/^(?:\.\/|\/)+/, '')
+    .replace(/\/+$/, '')
+}
+
+/**
+ * Linear-bounded wildcard matcher (`*` matches any sequence of characters).
+ * Collapses consecutive `*` so pathological inputs like `a*a*a*...*b` never trigger regex ReDoS.
+ */
+function matchWildcardLinear(text: string, rawPattern: string): boolean {
+  const pattern = rawPattern.replace(/\*+/g, '*')
+  let ti = 0
+  let pi = 0
+  let starIdx = -1
+  let matchIdx = 0
+
+  while (ti < text.length) {
+    if (pi < pattern.length && pattern[pi] === text[ti]) {
+      ti += 1
+      pi += 1
+    } else if (pi < pattern.length && pattern[pi] === '*') {
+      starIdx = pi
+      matchIdx = ti
+      pi += 1
+    } else if (starIdx !== -1) {
+      pi = starIdx + 1
+      matchIdx += 1
+      ti = matchIdx
+    } else {
+      return false
+    }
+  }
+  while (pi < pattern.length && pattern[pi] === '*') {
+    pi += 1
+  }
+  return pi === pattern.length
+}
+
 function isPureBackendOrInfraFile(relPath: string): boolean {
-  const norm = relPath.replace(/\\/g, '/').replace(/^\.\//, '')
+  const norm = normalizeRepoRelPath(relPath)
   return BACKEND_OR_INFRA_PATH_RE.test(norm)
 }
 
@@ -53,16 +100,15 @@ function fileTouchesTargetPage(
   targetPage: string,
   frozenPaths?: readonly string[],
 ): boolean {
-  const norm = relPath.replace(/\\/g, '/').replace(/^\.\//, '')
+  const norm = normalizeRepoRelPath(relPath)
   const lower = norm.toLowerCase()
 
   if (frozenPaths && frozenPaths.length > 0) {
     for (const pattern of frozenPaths) {
-      const p = pattern.trim().replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase()
+      const p = normalizeRepoRelPath(pattern).toLowerCase()
       if (!p) continue
       if (p.includes('*')) {
-        const escaped = p.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')
-        if (new RegExp(`^${escaped}$`, 'i').test(lower)) return true
+        if (matchWildcardLinear(lower, p)) return true
       } else if (lower === p || lower.startsWith(`${p}/`)) {
         return true
       }
@@ -101,12 +147,16 @@ function fileTouchesTargetPage(
   )
 }
 
-export function loadLocalActiveExperiments(
+export function loadLocalActiveExperimentsWithDiagnostics(
   projectDir: string,
   nowMs = Date.now(),
-): ActiveExperimentScope[] {
+): {
+  experiments: ActiveExperimentScope[]
+  parseErrors: ExperimentLedgerParseError[]
+} {
   const dir = resolve(projectDir)
   const out: ActiveExperimentScope[] = []
+  const parseErrors: ExperimentLedgerParseError[] = []
   const seen = new Set<string>()
 
   const pushIfActive = (raw: unknown) => {
@@ -167,14 +217,29 @@ export function loadLocalActiveExperiments(
     if (!existsSync(abs)) continue
     try {
       const parsed = JSON.parse(readFileSync(abs, 'utf8')) as unknown
-      const list = Array.isArray(parsed)
-        ? parsed
-        : parsed && typeof parsed === 'object' && Array.isArray((parsed as { experiments?: unknown[] }).experiments)
-          ? (parsed as { experiments: unknown[] }).experiments
-          : []
-      for (const item of list) pushIfActive(item)
-    } catch {
-      // ignore malformed experiments json
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) pushIfActive(item)
+      } else if (parsed && typeof parsed === 'object') {
+        const expField = (parsed as { experiments?: unknown }).experiments
+        if (expField !== undefined && !Array.isArray(expField)) {
+          parseErrors.push({
+            file: rel,
+            message: `Invalid experiments field in ${rel}: expected an array.`,
+          })
+          continue
+        }
+        for (const item of (expField ?? []) as unknown[]) pushIfActive(item)
+      } else {
+        parseErrors.push({
+          file: rel,
+          message: `Invalid JSON root in ${rel}: expected an object or array.`,
+        })
+      }
+    } catch (err) {
+      parseErrors.push({
+        file: rel,
+        message: err instanceof Error ? err.message : String(err),
+      })
     }
   }
 
@@ -193,7 +258,14 @@ export function loadLocalActiveExperiments(
     }
   }
 
-  return out
+  return { experiments: out, parseErrors }
+}
+
+export function loadLocalActiveExperiments(
+  projectDir: string,
+  nowMs = Date.now(),
+): ActiveExperimentScope[] {
+  return loadLocalActiveExperimentsWithDiagnostics(projectDir, nowMs).experiments
 }
 
 export function collectGitChangedFilesForScopeGuard(projectDir: string): string[] {
@@ -237,9 +309,49 @@ export function evaluateActiveExperimentScopeGuard(
     nowMs?: number
   } = {},
 ): ActiveExperimentScopeGuardResult {
-  const experiments = opts.activeExperiments
-    ? [...opts.activeExperiments]
-    : loadLocalActiveExperiments(projectDir, opts.nowMs)
+  let experiments: ActiveExperimentScope[]
+  let parseErrors: ExperimentLedgerParseError[] = []
+  if (opts.activeExperiments) {
+    experiments = [...opts.activeExperiments]
+  } else {
+    const loaded = loadLocalActiveExperimentsWithDiagnostics(projectDir, opts.nowMs)
+    experiments = loaded.experiments
+    parseErrors = loaded.parseErrors
+  }
+
+  if (parseErrors.length > 0) {
+    const changedFiles = opts.changedFiles
+      ? [...opts.changedFiles]
+      : collectGitChangedFilesForScopeGuard(projectDir)
+    const errSummary = parseErrors.map((e) => `${e.file}: ${e.message}`).join('; ')
+    if (opts.override) {
+      return {
+        id: 'deploy.active_experiment_scope_guard',
+        passed: true,
+        scope_safe: false,
+        overridden: true,
+        active_experiments_count: experiments.length,
+        changed_files: changedFiles,
+        conflicts: [],
+        parse_errors: parseErrors,
+        code: 'EXPERIMENT_LEDGER_CORRUPT',
+        message: `Warning (--override-experiment-guard): corrupt experiment ledger file(s) ignored: ${errSummary}.`,
+      }
+    }
+    return {
+      id: 'deploy.active_experiment_scope_guard',
+      passed: false,
+      scope_safe: false,
+      overridden: false,
+      active_experiments_count: experiments.length,
+      changed_files: changedFiles,
+      conflicts: [],
+      parse_errors: parseErrors,
+      code: 'EXPERIMENT_LEDGER_CORRUPT',
+      message: `Deploy blocked (fail-closed): corrupt experiment ledger file(s) detected: ${errSummary}.`,
+      hint: 'Repair the corrupt JSON in .aisaas/state/growth-ledger.json (or legacy experiments JSON) or pass --override-experiment-guard to intentionally override.',
+    }
+  }
 
   if (experiments.length === 0) {
     return {

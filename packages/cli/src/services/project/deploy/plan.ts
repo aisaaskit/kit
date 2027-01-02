@@ -20,6 +20,7 @@ import { DEPLOY_PLAN_SPEC } from './specs.js'
 import { evaluateActiveExperimentScopeGuard } from './experiment-guard.js'
 import {
   formatDirtyFilesHint,
+  formatTopologyValidationError,
   getGitLineage,
   readJsonFileSafe,
   resolveProfileDeployTopology,
@@ -315,18 +316,36 @@ export function handleDeployPlan(ctx: CommandContext): CommandResult {
   const dir = resolve(ctx.cwd, getStringFlag(ctx.flags, 'dir') ?? '.')
   const explicitConfigOverride = getStringFlag(ctx.flags, 'config')
   const topology = resolveProfileDeployTopology(dir)
-  if (!explicitConfigOverride && topology.missing_configs.length > 0) {
-    return gateFailedResult(
-      DEPLOY_PLAN_SPEC.id,
-      {
-        env,
-        deploy_topology: topology.workers,
-        missing_configs: topology.missing_configs,
-      },
-      `project deploy plan blocked: .aisaas/profile.yaml declares missing wrangler_config path(s): ${topology.missing_configs.join(', ')}.`,
-      'DEPLOY_TOPOLOGY_CONFIG_MISSING',
-      'Fix the wrangler_config paths in .aisaas/profile.yaml or pass --config <path> explicitly.',
-    )
+  if (!explicitConfigOverride) {
+    const topologyValidationError = formatTopologyValidationError(topology)
+    if (topologyValidationError) {
+      return gateFailedResult(
+        DEPLOY_PLAN_SPEC.id,
+        {
+          env,
+          deploy_topology: topology.workers,
+          cycles: topology.cycles,
+          duplicate_names: topology.duplicate_names,
+          unknown_dependencies: topology.unknown_dependencies,
+        },
+        `project deploy plan blocked: invalid deploy topology in .aisaas/profile.yaml (${topologyValidationError}).`,
+        'DEPLOY_TOPOLOGY_INVALID',
+        'Fix duplicate worker names, unknown depends_on targets, or dependency cycles in .aisaas/profile.yaml.',
+      )
+    }
+    if (topology.missing_configs.length > 0) {
+      return gateFailedResult(
+        DEPLOY_PLAN_SPEC.id,
+        {
+          env,
+          deploy_topology: topology.workers,
+          missing_configs: topology.missing_configs,
+        },
+        `project deploy plan blocked: .aisaas/profile.yaml declares missing wrangler_config path(s): ${topology.missing_configs.join(', ')}.`,
+        'DEPLOY_TOPOLOGY_CONFIG_MISSING',
+        'Fix the wrangler_config paths in .aisaas/profile.yaml or pass --config <path> explicitly.',
+      )
+    }
   }
   const configOverride = explicitConfigOverride ?? topology.default_wrangler_config ?? undefined
   const resolvedTopologyWorkers =
@@ -394,7 +413,7 @@ export function handleDeployPlan(ctx: CommandContext): CommandResult {
         experiment_scope_guard: experimentGuard,
       },
       experimentGuard.message,
-      'ACTIVE_EXPERIMENT_SCOPE_CONFLICT',
+      experimentGuard.code ?? 'ACTIVE_EXPERIMENT_SCOPE_CONFLICT',
       experimentGuard.hint,
     )
   }

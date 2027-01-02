@@ -1,6 +1,9 @@
 // Deterministic Three-State Content QA Gate (`pass` | `needs_media` | `fail`)
 // Enforces factual consistency, link hygiene, and media readiness across distribution stages.
 
+import { CliExecutionError } from '../../core/envelope.js'
+import { fetchSafePublicUrl } from '../discover/shared.js'
+
 export type ContentQaVerdict = 'pass' | 'needs_media' | 'fail'
 export type ContentQaGateStatus = 'pass' | 'needs_media' | 'fail'
 export type ContentReviewStage = 'pre_media' | 'pre_publish'
@@ -534,15 +537,20 @@ export function extractOwnSiteLinksForQa(input: {
   }
 
   const parsed = parseMarkdownTitleAndBody(input.body ?? '')
+  // Strip fenced and inline code blocks before extracting live links so code examples are not probed
+  const bodyWithoutCode = parsed.body
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/~~~[\s\S]*?~~~/g, ' ')
+    .replace(/`[^`\n]*`/g, ' ')
   const rawUrls = [
     ...(input.trackedUrl ? [input.trackedUrl] : []),
-    ...(parsed.body.match(/https?:\/\/[^\s)>\]]+/gi) ?? []),
+    ...(bodyWithoutCode.match(/https?:\/\/[^\s)><\]"'`]+/gi) ?? []),
   ]
 
   const links: string[] = []
   const seen = new Set<string>()
   for (const raw of rawUrls) {
-    const cleaned = raw.replace(/[.,;:!?]+$/, '')
+    const cleaned = raw.replace(/[.,;:!?'"`]+$/, '')
     try {
       const u = new URL(cleaned)
       if (u.protocol !== 'http:' && u.protocol !== 'https:') continue
@@ -559,15 +567,26 @@ export function extractOwnSiteLinksForQa(input: {
   return { ownHosts: Array.from(ownHostSet), links }
 }
 
+const DEFAULT_OWN_SITE_LINK_CHECK_LIMIT = 20
+const DEFAULT_OWN_SITE_LINK_CONCURRENCY = 4
+
 export async function verifyOwnSiteLinksLive(
   links: readonly string[],
-  opts: { fetchImpl?: typeof fetch; timeoutMs?: number } = {},
+  opts: {
+    fetchImpl?: typeof fetch
+    timeoutMs?: number
+    maxLinks?: number
+    concurrency?: number
+  } = {},
 ): Promise<OwnSiteLinkCheckItem[]> {
   const fetchFn = opts.fetchImpl ?? globalThis.fetch
   const timeoutMs = opts.timeoutMs ?? 10_000
-  const results: OwnSiteLinkCheckItem[] = []
+  const maxLinks = Math.max(1, Math.floor(opts.maxLinks ?? DEFAULT_OWN_SITE_LINK_CHECK_LIMIT))
+  const concurrency = Math.max(1, Math.floor(opts.concurrency ?? DEFAULT_OWN_SITE_LINK_CONCURRENCY))
+  const boundedLinks = links.slice(0, maxLinks)
+  const results = new Array<OwnSiteLinkCheckItem>(boundedLinks.length)
 
-  for (const url of links) {
+  const checkSingle = async (url: string): Promise<OwnSiteLinkCheckItem> => {
     const headers = {
       'X-AISaaS-QA': '1',
       'User-Agent': 'aisaaskit-publish-qa/1.0',
@@ -576,49 +595,66 @@ export async function verifyOwnSiteLinksLive(
     let headOk = false
     let lastError: string | undefined
     try {
-      const headRes = await fetchFn(url, {
-        method: 'HEAD',
-        redirect: 'follow',
-        headers,
-        signal: AbortSignal.timeout(timeoutMs),
-      })
+      const headRes = await fetchSafePublicUrl(
+        url,
+        { method: 'HEAD', headers },
+        timeoutMs,
+        fetchFn,
+      )
       headStatus = headRes.status
       headOk = headRes.status === 200
+      await headRes.body?.cancel().catch(() => {})
     } catch (err) {
+      if (err instanceof CliExecutionError && err.code === 'UNSAFE_PUBLIC_URL') {
+        return { url, method: 'HEAD', status: 0, ok: false, error: err.reason }
+      }
       lastError = err instanceof Error ? err.message : String(err)
     }
 
     if (headOk) {
-      results.push({ url, method: 'HEAD', status: headStatus, ok: true })
-      continue
+      return { url, method: 'HEAD', status: headStatus, ok: true }
     }
 
     // Fallback to GET when HEAD fails or returns non-200 (e.g. 405 Method Not Allowed or edge redirect/404)
     try {
-      const getRes = await fetchFn(url, {
-        method: 'GET',
-        redirect: 'follow',
-        headers,
-        signal: AbortSignal.timeout(timeoutMs),
-      })
-      const ok = getRes.status === 200
-      results.push({
+      const getRes = await fetchSafePublicUrl(
+        url,
+        { method: 'GET', headers },
+        timeoutMs,
+        fetchFn,
+      )
+      const status = getRes.status
+      await getRes.body?.cancel().catch(() => {})
+      const ok = status === 200
+      return {
         url,
         method: 'GET',
-        status: getRes.status,
+        status,
         ok,
-        ...(!ok ? { error: `HTTP ${getRes.status}` } : {}),
-      })
+        ...(!ok ? { error: `HTTP ${status}` } : {}),
+      }
     } catch (err) {
-      results.push({
+      return {
         url,
         method: 'GET',
         status: 0,
         ok: false,
-        error: err instanceof Error ? err.message : lastError ?? String(err),
-      })
+        error: err instanceof CliExecutionError ? err.reason : err instanceof Error ? err.message : lastError ?? String(err),
+      }
     }
   }
+
+  let cursor = 0
+  const workerCount = Math.min(concurrency, boundedLinks.length)
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (cursor < boundedLinks.length) {
+        const idx = cursor
+        cursor += 1
+        results[idx] = await checkSingle(boundedLinks[idx]!)
+      }
+    }),
+  )
 
   return results
 }

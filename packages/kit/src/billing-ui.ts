@@ -1677,6 +1677,23 @@ function toNonNegInt(val: unknown): number | null {
   return Math.max(0, Math.floor(val))
 }
 
+function isCreditsPackSlug(slug: string): boolean {
+  if (!slug) return false
+  return (
+    slug === 'credits_pack' ||
+    slug === 'credit_pack' ||
+    slug === 'credits-pack' ||
+    slug === 'topup' ||
+    slug === 'top_up' ||
+    /(?:^|[_-])(?:credits?(?:[_-]?pack)?|top[_-]?up)(?:$|[_-])/.test(slug)
+  )
+}
+
+function isLifetimePlanSlug(slug: string): boolean {
+  if (!slug) return false
+  return slug === 'lifetime' || /(?:^|[_-])lifetime(?:$|[_-])/.test(slug)
+}
+
 function isCreditsPackPlan(plan: PlanInfo): boolean {
   const id = (plan.id ?? '').trim().toLowerCase()
   if (!id) return false
@@ -1826,7 +1843,7 @@ export function resolveClientEntitlementState(
   const sub = src?.subscription && typeof src.subscription === 'object' ? src.subscription : null
 
   const rawSubStatus = typeof sub?.status === 'string' ? sub.status.trim().toLowerCase() : ''
-  const rawCandidatePlan = [
+  const accountLevelPlans = [
     src?.effective_plan,
     src?.effectivePlan,
     acct?.effective_plan,
@@ -1835,14 +1852,18 @@ export function resolveClientEntitlementState(
     src?.activePlan,
     acct?.active_plan,
     acct?.activePlan,
-    sub?.plan_id,
-    sub?.planId,
-    sub?.plan,
     src?.plan,
     acct?.plan,
   ]
     .map((v) => (typeof v === 'string' ? v.trim().toLowerCase() : ''))
-    .find((v) => v.length > 0 && !CLIENT_FREE_PLAN_SLUGS.has(v))
+    .filter((v) => v.length > 0 && !CLIENT_FREE_PLAN_SLUGS.has(v) && !isCreditsPackSlug(v))
+
+  const subPlan = [sub?.plan_id, sub?.planId, sub?.plan]
+    .map((v) => (typeof v === 'string' ? v.trim().toLowerCase() : ''))
+    .find((v) => v.length > 0 && !CLIENT_FREE_PLAN_SLUGS.has(v) && !isCreditsPackSlug(v))
+
+  const rawCandidatePlan = accountLevelPlans[0] ?? subPlan
+  const lifetimePlan = accountLevelPlans.find((v) => isLifetimePlanSlug(v)) ?? null
 
   const proFlag =
     src?.pro === true ||
@@ -1856,6 +1877,10 @@ export function resolveClientEntitlementState(
   if (rawSubStatus) {
     if (CLIENT_ACTIVE_SUB_STATUSES.has(rawSubStatus)) {
       effectivePlan = rawCandidatePlan || (proFlag ? 'pro' : 'free')
+    } else if (lifetimePlan) {
+      effectivePlan = lifetimePlan
+    } else if (proFlag) {
+      effectivePlan = rawCandidatePlan || 'pro'
     } else {
       effectivePlan = 'free'
     }
@@ -1881,10 +1906,13 @@ export function resolveClientEntitlementState(
         ? bucketed.paidAvailable > 0
         : false
 
-  // Strictly require `hasNetPaidCredits && available > 0` for credits-based free-quota bypass
-  // so free welcome bonus credits can NEVER bypass free quota caps.
-  const canBypassFreeQuota =
-    isPaidSubscriber || hasActivePass || (hasNetPaidCredits && bucketed.available > 0)
+  // Strictly require paid credits (> 0 paidAvailable when bucketed) so free welcome bonus credits
+  // can NEVER bypass free quota caps.
+  const hasPaidCreditsBypass = hasBucketBreakdown
+    ? hasNetPaidCredits && bucketed.paidAvailable > 0
+    : hasNetPaidCredits && bucketed.available > 0
+
+  const canBypassFreeQuota = isPaidSubscriber || hasActivePass || hasPaidCreditsBypass
 
   const plans = (src?.available_plans ?? src?.availablePlans ?? null) as ReadonlyArray<PlanInfo> | null
   const configuredPlans = Array.isArray(plans)

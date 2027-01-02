@@ -499,11 +499,139 @@ export function auditJourneySchemaAlignment(projectDir: string): JourneySchemaAl
 }
 
 const SERVER_ALLOWLIST_DECL_RE =
-  /\b(?:ALLOWED_EVENTS|ALLOWED_CLIENT_EVENTS|VALID_EVENTS)\b(?:\s*:\s*[^=]+)?\s*=\s*(?:new\s+Set\s*(?:<[^>]*>)?\s*\(\s*\[([\s\S]*?)\]\s*\)|Object\.freeze\s*\(\s*\[([\s\S]*?)\]\s*\)|\[([\s\S]*?)\])/g
+  /\b(?:ALLOWED_EVENTS|ALLOWED_CLIENT_EVENTS|VALID_EVENTS)\b(?:\s*:\s*[^=]+)?\s*=\s*(?:new\s+Set\s*(?:<[^>]*>)?\s*\(\s*(?:\[([\s\S]*?)\](?:\s+as\s+const)?|([A-Za-z_$][A-Za-z0-9_$]*))\s*,?\s*\)|Object\.freeze\s*\(\s*\[([\s\S]*?)\](?:\s+as\s+const)?\s*,?\s*\)|\[([\s\S]*?)\](?:\s+as\s+const)?)/g
 
 const CANONICAL_EVENT_PAIR_HINTS: Readonly<Record<string, string>> = {
   engaged_view: 'page_engaged',
   page_engaged: 'engaged_view',
+}
+
+function resolveRelativeImportSource(fromFileAbs: string, specifier: string): string | null {
+  if (!specifier.startsWith('./') && !specifier.startsWith('../')) return null
+  const baseDir = dirname(fromFileAbs)
+  const strippedExt = specifier.replace(/\.[cm]?[jt]sx?$/i, '')
+  const candidates = [
+    resolve(baseDir, specifier),
+    resolve(baseDir, `${strippedExt}.ts`),
+    resolve(baseDir, `${strippedExt}.tsx`),
+    resolve(baseDir, `${strippedExt}.js`),
+    resolve(baseDir, `${strippedExt}.mjs`),
+    resolve(baseDir, strippedExt, 'index.ts'),
+    resolve(baseDir, strippedExt, 'index.js'),
+  ]
+  for (const cand of candidates) {
+    try {
+      if (existsSync(cand) && statSync(cand).isFile()) {
+        return cand
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return null
+}
+
+function collectEventsFromAllowlistExpr(
+  innerExpr: string,
+  directIdent: string | undefined,
+  fileStripped: string,
+  fileAbs: string,
+  out: Set<string>,
+  visited: Set<string>,
+  depth = 0,
+): boolean {
+  let matched = false
+  if (innerExpr) {
+    for (const lit of innerExpr.matchAll(/['"`]([a-zA-Z0-9_.:-]+)['"`]/g)) {
+      const name = lit[1]?.trim()
+      if (name) {
+        out.add(name)
+        matched = true
+      }
+    }
+  }
+
+  if (depth >= 3) return matched
+
+  const referencedIdents = new Set<string>()
+  if (directIdent) referencedIdents.add(directIdent)
+  if (innerExpr) {
+    for (const spread of innerExpr.matchAll(/\.\.\.\s*([A-Za-z_$][A-Za-z0-9_$]*)/g)) {
+      if (spread[1]) referencedIdents.add(spread[1])
+    }
+  }
+
+  for (const ident of referencedIdents) {
+    const visitKey = `${fileAbs}:${ident}`
+    if (visited.has(visitKey)) continue
+    visited.add(visitKey)
+
+    const declRe = new RegExp(
+      `\\b(?:const|let|var)\\s+${ident}\\b(?:\\s*:\\s*[^=]+)?\\s*=\\s*(?:new\\s+Set\\s*(?:<[^>]*>)?\\s*\\(\\s*(?:\\[([\\s\\S]*?)\\](?:\\s+as\\s+const)?|([A-Za-z_$][A-Za-z0-9_$]*))\\s*,?\\s*\\)|Object\\.freeze\\s*\\(\\s*\\[([\\s\\S]*?)\\](?:\\s+as\\s+const)?\\s*,?\\s*\\)|\\[([\\s\\S]*?)\\](?:\\s+as\\s+const)?)`,
+      'g',
+    )
+    let foundLocal = false
+    let dm: RegExpExecArray | null
+    while ((dm = declRe.exec(fileStripped)) !== null) {
+      foundLocal = true
+      const subInner = dm[1] ?? dm[3] ?? dm[4] ?? ''
+      const subIdent = dm[2]
+      if (
+        collectEventsFromAllowlistExpr(
+          subInner,
+          subIdent,
+          fileStripped,
+          fileAbs,
+          out,
+          visited,
+          depth + 1,
+        )
+      ) {
+        matched = true
+      }
+    }
+
+    if (!foundLocal) {
+      const importRe = new RegExp(
+        `import\\s+\\{[^}]*\\b(?:[A-Za-z_$][A-Za-z0-9_$]*\\s+as\\s+)?${ident}\\b[^}]*\\}\\s+from\\s+['"]([^'"]+)['"]`,
+      )
+      const im = importRe.exec(fileStripped)
+      if (im?.[1]) {
+        const importedAbs = resolveRelativeImportSource(fileAbs, im[1])
+        if (importedAbs) {
+          try {
+            const importedStripped = stripJsCommentsPreservingLines(readFileSync(importedAbs, 'utf8'))
+            const impDeclRe = new RegExp(
+              `\\b(?:const|let|var)\\s+${ident}\\b(?:\\s*:\\s*[^=]+)?\\s*=\\s*(?:new\\s+Set\\s*(?:<[^>]*>)?\\s*\\(\\s*(?:\\[([\\s\\S]*?)\\](?:\\s+as\\s+const)?|([A-Za-z_$][A-Za-z0-9_$]*))\\s*,?\\s*\\)|Object\\.freeze\\s*\\(\\s*\\[([\\s\\S]*?)\\](?:\\s+as\\s+const)?\\s*,?\\s*\\)|\\[([\\s\\S]*?)\\](?:\\s+as\\s+const)?)`,
+              'g',
+            )
+            let idm: RegExpExecArray | null
+            while ((idm = impDeclRe.exec(importedStripped)) !== null) {
+              const subInner = idm[1] ?? idm[3] ?? idm[4] ?? ''
+              const subIdent = idm[2]
+              if (
+                collectEventsFromAllowlistExpr(
+                  subInner,
+                  subIdent,
+                  importedStripped,
+                  importedAbs,
+                  out,
+                  visited,
+                  depth + 1,
+                )
+              ) {
+                matched = true
+              }
+            }
+          } catch {
+            // ignore unreadable imported file
+          }
+        }
+      }
+    }
+  }
+
+  return matched
 }
 
 function extractServerEventAllowlists(projectDir: string): {
@@ -527,6 +655,9 @@ function extractServerEventAllowlists(projectDir: string): {
     for (const entry of entries) {
       if (skipDirs.has(entry)) continue
       const abs = join(cur, entry)
+      const rel = relative(dir, abs).split('\\').join('/')
+      // Exclude frontend static assets under `worker/public/` from server allowlist scanning
+      if (/^worker\/public(?:\/|$)/i.test(rel)) continue
       let st
       try {
         st = statSync(abs)
@@ -542,18 +673,25 @@ function extractServerEventAllowlists(projectDir: string): {
           SERVER_ALLOWLIST_DECL_RE.lastIndex = 0
           let m: RegExpExecArray | null
           let matchedInFile = false
+          const visited = new Set<string>()
           while ((m = SERVER_ALLOWLIST_DECL_RE.exec(stripped)) !== null) {
-            const inner = m[1] ?? m[2] ?? m[3] ?? ''
-            for (const lit of inner.matchAll(/['"`]([a-zA-Z0-9_.:-]+)['"`]/g)) {
-              const name = lit[1]?.trim()
-              if (name) {
-                allowedEvents.add(name)
-                matchedInFile = true
-              }
+            const inner = m[1] ?? m[3] ?? m[4] ?? ''
+            const directIdent = m[2]
+            if (
+              collectEventsFromAllowlistExpr(
+                inner,
+                directIdent,
+                stripped,
+                abs,
+                allowedEvents,
+                visited,
+              )
+            ) {
+              matchedInFile = true
             }
           }
           if (matchedInFile) {
-            allowlistFiles.push(relative(dir, abs).split('\\').join('/'))
+            allowlistFiles.push(rel)
           }
         } catch {
           // ignore unreadable server file
@@ -677,7 +815,7 @@ export function auditTrackingEventParity(projectDir: string): TrackingEventParit
   for (const absFile of sourceFiles) {
     if (resolvedTracking && absFile === resolvedTracking.absolute) continue
     const relFile = relative(dir, absFile).split('\\').join('/')
-    const isServerFile = /^(?:server|worker|functions)\//i.test(relFile)
+    const isServerFile = /^(?:server|worker\/(?!public\/)|functions|src\/(?:server|worker|api))\//i.test(relFile)
     const raw = readFileSync(absFile, 'utf8')
     const isCode = /\.(?:[cm]?[jt]sx?)$/.test(absFile)
     const content = isCode ? stripJsCommentsPreservingLines(raw) : raw

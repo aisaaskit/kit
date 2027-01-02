@@ -281,7 +281,13 @@ export function assertSafePublicHttpUrl(rawUrl: string): URL {
 
 const NATIVE_FETCH: FetchLike = globalThis.fetch
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
-const SENSITIVE_REDIRECT_HEADERS = ['authorization', 'proxy-authorization', 'cookie', 'x-api-key'] as const
+const SENSITIVE_REDIRECT_HEADERS = [
+  'authorization',
+  'proxy-authorization',
+  'cookie',
+  'x-api-key',
+  'x-aisaas-qa',
+] as const
 
 function isTransparentProxyFakeIpv4(ip: string): boolean {
   const parts = ip.split('.')

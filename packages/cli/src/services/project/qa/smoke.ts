@@ -12,6 +12,7 @@ import {
 } from '../../../core/envelope.js'
 import type { CommandContext } from '../../../core/registry.js'
 import { getLinkedApp } from '../../../core/app-links.js'
+import { fetchSafePublicUrl } from '../../discover/shared.js'
 import {
   auditHtmlDocument,
   auditProjectSeoGeo,
@@ -798,19 +799,140 @@ export async function checkMachineAndVerificationEndpoints(
   }
 }
 
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]'])
+const SAFE_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
+
+async function fetchSameOriginOrSafePublicUrl(
+  rawUrl: string,
+  baseOrigin: string,
+  init: RequestInit,
+  fetchFn: typeof fetch,
+  timeoutMs = 10_000,
+): Promise<Response> {
+  const parsedOrigin = new URL(baseOrigin).origin
+  const parsedTarget = new URL(rawUrl, `${parsedOrigin}/`)
+  const isSameOrigin = parsedTarget.origin === parsedOrigin
+  const isLoopbackOrigin = LOOPBACK_HOSTS.has(new URL(parsedOrigin).hostname.toLowerCase())
+
+  const buildHeaders = (includeQa: boolean): Headers => {
+    const h = new Headers(init.headers)
+    if (!includeQa) {
+      h.delete('x-aisaas-qa')
+    }
+    return h
+  }
+
+  if (isSameOrigin && isLoopbackOrigin) {
+    let currentUrl = parsedTarget
+    let currentHeaders = buildHeaders(true)
+    const deadline = Date.now() + timeoutMs
+    for (let hop = 0; hop <= 3; hop += 1) {
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) {
+        throw new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+      }
+      const res = await fetchFn(currentUrl.toString(), {
+        ...init,
+        headers: currentHeaders,
+        redirect: 'manual',
+        signal: AbortSignal.timeout(remaining),
+      })
+      if (!SAFE_REDIRECT_STATUSES.has(res.status)) {
+        return res
+      }
+      const location = res.headers.get('location')
+      if (!location) return res
+      await res.body?.cancel().catch(() => {})
+      if (hop >= 3) {
+        throw new Error(`Too many redirects fetching ${rawUrl}`)
+      }
+      const nextUrl = new URL(location, currentUrl)
+      if (nextUrl.origin !== parsedOrigin) {
+        return fetchSafePublicUrl(
+          nextUrl.toString(),
+          { ...init, headers: buildHeaders(false) },
+          Math.max(1, deadline - Date.now()),
+          fetchFn,
+          Math.max(0, 3 - hop - 1),
+        )
+      }
+      currentUrl = nextUrl
+      currentHeaders = buildHeaders(true)
+    }
+  }
+
+  return fetchSafePublicUrl(
+    parsedTarget.toString(),
+    { ...init, headers: buildHeaders(isSameOrigin) },
+    timeoutMs,
+    fetchFn,
+  )
+}
+
+export async function collectSampleSitemapCandidates(
+  sitemapXml: string,
+  origin: string,
+  primaryPathname: string,
+  opts: { cwd?: string; fetchImpl?: typeof fetch; maxDiscovered?: number } = {},
+): Promise<Array<{ url: string; path: string; depth: number }>> {
+  const parsedRoot = parseSitemapXml(sitemapXml, origin)
+  let paths: string[] = parsedRoot.paths
+  if (parsedRoot.isIndex) {
+    const baseFetch = opts.fetchImpl ?? globalThis.fetch
+    const safeFetch: typeof fetch = (input, init) =>
+      fetchSameOriginOrSafePublicUrl(String(input), origin, init ?? {}, baseFetch, 15_000)
+    try {
+      const discovered = await discoverSitemapPaths(
+        true,
+        origin,
+        opts.cwd ?? process.cwd(),
+        opts.maxDiscovered ?? 500,
+        safeFetch,
+      )
+      paths = discovered.paths
+    } catch {
+      paths = []
+    }
+  }
+
+  const normalizedPrimary = normalizeRoutePath(primaryPathname)
+  const seenPaths = new Set<string>([normalizedPrimary])
+  const candidates: Array<{ url: string; path: string; depth: number }> = []
+  for (const rawPath of paths) {
+    const normPath = normalizeRoutePath(rawPath)
+    if (seenPaths.has(normPath)) continue
+    seenPaths.add(normPath)
+    const depth = normPath.split('/').filter(Boolean).length
+    candidates.push({
+      url: new URL(normPath, `${origin}/`).toString(),
+      path: normPath,
+      depth,
+    })
+  }
+  candidates.sort((a, b) => b.depth - a.depth || a.path.localeCompare(b.path))
+  return candidates
+}
+
 export async function auditReportsIndexVideoLinkage(
   origin: string,
   fetchFn: typeof fetch = globalThis.fetch,
 ): Promise<SeoCheckResult | null> {
   const qaHeaders = { 'X-AISaaS-QA': '1', 'User-Agent': 'aisaaskit-qa-video-linkage/1.0' }
-  const indexUrl = new URL('/reports/index.json', `${origin.replace(/\/+$/, '')}/`).toString()
+  const normalizedOrigin = origin.replace(/\/+$/, '')
+  const indexUrl = new URL('/reports/index.json', `${normalizedOrigin}/`).toString()
   let parsed: unknown
   try {
-    const res = await fetchFn(indexUrl, {
-      headers: qaHeaders,
-      signal: AbortSignal.timeout(8_000),
-    })
-    if (!res.ok) return null
+    const res = await fetchSameOriginOrSafePublicUrl(
+      indexUrl,
+      normalizedOrigin,
+      { headers: qaHeaders },
+      fetchFn,
+      8_000,
+    )
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {})
+      return null
+    }
     const ct = (res.headers.get('content-type') ?? '').toLowerCase()
     const raw = await res.text()
     if (!ct.includes('json') && !raw.trim().startsWith('[') && !raw.trim().startsWith('{')) {
@@ -871,18 +993,28 @@ export async function auditReportsIndexVideoLinkage(
 
     let videoStatus = 0
     if (errors.length === 0) {
+      let vRes: Response | null = null
       try {
-        const vRes = await fetchFn(resolvedVideoUrl, {
-          method: 'GET',
-          headers: { ...qaHeaders, Range: 'bytes=0-1023' },
-          redirect: 'follow',
-          signal: AbortSignal.timeout(10_000),
-        })
+        vRes = await fetchSameOriginOrSafePublicUrl(
+          resolvedVideoUrl,
+          normalizedOrigin,
+          {
+            method: 'GET',
+            headers: { ...qaHeaders, Range: 'bytes=0-1023' },
+          },
+          fetchFn,
+          10_000,
+        )
         videoStatus = vRes.status
-      } catch {
+      } catch (err) {
         videoStatus = 0
+        if (err instanceof CliExecutionError && err.code === 'UNSAFE_PUBLIC_URL') {
+          errors.push(`video_url ${resolvedVideoUrl} blocked by SSRF guard: ${err.reason}`)
+        }
+      } finally {
+        await vRes?.body?.cancel().catch(() => {})
       }
-      if (videoStatus !== 200 && videoStatus !== 206) {
+      if (errors.length === 0 && videoStatus !== 200 && videoStatus !== 206) {
         errors.push(`video_url ${resolvedVideoUrl} returned HTTP ${videoStatus} (expected 200 or 206 Range)`)
       }
     }
@@ -890,26 +1022,40 @@ export async function auditReportsIndexVideoLinkage(
     let canonicalStatus: number | null = null
     let hasVideoJsonLd: boolean | null = null
     if (entry.canonical_url) {
+      let cRes: Response | null = null
       try {
-        const resolvedCanon = new URL(entry.canonical_url, `${origin.replace(/\/+$/, '')}/`).toString()
-        const cRes = await fetchFn(resolvedCanon, {
-          method: 'GET',
-          headers: qaHeaders,
-          redirect: 'follow',
-          signal: AbortSignal.timeout(10_000),
-        })
+        const resolvedCanon = new URL(entry.canonical_url, `${normalizedOrigin}/`).toString()
+        cRes = await fetchSameOriginOrSafePublicUrl(
+          resolvedCanon,
+          normalizedOrigin,
+          {
+            method: 'GET',
+            headers: qaHeaders,
+          },
+          fetchFn,
+          10_000,
+        )
         canonicalStatus = cRes.status
-        const html = await cRes.text()
-        hasVideoJsonLd = cRes.ok && hasVideoObjectJsonLd(html)
         if (!cRes.ok) {
+          await cRes.body?.cancel().catch(() => {})
+          hasVideoJsonLd = false
           errors.push(`canonical_url ${resolvedCanon} returned HTTP ${cRes.status}`)
-        } else if (!hasVideoJsonLd) {
-          errors.push(`canonical_url ${resolvedCanon} is missing VideoObject JSON-LD`)
+        } else {
+          const html = await cRes.text()
+          hasVideoJsonLd = hasVideoObjectJsonLd(html)
+          if (!hasVideoJsonLd) {
+            errors.push(`canonical_url ${resolvedCanon} is missing VideoObject JSON-LD`)
+          }
         }
-      } catch {
+      } catch (err) {
+        await cRes?.body?.cancel().catch(() => {})
         canonicalStatus = 0
         hasVideoJsonLd = false
-        errors.push(`canonical_url ${entry.canonical_url} failed to fetch`)
+        errors.push(
+          err instanceof CliExecutionError && err.code === 'UNSAFE_PUBLIC_URL'
+            ? `canonical_url ${entry.canonical_url} blocked by SSRF guard: ${err.reason}`
+            : `canonical_url ${entry.canonical_url} failed to fetch`,
+        )
       }
     }
 
@@ -1706,28 +1852,14 @@ export async function handleQaSeo(ctx: CommandContext): Promise<CommandResult> {
         details: llmsFullInfo,
       })
 
-      // 2. Sample secondary/dynamic routes from /sitemap.xml
+      // 2. Sample secondary/dynamic routes from /sitemap.xml (supports sitemapindex, CDATA, &amp;, filters non-HTML)
       const primaryPathname = normalizeRoutePath(parsedUrl.pathname)
-      const sitemapLocs = Array.from((sitemapRes.text ?? '').matchAll(/<loc>\s*([^<\s]+)\s*<\/loc>/gi))
-        .map((m) => m[1]!.trim())
-        .filter(Boolean)
-      const candidateUrls: Array<{ url: string; path: string; depth: number }> = []
-      const seenPaths = new Set<string>([primaryPathname])
-      for (const loc of sitemapLocs) {
-        try {
-          const u = new URL(loc, `${origin}/`)
-          if (u.origin !== origin) continue
-          const normPath = normalizeRoutePath(u.pathname)
-          if (seenPaths.has(normPath)) continue
-          seenPaths.add(normPath)
-          const depth = normPath.split('/').filter(Boolean).length
-          candidateUrls.push({ url: u.toString(), path: normPath, depth })
-        } catch {
-          // ignore malformed loc
-        }
-      }
-      // Prioritize deeper secondary/dynamic routes first when sampling
-      candidateUrls.sort((a, b) => b.depth - a.depth || a.path.localeCompare(b.path))
+      const candidateUrls = await collectSampleSitemapCandidates(
+        sitemapRes.text ?? '',
+        origin,
+        primaryPathname,
+        { cwd: projectDirCandidate },
+      )
       const selected = candidateUrls.slice(0, sampleSitemapLimit)
       const enforceSampleBing = requireBingVerification && !advisoryBingVerification
 

@@ -88,12 +88,8 @@ describe('SDK v0.8.6 primitives & P0/P2 fixes', () => {
       expect(truncateLikePattern('hello', 0)).toBe('')
     })
 
-    it('createSqlIdempotencyStore.releaseClaim uses dialect substring match without dynamic SQL LIKE', async () => {
-      for (const [dialect, expectedClause] of [
-        ['sqlite', 'instr(result_json, ?) > 0'],
-        ['postgres', 'strpos(result_json, ?) > 0'],
-        ['mysql', 'locate(?, result_json) > 0'],
-      ] as const) {
+    it('createSqlIdempotencyStore.releaseClaim uses D1-safe prefix filter without dynamic SQL LIKE', async () => {
+      for (const dialect of ['sqlite', 'postgres', 'mysql'] as const) {
         const calls: Array<{ sql: string; params: readonly unknown[] }> = []
         const mockSql: SqlDatabaseAdapter = {
           dialect,
@@ -112,7 +108,7 @@ describe('SDK v0.8.6 primitives & P0/P2 fixes', () => {
         const store = createSqlIdempotencyStore(mockSql)
         await store.releaseClaim!('scope:key1')
         expect(calls).toHaveLength(1)
-        expect(calls[0]!.sql).toContain(expectedClause)
+        expect(calls[0]!.sql).toContain('substr(result_json, 1, 31) = ?')
         expect(calls[0]!.sql).not.toMatch(/\bLIKE\s*\?/i)
         expect(calls[0]!.params).toEqual(['scope:key1', '__AISAAS_IDEMPOTENCY_PENDING__:'])
       }

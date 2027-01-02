@@ -105,7 +105,8 @@ export function isPrivateOrReservedIp(rawHost: string): boolean {
   ) {
     return true
   }
-  if (/^0[0-7]+\./.test(host) || /\.0[0-7]+/.test(host)) {
+  // Dotted-quad all-numeric IPv4 with leading-zero octal segment(s) (e.g. 012.0.0.1, 10.0.0.01)
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(host) && /(?:^|\.)0\d+/.test(host)) {
     return true
   }
 
@@ -779,7 +780,11 @@ export async function safeFetchBatch(
           subrequestLimitReached
         ) {
           itemStatus = 'subrequest_limit'
-        } else if (budgetExceeded || (batchController.signal.aborted && !options.signal?.aborted)) {
+        } else if (
+          budgetExceeded ||
+          (batchController.signal.aborted && !options.signal?.aborted) ||
+          Date.now() - startedAt >= totalBudgetMs
+        ) {
           budgetExceeded = true
           itemStatus = 'budget_exceeded'
         } else if (
@@ -855,7 +860,8 @@ export function serveRangeResponse(
     ...(options.cacheControl ? { 'cache-control': options.cacheControl } : {}),
   }
 
-  if (!rangeHeader) {
+  const parsed = parseByteRangeHeader(rangeHeader, total)
+  if (parsed.kind === 'full' || parsed.kind === 'unsupported') {
     return new Response(data.slice(), {
       status: 200,
       headers: {
@@ -864,47 +870,19 @@ export function serveRangeResponse(
       },
     })
   }
-
-  const match = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim())
-  if (!match || total === 0) {
+  if (parsed.kind === 'unsatisfiable') {
     return new Response(null, {
       status: 416,
       headers: { ...baseHeaders, 'content-range': `bytes */${total}` },
     })
   }
 
-  const [, startStr, endStr] = match
-  let start: number
-  let end: number
-
-  if (startStr === '' && endStr !== '') {
-    const suffix = Number.parseInt(endStr, 10)
-    if (Number.isNaN(suffix) || suffix <= 0) {
-      return new Response(null, {
-        status: 416,
-        headers: { ...baseHeaders, 'content-range': `bytes */${total}` },
-      })
-    }
-    start = Math.max(0, total - suffix)
-    end = total - 1
-  } else {
-    start = Number.parseInt(startStr, 10)
-    end = endStr === '' ? total - 1 : Number.parseInt(endStr, 10)
-    if (Number.isNaN(start) || Number.isNaN(end) || start < 0 || start >= total || end < start) {
-      return new Response(null, {
-        status: 416,
-        headers: { ...baseHeaders, 'content-range': `bytes */${total}` },
-      })
-    }
-    end = Math.min(end, total - 1)
-  }
-
-  const chunk = data.slice(start, end + 1)
+  const chunk = data.slice(parsed.start, parsed.end + 1)
   return new Response(chunk, {
     status: 206,
     headers: {
       ...baseHeaders,
-      'content-range': `bytes ${start}-${end}/${total}`,
+      'content-range': `bytes ${parsed.start}-${parsed.end}/${total}`,
       'content-length': String(chunk.byteLength),
     },
   })
@@ -947,22 +925,33 @@ export interface ServeRangedAssetOptions {
 
 type ParsedByteRange =
   | { kind: 'full' }
+  | { kind: 'unsupported' }
   | { kind: 'range'; start: number; end: number }
   | { kind: 'unsatisfiable' }
 
 function parseByteRangeHeader(rangeHeader: string | null, total: number): ParsedByteRange {
-  if (!rangeHeader || !rangeHeader.trim()) {
+  const trimmed = rangeHeader?.trim()
+  if (!trimmed) {
     return { kind: 'full' }
   }
-  if (total <= 0) {
-    return { kind: 'unsatisfiable' }
+  // RFC 9110 §14.2: ignore unrecognized range units (non-bytes) and serve 200 full representation
+  if (!/^bytes=/i.test(trimmed)) {
+    return { kind: 'unsupported' }
   }
-  const match = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim())
+  const spec = trimmed.slice(6).trim()
+  // Multi-range requests (e.g. `bytes=0-10, 20-30`) fall back to 200 full representation
+  if (!spec || spec.includes(',')) {
+    return { kind: 'unsupported' }
+  }
+  const match = /^(\d*)-(\d*)$/.exec(spec)
   if (!match) {
-    return { kind: 'unsatisfiable' }
+    return { kind: 'unsupported' }
   }
   const [, startStr, endStr] = match
   if (startStr === '' && endStr === '') {
+    return { kind: 'unsupported' }
+  }
+  if (total <= 0) {
     return { kind: 'unsatisfiable' }
   }
   if (startStr === '' && endStr !== '') {
@@ -1083,7 +1072,7 @@ export async function serveRangedAsset(
       })
     }
 
-    if (parsed.kind === 'full') {
+    if (parsed.kind === 'full' || parsed.kind === 'unsupported') {
       if (method === 'HEAD') {
         return new Response(null, {
           status: 200,
@@ -1118,34 +1107,28 @@ export async function serveRangedAsset(
     return new Response(body, { status: 206, headers: rangeHeaders })
   }
 
-  let bytes: Uint8Array
+  let total: number
   let detectedType: string | undefined
   let detectedCacheControl: string | undefined
   let detectedEtag: string | undefined
+  const isBlob = typeof Blob !== 'undefined' && bodyOrR2 instanceof Blob
 
   if (bodyOrR2 instanceof Uint8Array) {
-    bytes = bodyOrR2
+    total = bodyOrR2.byteLength
   } else if (bodyOrR2 instanceof ArrayBuffer) {
-    bytes = new Uint8Array(bodyOrR2)
-  } else if (typeof Blob !== 'undefined' && bodyOrR2 instanceof Blob) {
+    total = bodyOrR2.byteLength
+  } else if (isBlob) {
+    total = bodyOrR2.size
     detectedType = bodyOrR2.type || undefined
-    bytes = new Uint8Array(await bodyOrR2.arrayBuffer())
   } else if (isR2ObjectLike(bodyOrR2)) {
+    total = Math.max(0, Math.floor(bodyOrR2.size))
     detectedType = bodyOrR2.httpMetadata?.contentType
     detectedCacheControl = bodyOrR2.httpMetadata?.cacheControl
     detectedEtag = bodyOrR2.httpEtag ?? bodyOrR2.etag
-    if (typeof bodyOrR2.arrayBuffer === 'function') {
-      bytes = new Uint8Array(await bodyOrR2.arrayBuffer())
-    } else if (bodyOrR2.body) {
-      bytes = new Uint8Array(await new Response(bodyOrR2.body).arrayBuffer())
-    } else {
-      bytes = new Uint8Array(0)
-    }
   } else {
     throw new AisaasError('VALIDATION_ERROR', 'Unsupported asset source for serveRangedAsset')
   }
 
-  const total = bytes.byteLength
   const resolvedContentType =
     opts.contentType ?? detectedType ?? inferRangedAssetContentType(req.url)
   const baseHeaders: Record<string, string> = {
@@ -1165,21 +1148,66 @@ export async function serveRangedAsset(
     })
   }
 
-  if (parsed.kind === 'full') {
-    return new Response(method === 'HEAD' ? null : bytes.slice(), {
-      status: 200,
-      headers: { ...baseHeaders, 'content-length': String(total) },
-    })
+  if (parsed.kind === 'full' || parsed.kind === 'unsupported') {
+    const fullHeaders = { ...baseHeaders, 'content-length': String(total) }
+    if (method === 'HEAD') {
+      return new Response(null, { status: 200, headers: fullHeaders })
+    }
+    if (bodyOrR2 instanceof Uint8Array) {
+      return new Response(bodyOrR2.slice(), { status: 200, headers: fullHeaders })
+    }
+    if (bodyOrR2 instanceof ArrayBuffer) {
+      return new Response(new Uint8Array(bodyOrR2).slice(), { status: 200, headers: fullHeaders })
+    }
+    if (isBlob) {
+      return new Response(bodyOrR2, { status: 200, headers: fullHeaders })
+    }
+    const r2Obj = bodyOrR2 as RangedR2ObjectLike
+    const fullBody =
+      r2Obj.body ??
+      (typeof r2Obj.arrayBuffer === 'function' ? await r2Obj.arrayBuffer() : new Uint8Array(0))
+    return new Response(fullBody, { status: 200, headers: fullHeaders })
   }
 
-  const chunk = bytes.slice(parsed.start, parsed.end + 1)
-  return new Response(method === 'HEAD' ? null : chunk, {
+  const length = parsed.end - parsed.start + 1
+  const rangeHeaders: Record<string, string> = {
+    ...baseHeaders,
+    'content-range': `bytes ${parsed.start}-${parsed.end}/${total}`,
+    'content-length': String(length),
+  }
+  if (method === 'HEAD') {
+    return new Response(null, { status: 206, headers: rangeHeaders })
+  }
+  if (isBlob) {
+    return new Response(bodyOrR2.slice(parsed.start, parsed.end + 1), {
+      status: 206,
+      headers: rangeHeaders,
+    })
+  }
+  if (bodyOrR2 instanceof Uint8Array) {
+    return new Response(bodyOrR2.slice(parsed.start, parsed.end + 1), {
+      status: 206,
+      headers: rangeHeaders,
+    })
+  }
+  if (bodyOrR2 instanceof ArrayBuffer) {
+    return new Response(new Uint8Array(bodyOrR2, parsed.start, length).slice(), {
+      status: 206,
+      headers: rangeHeaders,
+    })
+  }
+  const r2Obj = bodyOrR2 as RangedR2ObjectLike
+  let bytes: Uint8Array
+  if (typeof r2Obj.arrayBuffer === 'function') {
+    bytes = new Uint8Array(await r2Obj.arrayBuffer())
+  } else if (r2Obj.body) {
+    bytes = new Uint8Array(await new Response(r2Obj.body).arrayBuffer())
+  } else {
+    bytes = new Uint8Array(0)
+  }
+  return new Response(bytes.slice(parsed.start, parsed.end + 1), {
     status: 206,
-    headers: {
-      ...baseHeaders,
-      'content-range': `bytes ${parsed.start}-${parsed.end}/${total}`,
-      'content-length': String(chunk.byteLength),
-    },
+    headers: rangeHeaders,
   })
 }
 

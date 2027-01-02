@@ -1,6 +1,6 @@
 lock_version: 1
-cli_version: 0.8.6
-sdk_version: 0.8.6
+cli_version: 0.8.7
+sdk_version: 0.8.7
 cli_api: 2.0.0
 template: game-portal
 project_id: {{APP_SLUG}}

@@ -11,6 +11,7 @@ import {
 import type { CommandContext } from '../../../core/registry.js'
 import { getLinkedApp } from '../../../core/app-links.js'
 import { parseYaml } from '../../../core/yaml.js'
+import { fetchSafePublicUrl } from '../../discover/shared.js'
 import type { PricingParityFinding, PricingParityReport } from './types.js'
 import { QA_PRICING_PARITY_SPEC } from './specs.js'
 import { resolveSmokeTargetUrl } from './shared.js'
@@ -63,11 +64,30 @@ function stripHtmlForParity(html: string): string {
 
 function normalizePriceNumber(raw: number | string | null | undefined): string | null {
   if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
-    return Number.isInteger(raw) ? String(raw) : String(raw)
+    return String(Number(raw))
   }
   if (typeof raw === 'string') {
-    const m = /\$?\s*(\d+(?:\.\d{1,2})?)/.exec(raw.trim())
-    if (m && Number(m[1]) > 0) return m[1]!
+    const m = /\$?\s*(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{1,2}))?/.exec(raw.trim())
+    if (m) {
+      const numeric = Number(`${m[1]!.replace(/,/g, '')}${m[2] ? `.${m[2]}` : ''}`)
+      if (Number.isFinite(numeric) && numeric > 0) return String(numeric)
+    }
+  }
+  return null
+}
+
+function normalizeBillingInterval(raw: string | undefined | null): 'month' | 'year' | null {
+  if (!raw) return null
+  const lower = raw.trim().toLowerCase()
+  if (lower === 'mo' || lower === 'month' || lower === 'monthly') return 'month'
+  if (
+    lower === 'yr' ||
+    lower === 'year' ||
+    lower === 'yearly' ||
+    lower === 'annual' ||
+    lower === 'annually'
+  ) {
+    return 'year'
   }
   return null
 }
@@ -93,8 +113,10 @@ export function loadProjectPricingParityConfig(projectDir: string): PricingParit
 
   const addTier = (tier: PricingTierConfig) => {
     const norm = tier.name.trim().toLowerCase()
-    if (!norm || seenTierNames.has(norm)) return
-    seenTierNames.add(norm)
+    const intervalKey = normalizeBillingInterval(tier.interval) ?? ''
+    const dedupKey = `${norm}::${intervalKey}`
+    if (!norm || seenTierNames.has(dedupKey)) return
+    seenTierNames.add(dedupKey)
     tiers.push(tier)
   }
 
@@ -255,15 +277,146 @@ export function extractPricingCheckoutCtaLinks(
   return found
 }
 
-function extractDollarAmounts(text: string): string[] {
-  const out = new Set<string>()
-  for (const m of text.matchAll(/\$(\d+(?:\.\d{1,2})?)\s*(?:\/\s*(?:mo|month|yr|year|pack|credits?))?/gi)) {
-    const num = Number(m[1])
-    if (Number.isFinite(num) && num > 0) {
-      out.add(`$${m[1]!}`)
+function extractNormalizedDollarAmounts(text: string): Map<number, string> {
+  const out = new Map<number, string>()
+  for (const m of text.matchAll(
+    /\$(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{1,2}))?\s*(?:\/\s*(?:mo|month|yr|year|pack|credits?))?/gi,
+  )) {
+    const numeric = Number(`${m[1]!.replace(/,/g, '')}${m[2] ? `.${m[2]}` : ''}`)
+    if (Number.isFinite(numeric) && numeric > 0 && !out.has(numeric)) {
+      out.set(numeric, `$${String(numeric)}`)
     }
   }
-  return Array.from(out)
+  return out
+}
+
+const PRICING_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]'])
+const PRICING_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
+
+async function fetchCtaSafely(
+  resolvedUrl: string,
+  baseOrigin: string,
+  method: 'HEAD' | 'GET',
+  fetchFn: typeof fetch,
+  timeoutMs = 10_000,
+): Promise<Response> {
+  const parsedOrigin = new URL(baseOrigin).origin
+  const parsedTarget = new URL(resolvedUrl, `${parsedOrigin}/`)
+  const isSameOrigin = parsedTarget.origin === parsedOrigin
+  const isLoopbackOrigin = PRICING_LOOPBACK_HOSTS.has(new URL(parsedOrigin).hostname.toLowerCase())
+
+  const makeHeaders = (includeQa: boolean): Record<string, string> => ({
+    ...(includeQa ? { 'X-AISaaS-QA': '1' } : {}),
+    'User-Agent': 'aisaaskit-qa-pricing-parity/1.0',
+  })
+
+  if (isSameOrigin && isLoopbackOrigin) {
+    let currentUrl = parsedTarget
+    const deadline = Date.now() + timeoutMs
+    for (let hop = 0; hop <= 3; hop += 1) {
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) {
+        throw new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+      }
+      const res = await fetchFn(currentUrl.toString(), {
+        method,
+        redirect: 'manual',
+        headers: makeHeaders(true),
+        signal: AbortSignal.timeout(remaining),
+      })
+      if (!PRICING_REDIRECT_STATUSES.has(res.status)) {
+        return res
+      }
+      const location = res.headers.get('location')
+      if (!location) return res
+      await res.body?.cancel().catch(() => {})
+      if (hop >= 3) {
+        throw new Error(`Too many redirects fetching ${resolvedUrl}`)
+      }
+      const nextUrl = new URL(location, currentUrl)
+      if (nextUrl.origin !== parsedOrigin) {
+        return fetchSafePublicUrl(
+          nextUrl.toString(),
+          { method, headers: makeHeaders(false) },
+          Math.max(1, deadline - Date.now()),
+          fetchFn,
+          Math.max(0, 3 - hop - 1),
+        )
+      }
+      currentUrl = nextUrl
+    }
+  }
+
+  return fetchSafePublicUrl(
+    parsedTarget.toString(),
+    { method, headers: makeHeaders(isSameOrigin) },
+    timeoutMs,
+    fetchFn,
+  )
+}
+
+export async function probePricingCheckoutCtas(
+  origin: string,
+  ctaLinks: ReadonlyArray<{ href: string; source: string }>,
+  opts: { fetchImpl?: typeof fetch; timeoutMs?: number } = {},
+): Promise<PricingCtaProbeResult[]> {
+  const normalizedOrigin = origin.replace(/\/+$/, '')
+  const parsedOrigin = new URL(normalizedOrigin).origin
+  const fetchFn = opts.fetchImpl ?? globalThis.fetch
+  const timeoutMs = opts.timeoutMs ?? 10_000
+  const ctaProbes: PricingCtaProbeResult[] = []
+
+  for (const cta of ctaLinks.slice(0, 12)) {
+    let resolvedUrl: string
+    try {
+      const u = new URL(cta.href, `${parsedOrigin}/`)
+      if (u.origin === parsedOrigin && !u.searchParams.has('utm_source')) {
+        u.searchParams.set('utm_source', 'qa')
+      }
+      resolvedUrl = u.toString()
+    } catch {
+      continue
+    }
+
+    let statusCode = 0
+    let ssrfBlocked = false
+    try {
+      const headRes = await fetchCtaSafely(resolvedUrl, parsedOrigin, 'HEAD', fetchFn, timeoutMs)
+      statusCode = headRes.status
+      await headRes.body?.cancel().catch(() => {})
+      if (statusCode === 405 || statusCode === 404 || statusCode >= 500) {
+        const getRes = await fetchCtaSafely(resolvedUrl, parsedOrigin, 'GET', fetchFn, timeoutMs)
+        statusCode = getRes.status
+        await getRes.body?.cancel().catch(() => {})
+      }
+    } catch (err) {
+      if (err instanceof CliExecutionError && err.code === 'UNSAFE_PUBLIC_URL') {
+        ssrfBlocked = true
+        statusCode = 0
+      } else {
+        try {
+          const getRes = await fetchCtaSafely(resolvedUrl, parsedOrigin, 'GET', fetchFn, timeoutMs)
+          statusCode = getRes.status
+          await getRes.body?.cancel().catch(() => {})
+        } catch {
+          statusCode = 0
+        }
+      }
+    }
+
+    const ok =
+      !ssrfBlocked &&
+      ((statusCode >= 200 && statusCode < 400) || statusCode === 401 || statusCode === 403)
+    ctaProbes.push({
+      href: cta.href,
+      resolved_url: resolvedUrl,
+      status_code: statusCode,
+      ok,
+      source: cta.source,
+    })
+  }
+
+  return ctaProbes
 }
 
 const DEFAULT_GENERIC_TIER_NAMES = ['Starter', 'Basic', 'Lite', 'Plus', 'Pro', 'Team', 'Studio', 'Business']
@@ -325,7 +478,8 @@ export function analyzePricingParity(
     textDocs.push({ path: '/llms.txt', text: opts.llmsTxt })
   }
 
-  // 1. Config-driven & generic cross-page tier price consistency (no hardcoded brand regexes)
+  // 1. Config-driven & generic cross-page tier price consistency bucketed by (tier, interval)
+  const checkedDriftBuckets = new Set<string>()
   for (const tier of tierSpecs) {
     const names = [tier.name, ...(tier.aliases ?? [])]
       .map((n) => n.trim())
@@ -333,46 +487,74 @@ export function analyzePricingParity(
     if (names.length === 0) continue
     const nameGroup = names.map(escapeRegExp).join('|')
     const tierPriceRe = new RegExp(
-      `\\b(?:${nameGroup})\\b[^$\\n]{0,30}\\$(\\d+(?:\\.\\d{1,2})?)\\s*\\/\\s*(?:mo|month|yr|year)\\b`,
+      `\\b(?:${nameGroup})\\b[^$\\n]{0,30}\\$(\\d{1,3}(?:,\\d{3})+|\\d+)(?:\\.(\\d{1,2}))?\\s*\\/\\s*(mo|month|yr|year)\\b`,
       'gi',
     )
-    const observedPrices = new Map<string, Set<string>>()
+    const observedByInterval = new Map<'month' | 'year', Map<string, Set<string>>>()
     for (const doc of textDocs) {
       for (const m of doc.text.matchAll(tierPriceRe)) {
-        const price = m[1]!
-        if (Number(price) <= 0) continue
-        if (!observedPrices.has(price)) observedPrices.set(price, new Set())
-        observedPrices.get(price)!.add(doc.path)
+        const numeric = Number(`${m[1]!.replace(/,/g, '')}${m[2] ? `.${m[2]}` : ''}`)
+        const interval = normalizeBillingInterval(m[3])
+        if (!Number.isFinite(numeric) || numeric <= 0 || !interval) continue
+        const priceKey = String(numeric)
+        if (!observedByInterval.has(interval)) {
+          observedByInterval.set(interval, new Map())
+        }
+        const bucket = observedByInterval.get(interval)!
+        if (!bucket.has(priceKey)) bucket.set(priceKey, new Set())
+        bucket.get(priceKey)!.add(doc.path)
       }
     }
 
     const canonicalPrice = normalizePriceNumber(tier.price)
-    if (canonicalPrice && observedPrices.size > 0) {
-      const mismatchedPrices = [...observedPrices.keys()].filter(
-        (p) => Number(p) !== Number(canonicalPrice),
-      )
-      if (mismatchedPrices.length > 0) {
-        findings.push({
-          id: 'parity.configured_tier_price_mismatch',
-          severity: 'error',
-          message: `Tier "${tier.name}" expects canonical price $${canonicalPrice}, but live pages advertise ${mismatchedPrices.map((p) => `$${p}`).join(', ')}.`,
-          evidence: {
-            tier: tier.name,
-            expected: `$${canonicalPrice}`,
-            observed: Object.fromEntries([...observedPrices.entries()].map(([k, v]) => [`$${k}`, [...v]])),
-          },
-        })
+    const configuredInterval = normalizeBillingInterval(tier.interval)
+    const tierKey = tier.name.trim().toLowerCase()
+
+    for (const [interval, observedPrices] of observedByInterval.entries()) {
+      const intervalSuffix = interval === 'year' ? '/yr' : '/mo'
+      const appliesCanonical =
+        Boolean(canonicalPrice) &&
+        (configuredInterval === interval ||
+          (configuredInterval === null &&
+            (interval === 'month' || !observedByInterval.has('month'))))
+
+      if (appliesCanonical && canonicalPrice) {
+        const mismatchedPrices = [...observedPrices.keys()].filter(
+          (p) => Number(p) !== Number(canonicalPrice),
+        )
+        if (mismatchedPrices.length > 0) {
+          findings.push({
+            id: 'parity.configured_tier_price_mismatch',
+            severity: 'error',
+            message: `Tier "${tier.name}" (${interval}) expects canonical price $${canonicalPrice}${intervalSuffix}, but live pages advertise ${mismatchedPrices.map((p) => `$${p}${intervalSuffix}`).join(', ')}.`,
+            evidence: {
+              tier: tier.name,
+              interval,
+              expected: `$${canonicalPrice}${intervalSuffix}`,
+              observed: Object.fromEntries(
+                [...observedPrices.entries()].map(([k, v]) => [`$${k}${intervalSuffix}`, [...v]]),
+              ),
+            },
+          })
+        }
+      } else if (observedPrices.size > 1) {
+        const driftKey = `${tierKey}::${interval}`
+        if (!checkedDriftBuckets.has(driftKey)) {
+          checkedDriftBuckets.add(driftKey)
+          findings.push({
+            id: 'parity.tier_price_drift',
+            severity: 'error',
+            message: `Conflicting "${tier.name}" (${interval}) prices found across pages: ${[...observedPrices.keys()].map((k) => `$${k}${intervalSuffix}`).join(' vs ')}.`,
+            evidence: {
+              tier: tier.name,
+              interval,
+              observed: Object.fromEntries(
+                [...observedPrices.entries()].map(([k, v]) => [`$${k}${intervalSuffix}`, [...v]]),
+              ),
+            },
+          })
+        }
       }
-    } else if (observedPrices.size > 1) {
-      findings.push({
-        id: 'parity.tier_price_drift',
-        severity: 'error',
-        message: `Conflicting "${tier.name}" prices found across pages: ${[...observedPrices.keys()].map((k) => `$${k}`).join(' vs ')}.`,
-        evidence: {
-          tier: tier.name,
-          observed: Object.fromEntries([...observedPrices.entries()].map(([k, v]) => [`$${k}`, [...v]])),
-        },
-      })
     }
   }
 
@@ -398,20 +580,25 @@ export function analyzePricingParity(
     }
   }
 
-  // 3. /pricing vs /llms.txt dollar-price consistency check
+  // 3. /pricing vs /llms.txt dollar-price consistency check (numerically normalized)
   if (pricingPage && typeof opts.llmsTxt === 'string' && opts.llmsTxt.trim().length > 0) {
-    const pricingAmounts = new Set(extractDollarAmounts(stripHtmlForParity(pricingPage.html)))
-    const llmsAmounts = extractDollarAmounts(opts.llmsTxt)
-    if (pricingAmounts.size > 0 && llmsAmounts.length > 0) {
-      const staleInLlms = llmsAmounts.filter((amt) => !pricingAmounts.has(amt))
+    const pricingAmounts = extractNormalizedDollarAmounts(stripHtmlForParity(pricingPage.html))
+    const llmsAmounts = extractNormalizedDollarAmounts(opts.llmsTxt)
+    if (pricingAmounts.size > 0 && llmsAmounts.size > 0) {
+      const staleInLlms: string[] = []
+      for (const [num, formatted] of llmsAmounts.entries()) {
+        if (!pricingAmounts.has(num)) {
+          staleInLlms.push(formatted)
+        }
+      }
       if (staleInLlms.length > 0) {
         findings.push({
           id: 'parity.llms_pricing_mismatch',
           severity: 'error',
-          message: `/llms.txt advertises price(s) [${staleInLlms.join(', ')}] not present on /pricing ([${[...pricingAmounts].join(', ')}]).`,
+          message: `/llms.txt advertises price(s) [${staleInLlms.join(', ')}] not present on /pricing ([${[...pricingAmounts.values()].join(', ')}]).`,
           evidence: {
-            pricing_prices: [...pricingAmounts],
-            llms_prices: llmsAmounts,
+            pricing_prices: [...pricingAmounts.values()],
+            llms_prices: [...llmsAmounts.values()],
             mismatched_in_llms: staleInLlms,
           },
         })
@@ -571,66 +758,14 @@ export async function handleQaPricingParity(ctx: CommandContext): Promise<Comman
       llmsTxt = null
     }
 
-    // Smoke-probe /pricing purchase CTAs and configured checkout paths (e.g. /pro-checkout, credits_pack)
+    // Smoke-probe /pricing purchase CTAs and configured checkout paths (SSRF-safe, same-origin QA headers only)
     const pricingPage = fetched.find(
       (p) => p.path === '/pricing' && p.status_code >= 200 && p.status_code < 400,
     )
     const ctaLinks = pricingPage
       ? extractPricingCheckoutCtaLinks(pricingPage.html, projectConfig.checkout_paths ?? [])
       : []
-    const ctaProbes: PricingCtaProbeResult[] = []
-    for (const cta of ctaLinks.slice(0, 12)) {
-      let resolvedUrl: string
-      try {
-        const u = new URL(cta.href, `${origin}/`)
-        if (u.origin === origin && !u.searchParams.has('utm_source')) {
-          u.searchParams.set('utm_source', 'qa')
-        }
-        resolvedUrl = u.toString()
-      } catch {
-        continue
-      }
-      let statusCode = 0
-      try {
-        const headRes = await fetch(resolvedUrl, {
-          method: 'HEAD',
-          redirect: 'follow',
-          headers: qaHeaders,
-          signal: AbortSignal.timeout(10_000),
-        })
-        statusCode = headRes.status
-        if (statusCode === 405 || statusCode === 404 || statusCode >= 500) {
-          const getRes = await fetch(resolvedUrl, {
-            method: 'GET',
-            redirect: 'follow',
-            headers: qaHeaders,
-            signal: AbortSignal.timeout(10_000),
-          })
-          statusCode = getRes.status
-        }
-      } catch {
-        try {
-          const getRes = await fetch(resolvedUrl, {
-            method: 'GET',
-            redirect: 'follow',
-            headers: qaHeaders,
-            signal: AbortSignal.timeout(10_000),
-          })
-          statusCode = getRes.status
-        } catch {
-          statusCode = 0
-        }
-      }
-      // Accept 2xx/3xx (or 401/403 auth-gated checkout endpoints), reject 404/5xx/0
-      const ok = (statusCode >= 200 && statusCode < 400) || statusCode === 401 || statusCode === 403
-      ctaProbes.push({
-        href: cta.href,
-        resolved_url: resolvedUrl,
-        status_code: statusCode,
-        ok,
-        source: cta.source,
-      })
-    }
+    const ctaProbes = await probePricingCheckoutCtas(origin, ctaLinks)
 
     return analyzePricingParity(origin, fetched, {
       config: projectConfig,

@@ -559,6 +559,28 @@ export interface ProfileDeployTopologyResolution {
   default_wrangler_config: string | null
   workers: DeployTopologyWorker[]
   missing_configs: string[]
+  cycles: string[]
+  duplicate_names: string[]
+  unknown_dependencies: string[]
+}
+
+export function formatTopologyValidationError(
+  topology: Pick<
+    ProfileDeployTopologyResolution,
+    'cycles' | 'duplicate_names' | 'unknown_dependencies'
+  >,
+): string | null {
+  const parts: string[] = []
+  if (topology.duplicate_names.length > 0) {
+    parts.push(`duplicate worker name(s): ${topology.duplicate_names.join(', ')}`)
+  }
+  if (topology.unknown_dependencies.length > 0) {
+    parts.push(`unknown depends_on target(s): ${topology.unknown_dependencies.join(', ')}`)
+  }
+  if (topology.cycles.length > 0) {
+    parts.push(`dependency cycle(s): ${topology.cycles.join('; ')}`)
+  }
+  return parts.length > 0 ? parts.join('; ') : null
 }
 
 function normalizeRelConfigPath(raw: string): string {
@@ -582,6 +604,9 @@ export function resolveProfileDeployTopology(projectDir: string): ProfileDeployT
       default_wrangler_config: null,
       workers: [],
       missing_configs: [],
+      cycles: [],
+      duplicate_names: [],
+      unknown_dependencies: [],
     }
   }
 
@@ -594,6 +619,9 @@ export function resolveProfileDeployTopology(projectDir: string): ProfileDeployT
       default_wrangler_config: null,
       workers: [],
       missing_configs: [],
+      cycles: [],
+      duplicate_names: [],
+      unknown_dependencies: [],
     }
   }
 
@@ -655,6 +683,27 @@ export function resolveProfileDeployTopology(projectDir: string): ProfileDeployT
     })
   }
 
+  // Validate duplicate names and unknown dependencies explicitly before topological sort
+  const seenNames = new Set<string>()
+  const duplicateNames: string[] = []
+  for (const entry of parsedEntries) {
+    if (seenNames.has(entry.name)) {
+      if (!duplicateNames.includes(entry.name)) duplicateNames.push(entry.name)
+    } else {
+      seenNames.add(entry.name)
+    }
+  }
+
+  const unknownDependencies: string[] = []
+  for (const entry of parsedEntries) {
+    for (const depName of entry.depends_on) {
+      if (!seenNames.has(depName)) {
+        const edge = `${entry.name} -> ${depName}`
+        if (!unknownDependencies.includes(edge)) unknownDependencies.push(edge)
+      }
+    }
+  }
+
   // Sort by explicit `order` (when provided) then declaration order, then apply stable topological pass for `depends_on`
   const baseSorted = [...parsedEntries].sort((a, b) => {
     const ao = a.explicitOrder ?? a.declIndex
@@ -664,21 +713,36 @@ export function resolveProfileDeployTopology(projectDir: string): ProfileDeployT
   })
 
   const ordered: typeof baseSorted = []
-  const byName = new Map(baseSorted.map((e) => [e.name, e]))
+  const byName = new Map<string, (typeof baseSorted)[number]>()
+  for (const e of baseSorted) {
+    if (!byName.has(e.name)) byName.set(e.name, e)
+  }
   const visiting = new Set<string>()
   const visited = new Set<string>()
-  const visit = (entry: (typeof baseSorted)[number]) => {
-    if (visited.has(entry.name) || visiting.has(entry.name)) return
+  const cycles: string[] = []
+  const visit = (entry: (typeof baseSorted)[number], stack: string[]) => {
+    if (visited.has(entry.name)) return
+    if (visiting.has(entry.name)) {
+      const startIdx = stack.indexOf(entry.name)
+      const cyclePath = [
+        ...(startIdx >= 0 ? stack.slice(startIdx) : [entry.name]),
+        entry.name,
+      ].join(' -> ')
+      if (!cycles.includes(cyclePath)) cycles.push(cyclePath)
+      return
+    }
     visiting.add(entry.name)
+    stack.push(entry.name)
     for (const depName of entry.depends_on) {
       const depEntry = byName.get(depName)
-      if (depEntry) visit(depEntry)
+      if (depEntry) visit(depEntry, stack)
     }
+    stack.pop()
     visiting.delete(entry.name)
     visited.add(entry.name)
     ordered.push(entry)
   }
-  for (const entry of baseSorted) visit(entry)
+  for (const entry of baseSorted) visit(entry, [])
 
   const workers: DeployTopologyWorker[] = ordered.map((e, idx) => ({
     name: e.name,
@@ -706,5 +770,8 @@ export function resolveProfileDeployTopology(projectDir: string): ProfileDeployT
     default_wrangler_config: defaultCfg,
     workers,
     missing_configs: missingConfigs,
+    cycles,
+    duplicate_names: duplicateNames,
+    unknown_dependencies: unknownDependencies,
   }
 }

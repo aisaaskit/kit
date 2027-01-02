@@ -15,8 +15,8 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@aisaaskit/core": "^0.8.6",
-    "@aisaaskit/kit": "^0.8.6",
+    "@aisaaskit/core": "^0.8.7",
+    "@aisaaskit/kit": "^0.8.7",
     "hono": "^4.7.0",
     "lucide-react": "^0.487.0",
     "react": "^19.1.0",

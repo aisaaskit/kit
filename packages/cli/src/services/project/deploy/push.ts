@@ -13,6 +13,7 @@ import { inspectProjectSdkVersions, tryReportProjectSdkHeartbeat } from '../vers
 import {
   SHIP_OPERATION_ID_RE,
   type DeployPlan,
+  type DeployTopologyWorker,
   type WorkerDeployStatus,
 } from './types.js'
 import { DEPLOY_PUSH_SPEC } from './specs.js'
@@ -21,6 +22,7 @@ import { evaluateActiveExperimentScopeGuard } from './experiment-guard.js'
 import {
   collectDefaultDeploySecrets,
   formatDirtyFilesHint,
+  formatTopologyValidationError,
   getGitLineage,
   loadLocalReleases,
   readConfiguredProjectMeta,
@@ -31,6 +33,7 @@ import {
   shipProviderMessage,
   validateControlledHost2pcProductionContext,
   validateProductionApprovalToken,
+  type ProfileDeployTopologyResolution,
 } from './shared.js'
 import {
   acquireProductionDeployCloudLock,
@@ -54,6 +57,54 @@ import {
   persistProjectEvidenceReceipt,
   type EvidenceVerificationScope,
 } from '../evidence-receipt.js'
+
+export function resolveEffectivePushTopology(
+  plan: Pick<DeployPlan, 'wrangler_config' | 'deploy_topology'>,
+  profileTopology: ProfileDeployTopologyResolution,
+  explicitPushConfig?: string,
+): {
+  effectiveTopology: DeployTopologyWorker[]
+  usedProfileFallback: boolean
+  pushConfigOverride: string | undefined
+} {
+  const cleanExplicit = explicitPushConfig?.trim() || undefined
+  const cleanPlanConfig = plan.wrangler_config?.trim() || undefined
+  const planHasTopology = Array.isArray(plan.deploy_topology) && plan.deploy_topology.length > 0
+  // Single-worker plan (`plan.wrangler_config` set and `plan.deploy_topology` empty/omitted)
+  // MUST NOT fall back to multi-worker `profileTopology.workers`.
+  const planIsSingleWorker = Boolean(cleanPlanConfig) && !planHasTopology
+
+  if (cleanExplicit) {
+    return {
+      effectiveTopology: [],
+      usedProfileFallback: false,
+      pushConfigOverride: cleanExplicit,
+    }
+  }
+  if (planHasTopology) {
+    const effectiveTopology = plan.deploy_topology!
+    return {
+      effectiveTopology,
+      usedProfileFallback: false,
+      pushConfigOverride: cleanPlanConfig ?? effectiveTopology[0]?.wrangler_config ?? undefined,
+    }
+  }
+  if (planIsSingleWorker) {
+    return {
+      effectiveTopology: [],
+      usedProfileFallback: false,
+      pushConfigOverride: cleanPlanConfig,
+    }
+  }
+  const effectiveTopology = profileTopology.workers
+  return {
+    effectiveTopology,
+    usedProfileFallback:
+      effectiveTopology.length > 0 || Boolean(profileTopology.default_wrangler_config),
+    pushConfigOverride:
+      effectiveTopology[0]?.wrangler_config ?? profileTopology.default_wrangler_config ?? undefined,
+  }
+}
 
 export async function handleDeployPush(ctx: CommandContext): Promise<CommandResult> {
   const env = ctx.env
@@ -141,18 +192,42 @@ export async function handleDeployPush(ctx: CommandContext): Promise<CommandResu
 
   const explicitPushConfig = getStringFlag(ctx.flags, 'config')
   const profileTopology = resolveProfileDeployTopology(dir)
-  const effectiveTopology =
-    !explicitPushConfig && Array.isArray(plan.deploy_topology) && plan.deploy_topology.length > 0
-      ? plan.deploy_topology
-      : !explicitPushConfig && profileTopology.workers.length > 0
-        ? profileTopology.workers
-        : []
-  const pushConfigOverride =
-    explicitPushConfig ??
-    plan.wrangler_config ??
-    effectiveTopology[0]?.wrangler_config ??
-    profileTopology.default_wrangler_config ??
-    undefined
+  const { effectiveTopology, usedProfileFallback, pushConfigOverride } =
+    resolveEffectivePushTopology(plan, profileTopology, explicitPushConfig)
+
+  if (usedProfileFallback) {
+    const topologyValidationError = formatTopologyValidationError(profileTopology)
+    if (topologyValidationError) {
+      return gateFailedResult(
+        DEPLOY_PUSH_SPEC.id,
+        {
+          plan_id: planId,
+          env,
+          deploy_topology: profileTopology.workers,
+          cycles: profileTopology.cycles,
+          duplicate_names: profileTopology.duplicate_names,
+          unknown_dependencies: profileTopology.unknown_dependencies,
+        },
+        `project deploy push blocked: invalid deploy topology in .aisaas/profile.yaml (${topologyValidationError}).`,
+        'DEPLOY_TOPOLOGY_INVALID',
+        'Fix duplicate worker names, unknown depends_on targets, or dependency cycles in .aisaas/profile.yaml.',
+      )
+    }
+    if (profileTopology.missing_configs.length > 0) {
+      return gateFailedResult(
+        DEPLOY_PUSH_SPEC.id,
+        {
+          plan_id: planId,
+          env,
+          deploy_topology: profileTopology.workers,
+          missing_configs: profileTopology.missing_configs,
+        },
+        `project deploy push blocked: .aisaas/profile.yaml declares missing wrangler_config path(s): ${profileTopology.missing_configs.join(', ')}.`,
+        'DEPLOY_TOPOLOGY_CONFIG_MISSING',
+        'Fix the wrangler_config paths in .aisaas/profile.yaml or pass --config <path> explicitly.',
+      )
+    }
+  }
   // Re-verify env isolation
   const envCheck = runEnvCheck(dir, env, { configPath: pushConfigOverride })
   if (!envCheck.passed) {
@@ -226,7 +301,7 @@ export async function handleDeployPush(ctx: CommandContext): Promise<CommandResu
         experiment_scope_guard: experimentGuard,
       },
       experimentGuard.message,
-      'ACTIVE_EXPERIMENT_SCOPE_CONFLICT',
+      experimentGuard.code ?? 'ACTIVE_EXPERIMENT_SCOPE_CONFLICT',
       experimentGuard.hint,
     )
   }
@@ -579,7 +654,7 @@ export async function handleDeployPush(ctx: CommandContext): Promise<CommandResu
       command: string
     }> = []
     if (deployAllWorkers && !explicitPushConfig && orderedTopologyConfigs.length > 1) {
-      const secondaryConfigs = orderedTopologyConfigs.slice(1)
+      const secondaryConfigs = orderedTopologyConfigs.filter((c) => c.relative !== primaryConfigRel)
       const pushSecrets = collectDefaultDeploySecrets()
       for (let idx = 0; idx < secondaryConfigs.length; idx++) {
         const sec = secondaryConfigs[idx]!

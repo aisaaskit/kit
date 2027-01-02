@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { extname, join, posix, relative, resolve } from 'node:path'
 import {
   compareSemver,
@@ -178,6 +178,7 @@ export function auditIndexNowKeyPinned(
     resolve(dir, 'site', 'public'),
   ]
   const discovered: Array<{ file: string; key_hash: string; raw_hash: string }> = []
+  const seenRealPaths = new Set<string>()
   for (const pDir of publicDirs) {
     if (!existsSync(pDir)) continue
     let entries: string[]
@@ -191,6 +192,14 @@ export function auditIndexNowKeyPinned(
       const abs = join(pDir, entry)
       try {
         if (!statSync(abs).isFile()) continue
+        let canonicalAbs = abs
+        try {
+          canonicalAbs = realpathSync(abs)
+        } catch {
+          canonicalAbs = abs
+        }
+        if (seenRealPaths.has(canonicalAbs)) continue
+        seenRealPaths.add(canonicalAbs)
         const raw = readFileSync(abs, 'utf8')
         const trimmed = raw.trim()
         discovered.push({
@@ -889,7 +898,10 @@ export function auditByoVsManagedParity(projectDir: string): ByoManagedParityRes
 // ---------------------------------------------------------------------------
 
 const DYNAMIC_D1_LIKE_RE = /\b(?:NOT\s+)?I?LIKE\s+(?:\?\d*|\$\{[^}]+\}|['"`]%['"`]\s*\|\|\s*\?\d*)/i
-const D1_LIKE_GUARD_RE = /\b(?:escapeLike|sanitizeLike|buildSafeLike|escapeSqlLike)\b|\bESCAPE\s+['"`]\\['"`]/i
+const D1_LIKE_SQL_CONTEXT_RE =
+  /\bSELECT\b[\s\S]{1,300}\bFROM\b|\bDELETE\s+FROM\b|\bUPDATE\s+[A-Za-z_"`[\]]+\s+SET\b|\bINSERT\s+INTO\b|\bHAVING\b|\b(?:INNER|LEFT|RIGHT|CROSS)\s+JOIN\b|\b(?:GROUP|ORDER)\s+BY\b|\.(?:prepare|batch|exec)\s*\(|(?:^|[\s(])(?:WHERE|AND|OR)\s+[A-Za-z_][A-Za-z0-9_."`[\]()]*\s+(?:NOT\s+)?I?LIKE\b/i
+const D1_LIKE_GUARD_RE =
+  /\b(?:escapeLike|sanitizeLike|buildSafeLike|escapeSqlLike|truncateLikePattern)\b/i
 
 /**
  * Lightweight static security guardrail detecting unguarded dynamic SQL `LIKE ?`
@@ -910,13 +922,21 @@ export function auditNoUnguardedD1Like(projectDir: string): StaticSecurityAuditR
     for (let i = 0; i < strippedLines.length; i += 1) {
       const line = strippedLines[i] ?? ''
       if (!DYNAMIC_D1_LIKE_RE.test(line)) continue
+      const sqlContextWindow = strippedLines
+        .slice(Math.max(0, i - 6), Math.min(strippedLines.length, i + 4))
+        .join('\n')
+      if (!D1_LIKE_SQL_CONTEXT_RE.test(sqlContextWindow)) {
+        continue
+      }
       const rawLine = rawLines[i] ?? ''
       const prevRaw = i > 0 ? (rawLines[i - 1] ?? '') : ''
       if (/aisaas-(?:ignore|allow)\s+db\.no_unguarded_d1_like/i.test(`${prevRaw}\n${rawLine}`)) {
         continue
       }
-      const contextWindow = strippedLines.slice(Math.max(0, i - 3), Math.min(strippedLines.length, i + 4)).join('\n')
-      if (D1_LIKE_GUARD_RE.test(contextWindow)) {
+      const guardWindow = strippedLines
+        .slice(Math.max(0, i - 3), Math.min(strippedLines.length, i + 4))
+        .join('\n')
+      if (D1_LIKE_GUARD_RE.test(guardWindow)) {
         continue
       }
       violations.push({
@@ -953,33 +973,62 @@ const BARE_NEW_DATE_RE = /\bnew\s+Date\s*\(\s*\)/g
 const SAFE_CALLBACK_WRAPPER_RE =
   /\b(?:useEffect|useLayoutEffect|useCallback|addEventListener|setTimeout|setInterval)\s*\(|\b(?:on[A-Z][A-Za-z0-9]*)\s*=\s*\{|\b(?:async\s+)?function\s+handle[A-Z][A-Za-z0-9]*\b|\b(?:const|let|var)\s+handle[A-Z][A-Za-z0-9]*\s*=/
 
-function isInsideDeferredOrHandlerBlock(lines: readonly string[], lineIdx: number): boolean {
-  // Walk backwards through enclosing `{ ... }` blocks to check if we are inside useEffect / event handler
+function isInsideDeferredOrHandlerBlock(
+  lines: readonly string[],
+  lineIdx: number,
+  matchIndex: number,
+): boolean {
+  // Walk backwards through enclosing `{ ... }` blocks while maintaining `minBalance`
+  // so closed sibling blocks (e.g. an earlier `useEffect(() => { ... }, [])`) never
+  // falsely exempt a render-body `new Date()`.
   let balance = 0
+  let minBalance = 0
   const maxLookback = Math.max(0, lineIdx - 40)
-  for (let i = lineIdx; i >= maxLookback; i -= 1) {
+
+  const currentLine = lines[lineIdx] ?? ''
+  const beforeNewDate = currentLine.slice(0, matchIndex)
+  let parenBalance = 0
+  let minParenBalance = 0
+  for (let c = beforeNewDate.length - 1; c >= 0; c -= 1) {
+    const ch = beforeNewDate[c]
+    if (ch === '}') {
+      balance += 1
+    } else if (ch === '{') {
+      balance -= 1
+      if (balance < minBalance) {
+        minBalance = balance
+        if (SAFE_CALLBACK_WRAPPER_RE.test(beforeNewDate.slice(0, c + 1))) {
+          return true
+        }
+      }
+    } else if (ch === ')') {
+      parenBalance += 1
+    } else if (ch === '(') {
+      parenBalance -= 1
+      if (parenBalance < minParenBalance) {
+        minParenBalance = parenBalance
+        if (SAFE_CALLBACK_WRAPPER_RE.test(beforeNewDate.slice(0, c + 1))) {
+          return true
+        }
+      }
+    }
+  }
+
+  for (let i = lineIdx - 1; i >= maxLookback; i -= 1) {
     const line = lines[i] ?? ''
-    if (i === lineIdx) {
-      const beforeNewDate = line.slice(0, line.search(/\bnew\s+Date\s*\(\s*\)/))
-      if (SAFE_CALLBACK_WRAPPER_RE.test(beforeNewDate) || /=>\s*[^;\n]*$/.test(beforeNewDate) && /\bon[A-Z][A-Za-z0-9]*\s*=/.test(beforeNewDate)) {
-        return true
-      }
-      for (let c = beforeNewDate.length - 1; c >= 0; c -= 1) {
-        if (beforeNewDate[c] === '}') balance += 1
-        else if (beforeNewDate[c] === '{') balance -= 1
-      }
-      if (balance < 0 && SAFE_CALLBACK_WRAPPER_RE.test(line)) {
-        return true
-      }
-      continue
-    }
-    const prevBalance = balance
+    let exitedEnclosing = false
     for (let c = line.length - 1; c >= 0; c -= 1) {
-      if (line[c] === '}') balance += 1
-      else if (line[c] === '{') balance -= 1
+      if (line[c] === '}') {
+        balance += 1
+      } else if (line[c] === '{') {
+        balance -= 1
+        if (balance < minBalance) {
+          minBalance = balance
+          exitedEnclosing = true
+        }
+      }
     }
-    // Whenever we exit an enclosing `{` block upward, inspect its header line (and the line above)
-    if (balance < prevBalance) {
+    if (exitedEnclosing) {
       const headerWindow = `${i > 0 ? lines[i - 1] ?? '' : ''}\n${line}`
       if (SAFE_CALLBACK_WRAPPER_RE.test(headerWindow)) {
         return true
@@ -1007,25 +1056,27 @@ export function auditNoBareNewDate(projectDir: string): StaticSecurityAuditResul
     const strippedLines = file.stripped.split(/\r?\n/)
     for (let i = 0; i < strippedLines.length; i += 1) {
       const line = strippedLines[i] ?? ''
-      BARE_NEW_DATE_RE.lastIndex = 0
-      const match = BARE_NEW_DATE_RE.exec(line)
-      if (!match) continue
-      // Allow deterministic UTC copyright year `new Date().getUTCFullYear()`
-      const afterMatch = line.slice(match.index + match[0].length)
-      if (/^\s*\.\s*getUTCFullYear\s*\(\s*\)/.test(afterMatch)) continue
       const rawLine = rawLines[i] ?? ''
       const prevRaw = i > 0 ? (rawLines[i - 1] ?? '') : ''
       if (/aisaas-(?:ignore|allow)\s+ssr\.no_bare_new_date/i.test(`${prevRaw}\n${rawLine}`)) {
         continue
       }
-      if (isInsideDeferredOrHandlerBlock(strippedLines, i)) {
-        continue
+      BARE_NEW_DATE_RE.lastIndex = 0
+      let match: RegExpExecArray | null
+      while ((match = BARE_NEW_DATE_RE.exec(line)) !== null) {
+        // Allow deterministic UTC copyright year `new Date().getUTCFullYear()`
+        const afterMatch = line.slice(match.index + match[0].length)
+        if (/^\s*\.\s*getUTCFullYear\s*\(\s*\)/.test(afterMatch)) continue
+        if (isInsideDeferredOrHandlerBlock(strippedLines, i, match.index)) {
+          continue
+        }
+        violations.push({
+          file: file.relPath,
+          line: i + 1,
+          snippet: line.trim().slice(0, 120),
+        })
+        break
       }
-      violations.push({
-        file: file.relPath,
-        line: i + 1,
-        snippet: line.trim().slice(0, 120),
-      })
     }
   }
 

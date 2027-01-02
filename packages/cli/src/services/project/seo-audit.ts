@@ -2415,18 +2415,20 @@ function extractPlainTextForRatio(fragment: string): string {
 }
 
 export function measureAnswerCardStartRatio(html: string): AnswerCardTop30Measurement {
-  const mainMatch = /<main\b[^>]*>([\s\S]*?)<\/main>/i.exec(html)
-  const bodyMatch = !mainMatch ? /<body\b[^>]*>([\s\S]*?)<\/body>/i.exec(html) : null
+  const cleanedHtml = html
+    .replace(/<script\b[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style\b[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<noscript\b[\s\S]*?<\/noscript>/gi, ' ')
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+
+  const mainMatch = /<main\b[^>]*>([\s\S]*?)<\/main>/i.exec(cleanedHtml)
+  const bodyMatch = !mainMatch ? /<body\b[^>]*>([\s\S]*?)<\/body>/i.exec(cleanedHtml) : null
   const container: 'main' | 'body' | 'document' = mainMatch
     ? 'main'
     : bodyMatch
       ? 'body'
       : 'document'
-  const rawScope = (mainMatch?.[1] ?? bodyMatch?.[1] ?? html)
-    .replace(/<script\b[\s\S]*?<\/script>/gi, ' ')
-    .replace(/<style\b[\s\S]*?<\/style>/gi, ' ')
-    .replace(/<noscript\b[\s\S]*?<\/noscript>/gi, ' ')
-    .replace(/<!--[\s\S]*?-->/g, ' ')
+  const rawScope = mainMatch?.[1] ?? bodyMatch?.[1] ?? cleanedHtml
 
   const totalText = extractPlainTextForRatio(rawScope)
   const cardMatch = ANSWER_CARD_OPEN_TAG_RE.exec(rawScope)
