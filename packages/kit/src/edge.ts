@@ -519,6 +519,326 @@ export async function safeFetchWithAllowlist(
   })
 }
 
+export type SafeFetchBatchRequest =
+  | string
+  | URL
+  | {
+      url: string | URL
+      init?: RequestInit
+      key?: string
+    }
+
+export interface SafeFetchBatchOptions
+  extends Omit<SafeFetchOptions, 'timeoutMs' | 'onRedirect'> {
+  /** Maximum concurrent in-flight requests (default: `4`). */
+  concurrency?: number
+  /** Total wall-clock budget in milliseconds for the entire batch (default: `15000`). */
+  totalBudgetMs?: number
+  /** Per-request timeout in milliseconds (default: `5000`). */
+  perRequestTimeoutMs?: number
+  /** Hard cap on total outbound subrequests including redirect hops (default: `40`). */
+  maxSubrequests?: number
+  /** Optional external AbortSignal to cancel the batch early. */
+  signal?: AbortSignal
+}
+
+export type SafeFetchBatchItemStatus =
+  | 'ok'
+  | 'error'
+  | 'timeout'
+  | 'budget_exceeded'
+  | 'subrequest_limit'
+  | 'ssrf_blocked'
+
+export interface SafeFetchBatchItemResult {
+  index: number
+  url: string
+  key?: string
+  ok: boolean
+  status: SafeFetchBatchItemStatus
+  response?: Response
+  error?: string
+  errorCode?: string
+  durationMs: number
+}
+
+export interface SafeFetchBatchResult {
+  results: SafeFetchBatchItemResult[]
+  succeeded: number
+  failed: number
+  skipped: number
+  partial: boolean
+  budgetExceeded: boolean
+  subrequestLimitReached: boolean
+  subrequestsUsed: number
+  elapsedMs: number
+}
+
+function combineAbortSignals(
+  signals: ReadonlyArray<AbortSignal | null | undefined>,
+): { signal: AbortSignal | undefined; cleanup: () => void } {
+  const active = signals.filter((s): s is AbortSignal => Boolean(s))
+  if (active.length === 0) return { signal: undefined, cleanup: () => undefined }
+  if (active.length === 1) return { signal: active[0], cleanup: () => undefined }
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.any === 'function') {
+    return { signal: AbortSignal.any(active), cleanup: () => undefined }
+  }
+  const controller = new AbortController()
+  const listeners: Array<() => void> = []
+  for (const sig of active) {
+    if (sig.aborted) {
+      controller.abort(sig.reason)
+      return { signal: controller.signal, cleanup: () => undefined }
+    }
+    const onAbort = () => controller.abort(sig.reason)
+    sig.addEventListener('abort', onAbort, { once: true })
+    listeners.push(() => sig.removeEventListener('abort', onAbort))
+  }
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      for (const remove of listeners) remove()
+    },
+  }
+}
+
+/**
+ * Bounded-concurrency SSRF-safe batch fetcher with a shared wall-clock `AbortController`
+ * budget and hard subrequest counter cap (Cloudflare Workers safe).
+ * Preserves input order and returns structured full or partial results without rejecting the batch.
+ */
+export async function safeFetchBatch(
+  requests: ReadonlyArray<SafeFetchBatchRequest>,
+  options: SafeFetchBatchOptions = {},
+): Promise<SafeFetchBatchResult> {
+  const startedAt = Date.now()
+  const total = requests.length
+  if (total === 0) {
+    return {
+      results: [],
+      succeeded: 0,
+      failed: 0,
+      skipped: 0,
+      partial: false,
+      budgetExceeded: false,
+      subrequestLimitReached: false,
+      subrequestsUsed: 0,
+      elapsedMs: 0,
+    }
+  }
+
+  const concurrency = Math.max(1, Math.floor(options.concurrency ?? 4))
+  const totalBudgetMs =
+    options.totalBudgetMs !== undefined && Number.isFinite(options.totalBudgetMs)
+      ? Math.max(1, Math.floor(options.totalBudgetMs))
+      : 15_000
+  const perRequestTimeoutMs =
+    options.perRequestTimeoutMs !== undefined && Number.isFinite(options.perRequestTimeoutMs)
+      ? Math.max(1, Math.floor(options.perRequestTimeoutMs))
+      : 5_000
+  const maxSubrequests =
+    options.maxSubrequests !== undefined && Number.isFinite(options.maxSubrequests)
+      ? Math.max(0, Math.floor(options.maxSubrequests))
+      : 40
+
+  const deadlineAt = startedAt + totalBudgetMs
+  const batchController = new AbortController()
+  let budgetExceeded = false
+  let subrequestLimitReached = false
+  let subrequestsUsed = 0
+
+  const budgetTimer = setTimeout(() => {
+    budgetExceeded = true
+    batchController.abort(new DOMException('Total batch time budget exceeded.', 'TimeoutError'))
+  }, totalBudgetMs)
+  if (typeof budgetTimer === 'object' && budgetTimer !== null && 'unref' in budgetTimer) {
+    ;(budgetTimer as { unref?: () => void }).unref?.()
+  }
+
+  const onExternalAbort = () => {
+    batchController.abort(options.signal?.reason)
+  }
+  if (options.signal) {
+    if (options.signal.aborted) {
+      batchController.abort(options.signal.reason)
+    } else {
+      options.signal.addEventListener('abort', onExternalAbort, { once: true })
+    }
+  }
+
+  const results = new Array<SafeFetchBatchItemResult>(total)
+  let nextIndex = 0
+
+  const worker = async (): Promise<void> => {
+    while (true) {
+      const idx = nextIndex++
+      if (idx >= total) return
+
+      const rawReq = requests[idx]
+      const urlInput =
+        typeof rawReq === 'string' || rawReq instanceof URL ? rawReq : rawReq.url
+      const reqInit =
+        typeof rawReq === 'string' || rawReq instanceof URL ? {} : (rawReq.init ?? {})
+      const reqKey =
+        typeof rawReq === 'string' || rawReq instanceof URL ? undefined : rawReq.key
+      const urlLabel = urlInput instanceof URL ? urlInput.toString() : String(urlInput)
+
+      const itemStart = Date.now()
+      const remainingBudgetMs = deadlineAt - itemStart
+
+      if (batchController.signal.aborted || remainingBudgetMs <= 0) {
+        if (remainingBudgetMs <= 0) budgetExceeded = true
+        results[idx] = {
+          index: idx,
+          url: urlLabel,
+          ...(reqKey !== undefined ? { key: reqKey } : {}),
+          ok: false,
+          status: 'budget_exceeded',
+          error: 'Total batch time budget exceeded',
+          errorCode: 'BUDGET_EXCEEDED',
+          durationMs: 0,
+        }
+        continue
+      }
+
+      if (subrequestsUsed >= maxSubrequests) {
+        subrequestLimitReached = true
+        results[idx] = {
+          index: idx,
+          url: urlLabel,
+          ...(reqKey !== undefined ? { key: reqKey } : {}),
+          ok: false,
+          status: 'subrequest_limit',
+          error: `Subrequest cap (${maxSubrequests}) reached`,
+          errorCode: 'SUBREQUEST_LIMIT_REACHED',
+          durationMs: 0,
+        }
+        continue
+      }
+
+      subrequestsUsed += 1
+      const effectiveTimeoutMs = Math.max(1, Math.min(perRequestTimeoutMs, remainingBudgetMs))
+      const { signal: combinedSignal, cleanup: cleanupSignal } = combineAbortSignals([
+        batchController.signal,
+        reqInit.signal,
+      ])
+
+      try {
+        const response = await safeFetch(
+          urlInput,
+          {
+            ...reqInit,
+            ...(combinedSignal ? { signal: combinedSignal } : {}),
+          },
+          {
+            maxRedirects: options.maxRedirects,
+            allowedProtocols: options.allowedProtocols,
+            allowedHosts: options.allowedHosts,
+            allowInsecureHttp: options.allowInsecureHttp,
+            allowInitialPrivateOrigin: options.allowInitialPrivateOrigin,
+            fetchImpl: options.fetchImpl,
+            resolveHost: options.resolveHost,
+            timeoutMs: effectiveTimeoutMs,
+            onRedirect: () => {
+              if (subrequestsUsed >= maxSubrequests) {
+                subrequestLimitReached = true
+                throw new AisaasError(
+                  'RATE_LIMITED',
+                  `Subrequest cap (${maxSubrequests}) reached during redirect`,
+                )
+              }
+              subrequestsUsed += 1
+            },
+          },
+        )
+        results[idx] = {
+          index: idx,
+          url: urlLabel,
+          ...(reqKey !== undefined ? { key: reqKey } : {}),
+          ok: true,
+          status: 'ok',
+          response,
+          durationMs: Math.max(0, Date.now() - itemStart),
+        }
+      } catch (err) {
+        const durationMs = Math.max(0, Date.now() - itemStart)
+        const errMessage = err instanceof Error ? err.message : String(err)
+        const errCode =
+          err instanceof AisaasError
+            ? err.code
+            : err instanceof Error
+              ? err.name
+              : undefined
+
+        let itemStatus: SafeFetchBatchItemStatus = 'error'
+        if (err instanceof AisaasError && err.code === 'SSRF_BLOCKED') {
+          itemStatus = 'ssrf_blocked'
+        } else if (
+          err instanceof AisaasError &&
+          err.code === 'RATE_LIMITED' &&
+          subrequestLimitReached
+        ) {
+          itemStatus = 'subrequest_limit'
+        } else if (budgetExceeded || (batchController.signal.aborted && !options.signal?.aborted)) {
+          budgetExceeded = true
+          itemStatus = 'budget_exceeded'
+        } else if (
+          (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) ||
+          /timed?\s*out/i.test(errMessage)
+        ) {
+          itemStatus = 'timeout'
+        }
+
+        results[idx] = {
+          index: idx,
+          url: urlLabel,
+          ...(reqKey !== undefined ? { key: reqKey } : {}),
+          ok: false,
+          status: itemStatus,
+          error: errMessage,
+          ...(errCode ? { errorCode: errCode } : {}),
+          durationMs,
+        }
+      } finally {
+        cleanupSignal()
+      }
+    }
+  }
+
+  try {
+    const workerCount = Math.min(concurrency, total)
+    await Promise.all(Array.from({ length: workerCount }, () => worker()))
+  } finally {
+    clearTimeout(budgetTimer)
+    options.signal?.removeEventListener('abort', onExternalAbort)
+  }
+
+  let succeeded = 0
+  let failed = 0
+  let skipped = 0
+  for (const item of results) {
+    if (item.ok) {
+      succeeded += 1
+    } else if (item.status === 'budget_exceeded' || item.status === 'subrequest_limit') {
+      skipped += 1
+    } else {
+      failed += 1
+    }
+  }
+
+  return {
+    results,
+    succeeded,
+    failed,
+    skipped,
+    partial: succeeded < total,
+    budgetExceeded,
+    subrequestLimitReached,
+    subrequestsUsed,
+    elapsedMs: Math.max(0, Date.now() - startedAt),
+  }
+}
+
 /**
  * `.mp4` / binary HTTP `206 Partial Content` Range byte slicer.
  */
@@ -585,6 +905,279 @@ export function serveRangeResponse(
     headers: {
       ...baseHeaders,
       'content-range': `bytes ${start}-${end}/${total}`,
+      'content-length': String(chunk.byteLength),
+    },
+  })
+}
+
+export interface RangedR2ObjectLike {
+  size: number
+  body?: ReadableStream<Uint8Array> | null
+  arrayBuffer?: () => Promise<ArrayBuffer>
+  httpMetadata?: { contentType?: string; cacheControl?: string }
+  httpEtag?: string
+  etag?: string
+}
+
+export interface RangedR2BucketLike {
+  head(key: string): Promise<{
+    size: number
+    httpMetadata?: { contentType?: string; cacheControl?: string }
+    httpEtag?: string
+    etag?: string
+  } | null>
+  get(
+    key: string,
+    options?: { range?: { offset?: number; length?: number; suffix?: number } },
+  ): Promise<RangedR2ObjectLike | null>
+}
+
+export type RangedAssetSource =
+  | Uint8Array
+  | ArrayBuffer
+  | Blob
+  | RangedR2ObjectLike
+  | { bucket: RangedR2BucketLike; key: string }
+
+export interface ServeRangedAssetOptions {
+  contentType?: string
+  cacheControl?: string
+  etag?: string
+}
+
+type ParsedByteRange =
+  | { kind: 'full' }
+  | { kind: 'range'; start: number; end: number }
+  | { kind: 'unsatisfiable' }
+
+function parseByteRangeHeader(rangeHeader: string | null, total: number): ParsedByteRange {
+  if (!rangeHeader || !rangeHeader.trim()) {
+    return { kind: 'full' }
+  }
+  if (total <= 0) {
+    return { kind: 'unsatisfiable' }
+  }
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim())
+  if (!match) {
+    return { kind: 'unsatisfiable' }
+  }
+  const [, startStr, endStr] = match
+  if (startStr === '' && endStr === '') {
+    return { kind: 'unsatisfiable' }
+  }
+  if (startStr === '' && endStr !== '') {
+    const suffix = Number.parseInt(endStr, 10)
+    if (Number.isNaN(suffix) || suffix <= 0) {
+      return { kind: 'unsatisfiable' }
+    }
+    return {
+      kind: 'range',
+      start: Math.max(0, total - suffix),
+      end: total - 1,
+    }
+  }
+  const start = Number.parseInt(startStr, 10)
+  const rawEnd = endStr === '' ? total - 1 : Number.parseInt(endStr, 10)
+  if (Number.isNaN(start) || Number.isNaN(rawEnd) || start < 0 || start >= total || rawEnd < start) {
+    return { kind: 'unsatisfiable' }
+  }
+  return {
+    kind: 'range',
+    start,
+    end: Math.min(rawEnd, total - 1),
+  }
+}
+
+function inferRangedAssetContentType(reqUrl: string, fallback = 'application/octet-stream'): string {
+  try {
+    const pathname = new URL(reqUrl, 'https://example.invalid').pathname.toLowerCase()
+    if (pathname.endsWith('.mp4') || pathname.endsWith('.m4v')) return 'video/mp4'
+    if (pathname.endsWith('.webm')) return 'video/webm'
+    if (pathname.endsWith('.mov')) return 'video/quicktime'
+    if (pathname.endsWith('.mp3')) return 'audio/mpeg'
+    if (pathname.endsWith('.wav')) return 'audio/wav'
+    if (pathname.endsWith('.ogg')) return 'audio/ogg'
+    if (pathname.endsWith('.pdf')) return 'application/pdf'
+  } catch {
+    // ignore invalid URL
+  }
+  return fallback
+}
+
+function isBucketRef(
+  source: RangedAssetSource,
+): source is { bucket: RangedR2BucketLike; key: string } {
+  return (
+    Boolean(source) &&
+    typeof source === 'object' &&
+    'bucket' in source &&
+    'key' in source &&
+    typeof (source as { bucket?: { get?: unknown } }).bucket?.get === 'function'
+  )
+}
+
+function isR2ObjectLike(source: RangedAssetSource): source is RangedR2ObjectLike {
+  return (
+    Boolean(source) &&
+    typeof source === 'object' &&
+    !(source instanceof Uint8Array) &&
+    !(source instanceof ArrayBuffer) &&
+    !(typeof Blob !== 'undefined' && source instanceof Blob) &&
+    'size' in source &&
+    typeof (source as RangedR2ObjectLike).size === 'number'
+  )
+}
+
+/**
+ * Lightweight RFC 9110 HTTP Range asset responder for `Uint8Array`, `ArrayBuffer`, `Blob`,
+ * `R2ObjectBody`, or `{ bucket, key }` R2 references.
+ * Handles `GET` & `HEAD`, `Accept-Ranges: bytes`, `206 Partial Content`, and
+ * `416 Range Not Satisfiable` (solving Safari/iOS `<video>` MP4 playback requirements).
+ */
+export async function serveRangedAsset(
+  req: Request,
+  bodyOrR2: RangedAssetSource,
+  contentTypeOrOptions?: string | ServeRangedAssetOptions,
+): Promise<Response> {
+  const method = req.method.toUpperCase()
+  if (method !== 'GET' && method !== 'HEAD') {
+    return new Response(null, {
+      status: 405,
+      headers: { allow: 'GET, HEAD' },
+    })
+  }
+
+  const opts: ServeRangedAssetOptions =
+    typeof contentTypeOrOptions === 'string'
+      ? { contentType: contentTypeOrOptions }
+      : (contentTypeOrOptions ?? {})
+
+  const rangeHeader = req.headers.get('range')
+
+  if (isBucketRef(bodyOrR2)) {
+    const head = await bodyOrR2.bucket.head(bodyOrR2.key)
+    if (!head) {
+      return new Response(null, { status: 404 })
+    }
+    const total = Math.max(0, Math.floor(head.size))
+    const resolvedContentType =
+      opts.contentType ??
+      head.httpMetadata?.contentType ??
+      inferRangedAssetContentType(req.url)
+    const baseHeaders: Record<string, string> = {
+      'content-type': resolvedContentType,
+      'accept-ranges': 'bytes',
+      ...(opts.cacheControl ?? head.httpMetadata?.cacheControl
+        ? { 'cache-control': (opts.cacheControl ?? head.httpMetadata?.cacheControl)! }
+        : {}),
+      ...(opts.etag ?? head.httpEtag ?? head.etag
+        ? { etag: (opts.etag ?? head.httpEtag ?? head.etag)! }
+        : {}),
+    }
+
+    const parsed = parseByteRangeHeader(rangeHeader, total)
+    if (parsed.kind === 'unsatisfiable') {
+      return new Response(null, {
+        status: 416,
+        headers: { ...baseHeaders, 'content-range': `bytes */${total}` },
+      })
+    }
+
+    if (parsed.kind === 'full') {
+      if (method === 'HEAD') {
+        return new Response(null, {
+          status: 200,
+          headers: { ...baseHeaders, 'content-length': String(total) },
+        })
+      }
+      const obj = await bodyOrR2.bucket.get(bodyOrR2.key)
+      if (!obj) return new Response(null, { status: 404 })
+      const body = obj.body ?? (obj.arrayBuffer ? await obj.arrayBuffer() : new Uint8Array(0))
+      return new Response(body, {
+        status: 200,
+        headers: { ...baseHeaders, 'content-length': String(total) },
+      })
+    }
+
+    const length = parsed.end - parsed.start + 1
+    const rangeHeaders: Record<string, string> = {
+      ...baseHeaders,
+      'content-range': `bytes ${parsed.start}-${parsed.end}/${total}`,
+      'content-length': String(length),
+    }
+    if (method === 'HEAD') {
+      return new Response(null, { status: 206, headers: rangeHeaders })
+    }
+    const rangedObj = await bodyOrR2.bucket.get(bodyOrR2.key, {
+      range: { offset: parsed.start, length },
+    })
+    if (!rangedObj) return new Response(null, { status: 404 })
+    const body =
+      rangedObj.body ??
+      (rangedObj.arrayBuffer ? await rangedObj.arrayBuffer() : new Uint8Array(0))
+    return new Response(body, { status: 206, headers: rangeHeaders })
+  }
+
+  let bytes: Uint8Array
+  let detectedType: string | undefined
+  let detectedCacheControl: string | undefined
+  let detectedEtag: string | undefined
+
+  if (bodyOrR2 instanceof Uint8Array) {
+    bytes = bodyOrR2
+  } else if (bodyOrR2 instanceof ArrayBuffer) {
+    bytes = new Uint8Array(bodyOrR2)
+  } else if (typeof Blob !== 'undefined' && bodyOrR2 instanceof Blob) {
+    detectedType = bodyOrR2.type || undefined
+    bytes = new Uint8Array(await bodyOrR2.arrayBuffer())
+  } else if (isR2ObjectLike(bodyOrR2)) {
+    detectedType = bodyOrR2.httpMetadata?.contentType
+    detectedCacheControl = bodyOrR2.httpMetadata?.cacheControl
+    detectedEtag = bodyOrR2.httpEtag ?? bodyOrR2.etag
+    if (typeof bodyOrR2.arrayBuffer === 'function') {
+      bytes = new Uint8Array(await bodyOrR2.arrayBuffer())
+    } else if (bodyOrR2.body) {
+      bytes = new Uint8Array(await new Response(bodyOrR2.body).arrayBuffer())
+    } else {
+      bytes = new Uint8Array(0)
+    }
+  } else {
+    throw new AisaasError('VALIDATION_ERROR', 'Unsupported asset source for serveRangedAsset')
+  }
+
+  const total = bytes.byteLength
+  const resolvedContentType =
+    opts.contentType ?? detectedType ?? inferRangedAssetContentType(req.url)
+  const baseHeaders: Record<string, string> = {
+    'content-type': resolvedContentType,
+    'accept-ranges': 'bytes',
+    ...(opts.cacheControl ?? detectedCacheControl
+      ? { 'cache-control': (opts.cacheControl ?? detectedCacheControl)! }
+      : {}),
+    ...(opts.etag ?? detectedEtag ? { etag: (opts.etag ?? detectedEtag)! } : {}),
+  }
+
+  const parsed = parseByteRangeHeader(rangeHeader, total)
+  if (parsed.kind === 'unsatisfiable') {
+    return new Response(null, {
+      status: 416,
+      headers: { ...baseHeaders, 'content-range': `bytes */${total}` },
+    })
+  }
+
+  if (parsed.kind === 'full') {
+    return new Response(method === 'HEAD' ? null : bytes.slice(), {
+      status: 200,
+      headers: { ...baseHeaders, 'content-length': String(total) },
+    })
+  }
+
+  const chunk = bytes.slice(parsed.start, parsed.end + 1)
+  return new Response(method === 'HEAD' ? null : chunk, {
+    status: 206,
+    headers: {
+      ...baseHeaders,
+      'content-range': `bytes ${parsed.start}-${parsed.end}/${total}`,
       'content-length': String(chunk.byteLength),
     },
   })

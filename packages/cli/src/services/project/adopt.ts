@@ -36,7 +36,8 @@ const runModuleAdopt = (commandId: string, ctx: CommandContext, moduleArg: strin
     })
   }
   const apply = getBooleanFlag(ctx.flags, 'apply') && !ctx.dryRun
-  const plan = planModuleAdoption(dir, moduleArg as ManagedModuleId, { apply })
+  const includeDiff = getBooleanFlag(ctx.flags, 'diff')
+  const plan = planModuleAdoption(dir, moduleArg as ManagedModuleId, { apply, includeDiff })
   if (apply && plan.status === 'ejected' && !plan.can_apply) {
     const customized = plan.blockers.some((b) => b.code === 'MODULE_CUSTOMIZED')
     throw new CliExecutionError({
@@ -66,7 +67,7 @@ export function handleProjectAdopt(ctx: CommandContext): CommandResult {
   const dirFlag = getStringFlag(ctx.flags, 'dir')
   const pos0 = ctx.positionals[0]
   const isKnownModule = Boolean(pos0 && (MANAGED_MODULE_IDS as readonly string[]).includes(pos0))
-  if (moduleFlag !== undefined || isKnownModule || (pos0 !== undefined && (dirFlag !== undefined || getBooleanFlag(ctx.flags, 'apply')))) {
+  if (moduleFlag !== undefined || isKnownModule || (pos0 !== undefined && (dirFlag !== undefined || getBooleanFlag(ctx.flags, 'apply') || getBooleanFlag(ctx.flags, 'diff')))) {
     return runModuleAdopt(APP_ADOPT_SPEC.id, ctx, moduleFlag ?? pos0)
   }
 

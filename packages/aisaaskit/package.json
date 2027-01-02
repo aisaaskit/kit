@@ -1,6 +1,6 @@
 {
   "name": "aisaaskit",
-  "version": "0.8.5",
+  "version": "0.8.6",
   "description": "AISaaS Kit CLI — scaffold, verify, evaluate, and deploy Edge-first AI SaaS apps on Cloudflare Workers",
   "type": "module",
   "bin": {

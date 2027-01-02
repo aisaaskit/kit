@@ -34,6 +34,30 @@ export interface TrackingSpec<
   events: TEvents
 }
 
+export type TrackingEventMapOf<TDef> =
+  TDef extends TrackingRegistry<infer TEvents>
+    ? TEvents
+    : TDef extends TrackingSpec<infer TEvents>
+      ? TEvents
+      : TDef extends Record<string, TrackingEventDefinition>
+        ? TDef
+        : Record<string, TrackingEventDefinition>
+
+export type TrackingEventName<TDef> = Extract<keyof TrackingEventMapOf<TDef>, string>
+
+export type TrackingClientEventName<TDef> = {
+  [K in TrackingEventName<TDef>]: TrackingEventMapOf<TDef>[K]['source'] extends 'server'
+    ? never
+    : K
+}[TrackingEventName<TDef>]
+
+export type TrackingEventProps<
+  TDef,
+  TName extends TrackingEventName<TDef>,
+> = TrackingEventMapOf<TDef>[TName] extends TrackingEventDefinition<infer TSchema>
+  ? z.input<TSchema>
+  : Record<string, unknown>
+
 export interface TrackingValidationResult<TData = Record<string, unknown>> {
   ok: boolean
   data?: TData

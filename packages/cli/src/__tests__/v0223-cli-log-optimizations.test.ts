@@ -305,7 +305,7 @@ describe('v0.2.23 CLI optimizations from 4-site LoopLog audit', () => {
       let attempts = 0
       const server = createServer((req: IncomingMessage, res: ServerResponse) => {
         const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
-        if (pathname === '/sitemap.xml') {
+        if (pathname === '/sitemap.xml' || pathname === '/reports/index.json') {
           res.statusCode = 404
           res.end()
           return

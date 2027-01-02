@@ -1,5 +1,5 @@
 import { AisaasError } from '@aisaaskit/core'
-import type { IdempotencyRecord } from './db.js'
+import { buildSubstringMatchClause, type IdempotencyRecord } from './db.js'
 import type { ResumableJobState, ResumableJobStore } from './jobs.js'
 
 /**
@@ -828,9 +828,10 @@ export function createSqlIdempotencyStore(
       return 'existing'
     },
     async releaseClaim(compositeKey: string): Promise<void> {
+      const pendingMatchClause = buildSubstringMatchClause(resolvedDialect, 'result_json')
       await sql.run(
-        `DELETE FROM ${table} WHERE composite_key = ? AND result_json LIKE ?`,
-        [compositeKey, `${IDEMPOTENCY_PENDING_PREFIX}%`],
+        `DELETE FROM ${table} WHERE composite_key = ? AND ${pendingMatchClause}`,
+        [compositeKey, IDEMPOTENCY_PENDING_PREFIX],
       )
     },
     async get<TResult = unknown>(compositeKey: string): Promise<IdempotencyRecord<TResult> | null> {

@@ -1,4 +1,12 @@
-import type { FirstPartyEvent, TargetEnv } from '@aisaaskit/core'
+import type {
+  FirstPartyEvent,
+  TargetEnv,
+  TrackingClientEventName,
+  TrackingEventDefinition,
+  TrackingEventProps,
+  TrackingRegistry,
+  TrackingSpec,
+} from '@aisaaskit/core'
 
 export type DeviceClass = 'phone' | 'tablet' | 'desktop'
 
@@ -1110,6 +1118,7 @@ export interface EngagementEventPayload {
   max_scroll_y: number
   is_sample: boolean
   sample_key?: string
+  trigger?: 'scroll' | 'interaction'
   props: Record<string, unknown>
 }
 
@@ -1118,11 +1127,17 @@ export interface EngagementTrackerOptions {
   minDwellMs?: number
   /** Minimum vertical scroll offset in pixels before firing engagement (default: `40`). */
   minScrollY?: number
+  /**
+   * When `true` (default), a one-time `pointerdown` or `keydown` interaction satisfies the
+   * engagement signal alongside `minScrollY` (still gated by `minDwellMs`), ensuring
+   * above-the-fold zero-scroll tools accurately report engagement.
+   */
+  engageOnInteraction?: boolean
   /** Event name emitted to `tracker.track(...)` (default: `'engaged_view'`). */
   eventName?: string
   /** Optional `BrowserTracker` instance to automatically report engagement into. */
   tracker?: Pick<BrowserTracker, 'track'>
-  /** Optional callback invoked once when both dwell and scroll thresholds are satisfied. */
+  /** Optional callback invoked once when dwell and scroll/interaction thresholds are satisfied. */
   onEngage?: (payload: EngagementEventPayload) => void
   /** Explicit sample/demo split tag attached to emitted engagement props. */
   isSample?: boolean
@@ -1132,17 +1147,20 @@ export interface EngagementTrackerOptions {
   props?: Record<string, unknown>
   /** Clock override for deterministic unit tests. */
   now?: () => number
-  /** Whether to attach browser `window` scroll listener and timer automatically (default: true). */
+  /** Whether to attach browser `window` scroll/interaction listeners and timer automatically (default: true). */
   autoAttach?: boolean
 }
 
 export interface EngagementTracker {
   recordScroll(scrollY: number): boolean
+  recordInteraction(): boolean
   checkNow(): boolean
   getState(): {
     engaged: boolean
     dwellMs: number
     maxScrollY: number
+    interacted: boolean
+    engageOnInteraction: boolean
     minDwellMs: number
     minScrollY: number
     isSample: boolean
@@ -1151,15 +1169,17 @@ export interface EngagementTracker {
 }
 
 /**
- * Anti-bounce first-party engagement tracker enforcing both minimum dwell time (`minDwellMs: 500`)
- * and minimum vertical scroll (`minScrollY: 40`) before firing a single `engaged_view` signal,
- * with built-in `is_sample` / `sample_key` split tagging so demo/sample runs never pollute organic funnels.
+ * Anti-bounce first-party engagement tracker enforcing minimum dwell time (`minDwellMs: 500`)
+ * combined with either vertical scroll (`minScrollY: 40`) or first user interaction
+ * (`pointerdown` / `keydown` when `engageOnInteraction` is true, default `true`) before firing
+ * a single engagement signal, with built-in `is_sample` / `sample_key` split tagging.
  */
 export function createEngagementTracker(
   options: EngagementTrackerOptions = {},
 ): EngagementTracker {
   const minDwellMs = Math.max(0, Math.floor(options.minDwellMs ?? 500))
   const minScrollY = Math.max(0, Math.floor(options.minScrollY ?? 40))
+  const engageOnInteraction = options.engageOnInteraction !== false
   const eventName = options.eventName?.trim() || 'engaged_view'
   const now = options.now ?? (() => Date.now())
   const startedAt = now()
@@ -1168,10 +1188,13 @@ export function createEngagementTracker(
   const sampleKey = options.sampleKey ?? urlSample.sampleKey
 
   let maxScrollY = 0
+  let interacted = false
+  let trigger: 'scroll' | 'interaction' | undefined
   let engaged = false
   let destroyed = false
   let timer: ReturnType<typeof setTimeout> | undefined
   let attachedScroll = false
+  let attachedInteraction = false
 
   const readCurrentScrollY = (): number => {
     try {
@@ -1189,9 +1212,13 @@ export function createEngagementTracker(
   function evaluateAndEmit(): boolean {
     if (engaged || destroyed) return engaged
     const dwellMs = Math.max(0, now() - startedAt)
-    if (dwellMs < minDwellMs || maxScrollY < minScrollY) {
+    const scrollSatisfied = maxScrollY >= minScrollY
+    const interactionSatisfied = engageOnInteraction && interacted
+    if (dwellMs < minDwellMs || (!scrollSatisfied && !interactionSatisfied)) {
       return false
     }
+    const resolvedTrigger: 'scroll' | 'interaction' =
+      trigger ?? (scrollSatisfied ? 'scroll' : 'interaction')
     engaged = true
     cleanup()
 
@@ -1199,6 +1226,7 @@ export function createEngagementTracker(
       ...(options.props ?? {}),
       dwell_ms: dwellMs,
       max_scroll_y: maxScrollY,
+      engagement_trigger: resolvedTrigger,
       is_sample: isSample,
       ...(sampleKey ? { sample_key: sampleKey } : {}),
     }
@@ -1208,6 +1236,7 @@ export function createEngagementTracker(
       max_scroll_y: maxScrollY,
       is_sample: isSample,
       ...(sampleKey ? { sample_key: sampleKey } : {}),
+      trigger: resolvedTrigger,
       props: mergedProps,
     }
     if (options.tracker) {
@@ -1222,6 +1251,23 @@ export function createEngagementTracker(
   const onScroll = () => {
     const y = readCurrentScrollY()
     if (y > maxScrollY) maxScrollY = y
+    if (!trigger && maxScrollY >= minScrollY) trigger = 'scroll'
+    evaluateAndEmit()
+  }
+
+  const onInteraction = () => {
+    if (destroyed) return
+    interacted = true
+    if (!trigger) trigger = 'interaction'
+    if (
+      attachedInteraction &&
+      typeof window !== 'undefined' &&
+      typeof window.removeEventListener === 'function'
+    ) {
+      window.removeEventListener('pointerdown', onInteraction)
+      window.removeEventListener('keydown', onInteraction)
+      attachedInteraction = false
+    }
     evaluateAndEmit()
   }
 
@@ -1238,6 +1284,15 @@ export function createEngagementTracker(
       window.removeEventListener('scroll', onScroll)
       attachedScroll = false
     }
+    if (
+      attachedInteraction &&
+      typeof window !== 'undefined' &&
+      typeof window.removeEventListener === 'function'
+    ) {
+      window.removeEventListener('pointerdown', onInteraction)
+      window.removeEventListener('keydown', onInteraction)
+      attachedInteraction = false
+    }
   }
 
   if (options.autoAttach !== false) {
@@ -1245,6 +1300,11 @@ export function createEngagementTracker(
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       window.addEventListener('scroll', onScroll, { passive: true })
       attachedScroll = true
+      if (engageOnInteraction) {
+        window.addEventListener('pointerdown', onInteraction, { once: true, passive: true })
+        window.addEventListener('keydown', onInteraction, { once: true, passive: true })
+        attachedInteraction = true
+      }
     }
     if (minDwellMs > 0) {
       timer = setTimeout(() => {
@@ -1263,6 +1323,13 @@ export function createEngagementTracker(
       if (typeof scrollY === 'number' && Number.isFinite(scrollY) && scrollY > maxScrollY) {
         maxScrollY = scrollY
       }
+      if (!trigger && maxScrollY >= minScrollY) trigger = 'scroll'
+      return evaluateAndEmit()
+    },
+    recordInteraction(): boolean {
+      if (destroyed) return engaged
+      interacted = true
+      if (!trigger) trigger = 'interaction'
       return evaluateAndEmit()
     },
     checkNow(): boolean {
@@ -1273,6 +1340,8 @@ export function createEngagementTracker(
         engaged,
         dwellMs: Math.max(0, now() - startedAt),
         maxScrollY,
+        interacted,
+        engageOnInteraction,
         minDwellMs,
         minScrollY,
         isSample,
@@ -1281,6 +1350,225 @@ export function createEngagementTracker(
     destroy(): void {
       destroyed = true
       cleanup()
+    },
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Compile-Time Typed Browser Tracker
+// ---------------------------------------------------------------------------
+
+export type TypedTrackingDefInput =
+  | TrackingRegistry<Record<string, TrackingEventDefinition>>
+  | TrackingSpec<Record<string, TrackingEventDefinition>>
+  | Record<string, TrackingEventDefinition>
+
+export interface TypedBrowserTrackerOptions
+  extends Omit<BrowserTrackerOptions, 'endpoint' | 'projectId'> {
+  /** Defaults to same-origin `/e`. */
+  endpoint?: string
+  /** Required unless an existing `tracker` instance is supplied. */
+  projectId?: string
+  /** Optional pre-existing `BrowserTracker` instance to wrap instead of creating a new one. */
+  tracker?: BrowserTracker
+  /** Validate props against the tracking definition before enqueueing (default: `true`). */
+  validate?: boolean
+  /** Optional hook invoked when validation fails or an underlying error is suppressed. */
+  onValidationError?: (eventName: string, error: string) => void
+}
+
+type TypedTrackArgs<TProps> = undefined extends TProps
+  ? [props?: TProps, meta?: BrowserTrackMeta]
+  : Record<string, never> extends TProps
+    ? [props?: TProps, meta?: BrowserTrackMeta]
+    : [props: TProps, meta?: BrowserTrackMeta]
+
+export interface TypedBrowserTracker<TDef> {
+  readonly tracker: BrowserTracker
+  readonly visitorId: string
+  readonly userId: string | null
+  readonly sessionId: string
+  readonly queueLength: number
+  identify(userId: string | null): void
+  setContext(ctx: Record<string, unknown>): void
+  clearContext(): void
+  track<TName extends TrackingClientEventName<TDef>>(
+    eventName: TName,
+    ...args: TypedTrackArgs<TrackingEventProps<TDef, TName>>
+  ): FirstPartyEvent | null
+  pageView(path?: string, props?: Record<string, unknown>): FirstPartyEvent | null
+  flush(options?: { useBeacon?: boolean }): Promise<BrowserFlushResult>
+  destroy(): Promise<BrowserFlushResult>
+}
+
+function validateAgainstTrackingDef(
+  trackingDef: unknown,
+  eventName: string,
+  props: unknown,
+): { ok: true; data: Record<string, unknown> } | { ok: false; error: string } {
+  if (!trackingDef || typeof trackingDef !== 'object') {
+    return { ok: false, error: 'Missing tracking definition' }
+  }
+  const maybeRegistry = trackingDef as Partial<TrackingRegistry>
+  if (typeof maybeRegistry.validateEvent === 'function') {
+    const res = maybeRegistry.validateEvent(eventName, props ?? {}, 'client')
+    if (!res.ok) {
+      return { ok: false, error: res.error ?? `Validation failed for "${eventName}"` }
+    }
+    return {
+      ok: true,
+      data: (res.data && typeof res.data === 'object' ? res.data : {}) as Record<string, unknown>,
+    }
+  }
+
+  const eventsMap =
+    'events' in trackingDef &&
+    trackingDef.events &&
+    typeof trackingDef.events === 'object' &&
+    !Array.isArray(trackingDef.events)
+      ? (trackingDef.events as Record<string, TrackingEventDefinition>)
+      : (trackingDef as Record<string, TrackingEventDefinition>)
+
+  if (!Object.prototype.hasOwnProperty.call(eventsMap, eventName)) {
+    return { ok: false, error: `Unregistered tracking event "${eventName}"` }
+  }
+  const def = eventsMap[eventName]
+  if (!def || typeof def !== 'object') {
+    return { ok: false, error: `Invalid tracking event definition for "${eventName}"` }
+  }
+  if (def.source === 'server') {
+    return {
+      ok: false,
+      error: `Tracking event "${eventName}" is restricted to "server" origin, got "client"`,
+    }
+  }
+  if (def.properties && typeof def.properties.safeParse === 'function') {
+    const parsed = def.properties.safeParse(props ?? {})
+    if (!parsed.success) {
+      return {
+        ok: false,
+        error: `Invalid properties for "${eventName}": ${parsed.error.message}`,
+      }
+    }
+    return {
+      ok: true,
+      data: (parsed.data && typeof parsed.data === 'object'
+        ? parsed.data
+        : {}) as Record<string, unknown>,
+    }
+  }
+  return {
+    ok: true,
+    data: (props && typeof props === 'object' ? props : {}) as Record<string, unknown>,
+  }
+}
+
+/**
+ * Creates a compile-time typed, runtime fail-safe wrapper around `BrowserTracker` backed by a
+ * `defineTracking(...)` registry, `TrackingSpec`, or event definition map.
+ * - Enforces event names & property contracts at compile time (excluding `'server'`-only events)
+ * - Validates payloads at runtime (when `validate !== false`) and drops invalid calls safely
+ * - Never throws into UI code paths even if storage, validators, or transports fail
+ */
+export function createTypedBrowserTracker<TDef>(
+  trackingDef: TDef,
+  options: TypedBrowserTrackerOptions = {},
+): TypedBrowserTracker<TDef> {
+  const baseTracker =
+    options.tracker ??
+    createBrowserTracker({
+      ...options,
+      endpoint: options.endpoint ?? '/e',
+      projectId: options.projectId ?? 'default',
+    })
+  const shouldValidate = options.validate !== false
+
+  const reportError = (eventName: string, message: string): void => {
+    try {
+      options.onValidationError?.(eventName, message)
+    } catch {
+      // never throw from telemetry error reporter
+    }
+  }
+
+  return {
+    get tracker() {
+      return baseTracker
+    },
+    get visitorId() {
+      return baseTracker.visitorId
+    },
+    get userId() {
+      return baseTracker.userId
+    },
+    get sessionId() {
+      return baseTracker.sessionId
+    },
+    get queueLength() {
+      return baseTracker.queueLength
+    },
+    identify(userId: string | null): void {
+      try {
+        baseTracker.identify(userId)
+      } catch {
+        // fail-safe
+      }
+    },
+    setContext(ctx: Record<string, unknown>): void {
+      try {
+        baseTracker.setContext(ctx)
+      } catch {
+        // fail-safe
+      }
+    },
+    clearContext(): void {
+      try {
+        baseTracker.clearContext()
+      } catch {
+        // fail-safe
+      }
+    },
+    track<TName extends TrackingClientEventName<TDef>>(
+      eventName: TName,
+      ...args: TypedTrackArgs<TrackingEventProps<TDef, TName>>
+    ): FirstPartyEvent | null {
+      const rawProps = (args[0] ?? {}) as Record<string, unknown>
+      const meta = (args[1] ?? {}) as BrowserTrackMeta
+      try {
+        if (shouldValidate) {
+          const check = validateAgainstTrackingDef(trackingDef, eventName, rawProps)
+          if (!check.ok) {
+            reportError(eventName, check.error)
+            return null
+          }
+          return baseTracker.track(eventName, check.data, meta)
+        }
+        return baseTracker.track(eventName, rawProps, meta)
+      } catch (err) {
+        reportError(eventName, err instanceof Error ? err.message : String(err))
+        return null
+      }
+    },
+    pageView(path?: string, props?: Record<string, unknown>): FirstPartyEvent | null {
+      try {
+        return baseTracker.pageView(path, props)
+      } catch {
+        return null
+      }
+    },
+    async flush(flushOpts?: { useBeacon?: boolean }): Promise<BrowserFlushResult> {
+      try {
+        return await baseTracker.flush(flushOpts)
+      } catch {
+        return { flushed: 0, transport: 'noop', ok: false }
+      }
+    },
+    async destroy(): Promise<BrowserFlushResult> {
+      try {
+        return await baseTracker.destroy()
+      } catch {
+        return { flushed: 0, transport: 'noop', ok: false }
+      }
     },
   }
 }

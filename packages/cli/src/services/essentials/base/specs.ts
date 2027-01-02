@@ -225,6 +225,10 @@ export const DOCTOR_SPEC: CommandSpec = {
         enum: ['codex', 'claude', 'antigravity', 'cursor', 'agents', 'windsurf', 'all'],
         description: 'Optional coding agent filter for skill inspection',
       },
+      workspace: {
+        type: 'boolean',
+        description: 'Enforce current workspace ./.agent/skills sync check during skill diagnostics',
+      },
       home: {
         type: 'string',
         description: 'Optional home directory override for global skill inspection',

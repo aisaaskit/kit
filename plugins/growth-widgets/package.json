@@ -1,6 +1,6 @@
 {
   "name": "@aisaaskit/plugin-growth-widgets",
-  "version": "0.8.5",
+  "version": "0.8.6",
   "description": "Growth widgets plugin for AISaaS Kit — waitlist queue, two-sided referral rewards, feedback intake with Console webhook forwarding, and zero-dependency embeddable widgets",
   "type": "module",
   "sideEffects": false,
@@ -47,6 +47,6 @@
     "url": "https://github.com/aisaaskit/kit/issues"
   },
   "engines": {
-    "node": ">=22.5.0"
+    "node": ">=20.0.0"
   }
 }

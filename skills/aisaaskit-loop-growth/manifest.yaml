@@ -1,5 +1,5 @@
 id: aisaaskit-loop-growth
-version: 3.0.3
+version: 3.1.0
 layer: L1
 role_group: project_pipeline
 stage: S5
@@ -16,6 +16,7 @@ requires:
     - aisaaskit-dev
     - aisaaskit-intake-triage
     - aisaaskit-platform-evolve
+    - aisaaskit-seo-geo
   commands:
     - base.whoami
     - discover.spy
@@ -33,6 +34,7 @@ requires:
     - growth.breakdown
     - growth.economics
     - growth.seo
+    - growth.geo.sweep
     - growth.indexnow
     - growth.distribution.list
     - growth.distribution.add
@@ -91,6 +93,7 @@ requires:
     project.freeze: [dashboard.write]
     growth.audit: [dashboard.write]
     growth.sync.run: [dashboard.write]
+    growth.geo.sweep: [dashboard.write]
     growth.indexnow: [network.write]
     growth.distribution.add: [dashboard.write]
     growth.distribution.delete: [dashboard.write]

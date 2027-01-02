@@ -162,6 +162,7 @@ export async function runSkillDoctorAudit(ctx: CommandContext): Promise<{
   details: Record<string, unknown>
 }> {
   const projectDir = resolve(ctx.cwd, getStringFlag(ctx.flags, 'dir') ?? ctx.projectDir ?? '.')
+  const workspaceMode = getBooleanFlag(ctx.flags, 'workspace')
   const agentFilter = getStringFlag(ctx.flags, 'agent')
   const homeDir = resolveSkillHomeDir(ctx.flags)
   const available = loadAvailableSkills()
@@ -315,6 +316,110 @@ export async function runSkillDoctorAudit(ctx: CommandContext): Promise<{
     }
   }
 
+  // 2b. Auto-inspect current workspace ./.agent/skills for drift (and enforce when --workspace is set)
+  const workspaceSkillsDir = resolve(projectDir, '.agent', 'skills')
+  const workspaceDirExists = existsSync(workspaceSkillsDir)
+  let workspaceInstall: {
+    dir: string
+    exists: boolean
+    installed: number
+    total: number
+    up_to_date: number
+    missing: string[]
+    drifted: string[]
+    legacy_dirs: string[]
+  } | null = null
+
+  if (workspaceDirExists || workspaceMode) {
+    const installedIds: string[] = []
+    const upToDateIds: string[] = []
+    const missingIds: string[] = []
+    const driftedIds: string[] = []
+
+    for (const skill of available) {
+      const destDir = join(workspaceSkillsDir, skill.id)
+      const hasFiles =
+        existsSync(join(destDir, 'SKILL.md')) && existsSync(join(destDir, 'manifest.yaml'))
+      if (!hasFiles) {
+        missingIds.push(skill.id)
+      } else {
+        installedIds.push(skill.id)
+        if (computeSkillDigest(destDir) === skill.digest) {
+          upToDateIds.push(skill.id)
+        } else {
+          driftedIds.push(skill.id)
+        }
+      }
+    }
+
+    const legacyDirs = findLegacyRenamedSkillDirs(
+      workspaceSkillsDir,
+      available.map((s) => s.id),
+    ).map((d) => d.legacy_skill_id)
+
+    workspaceInstall = {
+      dir: workspaceSkillsDir,
+      exists: workspaceDirExists,
+      installed: installedIds.length,
+      total: available.length,
+      up_to_date: upToDateIds.length,
+      missing: missingIds,
+      drifted: driftedIds,
+      legacy_dirs: legacyDirs,
+    }
+
+    if (driftedIds.length > 0) {
+      const remediation = `aisaaskit skill install --workspace --force`
+      const reason = `Workspace ./.agent/skills (${workspaceSkillsDir}) has ${driftedIds.length} drifted skill(s): ${driftedIds.join(', ')}. Run \`${remediation}\` to sync.`
+      warnings.push({
+        name: 'skill.workspace_drift:antigravity',
+        agent: 'antigravity',
+        skills: driftedIds,
+        remediation,
+        reason,
+        detail: reason,
+      })
+    }
+
+    if (workspaceMode && missingIds.length > 0) {
+      const remediation = `aisaaskit skill install --workspace`
+      const reason = workspaceDirExists
+        ? `Workspace ./.agent/skills (${workspaceSkillsDir}) is missing ${missingIds.length}/${available.length} skill(s): ${missingIds.join(', ')}. Run \`${remediation}\` to install.`
+        : `Workspace ./.agent/skills (${workspaceSkillsDir}) has not been initialized (${missingIds.length}/${available.length} skill(s) missing). Run \`${remediation}\` to install.`
+      warnings.push({
+        name: 'skill.workspace_missing:antigravity',
+        agent: 'antigravity',
+        skills: missingIds,
+        remediation,
+        reason,
+        detail: reason,
+      })
+    }
+
+    if (legacyDirs.length > 0) {
+      const remediation = `aisaaskit skill install --workspace --prune-legacy`
+      const reason = `Workspace ./.agent/skills (${workspaceSkillsDir}) contains ${legacyDirs.length} deprecated legacy skill dir(s): ${legacyDirs.join(', ')}. Run \`${remediation}\` to clean them up.`
+      warnings.push({
+        name: 'skill.workspace_legacy:antigravity',
+        agent: 'antigravity',
+        remediation,
+        reason,
+        detail: reason,
+      })
+    }
+
+    if (workspaceMode) {
+      const workspaceHealthy = workspaceDirExists && driftedIds.length === 0 && missingIds.length === 0
+      checks.push({
+        name: 'skill.workspace_sync',
+        ok: workspaceHealthy,
+        detail: workspaceHealthy
+          ? `Workspace ./.agent/skills is in sync (${upToDateIds.length}/${available.length} up to date).`
+          : `Workspace ./.agent/skills drift/missing detected (drifted: ${driftedIds.length}, missing: ${missingIds.length}). Run \`aisaaskit skill install --workspace --force\`.`,
+      })
+    }
+  }
+
   // 3. Inspect user-global agent skill directories (informational summary)
   const globalAgents =
     agentFilter && agentFilter !== 'all' && GLOBAL_AGENT_SKILL_DIRS[agentFilter]
@@ -448,6 +553,7 @@ export async function runSkillDoctorAudit(ctx: CommandContext): Promise<{
       skill_digests: skillDigests,
       checks,
       warnings,
+      ...(workspaceInstall ? { workspace_install: workspaceInstall } : {}),
       global_installs: globalInstalls,
       ...(report ? { report } : {}),
     },

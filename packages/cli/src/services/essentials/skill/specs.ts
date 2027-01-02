@@ -61,6 +61,10 @@ export const SKILL_INSTALL_SPEC: CommandSpec = {
         description: 'Optional extra skills source directory to discover alongside bundled/workspace skills',
       },
       dir: { type: 'string', description: 'Project directory (defaults to cwd; ignored when --global is set unless discovering workspace skills)' },
+      workspace: {
+        type: 'boolean',
+        description: 'Install/sync skills into current workspace ./.agent/skills (defaults --agent to antigravity when omitted)',
+      },
       global: { type: 'boolean', description: 'Install into user-global agent skill directories under home (~)' },
       home: { type: 'string', description: 'Override home directory for --global (or set AISAAS_HOME_DIR)' },
       only: {

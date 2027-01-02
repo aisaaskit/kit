@@ -1142,3 +1142,13 @@ export class EntitlementEngine {
 export function defineEntitlements(plans: PlanEntitlementMatrix): Readonly<PlanEntitlementMatrix> {
   return Object.freeze(plans)
 }
+
+export {
+  resolveClientEntitlementState,
+  type ClientAccountEntitlementInput,
+  type ClientCreditsInput,
+  type ClientQuotaSnapshot,
+  type ClientBucketedCredits,
+  type ClientNormalizedQuota,
+  type ClientEntitlementState,
+} from './billing-ui.js'

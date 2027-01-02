@@ -16,7 +16,17 @@ import { resolveTemplatesDir } from '../../core/constants.js'
 import { stripJsCommentsPreservingLines } from '../../core/js-lexer.js'
 import { parseYaml } from '../../core/yaml.js'
 
-export type ManagedModuleId = 'commerce' | 'tracking-server' | 'tracking-browser' | 'billing-ui'
+export type ManagedModuleId =
+  | 'commerce'
+  | 'tracking-server'
+  | 'tracking-browser'
+  | 'billing-ui'
+  | 'ai-meter'
+  | 'shield'
+  | 'email'
+  | 'flags'
+  | 'ssrf'
+  | 'telemetry-lite'
 export type ManagedModuleStatus = 'managed' | 'ejected' | 'absent'
 
 interface ModuleDef {
@@ -121,6 +131,108 @@ export const MANAGED_MODULE_DEFS: readonly ModuleDef[] = [
       'mountPaddlePay / @aisaaskit/kit/billing-ui emitted at /js/aisaas-billing-ui.js via vite.config.ts',
       'keep React billing/pricing UI in web/src/pages/*.tsx using useAuth() and /api/billing/*',
     ],
+  },
+  {
+    id: 'ai-meter',
+    kitSubpaths: ['ai-meter'],
+    extraManagedSignals: [/\b(?:createAiMeter|meterAiCall|estimateTokenCost)\s*\(/],
+    summary: 'AI token/cost metering, budget enforcement, and credit reservation wrappers',
+    scanRoots: ['server', 'src', 'worker', 'functions'],
+    managedExts: SRC_EXTS,
+    implExts: SRC_EXTS,
+    implSignals: [
+      { id: 'token_usage_calc', re: /\b(?:prompt_tokens|completion_tokens|input_tokens|output_tokens)\b/ },
+      { id: 'model_pricing_table', re: /\b(?:costPer1k|cost_per_1k|pricePerMillion|tokenCostUsd)\b/i },
+      { id: 'ai_usage_sql', re: /INSERT\s+(?:OR\s+\w+\s+)?INTO\s+ai_(?:usage|meter|logs)\b/i },
+    ],
+    minSignals: 2,
+    templateFiles: ['server/ai-meter.ts'],
+    hookPoints: ['createAiMeter(options) from @aisaaskit/kit/ai-meter (custom model rates, D1 logger, credit ledger hooks)'],
+  },
+  {
+    id: 'shield',
+    kitSubpaths: ['shield'],
+    extraManagedSignals: [/\b(?:createShield|createRateLimiter|verifyTurnstile)\s*\(/],
+    summary: 'Anti-abuse shield (rate limiting, IP extraction, bot/turnstile guards)',
+    scanRoots: ['server', 'src', 'worker', 'functions'],
+    managedExts: SRC_EXTS,
+    implExts: SRC_EXTS,
+    implSignals: [
+      { id: 'rate_limit_bucket', re: /\b(?:rateLimit|rate_limit|slidingWindow|tokenBucket)\b/i },
+      { id: 'turnstile_verify', re: /challenges\.cloudflare\.com\/turnstile\/v0\/siteverify/i },
+      { id: 'ip_header_check', re: /cf-connecting-ip|x-forwarded-for/i },
+    ],
+    minSignals: 2,
+    templateFiles: ['server/shield.ts'],
+    hookPoints: ['createShield(options) from @aisaaskit/kit/shield (per-route limits, Turnstile, CF IP trust)'],
+  },
+  {
+    id: 'email',
+    kitSubpaths: ['email'],
+    extraManagedSignals: [/\b(?:createEmailClient|sendLifecycleEmail|createResendDriver)\s*\(/],
+    summary: 'Transactional & lifecycle email delivery (Resend/Postmark/console drivers + suppression)',
+    scanRoots: ['server', 'src', 'worker', 'functions'],
+    managedExts: SRC_EXTS,
+    implExts: SRC_EXTS,
+    implSignals: [
+      { id: 'resend_api', re: /api\.resend\.com\/emails/i },
+      { id: 'postmark_api', re: /api\.postmarkapp\.com\/email/i },
+      { id: 'email_send_helper', re: /\b(?:sendEmail|sendTransactionalEmail|sendWelcomeEmail)\s*\(/ },
+    ],
+    minSignals: 2,
+    templateFiles: ['server/email.ts'],
+    hookPoints: ['createEmailClient(options) from @aisaaskit/kit/email (templates, suppression checks, provider driver)'],
+  },
+  {
+    id: 'flags',
+    kitSubpaths: ['flags'],
+    extraManagedSignals: [/\b(?:createFlagEvaluator|evaluateFeatureFlag|assignExperimentVariant)\s*\(/],
+    summary: 'Zero-CLS feature flags & deterministic experiment bucketing',
+    scanRoots: ['server', 'shared', 'src', 'worker'],
+    managedExts: [...SRC_EXTS, '.tsx', '.jsx'],
+    implExts: [...SRC_EXTS, '.tsx', '.jsx'],
+    implSignals: [
+      { id: 'flag_eval', re: /\b(?:isFeatureEnabled|getFeatureFlag|evaluateFlag)\s*\(/ },
+      { id: 'bucket_hash', re: /\b(?:hashBucket|assignVariant|experimentBucket)\b/i },
+      { id: 'flags_table', re: /feature_flags|experiment_variants/i },
+    ],
+    minSignals: 2,
+    templateFiles: ['shared/flags.ts'],
+    hookPoints: ['createFlagEvaluator(options) from @aisaaskit/kit/flags (SSR-injected flag map, sticky visitor hash)'],
+  },
+  {
+    id: 'ssrf',
+    kitSubpaths: ['ssrf'],
+    extraManagedSignals: [/\b(?:safeFetch|assertSafeUrl|isPrivateIpAddress)\s*\(/],
+    summary: 'Outbound HTTP SSRF protection (private IP / loopback / redirect guards)',
+    scanRoots: ['server', 'src', 'worker', 'functions'],
+    managedExts: SRC_EXTS,
+    implExts: SRC_EXTS,
+    implSignals: [
+      { id: 'private_ip_cidr', re: /169\.254\.169\.254|127\.0\.0\.1|10\.0\.0\.0|fc00:|fe80:/i },
+      { id: 'redirect_manual', re: /\bredirect\s*:\s*['"]manual['"]/ },
+      { id: 'url_guard_fn', re: /\b(?:validateOutboundUrl|blockPrivateIp|isInternalHost)\b/i },
+    ],
+    minSignals: 2,
+    templateFiles: ['server/ssrf.ts'],
+    hookPoints: ['safeFetch(url, options) from @aisaaskit/kit/ssrf (DNS/IP validation, redirect hop limit, timeout)'],
+  },
+  {
+    id: 'telemetry-lite',
+    kitSubpaths: ['telemetry-lite'],
+    extraManagedSignals: [/\b(?:createTelemetryLite|createStaticSiteTelemetry|forwardToConsole)\s*\(/],
+    summary: 'Lightweight 1P telemetry collector & Console forwarder for static/Astro/edge sites',
+    scanRoots: ['server', 'src', 'worker', 'functions', 'public/js'],
+    managedExts: [...SRC_EXTS, '.astro', '.html'],
+    implExts: SRC_EXTS,
+    implSignals: [
+      { id: 'console_ingest', re: /\/v1\/ingest\/events|AISAAS_INGEST_KEY/ },
+      { id: 'qa_utm_filter', re: /utm_source\s*===?\s*['"]qa['"]|X-AISaaS-QA/i },
+      { id: 'telemetry_post', re: /['"`]\/e['"`]|sendBeacon/ },
+    ],
+    minSignals: 2,
+    templateFiles: ['server/telemetry.ts'],
+    hookPoints: ['createTelemetryLite(options) from @aisaaskit/kit/telemetry-lite (QA filtering, Console ingest forwarding)'],
   },
 ]
 
@@ -665,6 +777,14 @@ export interface AdoptBlocker {
   diff_summary?: CustomizedFileDiffSummary
 }
 
+export interface FileUnifiedDiff {
+  file: string
+  baseline: string | null
+  hunk_count: number
+  hunks: string[]
+  unified_diff: string
+}
+
 export interface AdoptPlan {
   module: ManagedModuleId
   dir: string
@@ -674,6 +794,7 @@ export interface AdoptPlan {
   blockers: AdoptBlocker[]
   steps: AdoptStep[]
   customized_files?: CustomizedFileAnalysis[]
+  diff_hunks?: FileUnifiedDiff[]
   hook_points: string[]
   applied: boolean
   modified_files: string[]
@@ -891,7 +1012,150 @@ function substituteModuleTemplateTokens(
   return out
 }
 
-export function planModuleAdoption(dirInput: string, moduleId: ManagedModuleId, opts: { apply: boolean }): AdoptPlan {
+export function computeCompactUnifiedDiff(
+  baselineContent: string | null,
+  appContent: string,
+  relFile: string,
+  opts: { contextLines?: number; maxHunks?: number } = {},
+): FileUnifiedDiff {
+  const contextLines = opts.contextLines ?? 2
+  const maxHunks = opts.maxHunks ?? 15
+  const aLines = baselineContent !== null ? baselineContent.split(/\r?\n/) : []
+  const bLines = appContent.split(/\r?\n/)
+
+  if (baselineContent === null) {
+    const preview = bLines.slice(0, 40).map((l) => `+${l}`)
+    if (bLines.length > 40) preview.push(`+... (${bLines.length - 40} more lines)`)
+    const hunk = [`@@ -0,0 +1,${bLines.length} @@`, ...preview].join('\n')
+    const header = `--- /dev/null\n+++ b/${relFile}\n${hunk}`
+    return {
+      file: relFile,
+      baseline: null,
+      hunk_count: 1,
+      hunks: [hunk],
+      unified_diff: header,
+    }
+  }
+
+  // LCS line alignment (bounded to prevent O(N*M) blowups on very large files)
+  const MAX_MATRIX_CELLS = 250_000
+  type Op = { kind: ' ' | '-' | '+'; line: string; aNo: number; bNo: number }
+  const ops: Op[] = []
+
+  if (aLines.length * bLines.length <= MAX_MATRIX_CELLS) {
+    const m = aLines.length
+    const n = bLines.length
+    const dp = new Int32Array((m + 1) * (n + 1))
+    const stride = n + 1
+    for (let i = m - 1; i >= 0; i -= 1) {
+      const aLine = aLines[i]!
+      const rowOff = i * stride
+      const nextRowOff = (i + 1) * stride
+      for (let j = n - 1; j >= 0; j -= 1) {
+        if (aLine === bLines[j]) {
+          dp[rowOff + j] = dp[nextRowOff + j + 1]! + 1
+        } else {
+          const down = dp[nextRowOff + j]!
+          const right = dp[rowOff + j + 1]!
+          dp[rowOff + j] = down >= right ? down : right
+        }
+      }
+    }
+    let i = 0
+    let j = 0
+    while (i < m && j < n) {
+      if (aLines[i] === bLines[j]) {
+        ops.push({ kind: ' ', line: aLines[i]!, aNo: i + 1, bNo: j + 1 })
+        i += 1
+        j += 1
+      } else if (dp[(i + 1) * stride + j]! >= dp[i * stride + (j + 1)]!) {
+        ops.push({ kind: '-', line: aLines[i]!, aNo: i + 1, bNo: j + 1 })
+        i += 1
+      } else {
+        ops.push({ kind: '+', line: bLines[j]!, aNo: i + 1, bNo: j + 1 })
+        j += 1
+      }
+    }
+    while (i < m) {
+      ops.push({ kind: '-', line: aLines[i]!, aNo: i + 1, bNo: j + 1 })
+      i += 1
+    }
+    while (j < n) {
+      ops.push({ kind: '+', line: bLines[j]!, aNo: i + 1, bNo: j + 1 })
+      j += 1
+    }
+  } else {
+    // Fallback linear diff for oversized files
+    const maxLen = Math.max(aLines.length, bLines.length)
+    for (let k = 0; k < maxLen; k += 1) {
+      const aL = aLines[k]
+      const bL = bLines[k]
+      if (aL === bL && aL !== undefined) {
+        ops.push({ kind: ' ', line: aL, aNo: k + 1, bNo: k + 1 })
+      } else {
+        if (aL !== undefined) ops.push({ kind: '-', line: aL, aNo: k + 1, bNo: k + 1 })
+        if (bL !== undefined) ops.push({ kind: '+', line: bL, aNo: k + 1, bNo: k + 1 })
+      }
+    }
+  }
+
+  // Group changed ops into compact unified hunks with `contextLines` surrounding lines
+  const changedIndices: number[] = []
+  for (let idx = 0; idx < ops.length; idx += 1) {
+    if (ops[idx]!.kind !== ' ') changedIndices.push(idx)
+  }
+
+  if (changedIndices.length === 0) {
+    return {
+      file: relFile,
+      baseline: 'current-cli-template',
+      hunk_count: 0,
+      hunks: [],
+      unified_diff: '',
+    }
+  }
+
+  const ranges: Array<{ start: number; end: number }> = []
+  for (const idx of changedIndices) {
+    const start = Math.max(0, idx - contextLines)
+    const end = Math.min(ops.length - 1, idx + contextLines)
+    const prev = ranges[ranges.length - 1]
+    if (prev && start <= prev.end + 1) {
+      prev.end = Math.max(prev.end, end)
+    } else {
+      ranges.push({ start, end })
+    }
+  }
+
+  const hunks: string[] = []
+  for (const r of ranges.slice(0, maxHunks)) {
+    const slice = ops.slice(r.start, r.end + 1)
+    const aStart = slice[0]!.aNo
+    const bStart = slice[0]!.bNo
+    const aCount = slice.filter((o) => o.kind !== '+').length
+    const bCount = slice.filter((o) => o.kind !== '-').length
+    const lines = [
+      `@@ -${aStart},${aCount} +${bStart},${bCount} @@`,
+      ...slice.map((o) => `${o.kind}${o.line}`),
+    ]
+    hunks.push(lines.join('\n'))
+  }
+
+  const unified = `--- a/${relFile} (cli-template)\n+++ b/${relFile} (local)\n${hunks.join('\n')}`
+  return {
+    file: relFile,
+    baseline: 'current-cli-template',
+    hunk_count: hunks.length,
+    hunks,
+    unified_diff: unified,
+  }
+}
+
+export function planModuleAdoption(
+  dirInput: string,
+  moduleId: ManagedModuleId,
+  opts: { apply: boolean; includeDiff?: boolean },
+): AdoptPlan {
   const dir = resolve(dirInput)
   const def = MANAGED_MODULE_DEFS.find((d) => d.id === moduleId)!
   const report = detectManagedModules(dir)
@@ -934,8 +1198,19 @@ export function planModuleAdoption(dirInput: string, moduleId: ManagedModuleId, 
 
   const slug = report.slug_candidates[0] ?? basename(dir)
   const customizedFiles: CustomizedFileAnalysis[] = []
+  const diffHunks: FileUnifiedDiff[] = []
+  const appTokensForDiff = resolveAppTemplateTokens(dir, slug)
 
   for (const f of detection.evidence.implementation_files) {
+    if (opts.includeDiff) {
+      const appPath = resolve(dir, f.file)
+      const appContent = existsSync(appPath) ? readFileSync(appPath, 'utf8') : ''
+      const tplPath = def.templateFiles.includes(f.file) ? currentTemplatePath(f.file) : ''
+      const rawTpl = tplPath && existsSync(tplPath) ? readFileSync(tplPath, 'utf8') : null
+      const renderedTpl =
+        rawTpl !== null ? substituteModuleTemplateTokens(rawTpl, appTokensForDiff, f.file) : null
+      diffHunks.push(computeCompactUnifiedDiff(renderedTpl, appContent, f.file))
+    }
     if (!def.templateFiles.includes(f.file)) {
       const analysis = analyzeCustomizedFile(dir, f.file, slug, false)
       customizedFiles.push(analysis)
@@ -1035,6 +1310,7 @@ export function planModuleAdoption(dirInput: string, moduleId: ManagedModuleId, 
     blockers,
     steps,
     ...(customizedFiles.length > 0 ? { customized_files: customizedFiles } : {}),
+    ...(opts.includeDiff ? { diff_hunks: diffHunks } : {}),
     hook_points: def.hookPoints,
     applied: modified.length > 0,
     modified_files: modified,

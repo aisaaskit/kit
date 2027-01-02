@@ -1480,3 +1480,594 @@ export function createStaticSeoHeadersMiddleware(
     c.res = ensureUtf8TextContentType(c.res, pathname)
   }
 }
+
+// ---------------------------------------------------------------------------
+// Rich JSON-LD Builders (VideoObject, TechArticle, Pricing Offers), Multi-Year TCO,
+// and Zero-Dependency SSR-Hydration-Safe Date Helpers
+// ---------------------------------------------------------------------------
+
+export interface VideoObjectJsonLdInput {
+  name: string
+  description: string
+  thumbnailUrl: string | readonly string[]
+  uploadDate: string
+  contentUrl?: string
+  embedUrl?: string
+  url?: string
+  /** ISO-8601 duration (e.g. `PT1M30S`). Overrides `durationSeconds` when provided. */
+  duration?: string
+  /** Duration in whole seconds; formatted automatically to ISO-8601 (`PT...S`) when `duration` is omitted. */
+  durationSeconds?: number
+  inLanguage?: string
+  interactionCount?: number
+  publisher?: {
+    name: string
+    url?: string
+    logoUrl?: string
+  }
+}
+
+function formatSecondsToIsoDuration(seconds: number): string | undefined {
+  if (!Number.isFinite(seconds) || seconds < 0) return undefined
+  const total = Math.round(seconds)
+  const h = Math.floor(total / 3600)
+  const m = Math.floor((total % 3600) / 60)
+  const s = total % 60
+  let out = 'PT'
+  if (h > 0) out += `${h}H`
+  if (m > 0) out += `${m}M`
+  if (s > 0 || (h === 0 && m === 0)) out += `${s}S`
+  return out
+}
+
+/**
+ * Builds a Schema.org `VideoObject` JSON-LD block for product walkthroughs and demo videos.
+ */
+export function buildVideoObjectJsonLd(input: VideoObjectJsonLdInput): Record<string, unknown> {
+  const thumbnails = (
+    Array.isArray(input.thumbnailUrl) ? input.thumbnailUrl : [input.thumbnailUrl]
+  ).map((u, idx) => assertHttpUrl(u, `thumbnailUrl[${idx}]`))
+  if (thumbnails.length === 0) {
+    throw new Error('buildVideoObjectJsonLd: at least one thumbnailUrl is required')
+  }
+
+  const duration =
+    input.duration?.trim() ||
+    (typeof input.durationSeconds === 'number'
+      ? formatSecondsToIsoDuration(input.durationSeconds)
+      : undefined)
+
+  const publisherObj = input.publisher
+    ? {
+        '@type': 'Organization',
+        name: input.publisher.name,
+        ...(input.publisher.url ? { url: assertHttpUrl(input.publisher.url, 'publisher.url') } : {}),
+        ...(input.publisher.logoUrl
+          ? {
+              logo: {
+                '@type': 'ImageObject',
+                url: assertHttpUrl(input.publisher.logoUrl, 'publisher.logoUrl'),
+              },
+            }
+          : {}),
+      }
+    : undefined
+
+  return {
+    '@context': 'https://schema.org',
+    '@type': 'VideoObject',
+    name: input.name,
+    description: input.description,
+    thumbnailUrl: thumbnails.length === 1 ? thumbnails[0] : thumbnails,
+    uploadDate: input.uploadDate,
+    ...(input.url ? { url: assertHttpUrl(input.url, 'url') } : {}),
+    ...(input.contentUrl ? { contentUrl: assertHttpUrl(input.contentUrl, 'contentUrl') } : {}),
+    ...(input.embedUrl ? { embedUrl: assertHttpUrl(input.embedUrl, 'embedUrl') } : {}),
+    ...(duration ? { duration } : {}),
+    ...(input.inLanguage ? { inLanguage: input.inLanguage } : {}),
+    ...(typeof input.interactionCount === 'number' && Number.isFinite(input.interactionCount)
+      ? {
+          interactionStatistic: {
+            '@type': 'InteractionCounter',
+            interactionType: { '@type': 'WatchAction' },
+            userInteractionCount: Math.max(0, Math.floor(input.interactionCount)),
+          },
+        }
+      : {}),
+    ...(publisherObj ? { publisher: publisherObj } : {}),
+  }
+}
+
+export interface TechArticleAuthorInput {
+  name: string
+  url?: string
+  type?: 'Person' | 'Organization'
+}
+
+export interface TechArticleJsonLdInput {
+  headline: string
+  description: string
+  url: string
+  datePublished: string
+  dateModified?: string
+  author: string | TechArticleAuthorInput
+  publisher?: {
+    name: string
+    url?: string
+    logoUrl?: string
+  }
+  image?: string | PrimaryImageOfPageInput
+  proficiencyLevel?: 'Beginner' | 'Intermediate' | 'Expert' | string
+  dependencies?: string
+  keywords?: readonly string[]
+  about?: readonly string[]
+  inLanguage?: string
+}
+
+/**
+ * Builds a Schema.org `TechArticle` JSON-LD block for engineering guides, benchmarks, and docs.
+ */
+export function buildTechArticleJsonLd(input: TechArticleJsonLdInput): Record<string, unknown> {
+  const canonicalUrl = assertHttpUrl(input.url, 'url')
+  const authorObj =
+    typeof input.author === 'string'
+      ? { '@type': 'Organization', name: input.author }
+      : {
+          '@type': input.author.type ?? 'Person',
+          name: input.author.name,
+          ...(input.author.url ? { url: assertHttpUrl(input.author.url, 'author.url') } : {}),
+        }
+
+  const publisherObj = input.publisher
+    ? {
+        '@type': 'Organization',
+        name: input.publisher.name,
+        ...(input.publisher.url ? { url: assertHttpUrl(input.publisher.url, 'publisher.url') } : {}),
+        ...(input.publisher.logoUrl
+          ? {
+              logo: {
+                '@type': 'ImageObject',
+                url: assertHttpUrl(input.publisher.logoUrl, 'publisher.logoUrl'),
+              },
+            }
+          : {}),
+      }
+    : undefined
+
+  const imageValue = input.image
+    ? typeof input.image === 'string'
+      ? assertHttpUrl(input.image, 'image')
+      : buildImageObjectJsonLd(input.image)
+    : undefined
+
+  const keywords = input.keywords?.map((k) => k.trim()).filter(Boolean)
+  const about = input.about?.map((a) => a.trim()).filter(Boolean)
+
+  return {
+    '@context': 'https://schema.org',
+    '@type': 'TechArticle',
+    headline: input.headline,
+    description: input.description,
+    url: canonicalUrl,
+    mainEntityOfPage: {
+      '@type': 'WebPage',
+      '@id': canonicalUrl,
+    },
+    datePublished: input.datePublished,
+    dateModified: input.dateModified ?? input.datePublished,
+    author: authorObj,
+    ...(publisherObj ? { publisher: publisherObj } : {}),
+    ...(imageValue ? { image: imageValue } : {}),
+    ...(input.proficiencyLevel ? { proficiencyLevel: input.proficiencyLevel } : {}),
+    ...(input.dependencies ? { dependencies: input.dependencies } : {}),
+    ...(keywords && keywords.length > 0 ? { keywords: keywords.join(', ') } : {}),
+    ...(about && about.length > 0
+      ? { about: about.map((name) => ({ '@type': 'Thing', name })) }
+      : {}),
+    ...(input.inLanguage ? { inLanguage: input.inLanguage } : {}),
+  }
+}
+
+export type PricingOfferBillingInterval = 'month' | 'year' | 'week' | 'day' | 'one_time'
+
+export interface PricingOfferTierInput {
+  name: string
+  price: number | string
+  priceCurrency?: string
+  billingInterval?: PricingOfferBillingInterval
+  description?: string
+  url?: string
+  sku?: string
+  availability?: string
+}
+
+export interface PricingOffersJsonLdInput {
+  name: string
+  url: string
+  description?: string
+  itemType?: 'SoftwareApplication' | 'WebApplication' | 'Product' | 'Service'
+  applicationCategory?: string
+  operatingSystem?: string
+  priceCurrency?: string
+  offers: readonly PricingOfferTierInput[]
+  /**
+   * When `true` (default when `offers.length > 1`), wraps multiple tiers inside an
+   * `AggregateOffer` with `lowPrice`, `highPrice`, `offerCount`, and nested `offers`.
+   * Set `false` to emit a plain array of `Offer` objects.
+   */
+  wrapAggregateOffer?: boolean
+}
+
+const INTERVAL_UNIT_CODE: Record<Exclude<PricingOfferBillingInterval, 'one_time'>, string> = {
+  month: 'MON',
+  year: 'ANN',
+  week: 'WEE',
+  day: 'DAY',
+}
+
+function normalizeOfferPrice(raw: number | string): { numeric: number; formatted: string } {
+  const num = typeof raw === 'number' ? raw : Number.parseFloat(String(raw).trim())
+  if (!Number.isFinite(num) || num < 0) {
+    throw new Error(`buildPricingOffersJsonLd: invalid offer price "${String(raw)}"`)
+  }
+  const formatted = Number.isInteger(num) ? String(num) : num.toFixed(2)
+  return { numeric: num, formatted }
+}
+
+/**
+ * Builds a Schema.org `SoftwareApplication`/`Product` JSON-LD block carrying multi-tier
+ * `Offer` or `AggregateOffer` pricing metadata.
+ */
+export function buildPricingOffersJsonLd(
+  input: PricingOffersJsonLdInput,
+): Record<string, unknown> {
+  if (!input.offers || input.offers.length === 0) {
+    throw new Error('buildPricingOffersJsonLd: at least one pricing offer is required')
+  }
+  const canonicalUrl = assertHttpUrl(input.url, 'url')
+  const defaultCurrency = (input.priceCurrency ?? 'USD').trim().toUpperCase()
+  const itemType = input.itemType ?? 'SoftwareApplication'
+
+  const parsedPrices: number[] = []
+  const offerNodes = input.offers.map((tier, idx) => {
+    const { numeric, formatted } = normalizeOfferPrice(tier.price)
+    parsedPrices.push(numeric)
+    const currency = (tier.priceCurrency ?? defaultCurrency).trim().toUpperCase()
+    const offerUrl = tier.url ? assertHttpUrl(tier.url, `offers[${idx}].url`) : canonicalUrl
+
+    const priceSpecification =
+      tier.billingInterval && tier.billingInterval !== 'one_time'
+        ? {
+            '@type': 'UnitPriceSpecification',
+            price: formatted,
+            priceCurrency: currency,
+            unitCode: INTERVAL_UNIT_CODE[tier.billingInterval],
+          }
+        : undefined
+
+    return {
+      '@type': 'Offer',
+      name: tier.name,
+      price: formatted,
+      priceCurrency: currency,
+      url: offerUrl,
+      availability: tier.availability ?? 'https://schema.org/InStock',
+      ...(tier.description ? { description: tier.description } : {}),
+      ...(tier.sku ? { sku: tier.sku } : {}),
+      ...(priceSpecification ? { priceSpecification } : {}),
+    }
+  })
+
+  const useAggregate =
+    input.wrapAggregateOffer !== undefined ? input.wrapAggregateOffer : offerNodes.length > 1
+
+  let offersField: Record<string, unknown> | Array<Record<string, unknown>>
+  if (offerNodes.length === 1 && !input.wrapAggregateOffer) {
+    offersField = offerNodes[0]
+  } else if (useAggregate) {
+    const minPrice = Math.min(...parsedPrices)
+    const maxPrice = Math.max(...parsedPrices)
+    offersField = {
+      '@type': 'AggregateOffer',
+      lowPrice: Number.isInteger(minPrice) ? String(minPrice) : minPrice.toFixed(2),
+      highPrice: Number.isInteger(maxPrice) ? String(maxPrice) : maxPrice.toFixed(2),
+      priceCurrency: defaultCurrency,
+      offerCount: offerNodes.length,
+      offers: offerNodes,
+    }
+  } else {
+    offersField = offerNodes
+  }
+
+  return {
+    '@context': 'https://schema.org',
+    '@type': itemType,
+    name: input.name,
+    url: canonicalUrl,
+    ...(input.description ? { description: input.description } : {}),
+    ...(input.applicationCategory ? { applicationCategory: input.applicationCategory } : {}),
+    ...(itemType === 'SoftwareApplication' || itemType === 'WebApplication'
+      ? { operatingSystem: input.operatingSystem ?? 'Any' }
+      : {}),
+    offers: offersField,
+  }
+}
+
+export interface MultiYearTcoPlanInput {
+  id: string
+  name: string
+  /** Monthly recurring cost per seat (in major currency units, e.g. USD). */
+  monthlyPricePerSeat?: number
+  /** Optional annual recurring cost per seat (takes precedence over `monthlyPricePerSeat * 12`). */
+  annualPricePerSeat?: number
+  /** Optional flat monthly base platform fee independent of seat count. */
+  flatMonthlyFee?: number
+  /** Optional monthly per-seat add-on fee (e.g. SSO / compliance / support). */
+  addOnMonthlyPerSeat?: number
+  /** One-time onboarding / implementation fee incurred in Year 1. */
+  setupFee?: number
+  /** Optional annual billing discount percentage (`0..100`) applied to `monthlyPricePerSeat * 12`. */
+  annualDiscountPct?: number
+  /** Optional yearly renewal price escalation percentage (compounded from Year 2 onward, e.g. `5` = 5%/yr). */
+  annualEscalationPct?: number
+}
+
+export interface MultiYearTcoPlanBreakdown {
+  id: string
+  name: string
+  yearlyBreakdown: Array<{ year: number; cost: number }>
+  totalCost: number
+  averageMonthlyCost: number
+  costPerSeatPerMonth: number
+  savingsVsHighest: number
+  savingsPctVsHighest: number
+}
+
+export interface MultiYearTcoResult {
+  seats: number
+  years: number
+  plans: MultiYearTcoPlanBreakdown[]
+  cheapestPlanId: string | null
+  highestCostPlanId: string | null
+}
+
+function roundCurrency2(value: number): number {
+  return Math.round((value + Number.EPSILON) * 100) / 100
+}
+
+/**
+ * Computes deterministic multi-year SaaS Total Cost of Ownership (TCO) across candidate plans
+ * for comparison pages and interactive ROI calculators.
+ */
+export function computeMultiYearTco(
+  plans: readonly MultiYearTcoPlanInput[],
+  seats: number,
+  years: number,
+): MultiYearTcoResult {
+  const safeSeats = Number.isFinite(seats) ? Math.max(1, Math.floor(seats)) : 1
+  const safeYears = Number.isFinite(years) ? Math.max(1, Math.floor(years)) : 1
+  const totalMonths = safeYears * 12
+
+  const rawComputed = plans.map((plan) => {
+    const discountPct =
+      typeof plan.annualDiscountPct === 'number' && Number.isFinite(plan.annualDiscountPct)
+        ? Math.min(100, Math.max(0, plan.annualDiscountPct))
+        : 0
+    const escalationPct =
+      typeof plan.annualEscalationPct === 'number' && Number.isFinite(plan.annualEscalationPct)
+        ? Math.max(0, plan.annualEscalationPct)
+        : 0
+    const baseSeatAnnual =
+      typeof plan.annualPricePerSeat === 'number' && Number.isFinite(plan.annualPricePerSeat)
+        ? Math.max(0, plan.annualPricePerSeat)
+        : Math.max(0, plan.monthlyPricePerSeat ?? 0) * 12 * (1 - discountPct / 100)
+    const flatAnnual = Math.max(0, plan.flatMonthlyFee ?? 0) * 12
+    const addOnAnnual = Math.max(0, plan.addOnMonthlyPerSeat ?? 0) * 12 * safeSeats
+    const setupFee = Math.max(0, plan.setupFee ?? 0)
+
+    const yearlyBreakdown: Array<{ year: number; cost: number }> = []
+    let totalCost = 0
+    for (let y = 1; y <= safeYears; y++) {
+      const factor = Math.pow(1 + escalationPct / 100, y - 1)
+      const recurringYear = (baseSeatAnnual * safeSeats + flatAnnual + addOnAnnual) * factor
+      const yearCost = roundCurrency2(recurringYear + (y === 1 ? setupFee : 0))
+      yearlyBreakdown.push({ year: y, cost: yearCost })
+      totalCost = roundCurrency2(totalCost + yearCost)
+    }
+
+    return {
+      id: plan.id,
+      name: plan.name,
+      yearlyBreakdown,
+      totalCost,
+      averageMonthlyCost: roundCurrency2(totalCost / totalMonths),
+      costPerSeatPerMonth: roundCurrency2(totalCost / (totalMonths * safeSeats)),
+    }
+  })
+
+  const highestCost = rawComputed.reduce((max, p) => Math.max(max, p.totalCost), 0)
+  const enriched: MultiYearTcoPlanBreakdown[] = rawComputed.map((p) => {
+    const savingsVsHighest = roundCurrency2(Math.max(0, highestCost - p.totalCost))
+    const savingsPctVsHighest =
+      highestCost > 0 ? roundCurrency2((savingsVsHighest / highestCost) * 100) : 0
+    return {
+      ...p,
+      savingsVsHighest,
+      savingsPctVsHighest,
+    }
+  })
+
+  let cheapestPlanId: string | null = null
+  let highestCostPlanId: string | null = null
+  if (enriched.length > 0) {
+    let minItem = enriched[0]
+    let maxItem = enriched[0]
+    for (const item of enriched) {
+      if (item.totalCost < minItem.totalCost) minItem = item
+      if (item.totalCost > maxItem.totalCost) maxItem = item
+    }
+    cheapestPlanId = minItem.id
+    highestCostPlanId = maxItem.id
+  }
+
+  return {
+    seats: safeSeats,
+    years: safeYears,
+    plans: enriched,
+    cheapestPlanId,
+    highestCostPlanId,
+  }
+}
+
+export interface DeterministicDateOptions {
+  /** Build/SSR-pinned ISO date (`YYYY-MM-DD` or ISO-8601 timestamp). Used during SSR and initial hydration. */
+  buildDateIso?: string | null
+  /** Set `true` only after client hydration (e.g. inside `useEffect`) to switch to live `now`. */
+  isClient?: boolean
+  /** Optional clock value (`Date`, epoch ms, or getter) evaluated when `isClient` is true or `buildDateIso` is absent. */
+  now?: Date | number | (() => Date | number)
+  /** Optional fallback ISO date if both `buildDateIso` and `now` are missing/invalid. */
+  fallbackDateIso?: string
+}
+
+const ISO_DATE_PREFIX_RE = /^(\d{4})-(\d{2})-(\d{2})(?:$|T)/
+
+function normalizeToUtcDateIso(raw: string | Date | number | null | undefined): string | null {
+  if (raw === null || raw === undefined) return null
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (!trimmed) return null
+    const m = ISO_DATE_PREFIX_RE.exec(trimmed)
+    if (m) {
+      const year = Number.parseInt(m[1], 10)
+      const month = Number.parseInt(m[2], 10)
+      const day = Number.parseInt(m[3], 10)
+      if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+        const probe = new Date(Date.UTC(year, month - 1, day))
+        if (
+          probe.getUTCFullYear() === year &&
+          probe.getUTCMonth() === month - 1 &&
+          probe.getUTCDate() === day
+        ) {
+          return `${m[1]}-${m[2]}-${m[3]}`
+        }
+      }
+      return null
+    }
+    const parsed = new Date(trimmed)
+    if (Number.isNaN(parsed.getTime())) return null
+    return formatDatePartsUtc(parsed)
+  }
+  const d = raw instanceof Date ? raw : new Date(raw)
+  if (Number.isNaN(d.getTime())) return null
+  return formatDatePartsUtc(d)
+}
+
+function formatDatePartsUtc(date: Date): string {
+  const y = String(date.getUTCFullYear()).padStart(4, '0')
+  const m = String(date.getUTCMonth() + 1).padStart(2, '0')
+  const d = String(date.getUTCDate()).padStart(2, '0')
+  return `${y}-${m}-${d}`
+}
+
+/**
+ * Zero-dependency SSR hydration-safe date resolver (`YYYY-MM-DD`):
+ * - On SSR / initial hydration (`isClient !== true`), returns the normalized `buildDateIso`
+ *   without touching `new Date()`, preventing UTC midnight or timezone hydration mismatches.
+ * - After client mount (`isClient === true`), resolves from `now` (defaulting to current UTC date)
+ *   and falls back gracefully to `buildDateIso` / `fallbackDateIso`.
+ */
+export function resolveDeterministicDateIso(options: DeterministicDateOptions = {}): string {
+  const normalizedBuild = normalizeToUtcDateIso(options.buildDateIso)
+  if (!options.isClient && normalizedBuild) {
+    return normalizedBuild
+  }
+  const resolvedNowRaw =
+    typeof options.now === 'function' ? options.now() : options.now
+  const normalizedNow =
+    resolvedNowRaw !== undefined
+      ? normalizeToUtcDateIso(resolvedNowRaw)
+      : options.isClient || !normalizedBuild
+        ? normalizeToUtcDateIso(new Date())
+        : null
+  if (normalizedNow) return normalizedNow
+  if (normalizedBuild) return normalizedBuild
+  const normalizedFallback = normalizeToUtcDateIso(options.fallbackDateIso)
+  if (normalizedFallback) return normalizedFallback
+  return formatDatePartsUtc(new Date())
+}
+
+export type DeterministicPeriodStyle =
+  | 'month_year'
+  | 'short_month_year'
+  | 'quarter'
+  | 'year'
+  | 'iso_month'
+  | 'long_date'
+  | 'short_date'
+
+const DETERMINISTIC_MONTHS_LONG = [
+  'January',
+  'February',
+  'March',
+  'April',
+  'May',
+  'June',
+  'July',
+  'August',
+  'September',
+  'October',
+  'November',
+  'December',
+] as const
+
+const DETERMINISTIC_MONTHS_SHORT = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
+] as const
+
+/**
+ * Pure, locale/timezone-independent period formatter backed by fixed English month tables
+ * (zero `Intl.DateTimeFormat` environment drift between Cloudflare Workers, Node SSR, and browsers).
+ */
+export function formatDeterministicPeriod(
+  dateIso: string,
+  style: DeterministicPeriodStyle = 'month_year',
+): string {
+  const normalized = normalizeToUtcDateIso(dateIso)
+  if (!normalized) {
+    throw new Error(`formatDeterministicPeriod: invalid ISO date "${dateIso}"`)
+  }
+  const [yearStr, monthStr, dayStr] = normalized.split('-')
+  const monthIdx = Number.parseInt(monthStr, 10) - 1
+  const dayNum = Number.parseInt(dayStr, 10)
+
+  switch (style) {
+    case 'month_year':
+      return `${DETERMINISTIC_MONTHS_LONG[monthIdx]} ${yearStr}`
+    case 'short_month_year':
+      return `${DETERMINISTIC_MONTHS_SHORT[monthIdx]} ${yearStr}`
+    case 'quarter':
+      return `Q${Math.floor(monthIdx / 3) + 1} ${yearStr}`
+    case 'year':
+      return yearStr
+    case 'iso_month':
+      return `${yearStr}-${monthStr}`
+    case 'long_date':
+      return `${DETERMINISTIC_MONTHS_LONG[monthIdx]} ${dayNum}, ${yearStr}`
+    case 'short_date':
+      return `${DETERMINISTIC_MONTHS_SHORT[monthIdx]} ${dayNum}, ${yearStr}`
+    default:
+      return `${DETERMINISTIC_MONTHS_LONG[monthIdx]} ${yearStr}`
+  }
+}

@@ -29,11 +29,28 @@ export interface ContentQaInput {
   body: string
   platform?: string | null
   trackedUrl?: string | null
+  assetId?: string | null
+  siteDomain?: string | null
+  siteDomains?: string[]
   mediaUrls?: string[]
   mediaCount?: number
   requireMedia?: boolean
   stage?: ContentReviewStage
   minWords?: number
+}
+
+export interface ContentQaAsyncInput extends ContentQaInput {
+  offline?: boolean
+  fetchImpl?: typeof fetch
+  linkTimeoutMs?: number
+}
+
+export interface OwnSiteLinkCheckItem {
+  url: string
+  method: 'HEAD' | 'GET'
+  status: number
+  ok: boolean
+  error?: string
 }
 
 interface NumericToken {
@@ -354,14 +371,49 @@ export function evaluatePublishContentQa(input: ContentQaInput): ContentQaResult
     })
   }
 
-  // Gate 7: Asset-First Attribution UTM hygiene
+  // Gate 7: Asset-First Attribution UTM hygiene & dist-* asset ID binding consistency
   const urlsToCheck = [
     ...(input.trackedUrl ? [input.trackedUrl] : []),
     ...(bodyForCheck.match(/https?:\/\/[^\s)>\]]+/gi) ?? []),
-  ]
+  ].map((u) => u.replace(/[.,;:!?]+$/, ''))
   const badUtmContent = urlsToCheck.find((u) =>
     /[?&]utm_content=(?:bio|pinned|profile|linktree)(?:&|$)/i.test(u),
   )
+
+  const expectedAssetId = (input.assetId ?? '').trim()
+  const distUtmBindings: Array<{ url: string; utmContent: string }> = []
+  const allUtmContents: Array<{ url: string; utmContent: string }> = []
+  for (const rawUrl of urlsToCheck) {
+    try {
+      const parsedUrl = new URL(rawUrl)
+      const utmContent = parsedUrl.searchParams.get('utm_content')?.trim() ?? ''
+      if (!utmContent) continue
+      allUtmContents.push({ url: rawUrl, utmContent })
+      if (/^dist[-_]/i.test(utmContent)) {
+        distUtmBindings.push({ url: rawUrl, utmContent })
+      }
+    } catch {
+      // ignore malformed URLs
+    }
+  }
+
+  let utmBindingMismatchReason: string | null = null
+  if (expectedAssetId) {
+    const mismatched = allUtmContents.filter(
+      (entry) => entry.utmContent.toLowerCase() !== expectedAssetId.toLowerCase(),
+    )
+    if (mismatched.length > 0) {
+      utmBindingMismatchReason = `utm_content binding mismatch: expected "${expectedAssetId}", found ${mismatched
+        .map((m) => `"${m.utmContent}"`)
+        .join(', ')}`
+    }
+  } else if (distUtmBindings.length > 1) {
+    const distinctDistIds = Array.from(new Set(distUtmBindings.map((d) => d.utmContent)))
+    if (distinctDistIds.length > 1) {
+      utmBindingMismatchReason = `Conflicting utm_content=dist-* asset IDs in same draft: ${distinctDistIds.join(' vs ')}`
+    }
+  }
+
   if (badUtmContent) {
     gates.push({
       id: 'attribution_utm_hygiene',
@@ -371,13 +423,23 @@ export function evaluatePublishContentQa(input: ContentQaInput): ContentQaResult
       message:
         'utm_content must carry <asset_id>, never placement values like bio/pinned (use ak_pl= instead)',
     })
+  } else if (utmBindingMismatchReason) {
+    gates.push({
+      id: 'attribution_utm_hygiene',
+      code: 'utm_content_asset_mismatch',
+      name: 'Asset-First UTM hygiene',
+      status: 'fail',
+      message: utmBindingMismatchReason,
+    })
   } else {
     gates.push({
       id: 'attribution_utm_hygiene',
       code: 'attribution_utm_hygiene',
       name: 'Asset-First UTM hygiene',
       status: 'pass',
-      message: 'Asset-First UTM attribution parameters clean',
+      message: expectedAssetId
+        ? `Asset-First UTM attribution parameters clean and bound to asset "${expectedAssetId}"`
+        : 'Asset-First UTM attribution parameters clean',
     })
   }
 
@@ -422,5 +484,212 @@ export function evaluatePublishContentQa(input: ContentQaInput): ContentQaResult
     failed_gates,
     needs_media_gates,
     gates,
+  }
+}
+
+function normalizeHostForOwnSiteCheck(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .replace(/\/.*$/, '')
+    .replace(/:\d+$/, '')
+    .replace(/^www\./, '')
+}
+
+function hostMatchesOwnSite(candidateHost: string, ownHosts: ReadonlySet<string>): boolean {
+  const norm = candidateHost.toLowerCase().replace(/^www\./, '')
+  if (!norm) return false
+  for (const own of ownHosts) {
+    if (norm === own || norm.endsWith(`.${own}`)) return true
+  }
+  return false
+}
+
+export function extractOwnSiteLinksForQa(input: {
+  body: string
+  trackedUrl?: string | null
+  siteDomain?: string | null
+  siteDomains?: readonly string[]
+}): { ownHosts: string[]; links: string[] } {
+  const ownHostSet = new Set<string>()
+  for (const rawDomain of [
+    ...(input.siteDomain ? [input.siteDomain] : []),
+    ...(input.siteDomains ?? []),
+  ]) {
+    const norm = normalizeHostForOwnSiteCheck(rawDomain)
+    if (norm) ownHostSet.add(norm)
+  }
+  if (input.trackedUrl) {
+    try {
+      const trackedHost = normalizeHostForOwnSiteCheck(new URL(input.trackedUrl).hostname)
+      if (trackedHost) ownHostSet.add(trackedHost)
+    } catch {
+      // ignore invalid trackedUrl
+    }
+  }
+
+  if (ownHostSet.size === 0) {
+    return { ownHosts: [], links: [] }
+  }
+
+  const parsed = parseMarkdownTitleAndBody(input.body ?? '')
+  const rawUrls = [
+    ...(input.trackedUrl ? [input.trackedUrl] : []),
+    ...(parsed.body.match(/https?:\/\/[^\s)>\]]+/gi) ?? []),
+  ]
+
+  const links: string[] = []
+  const seen = new Set<string>()
+  for (const raw of rawUrls) {
+    const cleaned = raw.replace(/[.,;:!?]+$/, '')
+    try {
+      const u = new URL(cleaned)
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') continue
+      if (!hostMatchesOwnSite(u.hostname, ownHostSet)) continue
+      const normalized = u.toString()
+      if (!seen.has(normalized)) {
+        seen.add(normalized)
+        links.push(normalized)
+      }
+    } catch {
+      // ignore malformed URLs
+    }
+  }
+  return { ownHosts: Array.from(ownHostSet), links }
+}
+
+export async function verifyOwnSiteLinksLive(
+  links: readonly string[],
+  opts: { fetchImpl?: typeof fetch; timeoutMs?: number } = {},
+): Promise<OwnSiteLinkCheckItem[]> {
+  const fetchFn = opts.fetchImpl ?? globalThis.fetch
+  const timeoutMs = opts.timeoutMs ?? 10_000
+  const results: OwnSiteLinkCheckItem[] = []
+
+  for (const url of links) {
+    const headers = {
+      'X-AISaaS-QA': '1',
+      'User-Agent': 'aisaaskit-publish-qa/1.0',
+    }
+    let headStatus = 0
+    let headOk = false
+    let lastError: string | undefined
+    try {
+      const headRes = await fetchFn(url, {
+        method: 'HEAD',
+        redirect: 'follow',
+        headers,
+        signal: AbortSignal.timeout(timeoutMs),
+      })
+      headStatus = headRes.status
+      headOk = headRes.status === 200
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err)
+    }
+
+    if (headOk) {
+      results.push({ url, method: 'HEAD', status: headStatus, ok: true })
+      continue
+    }
+
+    // Fallback to GET when HEAD fails or returns non-200 (e.g. 405 Method Not Allowed or edge redirect/404)
+    try {
+      const getRes = await fetchFn(url, {
+        method: 'GET',
+        redirect: 'follow',
+        headers,
+        signal: AbortSignal.timeout(timeoutMs),
+      })
+      const ok = getRes.status === 200
+      results.push({
+        url,
+        method: 'GET',
+        status: getRes.status,
+        ok,
+        ...(!ok ? { error: `HTTP ${getRes.status}` } : {}),
+      })
+    } catch (err) {
+      results.push({
+        url,
+        method: 'GET',
+        status: 0,
+        ok: false,
+        error: err instanceof Error ? err.message : lastError ?? String(err),
+      })
+    }
+  }
+
+  return results
+}
+
+export async function evaluatePublishContentQaAsync(
+  input: ContentQaAsyncInput,
+): Promise<ContentQaResult & { own_site_link_checks?: OwnSiteLinkCheckItem[] }> {
+  const base = evaluatePublishContentQa(input)
+  const { links } = extractOwnSiteLinksForQa({
+    body: input.body,
+    trackedUrl: input.trackedUrl,
+    siteDomain: input.siteDomain,
+    siteDomains: input.siteDomains,
+  })
+
+  if (links.length === 0) {
+    return base
+  }
+
+  const gates = [...base.gates]
+  let linkChecks: OwnSiteLinkCheckItem[] = []
+
+  if (input.offline) {
+    gates.push({
+      id: 'own_site_links_live',
+      code: 'own_site_links_live',
+      name: 'Own-site links live HTTP 200',
+      status: 'pass',
+      message: `Skipped live HTTP 200 check for ${links.length} own-site link(s) (--offline)`,
+    })
+  } else {
+    linkChecks = await verifyOwnSiteLinksLive(links, {
+      fetchImpl: input.fetchImpl,
+      timeoutMs: input.linkTimeoutMs,
+    })
+    const broken = linkChecks.filter((c) => !c.ok)
+    if (broken.length > 0) {
+      gates.push({
+        id: 'own_site_links_live',
+        code: 'broken_own_site_link',
+        name: 'Own-site links live HTTP 200',
+        status: 'fail',
+        message: `Own-site link(s) failed live HTTP 200 check: ${broken
+          .map((b) => `${b.url} (${b.status > 0 ? `HTTP ${b.status}` : b.error ?? 'network error'})`)
+          .join(', ')}`,
+      })
+    } else {
+      gates.push({
+        id: 'own_site_links_live',
+        code: 'own_site_links_live',
+        name: 'Own-site links live HTTP 200',
+        status: 'pass',
+        message: `Verified ${linkChecks.length} own-site link(s) returned HTTP 200`,
+      })
+    }
+  }
+
+  const failed_gates = gates.filter((g) => g.status === 'fail').map((g) => g.code)
+  const needs_media_gates = gates.filter((g) => g.status === 'needs_media').map((g) => g.id)
+  const pass_count = gates.filter((g) => g.status === 'pass').length
+  const verdict: ContentQaVerdict =
+    failed_gates.length > 0 ? 'fail' : needs_media_gates.length > 0 ? 'needs_media' : 'pass'
+
+  return {
+    ...base,
+    verdict,
+    pass_count,
+    total_gates: gates.length,
+    failed_gates,
+    needs_media_gates,
+    gates,
+    ...(linkChecks.length > 0 ? { own_site_link_checks: linkChecks } : {}),
   }
 }

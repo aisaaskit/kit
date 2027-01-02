@@ -7,12 +7,18 @@ export type {
   DeployPlanIssue,
   DeployPlanReadiness,
   DeployProbeResult,
+  DeployTopologyWorker,
   GraphRefreshResult,
   RemoteWorkerDeployment,
   StaleStaticAssetEntry,
   StaticAssetsSyncReport,
 } from './types.js'
-export { redactShipText, sanitizeUrlForState } from './shared.js'
+export {
+  redactShipText,
+  resolveProfileDeployTopology,
+  sanitizeUrlForState,
+  type ProfileDeployTopologyResolution,
+} from './shared.js'
 export {
   acquireProductionDeployCloudLock,
   releaseProductionDeployCloudLock,

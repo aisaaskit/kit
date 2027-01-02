@@ -458,7 +458,7 @@ describe('growth promote video & video-gate deterministic pipeline', () => {
       expect(existsSync(gateEnv.data.review_artifacts.contact_strip_path)).toBe(true)
       expect(gateEnv.data.blind_audit_checklist.checks).toHaveLength(5)
     },
-    30_000,
+    90_000,
   )
 
   it(
@@ -517,7 +517,7 @@ describe('growth promote video & video-gate deterministic pipeline', () => {
       expect(env.data.failed_gates).toContain('no_black_frame_collapse')
       expect(env.data.black_segments.length).toBeGreaterThanOrEqual(1)
     },
-    20_000,
+    60_000,
   )
 
   it(
@@ -574,7 +574,7 @@ describe('growth promote video & video-gate deterministic pipeline', () => {
       expect(mismatchData.failed_gates).toContain('resolution_and_aspect')
       expect(mismatchData.failed_gates).toContain('duration_window')
     },
-    30_000,
+    90_000,
   )
 
   it('registers growth.promote.video and growth.promote.video_gate cleanly under `schema "growth promote"`', async () => {

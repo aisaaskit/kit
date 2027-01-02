@@ -45,6 +45,9 @@ export const VIDEO_MIN_FILE_BYTES = 10 * 1024
 export const VIDEO_MIN_FPS = 20
 export const VIDEO_MAX_BLACK_RATIO = 0.25
 export const VIDEO_MAX_CONTINUOUS_BLACK_SEC = 3
+export const VIDEO_OPENING_WHITE_WINDOW_SEC = 3
+export const VIDEO_MAX_OPENING_WHITE_SEGMENT_SEC = 0.25
+export const VIDEO_MAX_OPENING_WHITE_TOTAL_SEC = 0.5
 export const VIDEO_MIN_AUDIO_MEAN_VOLUME_DB = -55
 
 const SUPPORTED_PREHEAT_HANDOFF_SCHEMAS = new Set([
@@ -376,6 +379,12 @@ export interface VideoBlackSegment {
   duration_sec: number
 }
 
+export interface VideoWhiteSegment {
+  start_sec: number
+  end_sec: number
+  duration_sec: number
+}
+
 export interface VideoProbeSummary {
   width: number
   height: number
@@ -406,6 +415,7 @@ export interface VideoGateResult {
   aspect: VideoAspect
   probe: VideoProbeSummary
   black_segments: VideoBlackSegment[]
+  opening_white_segments: VideoWhiteSegment[]
   failed_gates: string[]
   gates: VideoGateItem[]
 }
@@ -572,6 +582,7 @@ export async function runVideoGate(opts: RunVideoGateOptions): Promise<VideoGate
     size_bytes: 0,
   }
   const blackSegments: VideoBlackSegment[] = []
+  const openingWhiteSegments: VideoWhiteSegment[] = []
   const gates: VideoGateItem[] = []
 
   const pushGate = (id: string, passed: boolean, message: string, note?: string) => {
@@ -610,6 +621,7 @@ export async function runVideoGate(opts: RunVideoGateOptions): Promise<VideoGate
     pushGate('duration_window', false, 'Skipped duration check because video file does not exist.')
     pushGate('faststart_moov', false, 'Skipped container/bitrate/fps check because video file does not exist.')
     pushGate('no_black_frame_collapse', false, 'Skipped blackdetect because video file does not exist.')
+    pushGate('no_opening_white_flash', false, 'Skipped opening white-flash check because video file does not exist.')
     pushGate(
       'audio_track_check',
       !requireAudio,
@@ -626,6 +638,7 @@ export async function runVideoGate(opts: RunVideoGateOptions): Promise<VideoGate
       aspect,
       probe,
       black_segments: blackSegments,
+      opening_white_segments: openingWhiteSegments,
       failed_gates: failedGates,
       gates,
     }
@@ -783,10 +796,65 @@ export async function runVideoGate(opts: RunVideoGateOptions): Promise<VideoGate
           : `Black-frame collapse detected: total_black=${totalBlackSec.toFixed(2)}s (${(blackRatio * 100).toFixed(1)}% > 25% limit) or continuous=${maxContinuousBlackSec.toFixed(2)}s (>= 3.0s limit).`,
       )
     } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err)
+      const isMissingBin = /\bENOENT\b|not found/i.test(errMsg)
       pushGate(
         'no_black_frame_collapse',
         false,
-        `FFmpeg blackdetect execution failed: ${err instanceof Error ? err.message : String(err)}`,
+        isMissingBin
+          ? `FFmpeg binary not found (${ffmpegBin}); install ffmpeg (e.g. \`apt-get install -y ffmpeg\` or \`brew install ffmpeg\`) to run black-frame collapse detection.`
+          : `FFmpeg blackdetect execution failed: ${errMsg}`,
+      )
+    }
+  }
+
+  // Gate 6b: no_opening_white_flash (first 3s pure-white / white-flash frame anomaly detection via negate + blackdetect)
+  if (probeError !== null) {
+    pushGate(
+      'no_opening_white_flash',
+      false,
+      `Skipped opening white-flash check after ffprobe failure: ${probeError}`,
+    )
+  } else {
+    try {
+      const wdRes = await execFn(ffmpegBin, [
+        '-t',
+        String(VIDEO_OPENING_WHITE_WINDOW_SEC),
+        '-i',
+        filePath,
+        '-vf',
+        'scale=320:-2,negate,blackdetect=d=0.15:pix_th=0.10',
+        '-an',
+        '-f',
+        'null',
+        '-',
+      ])
+      const parsedWhite = parseBlackDetectOutput(`${wdRes.stderr}\n${wdRes.stdout}`).filter(
+        (seg) => seg.start_sec < VIDEO_OPENING_WHITE_WINDOW_SEC,
+      )
+      openingWhiteSegments.push(...parsedWhite)
+      const totalWhiteSec = parsedWhite.reduce((acc, s) => acc + s.duration_sec, 0)
+      const maxWhiteSegSec = parsedWhite.reduce((acc, s) => Math.max(acc, s.duration_sec), 0)
+      const whiteOk =
+        maxWhiteSegSec < VIDEO_MAX_OPENING_WHITE_SEGMENT_SEC &&
+        totalWhiteSec < VIDEO_MAX_OPENING_WHITE_TOTAL_SEC
+      pushGate(
+        'no_opening_white_flash',
+        whiteOk,
+        whiteOk
+          ? `No pure-white/flash-white frames in opening ${VIDEO_OPENING_WHITE_WINDOW_SEC}s (segments=${parsedWhite.length}, total=${totalWhiteSec.toFixed(2)}s).`
+          : `Opening ${VIDEO_OPENING_WHITE_WINDOW_SEC}s pure-white/flash-white anomaly detected: segments=${parsedWhite.length}, max_segment=${maxWhiteSegSec.toFixed(2)}s (limit < ${VIDEO_MAX_OPENING_WHITE_SEGMENT_SEC}s), total=${totalWhiteSec.toFixed(2)}s (limit < ${VIDEO_MAX_OPENING_WHITE_TOTAL_SEC}s).`,
+      )
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err)
+      const isMissingBin = /\bENOENT\b|not found/i.test(errMsg)
+      pushGate(
+        'no_opening_white_flash',
+        false,
+        isMissingBin
+          ? `FFmpeg binary not found (${ffmpegBin}); install ffmpeg (e.g. \`apt-get install -y ffmpeg\` or \`brew install ffmpeg\`) to run opening 3s white-flash detection.`
+          : `FFmpeg opening white-flash detection failed: ${errMsg}`,
+        isMissingBin ? 'ffmpeg_unavailable' : undefined,
       )
     }
   }
@@ -852,6 +920,7 @@ export async function runVideoGate(opts: RunVideoGateOptions): Promise<VideoGate
     aspect,
     probe,
     black_segments: blackSegments,
+    opening_white_segments: openingWhiteSegments,
     failed_gates: failedGates,
     gates,
   }

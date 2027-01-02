@@ -128,9 +128,9 @@ describe('v0.2.16 managed-modules detector', () => {
     expect(report.summary).toEqual({
       managed: ['commerce', 'tracking-server', 'tracking-browser', 'billing-ui'],
       ejected: [],
-      absent: [],
+      absent: ['ai-meter', 'shield', 'email', 'flags', 'ssrf', 'telemetry-lite'],
     })
-    for (const m of report.modules) {
+    for (const m of report.modules.filter((x) => x.status === 'managed')) {
       expect(m.receives_sdk_fixes).toBe(true)
       expect(m.evidence.managed_imports.length).toBeGreaterThan(0)
       expect(m.adopt_hint).toBeNull()
@@ -141,7 +141,18 @@ describe('v0.2.16 managed-modules detector', () => {
   it('reports every module absent for an empty app', () => {
     const app = writeFiles(makeDir('aisaas-v0216-absent-'), BASE_FILES)
     const report = detectManagedModules(app)
-    expect(report.summary.absent).toEqual(['commerce', 'tracking-server', 'tracking-browser', 'billing-ui'])
+    expect(report.summary.absent).toEqual([
+      'commerce',
+      'tracking-server',
+      'tracking-browser',
+      'billing-ui',
+      'ai-meter',
+      'shield',
+      'email',
+      'flags',
+      'ssrf',
+      'telemetry-lite',
+    ])
   })
 
   it('flags ejected old-template copies with evidence, template version and missing fixes', () => {
@@ -337,6 +348,12 @@ describe('v0.2.16 app verify / app upgrade / app module integration', () => {
       'tracking-server',
       'tracking-browser',
       'billing-ui',
+      'ai-meter',
+      'shield',
+      'email',
+      'flags',
+      'ssrf',
+      'telemetry-lite',
     ])
     expect(cmd.inputSchema.properties.apply.type).toBe('boolean')
   })

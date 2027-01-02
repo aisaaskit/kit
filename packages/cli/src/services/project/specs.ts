@@ -107,7 +107,7 @@ export const APP_ADOPT_SPEC: CommandSpec = {
         type: 'string',
         enum: [...MANAGED_MODULE_IDS],
         description:
-          'Managed SDK module to adopt (also accepted as first positional: commerce, tracking-server, tracking-browser, billing-ui). Omit for whole-repo adoption.',
+          'Managed SDK module to adopt (also accepted as first positional: commerce, tracking-server, tracking-browser, billing-ui, ai-meter, shield, email, flags, ssrf, telemetry-lite). Omit for whole-repo adoption.',
       },
       project: { type: 'string', description: 'Target project ID (resolved via ~/.config/aisaas/apps.json or cwd)' },
       dir: {
@@ -119,6 +119,11 @@ export const APP_ADOPT_SPEC: CommandSpec = {
         type: 'boolean',
         description:
           'For module adoption: replace unmodified template copies with the thin kit wiring (preview only without --apply)',
+      },
+      diff: {
+        type: 'boolean',
+        description:
+          'For module adoption: output compact unified diff hunks between local ejected implementation files and the CLI template baseline',
       },
       'write-lock': {
         type: 'boolean',
@@ -149,6 +154,7 @@ export const APP_ADOPT_SPEC: CommandSpec = {
       applied: { type: 'boolean' },
       blockers: { type: 'array' },
       steps: { type: 'array' },
+      diff_hunks: { type: 'array' },
       hook_points: { type: 'array', items: { type: 'string' } },
     },
   },

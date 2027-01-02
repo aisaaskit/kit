@@ -16,6 +16,8 @@ import {
   auditHtmlDocument,
   auditProjectSeoGeo,
   computeSeoGeoAuditScore,
+  hasVideoObjectJsonLd,
+  inspectLlmsTxtContent,
   type HtmlSmokeReport,
   type SeoCheckResult,
 } from '../seo-audit.js'
@@ -796,6 +798,155 @@ export async function checkMachineAndVerificationEndpoints(
   }
 }
 
+export async function auditReportsIndexVideoLinkage(
+  origin: string,
+  fetchFn: typeof fetch = globalThis.fetch,
+): Promise<SeoCheckResult | null> {
+  const qaHeaders = { 'X-AISaaS-QA': '1', 'User-Agent': 'aisaaskit-qa-video-linkage/1.0' }
+  const indexUrl = new URL('/reports/index.json', `${origin.replace(/\/+$/, '')}/`).toString()
+  let parsed: unknown
+  try {
+    const res = await fetchFn(indexUrl, {
+      headers: qaHeaders,
+      signal: AbortSignal.timeout(8_000),
+    })
+    if (!res.ok) return null
+    const ct = (res.headers.get('content-type') ?? '').toLowerCase()
+    const raw = await res.text()
+    if (!ct.includes('json') && !raw.trim().startsWith('[') && !raw.trim().startsWith('{')) {
+      return null
+    }
+    parsed = JSON.parse(raw)
+  } catch {
+    return null
+  }
+
+  const rawItems: unknown[] = Array.isArray(parsed)
+    ? parsed
+    : parsed && typeof parsed === 'object'
+      ? Array.isArray((parsed as { reports?: unknown[] }).reports)
+        ? (parsed as { reports: unknown[] }).reports
+        : Array.isArray((parsed as { items?: unknown[] }).items)
+          ? (parsed as { items: unknown[] }).items
+          : []
+      : []
+
+  const videoEntries = rawItems
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object' && !Array.isArray(item)))
+    .map((item) => ({
+      id: typeof item.id === 'string' ? item.id : typeof item.slug === 'string' ? item.slug : undefined,
+      video_url: typeof item.video_url === 'string' ? item.video_url.trim() : '',
+      canonical_url:
+        typeof item.canonical_url === 'string' && item.canonical_url.trim()
+          ? item.canonical_url.trim()
+          : typeof item.url === 'string' && item.url.trim()
+            ? item.url.trim()
+            : null,
+    }))
+    .filter((e) => e.video_url.length > 0)
+
+  if (videoEntries.length === 0) return null
+
+  const checkedItems: Array<{
+    id?: string
+    video_url: string
+    video_status: number
+    range_ok: boolean
+    canonical_url: string | null
+    canonical_status: number | null
+    has_video_object_jsonld: boolean | null
+    ok: boolean
+    errors: string[]
+  }> = []
+  const failures: string[] = []
+
+  for (const entry of videoEntries.slice(0, 10)) {
+    const errors: string[] = []
+    let resolvedVideoUrl = entry.video_url
+    try {
+      resolvedVideoUrl = new URL(entry.video_url, `${origin.replace(/\/+$/, '')}/`).toString()
+    } catch {
+      errors.push(`invalid video_url "${entry.video_url}"`)
+    }
+
+    let videoStatus = 0
+    if (errors.length === 0) {
+      try {
+        const vRes = await fetchFn(resolvedVideoUrl, {
+          method: 'GET',
+          headers: { ...qaHeaders, Range: 'bytes=0-1023' },
+          redirect: 'follow',
+          signal: AbortSignal.timeout(10_000),
+        })
+        videoStatus = vRes.status
+      } catch {
+        videoStatus = 0
+      }
+      if (videoStatus !== 200 && videoStatus !== 206) {
+        errors.push(`video_url ${resolvedVideoUrl} returned HTTP ${videoStatus} (expected 200 or 206 Range)`)
+      }
+    }
+
+    let canonicalStatus: number | null = null
+    let hasVideoJsonLd: boolean | null = null
+    if (entry.canonical_url) {
+      try {
+        const resolvedCanon = new URL(entry.canonical_url, `${origin.replace(/\/+$/, '')}/`).toString()
+        const cRes = await fetchFn(resolvedCanon, {
+          method: 'GET',
+          headers: qaHeaders,
+          redirect: 'follow',
+          signal: AbortSignal.timeout(10_000),
+        })
+        canonicalStatus = cRes.status
+        const html = await cRes.text()
+        hasVideoJsonLd = cRes.ok && hasVideoObjectJsonLd(html)
+        if (!cRes.ok) {
+          errors.push(`canonical_url ${resolvedCanon} returned HTTP ${cRes.status}`)
+        } else if (!hasVideoJsonLd) {
+          errors.push(`canonical_url ${resolvedCanon} is missing VideoObject JSON-LD`)
+        }
+      } catch {
+        canonicalStatus = 0
+        hasVideoJsonLd = false
+        errors.push(`canonical_url ${entry.canonical_url} failed to fetch`)
+      }
+    }
+
+    const ok = errors.length === 0
+    if (!ok) {
+      failures.push(...errors)
+    }
+    checkedItems.push({
+      ...(entry.id ? { id: entry.id } : {}),
+      video_url: resolvedVideoUrl,
+      video_status: videoStatus,
+      range_ok: videoStatus === 200 || videoStatus === 206,
+      canonical_url: entry.canonical_url,
+      canonical_status: canonicalStatus,
+      has_video_object_jsonld: hasVideoJsonLd,
+      ok,
+      errors,
+    })
+  }
+
+  return {
+    id: 'seo.reports_video_linkage',
+    passed: failures.length === 0,
+    severity: 'error',
+    message:
+      failures.length === 0
+        ? `Verified ${checkedItems.length} /reports/index.json video_url entry(s) (200/206 Range + VideoObject JSON-LD).`
+        : `/reports/index.json video_url linkage failed (${failures.length} issue(s)): ${failures.slice(0, 3).join('; ')}`,
+    details: {
+      index_url: indexUrl,
+      checked_count: checkedItems.length,
+      items: checkedItems,
+      failures,
+    },
+  }
+}
+
 export async function handleQaSmoke(ctx: CommandContext): Promise<CommandResult> {
   let urlArg = getStringFlag(ctx.flags, 'url')
   const fileArg = getStringFlag(ctx.flags, 'file')
@@ -1163,6 +1314,15 @@ export async function handleQaSmoke(ctx: CommandContext): Promise<CommandResult>
         networkFailure?.stage === 'fetch' ? null : await checkSandboxRobots(report.url)
       if (sandboxCheck) {
         report.checks.push(sandboxCheck)
+      }
+      const reportsVideoCheck =
+        networkFailure?.stage === 'fetch'
+          ? null
+          : await auditReportsIndexVideoLinkage(new URL(report.url).origin)
+      if (reportsVideoCheck) {
+        report.checks.push(reportsVideoCheck)
+      }
+      if (sandboxCheck || reportsVideoCheck) {
         report.passed = report.checks.every((c) => c.passed)
       }
       const networkFailures = networkFailure ? 1 : 0
@@ -1240,6 +1400,7 @@ export async function handleQaSmoke(ctx: CommandContext): Promise<CommandResult>
     })
 
     const sandboxCheck = await checkSandboxRobots(baseOrigin)
+    const reportsVideoCheck = await auditReportsIndexVideoLinkage(baseOrigin)
     const pages = pageEntries.map(({ path, report, networkFailure }) => ({
       path,
       url: report.url,
@@ -1268,12 +1429,18 @@ export async function handleQaSmoke(ctx: CommandContext): Promise<CommandResult>
     if (sandboxCheck) {
       flattenedChecks.push(sandboxCheck)
     }
+    if (reportsVideoCheck) {
+      flattenedChecks.push(reportsVideoCheck)
+    }
 
     const rootEntry = pageEntries[0]!
     const failedPages = pages.filter((p) => !p.passed).length
     const networkFailedEntries = pageEntries.filter((e) => Boolean(e.networkFailure))
     const networkFailures = networkFailedEntries.length
-    const allPassed = failedPages === 0 && (sandboxCheck ? sandboxCheck.passed : true)
+    const allPassed =
+      failedPages === 0 &&
+      (sandboxCheck ? sandboxCheck.passed : true) &&
+      (reportsVideoCheck ? reportsVideoCheck.passed : true)
 
     const payload = {
       url: rootEntry.report.url,
@@ -1445,12 +1612,31 @@ export async function handleQaSeo(ctx: CommandContext): Promise<CommandResult> {
     const advisoryBingVerification =
       !strictBing && !isBoundAisaasAudit && requireBingVerification
 
-    const [pageRes, robotsRes, llmsRes, sitemapRes, bingRes] = await Promise.all([
+    const rawSampleSitemap = getStringFlag(ctx.flags, 'sample-sitemap')
+    const allPagesFlag = getBooleanFlag(ctx.flags, 'all-pages')
+    let sampleSitemapLimit = 0
+    if (rawSampleSitemap !== undefined) {
+      const parsedLimit = Number.parseInt(rawSampleSitemap, 10)
+      if (!Number.isFinite(parsedLimit) || parsedLimit < 1 || parsedLimit > 50) {
+        throw new CliExecutionError({
+          code: 'INVALID_FLAG_VALUE',
+          category: 'args',
+          reason: `Invalid --sample-sitemap "${rawSampleSitemap}" (expected integer 1..50).`,
+          exitCode: EXIT_CODES.INVALID_ARGS,
+        })
+      }
+      sampleSitemapLimit = parsedLimit
+    } else if (allPagesFlag) {
+      sampleSitemapLimit = 50
+    }
+
+    const [pageRes, robotsRes, llmsRes, sitemapRes, bingRes, reportsVideoCheck] = await Promise.all([
       fetchTextSafe(parsedUrl.toString()),
       fetchTextSafe(`${origin}/robots.txt`),
       fetchTextSafe(`${origin}/llms.txt`),
       fetchTextSafe(`${origin}/sitemap.xml`),
       fetchTextSafe(`${origin}/BingSiteAuth.xml`),
+      auditReportsIndexVideoLinkage(origin),
     ])
     const htmlReport = auditHtmlDocument(pageRes.text ?? '', {
       url: parsedUrl.toString(),
@@ -1476,22 +1662,161 @@ export async function handleQaSeo(ctx: CommandContext): Promise<CommandResult> {
       },
       ...robotsPolicy(parsedUrl.toString(), effectiveEnv, explicitAllowNoindex),
     })
-    const passedCount = htmlReport.checks.filter((c) => c.passed).length
-    const failedCount = htmlReport.checks.length - passedCount
+
+    const extraChecks: SeoCheckResult[] = []
+    if (reportsVideoCheck) {
+      extraChecks.push(reportsVideoCheck)
+    }
+
+    let sampledPagesSummary:
+      | Array<{
+          url: string
+          path: string
+          status_code: number
+          passed: boolean
+          canonical: string | null
+          msvalidate_present: boolean
+          answer_card_top30_passed: boolean
+          failed_checks: string[]
+        }>
+      | undefined
+    let llmsFullInfo:
+      | { url: string; status_code: number; present: boolean; bytes: number }
+      | undefined
+
+    if (sampleSitemapLimit > 0) {
+      // 1. Check /llms-full.txt existence when sampling sitemap / auditing all pages
+      const llmsFullUrl = `${origin}/llms-full.txt`
+      const llmsFullRes = await fetchTextSafe(llmsFullUrl)
+      const llmsFullAudit = llmsFullRes.text ? inspectLlmsTxtContent(llmsFullRes.text) : null
+      const llmsFullOk = Boolean(llmsFullRes.status >= 200 && llmsFullRes.status < 300 && llmsFullAudit?.valid)
+      llmsFullInfo = {
+        url: llmsFullUrl,
+        status_code: llmsFullRes.status,
+        present: llmsFullOk,
+        bytes: llmsFullAudit?.bytes ?? 0,
+      }
+      extraChecks.push({
+        id: 'geo.llms_full_txt_present',
+        passed: llmsFullOk,
+        severity: 'error',
+        message: llmsFullOk
+          ? `Valid non-empty Markdown /llms-full.txt found (${llmsFullAudit!.bytes} bytes).`
+          : `Missing or invalid /llms-full.txt (status=${llmsFullRes.status}).`,
+        details: llmsFullInfo,
+      })
+
+      // 2. Sample secondary/dynamic routes from /sitemap.xml
+      const primaryPathname = normalizeRoutePath(parsedUrl.pathname)
+      const sitemapLocs = Array.from((sitemapRes.text ?? '').matchAll(/<loc>\s*([^<\s]+)\s*<\/loc>/gi))
+        .map((m) => m[1]!.trim())
+        .filter(Boolean)
+      const candidateUrls: Array<{ url: string; path: string; depth: number }> = []
+      const seenPaths = new Set<string>([primaryPathname])
+      for (const loc of sitemapLocs) {
+        try {
+          const u = new URL(loc, `${origin}/`)
+          if (u.origin !== origin) continue
+          const normPath = normalizeRoutePath(u.pathname)
+          if (seenPaths.has(normPath)) continue
+          seenPaths.add(normPath)
+          const depth = normPath.split('/').filter(Boolean).length
+          candidateUrls.push({ url: u.toString(), path: normPath, depth })
+        } catch {
+          // ignore malformed loc
+        }
+      }
+      // Prioritize deeper secondary/dynamic routes first when sampling
+      candidateUrls.sort((a, b) => b.depth - a.depth || a.path.localeCompare(b.path))
+      const selected = candidateUrls.slice(0, sampleSitemapLimit)
+      const enforceSampleBing = requireBingVerification && !advisoryBingVerification
+
+      sampledPagesSummary = await mapWithConcurrency(selected, 4, async (item) => {
+        const res = await fetchTextSafe(item.url)
+        const docReport = auditHtmlDocument(res.text ?? '', {
+          url: item.url,
+          statusCode: res.status,
+          robotsHeader: res.robotsHeader,
+          bingSiteAuthXml: bingRes.text,
+          bingSiteAuthStatus: bingRes.status,
+          requireBingVerification: enforceSampleBing,
+          advisoryBingVerification,
+          ...robotsPolicy(item.url, effectiveEnv, explicitAllowNoindex),
+        })
+        const canonCheck = docReport.checks.find((c) => c.id === 'smoke.canonical')
+        const top30Check = docReport.checks.find((c) => c.id === 'geo.answer_card_top30')
+        const bingCheck = docReport.checks.find((c) => c.id === 'seo.bing_permanent_verification')
+        const msvalidatePresent = Boolean(
+          bingCheck?.details?.msvalidate_present ??
+            /<meta\b[^>]*\bname\s*=\s*["']msvalidate\.01["'][^>]*>/i.test(res.text ?? ''),
+        )
+        const failedIds: string[] = []
+        if (!(res.status >= 200 && res.status < 300)) failedIds.push('smoke.http_ok')
+        if (canonCheck && !canonCheck.passed) failedIds.push('smoke.canonical')
+        if (top30Check && !top30Check.passed) failedIds.push('geo.answer_card_top30')
+        if (enforceSampleBing && !msvalidatePresent) failedIds.push('seo.bing_permanent_verification')
+        return {
+          url: item.url,
+          path: item.path,
+          status_code: res.status,
+          passed: failedIds.length === 0,
+          canonical: docReport.metrics.canonical,
+          msvalidate_present: msvalidatePresent,
+          answer_card_top30_passed: top30Check ? top30Check.passed : true,
+          failed_checks: failedIds,
+        }
+      })
+
+      const failedSamples = sampledPagesSummary.filter((s) => !s.passed)
+      extraChecks.push({
+        id: 'seo.sitemap_sampled_pages',
+        passed: failedSamples.length === 0,
+        severity: 'error',
+        message:
+          sampledPagesSummary.length === 0
+            ? 'No secondary same-origin URLs found in /sitemap.xml to sample.'
+            : failedSamples.length === 0
+              ? `Sampled ${sampledPagesSummary.length} sitemap route(s): all passed canonical, msvalidate.01, and geo.answer_card_top30.`
+              : `${failedSamples.length}/${sampledPagesSummary.length} sampled sitemap route(s) failed: ${failedSamples
+                  .slice(0, 3)
+                  .map((s) => `${s.path} [${s.failed_checks.join(', ')}]`)
+                  .join('; ')}`,
+        details: {
+          sampled_count: sampledPagesSummary.length,
+          failed_count: failedSamples.length,
+          pages: sampledPagesSummary,
+        },
+      })
+    }
+
+    const allChecks =
+      extraChecks.length > 0
+        ? withNormalizedCheckStatus([...htmlReport.checks, ...extraChecks], {
+            treatPassedWarningAsWarn: true,
+          })
+        : htmlReport.checks
+    const { score, grade } =
+      extraChecks.length > 0
+        ? computeSeoGeoAuditScore(allChecks)
+        : { score: htmlReport.score, grade: htmlReport.grade }
+    const passedCount = allChecks.filter((c) => c.passed).length
+    const failedCount = allChecks.length - passedCount
     const livePayload = {
       mode: 'live_url',
       url: parsedUrl.toString(),
       status_code: pageRes.status,
       passed: failedCount === 0,
-      score: htmlReport.score,
-      grade: htmlReport.grade,
-      total: htmlReport.checks.length,
+      score,
+      grade,
+      total: allChecks.length,
       passed_count: passedCount,
       failed_count: failedCount,
       metrics: htmlReport.metrics,
-      checks: htmlReport.checks,
+      ...(sampledPagesSummary ? { sampled_pages: sampledPagesSummary } : {}),
+      ...(llmsFullInfo ? { llms_full_txt: llmsFullInfo } : {}),
+      checks: allChecks,
     }
-    const notices = htmlReport.checks
+    const notices = allChecks
       .filter((c) => c.severity === 'warning')
       .map((c) => c.message)
     const seoReceiptEnv: TargetEnv =

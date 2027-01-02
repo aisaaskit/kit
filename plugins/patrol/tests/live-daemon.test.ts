@@ -421,7 +421,7 @@ describe('DashboardHttpClient & Autonomous Live Daemon', () => {
       expect(snap).toEqual({ ok: true, updated_instances: 1, updated_quota_groups: 1 })
 
       // Verify User-Agent header on real HTTP request
-      expect(DAEMON_USER_AGENT).toBe('aisaaskit-patrol-daemon/0.8.5')
+      expect(DAEMON_USER_AGENT).toBe('aisaaskit-patrol-daemon/0.8.6')
       expect(mock.state.requests[0]?.headers['user-agent']).toBe(DAEMON_USER_AGENT)
 
       // 2. createTicket & getTicketContext
@@ -771,7 +771,7 @@ describe('DashboardHttpClient & Autonomous Live Daemon', () => {
 
     expect(collected.cli_version).toBe('0.2.3')
     expect(collected.plugins['@aisaaskit/plugin-ml']).toBe('0.1.5')
-    expect(collected.plugins['@aisaaskit/plugin-patrol']).toBe('0.8.5')
+    expect(collected.plugins['@aisaaskit/plugin-patrol']).toBe('0.8.6')
     expect(collected.skills[1]?.agents_synced).toContain('antigravity')
 
     // Standalone install layout: root package.json takes precedence over a stale nested manifest

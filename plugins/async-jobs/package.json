@@ -1,6 +1,6 @@
 {
   "name": "@aisaaskit/plugin-async-jobs",
-  "version": "0.8.5",
+  "version": "0.8.6",
   "description": "Persistent SQL async job state machine, atomic credits-backed job runner with automatic failure refunds, and Edge-universal SSE progress streaming for AISaaS Kit",
   "type": "module",
   "sideEffects": false,
@@ -43,6 +43,6 @@
     "url": "https://github.com/aisaaskit/kit/issues"
   },
   "engines": {
-    "node": ">=22.5.0"
+    "node": ">=20.0.0"
   }
 }

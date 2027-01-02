@@ -11,6 +11,7 @@ import { CliExecutionError, okResult, type CommandResult } from '../../core/enve
 import type { CommandContext } from '../../core/registry.js'
 import {
   evaluatePublishContentQa,
+  evaluatePublishContentQaAsync,
   parseMarkdownTitleAndBody,
   type ContentReviewStage,
 } from './content-qa.js'
@@ -1038,6 +1039,18 @@ export const GROWTH_PUBLISH_QA_CHECK_SPEC: CommandSpec = {
         type: 'string',
         description: 'Optional tracked attribution URL to validate Asset-First utm_content hygiene',
       },
+      'asset-id': {
+        type: 'string',
+        description: 'Expected distribution asset ID (e.g. dist-abc123) that utm_content must bind to',
+      },
+      'site-domain': {
+        type: 'string',
+        description: 'Own-site domain(s) (comma-separated) whose links in body must return live HTTP 200',
+      },
+      offline: {
+        type: 'boolean',
+        description: 'Skip live HTTP 200 own-site link verification when running offline',
+      },
       media: {
         type: 'string',
         description: 'Alias for --media-urls: comma-separated attached visual/video media URLs',
@@ -1108,6 +1121,9 @@ export async function handleGrowthPublishQaCheck(ctx: CommandContext): Promise<C
   let body = getStringFlag(ctx.flags, 'body') ?? ''
   let platform = getStringFlag(ctx.flags, 'platform')?.trim() ?? ''
   let trackedUrl = getStringFlag(ctx.flags, 'tracked-url')?.trim() || null
+  let assetId = getStringFlag(ctx.flags, 'asset-id')?.trim() || null
+  const siteDomains = parseCsvList(getStringFlag(ctx.flags, 'site-domain'))
+  const offline = getBooleanFlag(ctx.flags, 'offline')
   let mediaUrls = parseCsvList(
     [getStringFlag(ctx.flags, 'media-urls'), getStringFlag(ctx.flags, 'media')]
       .filter((s): s is string => Boolean(s && s.trim()))
@@ -1147,6 +1163,15 @@ export async function handleGrowthPublishQaCheck(ctx: CommandContext): Promise<C
     if (!body && typeof sched.body_markdown === 'string') body = sched.body_markdown
     if (!platform && typeof sched.platform === 'string') platform = sched.platform
     if (!trackedUrl && typeof sched.tracked_url === 'string') trackedUrl = sched.tracked_url
+    if (!assetId) {
+      const schedAssetId =
+        typeof sched.asset_id === 'string' && sched.asset_id.trim()
+          ? sched.asset_id.trim()
+          : typeof sched.distribution_asset_id === 'string' && sched.distribution_asset_id.trim()
+            ? sched.distribution_asset_id.trim()
+            : null
+      if (schedAssetId) assetId = schedAssetId
+    }
     if (mediaUrls.length === 0 && Array.isArray(sched.media_urls)) {
       mediaUrls = sched.media_urls.filter((u): u is string => typeof u === 'string' && u.trim().length > 0)
     }
@@ -1161,11 +1186,14 @@ export async function handleGrowthPublishQaCheck(ctx: CommandContext): Promise<C
     })
   }
 
-  const qa = evaluatePublishContentQa({
+  const qa = await evaluatePublishContentQaAsync({
     title,
     body,
     platform,
     trackedUrl,
+    assetId,
+    siteDomains,
+    offline,
     mediaUrls,
     mediaCount,
     requireMedia,

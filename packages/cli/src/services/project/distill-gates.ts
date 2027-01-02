@@ -115,7 +115,8 @@ export interface IndexNowKeyPinAuditResult {
   expected_hash: string | null
   pin_source: string | null
   discovered_files: Array<{ file: string; key_hash: string; raw_hash: string }>
-  code?: 'INDEXNOW_KEY_DRIFT' | 'INDEXNOW_KEY_MISSING'
+  duplicate_files?: string[]
+  code?: 'INDEXNOW_KEY_DRIFT' | 'INDEXNOW_KEY_MISSING' | 'INDEXNOW_DUPLICATE_KEY_FILES'
   message: string
   hint?: string
 }
@@ -203,6 +204,24 @@ export function auditIndexNowKeyPinned(
     }
   }
 
+  // Hard fail when >1 32-hex IndexNow .txt key files exist in public/ directories
+  if (discovered.length > 1) {
+    const conflictFiles = discovered.map((d) => d.file)
+    return {
+      id: 'seo.indexnow_key_pinned',
+      passed: false,
+      pinned: Boolean(expectedHash),
+      overridden: false,
+      expected_hash: expectedHash,
+      pin_source: pinSource,
+      discovered_files: discovered,
+      duplicate_files: conflictFiles,
+      code: 'INDEXNOW_DUPLICATE_KEY_FILES',
+      message: `Duplicate IndexNow key files detected (${discovered.length} files): ${conflictFiles.join(', ')}. Keep exactly one 32-hex IndexNow key file.`,
+      hint: `Remove stale duplicate IndexNow .txt file(s) so only the single active key file remains${pinSource ? ` matching indexnow_key_hash in ${pinSource}` : ''}.`,
+    }
+  }
+
   if (!expectedHash) {
     return {
       id: 'seo.indexnow_key_pinned',
@@ -280,7 +299,11 @@ export interface StaticSecurityViolation {
 }
 
 export interface StaticSecurityAuditResult {
-  id: 'security.no_cf_redirect_error' | 'security.no_untrusted_xff'
+  id:
+    | 'security.no_cf_redirect_error'
+    | 'security.no_untrusted_xff'
+    | 'db.no_unguarded_d1_like'
+    | 'ssr.no_bare_new_date'
   passed: boolean
   scanned_files: number
   violations: StaticSecurityViolation[]
@@ -858,5 +881,167 @@ export function auditByoVsManagedParity(projectDir: string): ByoManagedParityRes
     message: passed
       ? `BYO vs Platform-Managed pricing & MIT/Roadmap billing parity verified across ${docAndUiFiles.length + serverFiles.length} file(s).`
       : `Billing parity violation(s) detected (${violations.length}): ${violations.map((v) => v.message).join(' | ')}`,
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Gate 7: db.no_unguarded_d1_like
+// ---------------------------------------------------------------------------
+
+const DYNAMIC_D1_LIKE_RE = /\b(?:NOT\s+)?I?LIKE\s+(?:\?\d*|\$\{[^}]+\}|['"`]%['"`]\s*\|\|\s*\?\d*)/i
+const D1_LIKE_GUARD_RE = /\b(?:escapeLike|sanitizeLike|buildSafeLike|escapeSqlLike)\b|\bESCAPE\s+['"`]\\['"`]/i
+
+/**
+ * Lightweight static security guardrail detecting unguarded dynamic SQL `LIKE ?`
+ * patterns in `server/` and `worker/` (prone to D1/SQLite wildcard injection or
+ * `LIKE or GLOB pattern too complex` runtime crashes on untrusted input).
+ */
+export function auditNoUnguardedD1Like(projectDir: string): StaticSecurityAuditResult {
+  const files = collectFilesFromRoots(
+    projectDir,
+    ['server', 'worker', 'functions', 'src/server', 'src/worker', 'src/api'],
+    CODE_EXTS,
+  )
+  const violations: StaticSecurityViolation[] = []
+
+  for (const file of files) {
+    const rawLines = file.raw.split(/\r?\n/)
+    const strippedLines = file.stripped.split(/\r?\n/)
+    for (let i = 0; i < strippedLines.length; i += 1) {
+      const line = strippedLines[i] ?? ''
+      if (!DYNAMIC_D1_LIKE_RE.test(line)) continue
+      const rawLine = rawLines[i] ?? ''
+      const prevRaw = i > 0 ? (rawLines[i - 1] ?? '') : ''
+      if (/aisaas-(?:ignore|allow)\s+db\.no_unguarded_d1_like/i.test(`${prevRaw}\n${rawLine}`)) {
+        continue
+      }
+      const contextWindow = strippedLines.slice(Math.max(0, i - 3), Math.min(strippedLines.length, i + 4)).join('\n')
+      if (D1_LIKE_GUARD_RE.test(contextWindow)) {
+        continue
+      }
+      violations.push({
+        file: file.relPath,
+        line: i + 1,
+        snippet: line.trim().slice(0, 120),
+      })
+    }
+  }
+
+  const passed = violations.length === 0
+  return {
+    id: 'db.no_unguarded_d1_like',
+    passed,
+    scanned_files: files.length,
+    violations,
+    message: passed
+      ? `Zero unguarded dynamic D1 LIKE ? queries across ${files.length} server/worker file(s).`
+      : `Found ${violations.length} unguarded dynamic D1 LIKE ? query(s): ${violations.slice(0, 3).map((v) => `${v.file}:${v.line}`).join(', ')}.`,
+    ...(passed
+      ? {}
+      : {
+          hint: "Prefer exact equality (`= ?`), bounded prefix filters (`>= ? AND < ?`), or escape/bound wildcards with `ESCAPE '\\'` + `escapeLike(...)` to prevent D1 LIKE pattern complexity errors.",
+        }),
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Gate 8: ssr.no_bare_new_date
+// ---------------------------------------------------------------------------
+
+const SSR_COMPONENT_EXTS = new Set(['.tsx', '.jsx', '.astro'])
+const BARE_NEW_DATE_RE = /\bnew\s+Date\s*\(\s*\)/g
+const SAFE_CALLBACK_WRAPPER_RE =
+  /\b(?:useEffect|useLayoutEffect|useCallback|addEventListener|setTimeout|setInterval)\s*\(|\b(?:on[A-Z][A-Za-z0-9]*)\s*=\s*\{|\b(?:async\s+)?function\s+handle[A-Z][A-Za-z0-9]*\b|\b(?:const|let|var)\s+handle[A-Z][A-Za-z0-9]*\s*=/
+
+function isInsideDeferredOrHandlerBlock(lines: readonly string[], lineIdx: number): boolean {
+  // Walk backwards through enclosing `{ ... }` blocks to check if we are inside useEffect / event handler
+  let balance = 0
+  const maxLookback = Math.max(0, lineIdx - 40)
+  for (let i = lineIdx; i >= maxLookback; i -= 1) {
+    const line = lines[i] ?? ''
+    if (i === lineIdx) {
+      const beforeNewDate = line.slice(0, line.search(/\bnew\s+Date\s*\(\s*\)/))
+      if (SAFE_CALLBACK_WRAPPER_RE.test(beforeNewDate) || /=>\s*[^;\n]*$/.test(beforeNewDate) && /\bon[A-Z][A-Za-z0-9]*\s*=/.test(beforeNewDate)) {
+        return true
+      }
+      for (let c = beforeNewDate.length - 1; c >= 0; c -= 1) {
+        if (beforeNewDate[c] === '}') balance += 1
+        else if (beforeNewDate[c] === '{') balance -= 1
+      }
+      if (balance < 0 && SAFE_CALLBACK_WRAPPER_RE.test(line)) {
+        return true
+      }
+      continue
+    }
+    const prevBalance = balance
+    for (let c = line.length - 1; c >= 0; c -= 1) {
+      if (line[c] === '}') balance += 1
+      else if (line[c] === '{') balance -= 1
+    }
+    // Whenever we exit an enclosing `{` block upward, inspect its header line (and the line above)
+    if (balance < prevBalance) {
+      const headerWindow = `${i > 0 ? lines[i - 1] ?? '' : ''}\n${line}`
+      if (SAFE_CALLBACK_WRAPPER_RE.test(headerWindow)) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+/**
+ * Lightweight static SSR hydration guardrail detecting bare `new Date()` in prerendered
+ * component render bodies (excluding `useEffect` / event handler callbacks and deterministic
+ * `new Date().getUTCFullYear()` copyright years).
+ */
+export function auditNoBareNewDate(projectDir: string): StaticSecurityAuditResult {
+  const files = collectFilesFromRoots(
+    projectDir,
+    ['web/src', 'src/pages', 'src/components', 'app', 'site/src'],
+    SSR_COMPONENT_EXTS,
+  )
+  const violations: StaticSecurityViolation[] = []
+
+  for (const file of files) {
+    const rawLines = file.raw.split(/\r?\n/)
+    const strippedLines = file.stripped.split(/\r?\n/)
+    for (let i = 0; i < strippedLines.length; i += 1) {
+      const line = strippedLines[i] ?? ''
+      BARE_NEW_DATE_RE.lastIndex = 0
+      const match = BARE_NEW_DATE_RE.exec(line)
+      if (!match) continue
+      // Allow deterministic UTC copyright year `new Date().getUTCFullYear()`
+      const afterMatch = line.slice(match.index + match[0].length)
+      if (/^\s*\.\s*getUTCFullYear\s*\(\s*\)/.test(afterMatch)) continue
+      const rawLine = rawLines[i] ?? ''
+      const prevRaw = i > 0 ? (rawLines[i - 1] ?? '') : ''
+      if (/aisaas-(?:ignore|allow)\s+ssr\.no_bare_new_date/i.test(`${prevRaw}\n${rawLine}`)) {
+        continue
+      }
+      if (isInsideDeferredOrHandlerBlock(strippedLines, i)) {
+        continue
+      }
+      violations.push({
+        file: file.relPath,
+        line: i + 1,
+        snippet: line.trim().slice(0, 120),
+      })
+    }
+  }
+
+  const passed = violations.length === 0
+  return {
+    id: 'ssr.no_bare_new_date',
+    passed,
+    scanned_files: files.length,
+    violations,
+    message: passed
+      ? `Zero bare new Date() calls in SSR component render bodies across ${files.length} component file(s).`
+      : `Found ${violations.length} bare new Date() call(s) in SSR render body: ${violations.slice(0, 3).map((v) => `${v.file}:${v.line}`).join(', ')}.`,
+    ...(passed
+      ? {}
+      : {
+          hint: 'Move bare `new Date()` into `useEffect` / event handlers, pass a serialized server timestamp prop, or use a fixed UTC build constant to prevent SSR hydration mismatches.',
+        }),
   }
 }

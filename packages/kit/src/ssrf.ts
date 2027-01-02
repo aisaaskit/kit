@@ -3,7 +3,13 @@ import {
   hostMatchesAllowlist,
   isPrivateOrReservedIp,
   safeFetch,
+  safeFetchBatch,
   safeFetchWithAllowlist,
+  type SafeFetchBatchItemResult,
+  type SafeFetchBatchItemStatus,
+  type SafeFetchBatchOptions,
+  type SafeFetchBatchRequest,
+  type SafeFetchBatchResult,
   type SafeFetchOptions,
   type SafeFetchWithAllowlistOptions,
 } from './edge.js'
@@ -11,7 +17,13 @@ import {
 export {
   hostMatchesAllowlist,
   safeFetch,
+  safeFetchBatch,
   safeFetchWithAllowlist,
+  type SafeFetchBatchItemResult,
+  type SafeFetchBatchItemStatus,
+  type SafeFetchBatchOptions,
+  type SafeFetchBatchRequest,
+  type SafeFetchBatchResult,
   type SafeFetchOptions,
   type SafeFetchWithAllowlistOptions,
 }

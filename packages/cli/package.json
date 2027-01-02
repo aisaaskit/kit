@@ -1,6 +1,6 @@
 {
   "name": "@aisaaskit/cli",
-  "version": "0.8.5",
+  "version": "0.8.6",
   "description": "Command-line interface, lifecycle orchestrator, and contract verification toolkit for AISaaS Kit",
   "type": "module",
   "bin": {

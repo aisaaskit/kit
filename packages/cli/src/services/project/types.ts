@@ -255,6 +255,9 @@ export interface TrackingEventParityReport {
   funnel_steps: string[]
   referenced_events: string[]
   undeclared_events: TrackingEventParityFinding[]
+  server_allowlist_files?: string[]
+  server_allowed_events?: string[]
+  unallowed_server_events?: TrackingEventParityFinding[]
   warnings: string[]
 }
 

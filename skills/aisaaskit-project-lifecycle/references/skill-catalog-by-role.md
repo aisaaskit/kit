@@ -1,41 +1,20 @@
 # Bundled Skill Catalog by Layer & Role Group
 
-All 14 bundled AISaaS skills use canonical `aisaaskit-*` naming, strict 3-layer taxonomy (`L0` / `L1` / `L2`), and 4 role groups (`entry`, `project_pipeline`, `platform_ops`, `specialist`).
+All 14 bundled `aisaaskit-*` skills follow 3 layers (`L0`/`L1`/`L2`) and 4 role groups (`entry`, `project_pipeline`, `platform_ops`, `specialist`). Inspect anytime via `aisaaskit skill list --json`.
 
-Inspect live metadata anytime via `aisaaskit skill list --json` or filter with `--role <group>` / `--layer <L0|L1|L2>`.
-
-## 1. L0 · Entry Routers (`role_group: entry` · 2)
-
-| Skill | Layer | Stage | Loop | Purpose |
+| Skill | Layer | Role | Stage / Loop | Purpose |
 |---|---|---|---|---|
-| `aisaaskit-project-lifecycle` | L0 | S0–S5 | — | Single-project entry: Solo Local & Console Connected 6-stage lifecycle paired with `aisaaskit next` |
-| `aisaaskit-platform-evolve` | L0 | M0–M4 | `L4_meta_evolve` | Platform self-evolution entry, fleet `wiki_curate` governance & Loop 4 meta-optimizer (`ops meta next`, `ops meta gate`, blind replay, A4 promotion & skill rollback) |
-
-## 2. L1 · Project Pipeline (`role_group: project_pipeline` · 4)
-
-| Skill | Layer | Stage | Loop | Purpose |
-|---|---|---|---|---|
-| `aisaaskit-site-discovery` | L1 | S0 | — | Pre-build S0 commercial feasibility, Console Vault OpenSEO keyword clusters, SERP/paywall spy, domain check, and Wiki `site/*` dedup + Pre-Mortem brief |
-| `aisaaskit-dev` | L1 | S1–S4 | — | Init/adopt, capability wiring, SDK dual-line governance, AppGraph verification, and gated deploy |
-| `aisaaskit-project-walkthrough` | L1 | S3–S4 | — | AppGraph-targeted (`--affected-by latest`), QA-isolated tri-viewport browser & business-journey walkthroughs |
-| `aisaaskit-loop-growth` | L1 | S5 | `L3_saas_growth_conversion` | 8-dimension growth diagnosis, D1 funnel forensics, SEO/GEO acquisition, unit economics, and 14-day experiments |
-
-## 3. L1 · Platform Operations (`role_group: platform_ops` · 3)
-
-> Power multi-site Console fleets, automated patrol loops, and SDK maintenance.
-
-| Skill | Layer | Scope | Loop | Purpose |
-|---|---|---|---|---|
-| `aisaaskit-intake-triage` | L1 | Ops | — | Front-desk intake routing (`answer_data` / `clarify` / `dispatch`) across Feishu, Console, and CLI |
-| `aisaaskit-loop-qa` | L1 | Ops (Loop 1) | `L1_saas_qa_repair` | Closed-loop single-site defect triage, isolated worktree repair, sandbox verification, and A1–A4 release |
-| `aisaaskit-loop-sdk` | L1 | Ops (Loop 2) | `L2_sdk_cli_qa_repair` | `@aisaaskit/{core,contracts,kit,agent,game-sdk,extractors}` / CLI / template contract audits and canary SDK rollouts |
-
-## 4. L2 · Specialists & Extensions (`role_group: specialist` · 5)
-
-| Skill | Layer | Stage | Kind | Purpose |
-|---|---|---|---|---|
-| `aisaaskit-ui-craft` | L2 | S2–S3 | `guard` | Architectural spaciousness, layout archetypes, anti-AI-slop rules, AI imagery, and multimodal screenshot critique |
-| `aisaaskit-seo-geo` | L2 | S2–S4 | `guard` | Zero-JS SSR first paint, canonical/hreflang, FAQ JSON-LD parity, CLS guards, GEO levers, and IndexNow |
-| `aisaaskit-research` | L2 | S0 / S5 | `extension` | Dual-mode read-only research: deep topic/market/policy synthesis (`topic`) & competitor teardowns (`competitor`) |
-| `aisaaskit-game-release` | L2 | S2–S4 (Game) | `extension` | HTML5 portal & CN mini-game (WeChat/Douyin/XHS) 4MB budgets, ad hygiene, and policy-gated publishing |
-| `aisaaskit-ml-loop` | L2 | S2–S5 (ML) | `extension` | 3–5B vertical small-model flywheel: dataset curation, TS/Python rule parity, eval, and canary routing |
+| `aisaaskit-project-lifecycle` | L0 | `entry` | S0–S5 | Single-project entry router (Solo Local / Console Connected) paired with `aisaaskit next` |
+| `aisaaskit-platform-evolve` | L0 | `entry` | M0–M4 (`L4_meta_evolve`) | Platform self-evolution, `wiki_curate`, blind replay, A4 promotion & skill rollback |
+| `aisaaskit-site-discovery` | L1 | `project_pipeline` | S0–S0.5 | Opportunity Radar, 4-kw KD + `delivery_fit`, SERP/paywall spy, smoke-test, keyword lock & Wiki dedup |
+| `aisaaskit-dev` | L1 | `project_pipeline` | S1–S4 | Init/adopt, `@aisaaskit/kit@0.8.x` wiring, SDK governance, AppGraph verify & Cloudflare deploy |
+| `aisaaskit-project-walkthrough` | L1 | `project_pipeline` | S3–S4 | AppGraph-targeted (`--affected-by latest`), QA-isolated tri-viewport browser & billing/MCP QA |
+| `aisaaskit-loop-growth` | L1 | `project_pipeline` | S5 (`L3_saas_growth_conversion`) | 2-Stage Growth Sprints, 8D audits, D1 forensics, publishing/outreach & 14d experiments |
+| `aisaaskit-intake-triage` | L1 | `platform_ops` | Ops | Front-desk intake routing (`answer_data` / `clarify` / `dispatch`) across Feishu, Console & CLI |
+| `aisaaskit-loop-qa` | L1 | `platform_ops` | Ops (`L1_saas_qa_repair`) | Single-site bug triage, isolated worktree fix, Sandbox verification & governed release |
+| `aisaaskit-loop-sdk` | L1 | `platform_ops` | Ops (`L2_sdk_cli_qa_repair`) | `@aisaaskit/*` SDK, CLI, template & plugin contract audits and canary rollouts |
+| `aisaaskit-ui-craft` | L2 | `specialist` | S2–S3 (`guard`) | Domain Profiles, Design Brief, archetypes, anti-slop, AI imagery & blind 8-Dim PNG gate |
+| `aisaaskit-seo-geo` | L2 | `specialist` | S2–S4 (`guard`) | Zero-JS SSR, Schema/`VideoObject`, FAQ parity, IndexNow, Bing, `/llms*.txt` & OpenSEO caps |
+| `aisaaskit-research` | L2 | `specialist` | S0/S5 (`extension`) | Read-only topic feasibility (`topic`) & 6D competitor teardowns (`competitor`) |
+| `aisaaskit-game-release` | L2 | `specialist` | S2–S4 (`extension`) | HTML5 portal & CN mini-game (`wx`/`tt`/`xhs`) 4MB budgets, ad hygiene & A4 publish |
+| `aisaaskit-ml-loop` | L2 | `specialist` | S2–S5 (`extension`) | 3–5B small-model flywheel: PII-redacted datasets, rule parity, golden eval, FP8 & canary routing |

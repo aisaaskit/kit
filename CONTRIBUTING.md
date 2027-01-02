@@ -4,7 +4,7 @@ Thank you for contributing to **AISaaS Kit**!
 
 ## Prerequisites
 
-- **Node.js**: `>= 22.5.0`
+- **Node.js**: `>= 20.0.0`
 - **pnpm**: `>= 9.0.0` (lockfile v9)
 
 ## Local Setup

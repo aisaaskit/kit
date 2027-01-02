@@ -520,6 +520,17 @@ export const SAFE_COMMAND_ALIASES: readonly SafeCommandAlias[] = [
     to: ['ops', 'cluster', 'breaker', 'reset'],
   },
   { from: ['skill', 'ls'], to: ['skill', 'list'] },
+  {
+    from: ['skill', 'doctor'],
+    to: ['doctor'],
+    defaultFlags: { scope: 'skills' },
+    notice: 'Alias `skill doctor` forwarded to `doctor --scope skills`.',
+  },
+  {
+    from: ['discover', 'keyword-metrics'],
+    to: ['discover', 'keywords'],
+    notice: 'Alias `discover keyword-metrics` forwarded to `discover keywords`.',
+  },
   { from: ['plugin', 'ls'], to: ['plugin', 'list'] },
   {
     from: ['platform', 'wiki'],

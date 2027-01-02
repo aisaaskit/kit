@@ -18,7 +18,13 @@ import { inspectProjectSdkVersions } from '../version-policy.js'
 import type { DeployPlan, DeployPlanIssue, DeployPlanReadiness } from './types.js'
 import { DEPLOY_PLAN_SPEC } from './specs.js'
 import { evaluateActiveExperimentScopeGuard } from './experiment-guard.js'
-import { formatDirtyFilesHint, getGitLineage, readJsonFileSafe } from './shared.js'
+import {
+  formatDirtyFilesHint,
+  getGitLineage,
+  readJsonFileSafe,
+  resolveProfileDeployTopology,
+} from './shared.js'
+import { resolveWranglerDeploymentTarget } from './wrangler.js'
 import {
   formatStaleStaticAssetsMessage,
   generateBuildProof,
@@ -307,7 +313,32 @@ export function handleDeployPlan(ctx: CommandContext): CommandResult {
   }
   const env = parsedEnv.data
   const dir = resolve(ctx.cwd, getStringFlag(ctx.flags, 'dir') ?? '.')
-  const configOverride = getStringFlag(ctx.flags, 'config')
+  const explicitConfigOverride = getStringFlag(ctx.flags, 'config')
+  const topology = resolveProfileDeployTopology(dir)
+  if (!explicitConfigOverride && topology.missing_configs.length > 0) {
+    return gateFailedResult(
+      DEPLOY_PLAN_SPEC.id,
+      {
+        env,
+        deploy_topology: topology.workers,
+        missing_configs: topology.missing_configs,
+      },
+      `project deploy plan blocked: .aisaas/profile.yaml declares missing wrangler_config path(s): ${topology.missing_configs.join(', ')}.`,
+      'DEPLOY_TOPOLOGY_CONFIG_MISSING',
+      'Fix the wrangler_config paths in .aisaas/profile.yaml or pass --config <path> explicitly.',
+    )
+  }
+  const configOverride = explicitConfigOverride ?? topology.default_wrangler_config ?? undefined
+  const resolvedTopologyWorkers =
+    !explicitConfigOverride && topology.workers.length > 0
+      ? topology.workers.map((w) => {
+          const target = resolveWranglerDeploymentTarget(dir, env, w.wrangler_config)
+          return {
+            ...w,
+            worker_name: target.workerName,
+          }
+        })
+      : undefined
 
   // Run env isolation pre-check
   const envCheck = runEnvCheck(dir, env, { configPath: configOverride })
@@ -446,6 +477,8 @@ export function handleDeployPlan(ctx: CommandContext): CommandResult {
     project_id: graph.project_id,
     env,
     worker_name: envSummary?.worker_name ?? `${graph.project_id}-${env}`,
+    ...(configOverride ? { wrangler_config: configOverride } : {}),
+    ...(resolvedTopologyWorkers ? { deploy_topology: resolvedTopologyWorkers } : {}),
     commit_sha: lineage.commit_sha,
     clean_head: lineage.clean_head,
     behind_origin_count: lineage.behind_origin_count,

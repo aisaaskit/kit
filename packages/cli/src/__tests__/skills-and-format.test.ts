@@ -66,6 +66,7 @@ describe('AISaaS skills overhaul (L0-L2, --global, skill doctor) and format.ts r
     expect(uiCraft?.layer).toBe('L2')
     expect(uiCraft?.role_group).toBe('specialist')
     expect(uiCraft?.reference_files).toEqual([
+      'references/eight-dim-critique-rubric.md',
       'references/layout-archetypes-and-anti-slop.md',
     ])
 

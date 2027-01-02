@@ -60,8 +60,9 @@ function fileTouchesTargetPage(
     for (const pattern of frozenPaths) {
       const p = pattern.trim().replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase()
       if (!p) continue
-      if (p.endsWith('*')) {
-        if (lower.startsWith(p.slice(0, -1))) return true
+      if (p.includes('*')) {
+        const escaped = p.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')
+        if (new RegExp(`^${escaped}$`, 'i').test(lower)) return true
       } else if (lower === p || lower.startsWith(`${p}/`)) {
         return true
       }
@@ -70,6 +71,10 @@ function fileTouchesTargetPage(
 
   // Pure backend/infra files never conflict with frontend experiment landing pages
   if (isPureBackendOrInfraFile(norm)) {
+    return false
+  }
+
+  if (!targetPage.trim()) {
     return false
   }
 
@@ -109,35 +114,55 @@ export function loadLocalActiveExperiments(
     const rec = raw as Record<string, unknown>
     const status = String(rec.status ?? 'running').trim().toLowerCase()
     if (!['running', 'active', 'observing'].includes(status)) return
-    const endsAt = typeof rec.ends_at === 'string' ? rec.ends_at.trim() : null
+    let endsAt =
+      typeof rec.ends_at === 'string' && rec.ends_at.trim()
+        ? rec.ends_at.trim()
+        : typeof rec.eval_after === 'string' && rec.eval_after.trim()
+          ? rec.eval_after.trim()
+          : null
+    if (!endsAt && typeof rec.started_at === 'string' && typeof rec.window_days === 'number' && Number.isFinite(rec.window_days)) {
+      const startedMs = Date.parse(rec.started_at)
+      if (Number.isFinite(startedMs)) {
+        endsAt = new Date(startedMs + rec.window_days * 86_400_000).toISOString()
+      }
+    }
     if (endsAt) {
       const endMs = Date.parse(endsAt)
       if (Number.isFinite(endMs) && endMs <= nowMs) return
     }
     const id = String(rec.id ?? rec.experiment_id ?? '').trim()
-    const targetPage =
+    const frozenPaths = Array.isArray(rec.frozen_paths)
+      ? rec.frozen_paths.map((p) => String(p).trim()).filter(Boolean)
+      : []
+    const targetPages = Array.isArray(rec.target_pages)
+      ? rec.target_pages.map((p) => String(p).trim()).filter(Boolean)
+      : []
+    const rawTargetPage =
       typeof rec.target_page === 'string' && rec.target_page.trim()
         ? rec.target_page.trim()
-        : Array.isArray(rec.target_pages) && typeof rec.target_pages[0] === 'string'
-          ? String(rec.target_pages[0]).trim()
-          : ''
-    if (!id || !targetPage || seen.has(id)) return
+        : targetPages[0] ?? ''
+    // Accept experiments with explicit target_page/target_pages OR explicit frozen_paths;
+    // if neither is set on an active ledger experiment, default target_page to '/' so it is not silently ignored.
+    const targetPage = rawTargetPage || (frozenPaths.length > 0 ? '' : '/')
+    if (!id || seen.has(id)) return
     seen.add(id)
     out.push({
       id,
       target_page: targetPage,
-      ...(Array.isArray(rec.target_pages)
-        ? { target_pages: rec.target_pages.map((p) => String(p)).filter(Boolean) }
-        : {}),
-      ...(Array.isArray(rec.frozen_paths)
-        ? { frozen_paths: rec.frozen_paths.map((p) => String(p)).filter(Boolean) }
-        : {}),
+      ...(targetPages.length > 0 ? { target_pages: targetPages } : {}),
+      ...(frozenPaths.length > 0 ? { frozen_paths: frozenPaths } : {}),
       status,
       ends_at: endsAt,
     })
   }
 
-  for (const rel of ['.aisaas/experiments.json', '.aisaas/state/experiments.json']) {
+  // Primary source: .aisaas/state/growth-ledger.json (synced by `growth experiment create/log`)
+  // Fallback legacy paths: .aisaas/experiments.json, .aisaas/state/experiments.json
+  for (const rel of [
+    '.aisaas/state/growth-ledger.json',
+    '.aisaas/experiments.json',
+    '.aisaas/state/experiments.json',
+  ]) {
     const abs = resolve(dir, rel)
     if (!existsSync(abs)) continue
     try {
@@ -240,9 +265,15 @@ export function evaluateActiveExperimentScopeGuard(
       pages.some((p) => fileTouchesTargetPage(file, p, exp.frozen_paths)),
     )
     if (matched.length > 0) {
+      const scopeLabel =
+        exp.frozen_paths && exp.frozen_paths.length > 0
+          ? [pages.filter(Boolean).join(', '), `frozen_paths:[${exp.frozen_paths.join(', ')}]`]
+              .filter(Boolean)
+              .join(' ')
+          : pages.filter(Boolean).join(', ') || '/'
       conflicts.push({
         experiment_id: exp.id,
-        target_page: pages.join(', '),
+        target_page: scopeLabel,
         matched_files: matched,
       })
     }

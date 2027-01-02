@@ -237,7 +237,7 @@ const DISCOVER_KEYWORDS_SPEC: CommandSpec = {
   id: 'discover.keywords',
   path: ['discover', 'keywords'],
   summary:
-    'Batch-fetch keyword Volume, KD, CPC, competition, and intent via BYOK OpenSEO MCP (0 cr) or Platform-Managed Console proxy (--managed: 1 cr / batch <= 25 keywords)',
+    'Batch-fetch keyword Volume, KD, CPC, competition, and intent via BYOK OpenSEO MCP (0 cr) or Platform-Managed Console proxy (--managed: 1 cr / batch <= 25 keywords). Alias: `discover keyword-metrics`',
   inputSchema: {
     type: 'object',
     properties: {
@@ -748,91 +748,121 @@ export function registerDiscoverService(registry: CommandRegistry): void {
     { service: 'discover', owner: 'builtin' },
   )
 
-  registry.register(
-    DISCOVER_KEYWORDS_SPEC,
-    async (ctx) => {
-      const queriesRaw = getStringFlag(ctx.flags, 'queries')
-      const fileFlag = getStringFlag(ctx.flags, 'file')
-      let resolvedFile: string | undefined
-      if (fileFlag) {
-        resolvedFile = resolve(ctx.cwd, fileFlag)
-        if (!existsSync(resolvedFile)) {
-          throw new CliExecutionError({
-            code: 'FILE_NOT_FOUND',
-            category: 'args',
-            reason: `Keyword file not found: ${resolvedFile}`,
-            exitCode: EXIT_CODES.INVALID_ARGS,
-          })
-        }
-        if (statSync(resolvedFile).isDirectory()) {
-          throw new CliExecutionError({
-            code: 'INVALID_FLAG_VALUE',
-            category: 'args',
-            reason: `Keyword --file path is a directory, not a file: ${resolvedFile}`,
-            exitCode: EXIT_CODES.INVALID_ARGS,
-          })
-        }
-      }
-      const keywords = parseDiscoverKeywordsInput({
-        queriesRaw,
-        filePath: resolvedFile,
-        positionals: ctx.positionals,
-      })
-      if (keywords.length === 0) {
+  const handleDiscoverKeywords = async (
+    ctx: Parameters<Parameters<CommandRegistry['register']>[1]>[0],
+    commandId: string,
+    aliasUsed: boolean,
+  ) => {
+    const queriesRaw = getStringFlag(ctx.flags, 'queries')
+    const fileFlag = getStringFlag(ctx.flags, 'file')
+    let resolvedFile: string | undefined
+    if (fileFlag) {
+      resolvedFile = resolve(ctx.cwd, fileFlag)
+      if (!existsSync(resolvedFile)) {
         throw new CliExecutionError({
-          code: 'MISSING_QUERIES',
+          code: 'FILE_NOT_FOUND',
           category: 'args',
-          reason: 'Provide --queries "k1,k2,..." or --file <path> with at least one keyword.',
+          reason: `Keyword file not found: ${resolvedFile}`,
           exitCode: EXIT_CODES.INVALID_ARGS,
         })
       }
-      const locationRaw = getStringFlag(ctx.flags, 'location')
-      const locationCode = parsePositiveNumberFlag(locationRaw, 'location', { integer: true })
-      const langRaw = getStringFlag(ctx.flags, 'lang')
-      const cacheDirFlag = getStringFlag(ctx.flags, 'cache-dir')
-      const ttlRaw = getStringFlag(ctx.flags, 'cache-ttl-hours') ?? getStringFlag(ctx.flags, 'cacheTtlHours')
-      const cacheTtlHours = parsePositiveNumberFlag(ttlRaw, 'cache-ttl-hours') ?? 24
-      const timeoutRaw = getStringFlag(ctx.flags, 'timeout-ms') ?? getStringFlag(ctx.flags, 'timeoutMs')
-      const timeoutMs = parsePositiveNumberFlag(timeoutRaw, 'timeout-ms') ?? 15_000
-      const offline = getBooleanFlag(ctx.flags, 'offline')
-      const noCache = getBooleanFlag(ctx.flags, 'no-cache') || getBooleanFlag(ctx.flags, 'noCache')
-      const managed = getBooleanFlag(ctx.flags, 'managed')
-      const dryRun = Boolean(ctx.dryRun || getBooleanFlag(ctx.flags, 'dry-run'))
-
-      const report = await lookupKeywordsWithCache({
-        keywords,
-        ...(locationCode !== undefined ? { locationCode } : {}),
-        ...(langRaw ? { languageCode: langRaw } : {}),
-        ...(cacheDirFlag ? { cacheDir: resolve(ctx.cwd, cacheDirFlag) } : {}),
-        cacheTtlHours,
-        timeoutMs,
-        offline,
-        noCache,
-        dryRun,
-        managed,
-        consoleOpts: { flags: ctx.flags },
+      if (statSync(resolvedFile).isDirectory()) {
+        throw new CliExecutionError({
+          code: 'INVALID_FLAG_VALUE',
+          category: 'args',
+          reason: `Keyword --file path is a directory, not a file: ${resolvedFile}`,
+          exitCode: EXIT_CODES.INVALID_ARGS,
+        })
+      }
+    }
+    const keywords = parseDiscoverKeywordsInput({
+      queriesRaw,
+      filePath: resolvedFile,
+      positionals: ctx.positionals,
+    })
+    if (keywords.length === 0) {
+      throw new CliExecutionError({
+        code: 'MISSING_QUERIES',
+        category: 'args',
+        reason: 'Provide --queries "k1,k2,..." or --file <path> with at least one keyword.',
+        exitCode: EXIT_CODES.INVALID_ARGS,
       })
+    }
+    const locationRaw = getStringFlag(ctx.flags, 'location')
+    const locationCode = parsePositiveNumberFlag(locationRaw, 'location', { integer: true })
+    const langRaw = getStringFlag(ctx.flags, 'lang')
+    const cacheDirFlag = getStringFlag(ctx.flags, 'cache-dir')
+    const ttlRaw = getStringFlag(ctx.flags, 'cache-ttl-hours') ?? getStringFlag(ctx.flags, 'cacheTtlHours')
+    const cacheTtlHours = parsePositiveNumberFlag(ttlRaw, 'cache-ttl-hours') ?? 24
+    const timeoutRaw = getStringFlag(ctx.flags, 'timeout-ms') ?? getStringFlag(ctx.flags, 'timeoutMs')
+    const timeoutMs = parsePositiveNumberFlag(timeoutRaw, 'timeout-ms') ?? 15_000
+    const offline = getBooleanFlag(ctx.flags, 'offline')
+    const noCache = getBooleanFlag(ctx.flags, 'no-cache') || getBooleanFlag(ctx.flags, 'noCache')
+    const managed = getBooleanFlag(ctx.flags, 'managed')
+    const dryRun = Boolean(ctx.dryRun || getBooleanFlag(ctx.flags, 'dry-run'))
 
-      const notices: string[] = []
-      if (report.cost_estimate && (managed || dryRun)) {
-        notices.push(report.cost_estimate.summary)
-      }
-      if (report.degraded) {
-        if (report.degrade_reason === 'missing_openseo_credentials') {
-          notices.push(
-            'openseo_api_key / OPENSEO_BASE_URL unavailable in Console Vault or local env (set via `aisaaskit console cred set --key openseo_api_key --value <key> --base-url https://your-openseo-host.example`, or pass `--managed` for Console Platform-Managed lookup at 1 cr / batch <= 25 keywords).',
-          )
-        } else if (report.degrade_reason === 'missing_console_credentials') {
-          notices.push(
-            'Console credentials unavailable for Platform-Managed keyword lookup (`--managed`, 1 cr / batch <= 25 keywords). Run `aisaaskit console login` or configure BYOK OpenSEO credentials (`0 cr`).',
-          )
-        } else {
-          notices.push(`Batch keyword lookup degraded (${report.degrade_reason ?? 'unknown'}).`)
+    const report = await lookupKeywordsWithCache({
+      keywords,
+      ...(locationCode !== undefined ? { locationCode } : {}),
+      ...(langRaw ? { languageCode: langRaw } : {}),
+      ...(cacheDirFlag ? { cacheDir: resolve(ctx.cwd, cacheDirFlag) } : {}),
+      cacheTtlHours,
+      timeoutMs,
+      offline,
+      noCache,
+      dryRun,
+      managed,
+      consoleOpts: { flags: ctx.flags },
+    })
+
+    const notices: string[] = []
+    if (aliasUsed) {
+      notices.push('Alias `discover keyword-metrics` routed to `discover keywords`.')
+    }
+    if (report.cost_estimate && (managed || dryRun)) {
+      notices.push(report.cost_estimate.summary)
+    }
+    let guidance:
+      | {
+          missing_byok_openseo: boolean
+          options: string[]
         }
+      | undefined
+    if (report.degraded) {
+      if (report.degrade_reason === 'missing_openseo_credentials') {
+        guidance = {
+          missing_byok_openseo: true,
+          options: [
+            'Option A (BYOK 0 cr): export OPENSEO_API_KEY=... and OPENSEO_BASE_URL=https://your-openseo-host, or store `openseo_api_key` in Console Vault via `aisaaskit console cred set --key openseo_api_key --value <key> --base-url https://your-openseo-host`.',
+            'Option B (Platform-Managed, 1 cr / batch <= 25 keywords): re-run with `--managed` (preview cost first with `--managed --dry-run`).',
+          ],
+        }
+        notices.push(
+          'BYOK OpenSEO credentials (`OPENSEO_API_KEY` / `OPENSEO_BASE_URL` or Console Vault `openseo_api_key`) are not configured. Set BYOK env/Vault credentials for 0 cr lookups, or pass `--managed` for Console Platform-Managed keyword metrics (1 cr / batch <= 25 keywords; preview via `--managed --dry-run`).',
+        )
+      } else if (report.degrade_reason === 'missing_console_credentials') {
+        notices.push(
+          'Console credentials unavailable for Platform-Managed keyword lookup (`--managed`, 1 cr / batch <= 25 keywords). Run `aisaaskit console login` or configure BYOK OpenSEO credentials (`0 cr`).',
+        )
+      } else {
+        notices.push(`Batch keyword lookup degraded (${report.degrade_reason ?? 'unknown'}).`)
       }
+    }
 
-      return okResult(DISCOVER_KEYWORDS_SPEC.id, report, { notices })
-    },
+    return okResult(
+      commandId,
+      {
+        ...report,
+        ...(aliasUsed ? { canonical_command: 'discover keywords' } : {}),
+        ...(guidance ? { byok_setup_guidance: guidance } : {}),
+      },
+      { notices },
+    )
+  }
+
+  registry.register(
+    DISCOVER_KEYWORDS_SPEC,
+    (ctx) => handleDiscoverKeywords(ctx, DISCOVER_KEYWORDS_SPEC.id, false),
     { service: 'discover', owner: 'builtin' },
   )
 

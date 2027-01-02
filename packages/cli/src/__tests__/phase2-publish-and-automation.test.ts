@@ -167,6 +167,9 @@ describe('1. growth publish <subcommand> (Phase 2 multi-platform publishing orch
             },
           })
         }
+        if (url.hostname === 'payoutcheck.com' && url.pathname === '/blog/csv') {
+          return new Response('ok', { status: 200 })
+        }
         return new Response('not found', { status: 404 })
       }),
     )
@@ -588,6 +591,9 @@ describe('3. growth promote kit --schedule', () => {
             autonomy_level: body.autonomy_level,
             status: body.autonomy_level === 'A4_human_approval' ? 'pending_approval' : 'scheduled',
           })
+        }
+        if (url.hostname === 'payoutcheck.com' && url.pathname === '/blog/csv') {
+          return new Response('ok', { status: 200 })
         }
         return new Response('not found', { status: 404 })
       }),

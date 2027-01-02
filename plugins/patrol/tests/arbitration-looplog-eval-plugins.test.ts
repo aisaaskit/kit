@@ -581,7 +581,7 @@ describe('Autonomy A1-A4, Cross-Loop Arbitration, LoopLog, EvalEngine & CLI Plug
     expect(manifest.version).toBe(pkgRaw.version)
     expect(manifest).toEqual({
       plugin_id: 'aisaaskit-plugin-patrol',
-      version: '0.8.5',
+      version: '0.8.6',
       service: 'ops.patrol',
       cli_api: '^2.0.0',
       commands: './commands.json',
@@ -1026,7 +1026,7 @@ describe('Autonomy A1-A4, Cross-Loop Arbitration, LoopLog, EvalEngine & CLI Plug
     })
     expect(uiResolved.matched).toBe(true)
     expect(uiResolved.skill_id).toBe('aisaaskit-ui-craft')
-    expect(uiResolved.skill_version).toBe('3.0.3')
+    expect(uiResolved.skill_version).toBe('3.1.0')
 
     const researchResolved = resolveSpecialistSkill({
       category: 'research',
@@ -1035,7 +1035,7 @@ describe('Autonomy A1-A4, Cross-Loop Arbitration, LoopLog, EvalEngine & CLI Plug
     })
     expect(researchResolved.matched).toBe(true)
     expect(researchResolved.skill_id).toBe('aisaaskit-research')
-    expect(researchResolved.skill_version).toBe('3.0.3')
+    expect(researchResolved.skill_version).toBe('3.1.0')
 
     const customSkillsRoot = mkdtempSync(join(tmpdir(), 'patrol-dyn-skills-'))
     try {

@@ -1553,3 +1553,417 @@ export function renderAccountCreditsPanelHtml(opts: RenderAccountCreditsPanelOpt
     '</section>',
   ].join('')
 }
+
+/* ------------------------------------------- client entitlement state */
+
+export interface ClientCreditsInput {
+  available?: number | null
+  total_available?: number | null
+  totalAvailable?: number | null
+  monthly_credits?: number | null
+  monthlyCredits?: number | null
+  topup_credits?: number | null
+  topupCredits?: number | null
+  welcome_credits?: number | null
+  welcomeCredits?: number | null
+  next_monthly_expires_at?: string | null
+  nextMonthlyExpiresAt?: string | null
+  has_net_paid_credits?: boolean | null
+  hasNetPaidCredits?: boolean | null
+  buckets?: ReadonlyArray<AccountCreditsBucketView> | null
+}
+
+export interface ClientAccountEntitlementInput {
+  authenticated?: boolean
+  pro?: boolean | number | null
+  is_paid?: boolean | null
+  isPaid?: boolean | null
+  plan?: string | null
+  active_plan?: string | null
+  activePlan?: string | null
+  effective_plan?: string | null
+  effectivePlan?: string | null
+  has_active_pass?: boolean | null
+  hasActivePass?: boolean | null
+  has_net_paid_credits?: boolean | null
+  hasNetPaidCredits?: boolean | null
+  available_credits?: number | null
+  availableCredits?: number | null
+  topup_configured?: boolean | null
+  topupConfigured?: boolean | null
+  subscription?: {
+    plan?: string | null
+    plan_id?: string | null
+    planId?: string | null
+    status?: string | null
+  } | null
+  account?: {
+    pro?: boolean | number | null
+    plan?: string | null
+    active_plan?: string | null
+    activePlan?: string | null
+    effective_plan?: string | null
+    effectivePlan?: string | null
+    has_active_pass?: boolean | null
+    hasActivePass?: boolean | null
+    has_net_paid_credits?: boolean | null
+    hasNetPaidCredits?: boolean | null
+    available_credits?: number | null
+    availableCredits?: number | null
+    credits?: ClientCreditsInput | number | null
+    [key: string]: unknown
+  } | null
+  credits?: ClientCreditsInput | number | null
+  available_plans?: ReadonlyArray<PlanInfo> | null
+  availablePlans?: ReadonlyArray<PlanInfo> | null
+  // Direct BucketedCreditBalance / ClientCreditsInput fields when passed standalone
+  available?: number | null
+  total_available?: number | null
+  totalAvailable?: number | null
+  monthly_credits?: number | null
+  monthlyCredits?: number | null
+  topup_credits?: number | null
+  topupCredits?: number | null
+  welcome_credits?: number | null
+  welcomeCredits?: number | null
+  next_monthly_expires_at?: string | null
+  nextMonthlyExpiresAt?: string | null
+  buckets?: ReadonlyArray<AccountCreditsBucketView> | null
+  [key: string]: unknown
+}
+
+export interface ClientQuotaSnapshot {
+  used?: number | null
+  limit?: number | null
+  remaining?: number | null
+  exhausted?: boolean | null
+}
+
+export interface ClientBucketedCredits {
+  monthly: number
+  topup: number
+  welcome: number
+  available: number
+  paidAvailable: number
+  nextMonthlyExpiresAt: string | null
+}
+
+export interface ClientNormalizedQuota {
+  used: number
+  limit: number | null
+  remaining: number | null
+  exhausted: boolean
+  effectiveAllowed: boolean
+}
+
+export interface ClientEntitlementState {
+  effectivePlan: string
+  isPaidSubscriber: boolean
+  hasActivePass: boolean
+  hasNetPaidCredits: boolean
+  canBypassFreeQuota: boolean
+  bucketedCredits: ClientBucketedCredits
+  canTopupCreditsPack: boolean
+  primaryUpgradeTarget: string | null
+  quota: ClientNormalizedQuota | null
+}
+
+const CLIENT_FREE_PLAN_SLUGS = new Set(['', 'free', 'none', 'guest', 'anonymous'])
+const CLIENT_ACTIVE_SUB_STATUSES = new Set(['active', 'trialing', 'resumed'])
+const CLIENT_ENTRY_PAID_PLANS = new Set(['lite', 'lite_monthly', 'lite_yearly', 'starter', 'basic'])
+
+function toNonNegInt(val: unknown): number | null {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return null
+  return Math.max(0, Math.floor(val))
+}
+
+function isCreditsPackPlan(plan: PlanInfo): boolean {
+  const id = (plan.id ?? '').trim().toLowerCase()
+  if (!id) return false
+  if (plan.repeatable === true) return true
+  if (id.includes('credit') || id.includes('topup') || id.includes('top_up') || id.includes('pack')) {
+    return true
+  }
+  return plan.mode === 'one_time' && typeof plan.credits === 'number' && plan.credits > 0 && !plan.grants_pro
+}
+
+function normalizeClientCredits(src: ClientAccountEntitlementInput | null | undefined): {
+  bucketed: ClientBucketedCredits
+  explicitHasNetPaid: boolean | null
+  hasBucketBreakdown: boolean
+} {
+  if (!src || typeof src !== 'object') {
+    return {
+      bucketed: {
+        monthly: 0,
+        topup: 0,
+        welcome: 0,
+        available: 0,
+        paidAvailable: 0,
+        nextMonthlyExpiresAt: null,
+      },
+      explicitHasNetPaid: null,
+      hasBucketBreakdown: false,
+    }
+  }
+
+  const acct = src.account && typeof src.account === 'object' ? src.account : null
+  const creditsObj: ClientCreditsInput | null =
+    src.credits && typeof src.credits === 'object'
+      ? src.credits
+      : acct?.credits && typeof acct.credits === 'object'
+        ? acct.credits
+        : null
+
+  const explicitBool = (v: unknown): boolean | null => (typeof v === 'boolean' ? v : null)
+  const explicitHasNetPaid =
+    explicitBool(creditsObj?.has_net_paid_credits) ??
+    explicitBool(creditsObj?.hasNetPaidCredits) ??
+    explicitBool(src.has_net_paid_credits) ??
+    explicitBool(src.hasNetPaidCredits) ??
+    explicitBool(acct?.has_net_paid_credits) ??
+    explicitBool(acct?.hasNetPaidCredits) ??
+    null
+
+  let monthly =
+    toNonNegInt(creditsObj?.monthly_credits) ??
+    toNonNegInt(creditsObj?.monthlyCredits) ??
+    toNonNegInt(src.monthly_credits) ??
+    toNonNegInt(src.monthlyCredits)
+  let topup =
+    toNonNegInt(creditsObj?.topup_credits) ??
+    toNonNegInt(creditsObj?.topupCredits) ??
+    toNonNegInt(src.topup_credits) ??
+    toNonNegInt(src.topupCredits)
+  let welcome =
+    toNonNegInt(creditsObj?.welcome_credits) ??
+    toNonNegInt(creditsObj?.welcomeCredits) ??
+    toNonNegInt(src.welcome_credits) ??
+    toNonNegInt(src.welcomeCredits)
+
+  const rawBuckets = creditsObj?.buckets ?? src.buckets
+  let nextExpires: string | null =
+    (typeof creditsObj?.next_monthly_expires_at === 'string' && creditsObj.next_monthly_expires_at) ||
+    (typeof creditsObj?.nextMonthlyExpiresAt === 'string' && creditsObj.nextMonthlyExpiresAt) ||
+    (typeof src.next_monthly_expires_at === 'string' && src.next_monthly_expires_at) ||
+    (typeof src.nextMonthlyExpiresAt === 'string' && src.nextMonthlyExpiresAt) ||
+    null
+
+  let hasBucketBreakdown = monthly !== null || topup !== null || welcome !== null
+  if (Array.isArray(rawBuckets) && rawBuckets.length > 0 && !hasBucketBreakdown) {
+    hasBucketBreakdown = true
+    let bMonthly = 0
+    let bTopup = 0
+    let bWelcome = 0
+    for (const b of rawBuckets) {
+      const rem = toNonNegInt(b?.remaining) ?? 0
+      const source = typeof b?.source === 'string' ? b.source.trim().toLowerCase() : ''
+      if (source === 'subscription' || source === 'rollover' || source === 'monthly') {
+        bMonthly += rem
+        if (b.expiresAt && (!nextExpires || b.expiresAt < nextExpires)) {
+          nextExpires = b.expiresAt
+        }
+      } else if (source === 'topup' || source === 'top_up' || source === 'pack' || source === 'credits_pack') {
+        bTopup += rem
+      } else {
+        bWelcome += rem
+      }
+    }
+    monthly = bMonthly
+    topup = bTopup
+    welcome = bWelcome
+  }
+
+  const finalMonthly = monthly ?? 0
+  const finalTopup = topup ?? 0
+  const finalWelcome = welcome ?? 0
+  const paidAvailable = finalMonthly + finalTopup
+
+  const explicitAvailable =
+    toNonNegInt(creditsObj?.total_available) ??
+    toNonNegInt(creditsObj?.totalAvailable) ??
+    toNonNegInt(creditsObj?.available) ??
+    (typeof src.credits === 'number' ? toNonNegInt(src.credits) : null) ??
+    (typeof acct?.credits === 'number' ? toNonNegInt(acct.credits) : null) ??
+    toNonNegInt(src.total_available) ??
+    toNonNegInt(src.totalAvailable) ??
+    toNonNegInt(src.available) ??
+    toNonNegInt(src.available_credits) ??
+    toNonNegInt(src.availableCredits) ??
+    toNonNegInt(acct?.available_credits) ??
+    toNonNegInt(acct?.availableCredits)
+
+  const available =
+    explicitAvailable !== null ? explicitAvailable : finalMonthly + finalTopup + finalWelcome
+
+  return {
+    bucketed: {
+      monthly: finalMonthly,
+      topup: finalTopup,
+      welcome: finalWelcome,
+      available,
+      paidAvailable,
+      nextMonthlyExpiresAt: nextExpires,
+    },
+    explicitHasNetPaid,
+    hasBucketBreakdown,
+  }
+}
+
+/**
+ * Pure client-side entitlement normalizer shared across Pricing, Billing, Account, and Tool UIs.
+ * - Unifies `effectivePlan`, `bucketedCredits`, `canBypassFreeQuota`, `canTopupCreditsPack`, and `primaryUpgradeTarget`.
+ * - Strictly enforces the `has_net_paid_credits && available > 0` guard so free welcome bonus credits
+ *   NEVER bypass free daily/anonymous quotas.
+ * - Never blocks existing Lite/Pro subscribers from purchasing repeat `credits_pack` top-ups.
+ */
+export function resolveClientEntitlementState(
+  accountOrCredits: ClientAccountEntitlementInput | null | undefined,
+  quota?: ClientQuotaSnapshot | null,
+): ClientEntitlementState {
+  const src = accountOrCredits && typeof accountOrCredits === 'object' ? accountOrCredits : null
+  const acct = src?.account && typeof src.account === 'object' ? src.account : null
+  const sub = src?.subscription && typeof src.subscription === 'object' ? src.subscription : null
+
+  const rawSubStatus = typeof sub?.status === 'string' ? sub.status.trim().toLowerCase() : ''
+  const rawCandidatePlan = [
+    src?.effective_plan,
+    src?.effectivePlan,
+    acct?.effective_plan,
+    acct?.effectivePlan,
+    src?.active_plan,
+    src?.activePlan,
+    acct?.active_plan,
+    acct?.activePlan,
+    sub?.plan_id,
+    sub?.planId,
+    sub?.plan,
+    src?.plan,
+    acct?.plan,
+  ]
+    .map((v) => (typeof v === 'string' ? v.trim().toLowerCase() : ''))
+    .find((v) => v.length > 0 && !CLIENT_FREE_PLAN_SLUGS.has(v))
+
+  const proFlag =
+    src?.pro === true ||
+    src?.pro === 1 ||
+    src?.is_paid === true ||
+    src?.isPaid === true ||
+    acct?.pro === true ||
+    acct?.pro === 1
+
+  let effectivePlan = 'free'
+  if (rawSubStatus) {
+    if (CLIENT_ACTIVE_SUB_STATUSES.has(rawSubStatus)) {
+      effectivePlan = rawCandidatePlan || (proFlag ? 'pro' : 'free')
+    } else {
+      effectivePlan = 'free'
+    }
+  } else if (rawCandidatePlan) {
+    effectivePlan = rawCandidatePlan
+  } else if (proFlag) {
+    effectivePlan = 'pro'
+  }
+
+  const isPaidSubscriber = !CLIENT_FREE_PLAN_SLUGS.has(effectivePlan)
+  const hasActivePass = Boolean(
+    src?.has_active_pass === true ||
+      src?.hasActivePass === true ||
+      acct?.has_active_pass === true ||
+      acct?.hasActivePass === true,
+  )
+
+  const { bucketed, explicitHasNetPaid, hasBucketBreakdown } = normalizeClientCredits(src)
+  const hasNetPaidCredits =
+    explicitHasNetPaid !== null
+      ? explicitHasNetPaid
+      : hasBucketBreakdown
+        ? bucketed.paidAvailable > 0
+        : false
+
+  // Strictly require `hasNetPaidCredits && available > 0` for credits-based free-quota bypass
+  // so free welcome bonus credits can NEVER bypass free quota caps.
+  const canBypassFreeQuota =
+    isPaidSubscriber || hasActivePass || (hasNetPaidCredits && bucketed.available > 0)
+
+  const plans = (src?.available_plans ?? src?.availablePlans ?? null) as ReadonlyArray<PlanInfo> | null
+  const configuredPlans = Array.isArray(plans)
+    ? plans.filter((p) => p && typeof p.id === 'string' && p.id.trim().length > 0 && p.configured !== false)
+    : []
+  const configuredCreditPack = configuredPlans.find((p) => isCreditsPackPlan(p)) ?? null
+
+  const explicitTopupConfigured =
+    typeof src?.topup_configured === 'boolean'
+      ? src.topup_configured
+      : typeof src?.topupConfigured === 'boolean'
+        ? src.topupConfigured
+        : null
+
+  // Existing Lite/Pro subscribers must NEVER be blocked from repeat `credits_pack` top-ups.
+  const canTopupCreditsPack =
+    explicitTopupConfigured !== null
+      ? explicitTopupConfigured
+      : Array.isArray(plans) && plans.length > 0
+        ? configuredCreditPack !== null
+        : true
+
+  const configuredSubscriptionPlans = configuredPlans.filter((p) => !isCreditsPackPlan(p))
+  const proPlan =
+    configuredSubscriptionPlans.find((p) => p.id.toLowerCase().includes('pro')) ??
+    configuredSubscriptionPlans[0] ??
+    null
+  const creditPackId = configuredCreditPack?.id ?? 'credits_pack'
+
+  let primaryUpgradeTarget: string | null = null
+  if (isPaidSubscriber) {
+    if (CLIENT_ENTRY_PAID_PLANS.has(effectivePlan)) {
+      const higherTier = configuredSubscriptionPlans.find(
+        (p) => p.id.toLowerCase() !== effectivePlan && !CLIENT_ENTRY_PAID_PLANS.has(p.id.toLowerCase()),
+      )
+      primaryUpgradeTarget = higherTier?.id ?? (canTopupCreditsPack ? creditPackId : null)
+    } else {
+      primaryUpgradeTarget = canTopupCreditsPack ? creditPackId : null
+    }
+  } else {
+    if (proPlan) {
+      primaryUpgradeTarget = proPlan.id
+    } else if (Array.isArray(plans) && plans.length > 0) {
+      primaryUpgradeTarget = canTopupCreditsPack ? creditPackId : null
+    } else {
+      primaryUpgradeTarget = 'pro'
+    }
+  }
+
+  let normalizedQuota: ClientNormalizedQuota | null = null
+  if (quota && typeof quota === 'object') {
+    const used = toNonNegInt(quota.used) ?? 0
+    const limit = toNonNegInt(quota.limit)
+    const remaining =
+      toNonNegInt(quota.remaining) ?? (limit !== null ? Math.max(0, limit - used) : null)
+    const exhausted =
+      typeof quota.exhausted === 'boolean'
+        ? quota.exhausted
+        : remaining !== null
+          ? remaining <= 0
+          : false
+    normalizedQuota = {
+      used,
+      limit,
+      remaining,
+      exhausted,
+      effectiveAllowed: canBypassFreeQuota || !exhausted,
+    }
+  }
+
+  return {
+    effectivePlan,
+    isPaidSubscriber,
+    hasActivePass,
+    hasNetPaidCredits,
+    canBypassFreeQuota,
+    bucketedCredits: bucketed,
+    canTopupCreditsPack,
+    primaryUpgradeTarget,
+    quota: normalizedQuota,
+  }
+}

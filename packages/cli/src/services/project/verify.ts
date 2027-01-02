@@ -47,7 +47,9 @@ import { auditSdkMainPathWiring } from './sdk-wiring.js'
 import {
   auditIndexNowKeyPinned,
   auditLocalSdkVersionDrift,
+  auditNoBareNewDate,
   auditNoCfRedirectError,
+  auditNoUnguardedD1Like,
   auditNoUntrustedXff,
   auditWranglerProdHygiene,
 } from './distill-gates.js'
@@ -496,10 +498,82 @@ export function auditJourneySchemaAlignment(projectDir: string): JourneySchemaAl
   }
 }
 
+const SERVER_ALLOWLIST_DECL_RE =
+  /\b(?:ALLOWED_EVENTS|ALLOWED_CLIENT_EVENTS|VALID_EVENTS)\b(?:\s*:\s*[^=]+)?\s*=\s*(?:new\s+Set\s*(?:<[^>]*>)?\s*\(\s*\[([\s\S]*?)\]\s*\)|Object\.freeze\s*\(\s*\[([\s\S]*?)\]\s*\)|\[([\s\S]*?)\])/g
+
+const CANONICAL_EVENT_PAIR_HINTS: Readonly<Record<string, string>> = {
+  engaged_view: 'page_engaged',
+  page_engaged: 'engaged_view',
+}
+
+function extractServerEventAllowlists(projectDir: string): {
+  files: string[]
+  events: Set<string>
+} {
+  const dir = resolve(projectDir)
+  const roots = ['server', 'worker', 'functions', 'src/server', 'src/worker', 'src/api']
+  const allowlistFiles: string[] = []
+  const allowedEvents = new Set<string>()
+  const skipDirs = new Set(['node_modules', '.git', 'dist', '.wrangler', '__tests__', 'coverage'])
+
+  const scanDir = (cur: string, depth: number) => {
+    if (depth > 6 || !existsSync(cur)) return
+    let entries: string[]
+    try {
+      entries = readdirSync(cur).sort()
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      if (skipDirs.has(entry)) continue
+      const abs = join(cur, entry)
+      let st
+      try {
+        st = statSync(abs)
+      } catch {
+        continue
+      }
+      if (st.isDirectory()) {
+        scanDir(abs, depth + 1)
+      } else if (st.isFile() && /\.[cm]?[jt]sx?$/i.test(entry) && !/\.(?:test|spec)\.[cm]?[jt]sx?$/i.test(entry)) {
+        try {
+          const raw = readFileSync(abs, 'utf8')
+          const stripped = stripJsCommentsPreservingLines(raw)
+          SERVER_ALLOWLIST_DECL_RE.lastIndex = 0
+          let m: RegExpExecArray | null
+          let matchedInFile = false
+          while ((m = SERVER_ALLOWLIST_DECL_RE.exec(stripped)) !== null) {
+            const inner = m[1] ?? m[2] ?? m[3] ?? ''
+            for (const lit of inner.matchAll(/['"`]([a-zA-Z0-9_.:-]+)['"`]/g)) {
+              const name = lit[1]?.trim()
+              if (name) {
+                allowedEvents.add(name)
+                matchedInFile = true
+              }
+            }
+          }
+          if (matchedInFile) {
+            allowlistFiles.push(relative(dir, abs).split('\\').join('/'))
+          }
+        } catch {
+          // ignore unreadable server file
+        }
+      }
+    }
+  }
+
+  for (const r of roots) {
+    scanDir(resolve(dir, r), 0)
+  }
+
+  return { files: allowlistFiles, events: allowedEvents }
+}
+
 /**
  * Static `data-track` / `trackEvent(...)` parity audit against the project's declared tracking
- * schema (`shared/tracking.ts` or configured `trackingFile`) and `.aisaas/profile.yaml` funnel steps.
- * Flags undeclared or misspelled funnel event names with Levenshtein suggestions.
+ * schema (`shared/tracking.ts` or configured `trackingFile`), `.aisaas/profile.yaml` funnel steps,
+ * and `server/`/`worker/` allowlists (`ALLOWED_EVENTS` / `ALLOWED_CLIENT_EVENTS` / `VALID_EVENTS`).
+ * Flags undeclared, misspelled, or server-rejected frontend events (including `engaged_view` vs `page_engaged`).
  */
 export function auditTrackingEventParity(projectDir: string): TrackingEventParityReport {
   const dir = resolve(projectDir)
@@ -514,6 +588,10 @@ export function auditTrackingEventParity(projectDir: string): TrackingEventParit
       declaredSet.add(ev.name)
     }
   }
+
+  const serverAllowlist = extractServerEventAllowlists(dir)
+  const serverAllowedSet = serverAllowlist.events
+  const serverAllowedEvents = Array.from(serverAllowedSet).sort()
 
   const funnelStepsSet = new Set<string>()
   const profilePath = resolve(dir, '.aisaas', 'profile.yaml')
@@ -552,9 +630,9 @@ export function auditTrackingEventParity(projectDir: string): TrackingEventParit
 
   const declaredEvents = Array.from(declaredSet).sort()
   const funnelSteps = Array.from(funnelStepsSet)
-  const suggestionPool = Array.from(new Set([...declaredEvents, ...funnelSteps]))
+  const suggestionPool = Array.from(new Set([...declaredEvents, ...funnelSteps, ...serverAllowedEvents]))
 
-  if (declaredSet.size === 0) {
+  if (declaredSet.size === 0 && serverAllowedSet.size === 0) {
     return {
       passed: true,
       tracking_file: resolvedTracking?.relative ?? null,
@@ -569,14 +647,16 @@ export function auditTrackingEventParity(projectDir: string): TrackingEventParit
   const sourceFiles = collectTrackingParitySourceFiles(dir)
   const referencedSet = new Set<string>()
   const undeclared: TrackingEventParityFinding[] = []
+  const unallowedServer: TrackingEventParityFinding[] = []
   const seenFinding = new Set<string>()
+  const seenServerFinding = new Set<string>()
 
   const dataTrackRe = /\bdata-track\s*=\s*(?:["']([a-zA-Z0-9_.:-]+)["']|\{\s*["']([a-zA-Z0-9_.:-]+)["']\s*\})/g
-  const trackCallRe = /\b(?:trackEvent|tracker\.track|analytics\.track)\s*\(\s*["']([a-zA-Z0-9_.:-]+)["']/g
+  const trackCallRe = /\b(?:trackEvent|tracker\.track|analytics\.track|track)\s*\(\s*["']([a-zA-Z0-9_.:-]+)["']/g
 
   // Detect apps that bind `[data-track]` elements as CTA placement labels delegated into `cta_click`
   let dataTrackDelegatesToCta = false
-  if (declaredSet.has('cta_click')) {
+  if (declaredSet.has('cta_click') || serverAllowedSet.has('cta_click')) {
     for (const absFile of sourceFiles) {
       if (!/\.(?:[cm]?[jt]sx?|html)$/.test(absFile)) continue
       try {
@@ -597,6 +677,7 @@ export function auditTrackingEventParity(projectDir: string): TrackingEventParit
   for (const absFile of sourceFiles) {
     if (resolvedTracking && absFile === resolvedTracking.absolute) continue
     const relFile = relative(dir, absFile).split('\\').join('/')
+    const isServerFile = /^(?:server|worker|functions)\//i.test(relFile)
     const raw = readFileSync(absFile, 'utf8')
     const isCode = /\.(?:[cm]?[jt]sx?)$/.test(absFile)
     const content = isCode ? stripJsCommentsPreservingLines(raw) : raw
@@ -612,21 +693,48 @@ export function auditTrackingEventParity(projectDir: string): TrackingEventParit
           continue
         }
         referencedSet.add(eventName)
-        if (!declaredSet.has(eventName)) {
-          const line = content.slice(0, match.index).split('\n').length
+        const line = content.slice(0, match.index).split('\n').length
+        if (declaredSet.size > 0 && !declaredSet.has(eventName)) {
           const dedupKey = `${relFile}:${line}:${sourceKind}:${eventName}`
-          if (seenFinding.has(dedupKey)) continue
-          seenFinding.add(dedupKey)
-          const suggested = findClosestEventName(eventName, suggestionPool)
-          const isNearFunnel = Boolean(suggested && funnelStepsSet.has(suggested))
-          undeclared.push({
-            event_name: eventName,
-            source_kind: sourceKind,
-            file: relFile,
-            line,
-            ...(suggested ? { suggested_match: suggested } : {}),
-            is_near_funnel_step: isNearFunnel,
-          })
+          if (!seenFinding.has(dedupKey)) {
+            seenFinding.add(dedupKey)
+            const canonicalHint =
+              CANONICAL_EVENT_PAIR_HINTS[eventName] &&
+              (declaredSet.has(CANONICAL_EVENT_PAIR_HINTS[eventName]!) ||
+                serverAllowedSet.has(CANONICAL_EVENT_PAIR_HINTS[eventName]!))
+                ? CANONICAL_EVENT_PAIR_HINTS[eventName]
+                : undefined
+            const suggested = canonicalHint ?? findClosestEventName(eventName, suggestionPool)
+            const isNearFunnel = Boolean(suggested && funnelStepsSet.has(suggested))
+            undeclared.push({
+              event_name: eventName,
+              source_kind: sourceKind,
+              file: relFile,
+              line,
+              ...(suggested ? { suggested_match: suggested } : {}),
+              is_near_funnel_step: isNearFunnel,
+            })
+          }
+        }
+        if (serverAllowedSet.size > 0 && !isServerFile && !serverAllowedSet.has(eventName)) {
+          const dedupKey = `${relFile}:${line}:${sourceKind}:${eventName}`
+          if (!seenServerFinding.has(dedupKey)) {
+            seenServerFinding.add(dedupKey)
+            const canonicalPair = CANONICAL_EVENT_PAIR_HINTS[eventName]
+            const suggested =
+              canonicalPair && serverAllowedSet.has(canonicalPair)
+                ? canonicalPair
+                : findClosestEventName(eventName, serverAllowedEvents)
+            const isNearFunnel = Boolean(suggested && funnelStepsSet.has(suggested))
+            unallowedServer.push({
+              event_name: eventName,
+              source_kind: sourceKind,
+              file: relFile,
+              line,
+              ...(suggested ? { suggested_match: suggested } : {}),
+              is_near_funnel_step: isNearFunnel,
+            })
+          }
         }
       }
     }
@@ -635,20 +743,40 @@ export function auditTrackingEventParity(projectDir: string): TrackingEventParit
     inspectMatches(trackCallRe, 'trackEvent')
   }
 
-  const warnings = undeclared.map((u) => {
+  const warnings: string[] = undeclared.map((u) => {
     const suggestionSuffix = u.suggested_match
       ? ` (did you mean "${u.suggested_match}"${u.is_near_funnel_step ? ', a declared funnel step' : ''}?)`
       : ''
     return `Undeclared ${u.source_kind} event "${u.event_name}" in ${u.file}:${u.line}${suggestionSuffix}`
   })
 
+  for (const u of unallowedServer) {
+    const pairHint =
+      (u.event_name === 'engaged_view' && serverAllowedSet.has('page_engaged')) ||
+      (u.event_name === 'page_engaged' && serverAllowedSet.has('engaged_view'))
+        ? ` (known mismatch: "${u.event_name}" vs "${u.suggested_match}" in server allowlist)`
+        : u.suggested_match
+          ? ` (closest allowed server event: "${u.suggested_match}")`
+          : ''
+    warnings.push(
+      `Frontend ${u.source_kind} event "${u.event_name}" in ${u.file}:${u.line} is NOT in server/worker allowlist (${serverAllowlist.files.join(', ')})${pairHint}`,
+    )
+  }
+
   return {
-    passed: undeclared.length === 0,
+    passed: undeclared.length === 0 && unallowedServer.length === 0,
     tracking_file: resolvedTracking?.relative ?? null,
     declared_events: declaredEvents,
     funnel_steps: funnelSteps,
     referenced_events: Array.from(referencedSet).sort(),
     undeclared_events: undeclared,
+    ...(serverAllowlist.files.length > 0
+      ? {
+          server_allowlist_files: serverAllowlist.files,
+          server_allowed_events: serverAllowedEvents,
+          unallowed_server_events: unallowedServer,
+        }
+      : {}),
     warnings,
   }
 }
@@ -1492,6 +1620,22 @@ export async function handleProjectVerify(ctx: CommandContext): Promise<CommandR
     passed: wranglerProdHygiene.passed,
     message: wranglerProdHygiene.message,
     details: wranglerProdHygiene,
+  })
+
+  const noUnguardedD1Like = auditNoUnguardedD1Like(dir)
+  checks.push({
+    id: noUnguardedD1Like.id,
+    passed: noUnguardedD1Like.passed,
+    message: noUnguardedD1Like.message,
+    details: noUnguardedD1Like,
+  })
+
+  const noBareNewDate = auditNoBareNewDate(dir)
+  checks.push({
+    id: noBareNewDate.id,
+    passed: noBareNewDate.passed,
+    message: noBareNewDate.message,
+    details: noBareNewDate,
   })
 
   // 13. Local SDK version drift & --security patch enforcement

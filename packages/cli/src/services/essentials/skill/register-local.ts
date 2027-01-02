@@ -133,14 +133,15 @@ export function registerSkillLocalCommands(registry: CommandRegistry): void {
       const agentFlag = getStringFlag(ctx.flags, 'agent')
       const sourceArg = getStringFlag(ctx.flags, 'source')
       const onlyArg = getStringFlag(ctx.flags, 'only')
-      const isGlobal = getBooleanFlag(ctx.flags, 'global') || getBooleanFlag(ctx.flags, 'g')
+      const isWorkspace = getBooleanFlag(ctx.flags, 'workspace')
+      const isGlobal = !isWorkspace && (getBooleanFlag(ctx.flags, 'global') || getBooleanFlag(ctx.flags, 'g'))
       const dirMap = isGlobal ? GLOBAL_AGENT_SKILL_DIRS : AGENT_SKILL_DIRS
       const supported = Object.keys(dirMap)
       const projectDir = resolve(ctx.cwd, getStringFlag(ctx.flags, 'dir') ?? '.')
       const baseDir = isGlobal ? resolveSkillHomeDir(ctx.flags) : projectDir
       const force = getBooleanFlag(ctx.flags, 'force')
 
-      const rawSelector = targetFlag ?? agentFlag ?? (isGlobal ? 'all' : undefined)
+      const rawSelector = targetFlag ?? agentFlag ?? (isWorkspace ? 'antigravity' : isGlobal ? 'all' : undefined)
       if (!rawSelector || rawSelector.trim().length === 0) {
         throw new CliExecutionError({
           code: 'INVALID_AGENT',
@@ -896,5 +897,4 @@ export function registerSkillLocalCommands(registry: CommandRegistry): void {
     },
     { service: 'skill', owner: 'builtin' },
   )
-
 }

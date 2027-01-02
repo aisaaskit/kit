@@ -1,6 +1,6 @@
 {
   "name": "create-aisaaskit",
-  "version": "0.8.5",
+  "version": "0.8.6",
   "description": "Create a new Edge-first AI SaaS app or HTML5 game portal with AISaaS Kit (npm create aisaaskit@latest)",
   "type": "module",
   "bin": {

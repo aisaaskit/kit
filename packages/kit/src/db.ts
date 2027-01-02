@@ -1,5 +1,99 @@
 import { AisaasError, canonicalJson, sha256Hex } from '@aisaaskit/core'
-import type { IdempotencyBackingStore } from './adapters.js'
+import type { IdempotencyBackingStore, SqlDialect } from './adapters.js'
+
+/**
+ * Cloudflare D1 / SQLite pattern-length ceiling (in UTF-8 bytes) for SQL LIKE expressions.
+ * Patterns exceeding 50 bytes raise `LIKE or GLOB pattern too complex` on D1.
+ */
+export const D1_MAX_LIKE_PATTERN_LENGTH = 50
+
+export type SubstringMatchDialect = SqlDialect | 'd1'
+
+export interface SafePrefixFilter {
+  sql: string
+  params: [string]
+}
+
+const SAFE_SQL_COLUMN_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?$/
+
+function assertSafeSqlColumn(column: string): string {
+  const trimmed = column.trim()
+  if (!SAFE_SQL_COLUMN_IDENT_RE.test(trimmed)) {
+    throw new AisaasError(
+      'VALIDATION_ERROR',
+      `Invalid SQL column identifier "${column}"`,
+      { status: 400 },
+    )
+  }
+  return trimmed
+}
+
+/**
+ * Returns a parameterized, dialect-portable SQL substring match predicate that avoids
+ * dynamic LIKE patterns (which fail on Cloudflare D1 past 50 bytes):
+ * - `sqlite` / `d1`: `instr(col, ?) > 0`
+ * - `postgres`: `strpos(col, ?) > 0`
+ * - `mysql`: `locate(?, col) > 0`
+ */
+export function buildSubstringMatchClause(
+  dialect: SubstringMatchDialect,
+  column: string,
+): string {
+  const col = assertSafeSqlColumn(column)
+  switch (dialect) {
+    case 'sqlite':
+    case 'd1':
+      return `instr(${col}, ?) > 0`
+    case 'postgres':
+      return `strpos(${col}, ?) > 0`
+    case 'mysql':
+      return `locate(?, ${col}) > 0`
+    default:
+      throw new AisaasError(
+        'VALIDATION_ERROR',
+        `Unsupported SQL dialect "${String(dialect)}" for substring match`,
+        { status: 400 },
+      )
+  }
+}
+
+/**
+ * Builds a D1-safe prefix filter using `substr(column, 1, N) = ?` with zero LIKE length limits.
+ * Uses Unicode code point length so SQLite/D1, PostgreSQL, and MySQL `substr` all match cleanly.
+ */
+export function buildSafePrefixFilter(column: string, prefix: string): SafePrefixFilter {
+  const col = assertSafeSqlColumn(column)
+  const charLength = Array.from(prefix).length
+  return {
+    sql: `substr(${col}, 1, ${charLength}) = ?`,
+    params: [prefix],
+  }
+}
+
+/**
+ * Truncates a string to at most `maxBytes` UTF-8 bytes (default: `48`, safely below D1's
+ * 50-byte LIKE ceiling with room for surrounding `%` wildcards) without splitting a multi-byte
+ * UTF-8 character or UTF-16 surrogate pair.
+ */
+export function truncateLikePattern(raw: string, maxBytes = 48): string {
+  const limit = Number.isFinite(maxBytes) ? Math.max(0, Math.floor(maxBytes)) : 48
+  if (limit === 0 || raw.length === 0) return ''
+  const encoder = new TextEncoder()
+  if (encoder.encode(raw).byteLength <= limit) {
+    return raw
+  }
+  let usedBytes = 0
+  let out = ''
+  for (const ch of raw) {
+    const chBytes = encoder.encode(ch).byteLength
+    if (usedBytes + chBytes > limit) {
+      break
+    }
+    out += ch
+    usedBytes += chBytes
+  }
+  return out
+}
 
 export interface PageQueryParams {
   limit?: number

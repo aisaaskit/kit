@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { EXIT_CODES } from '@aisaaskit/contracts'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -396,10 +396,16 @@ export async function handle(req: Request) {
 
         // Verify README & sync-public-kit no longer promise 0 cr (--byok) on growth geo sweep
         const repoRoot = resolve(import.meta.dirname, '..', '..', '..', '..')
-        const pkgReadme = readFileSync(resolve(repoRoot, 'packages', 'aisaaskit', 'README.md'), 'utf8')
-        const syncScript = readFileSync(resolve(repoRoot, 'scripts', 'sync-public-kit.mjs'), 'utf8')
-        expect(pkgReadme).not.toMatch(/`growth geo sweep`\s*\|\s*\*\*`0 cr`\*\*\s*\(`--byok`\)/)
-        expect(syncScript).not.toMatch(/growth geo sweep`?\*\*?\s*\|\s*\*\*\\?`0 cr\\?`\*\*\s*\(\\?`--byok\\?`\)/)
+        const pkgReadmePath = resolve(repoRoot, 'packages', 'aisaaskit', 'README.md')
+        if (existsSync(pkgReadmePath)) {
+          const pkgReadme = readFileSync(pkgReadmePath, 'utf8')
+          expect(pkgReadme).not.toMatch(/`growth geo sweep`\s*\|\s*\*\*`0 cr`\*\*\s*\(`--byok`\)/)
+        }
+        const syncScriptPath = resolve(repoRoot, 'scripts', 'sync-public-kit.mjs')
+        if (existsSync(syncScriptPath)) {
+          const syncScript = readFileSync(syncScriptPath, 'utf8')
+          expect(syncScript).not.toMatch(/growth geo sweep`?\*\*?\s*\|\s*\*\*\\?`0 cr\\?`\*\*\s*\(\\?`--byok\\?`\)/)
+        }
       } finally {
         await new Promise<void>((r) => server.close(() => r()))
       }

@@ -301,6 +301,19 @@ export const QA_SEO_SPEC: CommandSpec = {
         description:
           'Enforce Bing dual permanent verification (/BingSiteAuth.xml + msvalidate.01) as a blocking error even on standalone external --url audits',
       },
+      'sample-sitemap': {
+        type: 'integer',
+        minimum: 1,
+        maximum: 50,
+        description:
+          'Sample N secondary/dynamic routes from /sitemap.xml for canonical, msvalidate.01, AnswerCard top-30%, and /llms-full.txt checks',
+      },
+      'all-pages': {
+        type: 'boolean',
+        default: false,
+        description:
+          'Audit all same-origin routes discovered in /sitemap.xml (up to 50) plus /llms-full.txt',
+      },
     },
   },
   outputSchema: {
@@ -408,6 +421,10 @@ export const QA_PRICING_PARITY_SPEC: CommandSpec = {
       pages: {
         type: 'string',
         description: 'Comma-separated page paths to audit (default: /pricing,/developers,/extension)',
+      },
+      'forbidden-prices': {
+        type: 'string',
+        description: 'Comma-separated legacy prices forbidden on /pricing and /llms.txt (e.g. "$19/mo,$49/mo")',
       },
     },
   },

@@ -2389,6 +2389,84 @@ function hasJsonLdType(node: Record<string, unknown>, targetType: string): boole
   return t === targetType || (Array.isArray(t) && t.includes(targetType))
 }
 
+export interface AnswerCardTop30Measurement {
+  found: boolean
+  start_ratio: number | null
+  before_chars: number
+  total_chars: number
+  container: 'main' | 'body' | 'document'
+}
+
+const ANSWER_CARD_OPEN_TAG_RE =
+  /<[a-z][a-z0-9-]*\b[^>]*(?:\bclass\s*=\s*["'][^"']*\b(?:geo-capsule|answer-capsule)\b[^"']*["']|\bdata-answer-card(?:\s*=\s*(?:["'][^"']*["']|[^\s>]+))?(?=[\s>]))[^>]*>/i
+
+function extractPlainTextForRatio(fragment: string): string {
+  return decodeHtmlEntities(
+    fragment
+      .replace(/<script\b[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<style\b[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<noscript\b[\s\S]*?<\/noscript>/gi, ' ')
+      .replace(/<!--[\s\S]*?-->/g, ' ')
+      .replace(/<\/?(?:span|a|strong|em|b|i|code|mark|small|sub|sup|abbr|cite|u|s)\b[^>]*>/gi, '')
+      .replace(/<[^>]+>/g, ' '),
+  )
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+export function measureAnswerCardStartRatio(html: string): AnswerCardTop30Measurement {
+  const mainMatch = /<main\b[^>]*>([\s\S]*?)<\/main>/i.exec(html)
+  const bodyMatch = !mainMatch ? /<body\b[^>]*>([\s\S]*?)<\/body>/i.exec(html) : null
+  const container: 'main' | 'body' | 'document' = mainMatch
+    ? 'main'
+    : bodyMatch
+      ? 'body'
+      : 'document'
+  const rawScope = (mainMatch?.[1] ?? bodyMatch?.[1] ?? html)
+    .replace(/<script\b[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style\b[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<noscript\b[\s\S]*?<\/noscript>/gi, ' ')
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+
+  const totalText = extractPlainTextForRatio(rawScope)
+  const cardMatch = ANSWER_CARD_OPEN_TAG_RE.exec(rawScope)
+  if (!cardMatch || cardMatch.index === undefined) {
+    return {
+      found: false,
+      start_ratio: null,
+      before_chars: 0,
+      total_chars: totalText.length,
+      container,
+    }
+  }
+  const beforeText = extractPlainTextForRatio(rawScope.slice(0, cardMatch.index))
+  const ratio = totalText.length > 0 ? beforeText.length / totalText.length : 0
+  return {
+    found: true,
+    start_ratio: Number(ratio.toFixed(4)),
+    before_chars: beforeText.length,
+    total_chars: totalText.length,
+    container,
+  }
+}
+
+export function hasVideoObjectJsonLd(html: string): boolean {
+  const ldRe = /<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi
+  for (const m of html.matchAll(ldRe)) {
+    try {
+      const parsed: unknown = JSON.parse(m[1] ?? '')
+      const nodes: Record<string, unknown>[] = []
+      collectJsonLdNodes(parsed, nodes)
+      if (nodes.some((node) => hasJsonLdType(node, 'VideoObject'))) {
+        return true
+      }
+    } catch {
+      // ignore invalid json-ld blocks
+    }
+  }
+  return false
+}
+
 export function auditHtmlDocument(
   html: string,
   opts: {
@@ -2751,7 +2829,20 @@ export function auditHtmlDocument(
     },
   })
 
-  const geoExemptLegalPolicyRoutes = new Set(['/about', '/privacy', '/terms', '/refund-policy'])
+  const geoExemptLegalPolicyRoutes = new Set([
+    '/about',
+    '/privacy',
+    '/privacy-policy',
+    '/terms',
+    '/terms-of-service',
+    '/terms-and-conditions',
+    '/refund-policy',
+    '/refund',
+    '/legal',
+    '/cookie-policy',
+    '/cookies',
+    '/disclaimer',
+  ])
   let normalizedRoutePath = '/'
   try {
     const rawPathname = new URL(opts.url).pathname
@@ -2762,7 +2853,9 @@ export function auditHtmlDocument(
     normalizedRoutePath =
       rawPathname.length > 1 ? rawPathname.replace(/\/+$/, '').toLowerCase() : '/'
   }
-  const isLegalOrPolicyRoute = geoExemptLegalPolicyRoutes.has(normalizedRoutePath)
+  const isLegalOrPolicyRoute =
+    geoExemptLegalPolicyRoutes.has(normalizedRoutePath) ||
+    /^\/(?:privacy|terms|refund|legal|cookie)(?:[-/]|$)/i.test(normalizedRoutePath)
   const geoCapsuleReadyOrExempt = signals2026.geo_answer_capsule_or_table || isLegalOrPolicyRoute
 
   checks.push({
@@ -2784,6 +2877,51 @@ export function auditHtmlDocument(
       ...(!geoCapsuleReadyOrExempt ? { warning: true } : {}),
     },
   })
+
+  // 11b. GEO Answer Card top-30% positioning hard gate (geo.answer_card_top30)
+  const answerCardMeasure = measureAnswerCardStartRatio(html)
+  if (isLegalOrPolicyRoute) {
+    checks.push({
+      id: 'geo.answer_card_top30',
+      passed: true,
+      severity: 'info',
+      message: `Legal/policy route (${normalizedRoutePath}) is exempt from geo.answer_card_top30.`,
+      details: {
+        exempt_route: normalizedRoutePath,
+        not_applicable: true,
+        ...answerCardMeasure,
+      },
+    })
+  } else if (answerCardMeasure.found && answerCardMeasure.start_ratio !== null) {
+    const pct = Number((answerCardMeasure.start_ratio * 100).toFixed(1))
+    const withinTop30 = answerCardMeasure.start_ratio <= 0.3
+    checks.push({
+      id: 'geo.answer_card_top30',
+      passed: withinTop30,
+      severity: 'error',
+      message: withinTop30
+        ? `Answer card (.geo-capsule / .answer-capsule / [data-answer-card]) starts at ${pct}% of <${answerCardMeasure.container}> text (<= 30%).`
+        : `Answer card starts too late at ${pct}% of <${answerCardMeasure.container}> text (must be <= 30% for AI citation extraction).`,
+      details: {
+        max_ratio: 0.3,
+        start_percent: pct,
+        ...answerCardMeasure,
+      },
+    })
+  } else {
+    checks.push({
+      id: 'geo.answer_card_top30',
+      passed: true,
+      severity: 'warning',
+      message:
+        'Warning: no explicit .geo-capsule / .answer-capsule / [data-answer-card] element found to measure top-30% position.',
+      details: {
+        max_ratio: 0.3,
+        warning: true,
+        ...answerCardMeasure,
+      },
+    })
+  }
 
   const sitemapTransientErr = opts.sitemapXmlProbeError?.trim() || null
   checks.push({

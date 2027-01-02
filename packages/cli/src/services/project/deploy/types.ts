@@ -15,6 +15,15 @@ export interface BuildProof {
   build_proof_digest: string
 }
 
+export interface DeployTopologyWorker {
+  name: string
+  wrangler_config: string
+  order: number
+  role?: 'primary' | 'secondary'
+  depends_on?: string[]
+  worker_name?: string | null
+}
+
 export interface DeployPlan {
   preview_only: boolean
   blockers: string[]
@@ -26,6 +35,8 @@ export interface DeployPlan {
   project_id: string
   env: TargetEnv
   worker_name: string
+  wrangler_config?: string | null
+  deploy_topology?: DeployTopologyWorker[]
   commit_sha: string
   clean_head: boolean
   behind_origin_count: number | null
@@ -157,6 +168,7 @@ export type ShipPushState = 'pending' | 'submitting' | 'applied' | 'not_applied'
 export type ShipStepName = 'graph_push' | 'plan' | 'push' | 'smoke' | 'walkthrough' | 'register'
 
 export interface WorkerDeployStatus {
+  name?: string
   role: 'primary' | 'secondary'
   wrangler_config: string
   worker_name: string | null

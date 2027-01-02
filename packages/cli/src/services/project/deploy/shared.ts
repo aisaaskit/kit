@@ -10,6 +10,8 @@ import {
   isGitClean,
   listDirtyGitFiles,
 } from '../../../core/git.js'
+import { parseYaml } from '../../../core/yaml.js'
+import type { DeployTopologyWorker } from './types.js'
 
 export function readJsonFileSafe<T>(filePath: string): T | null {
   if (!existsSync(filePath)) return null
@@ -549,5 +551,160 @@ export function appendLocalReleaseAtomic(projectDir: string, release: ReleaseRec
   if (!dup) {
     existing.push(sanitizedRelease)
     writeFileAtomicSecure(releasesFile, JSON.stringify(existing, null, 2) + '\n', 0o600)
+  }
+}
+
+export interface ProfileDeployTopologyResolution {
+  source: string | null
+  default_wrangler_config: string | null
+  workers: DeployTopologyWorker[]
+  missing_configs: string[]
+}
+
+function normalizeRelConfigPath(raw: string): string {
+  return raw.trim().replace(/\\/g, '/').replace(/^\.\//, '')
+}
+
+/**
+ * Resolves multi-Worker deployment topology and custom `wrangler_config` paths from `.aisaas/profile.yaml`.
+ * Supports:
+ * - `deploy.workers: [{ name: web, wrangler_config: wrangler.web.jsonc }, { name: api, wrangler_config: worker/wrangler.jsonc }]`
+ * - `deploy.topology` / `deploy_topology` / top-level `workers`
+ * - `deploy.wrangler_config` (single-worker custom config path)
+ * Preserves declared order (with optional numeric `order` and `depends_on` topological sorting).
+ */
+export function resolveProfileDeployTopology(projectDir: string): ProfileDeployTopologyResolution {
+  const dir = resolve(projectDir)
+  const profilePath = resolve(dir, '.aisaas', 'profile.yaml')
+  if (!existsSync(profilePath)) {
+    return {
+      source: null,
+      default_wrangler_config: null,
+      workers: [],
+      missing_configs: [],
+    }
+  }
+
+  let profile: Record<string, unknown>
+  try {
+    profile = parseYaml(readFileSync(profilePath, 'utf8'))
+  } catch {
+    return {
+      source: null,
+      default_wrangler_config: null,
+      workers: [],
+      missing_configs: [],
+    }
+  }
+
+  const deployBlock =
+    profile.deploy && typeof profile.deploy === 'object' && !Array.isArray(profile.deploy)
+      ? (profile.deploy as Record<string, unknown>)
+      : null
+
+  const rawDefaultConfig =
+    (typeof deployBlock?.wrangler_config === 'string' && deployBlock.wrangler_config.trim()) ||
+    (typeof profile.wrangler_config === 'string' && profile.wrangler_config.trim()) ||
+    null
+
+  const rawList: unknown[] = Array.isArray(deployBlock?.workers)
+    ? deployBlock.workers
+    : Array.isArray(deployBlock?.topology)
+      ? deployBlock.topology
+      : Array.isArray(profile.deploy_topology)
+        ? profile.deploy_topology
+        : Array.isArray(profile.workers)
+          ? profile.workers
+          : []
+
+  const parsedEntries: Array<{
+    name: string
+    wrangler_config: string
+    explicitOrder: number | null
+    declIndex: number
+    depends_on: string[]
+  }> = []
+
+  for (let i = 0; i < rawList.length; i += 1) {
+    const item = rawList[i]
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const rec = item as Record<string, unknown>
+    const rawCfg =
+      (typeof rec.wrangler_config === 'string' && rec.wrangler_config.trim()) ||
+      (typeof rec.config === 'string' && rec.config.trim()) ||
+      ''
+    if (!rawCfg) continue
+    const name =
+      (typeof rec.name === 'string' && rec.name.trim()) ||
+      (typeof rec.id === 'string' && rec.id.trim()) ||
+      (typeof rec.role === 'string' && rec.role.trim()) ||
+      `worker-${i + 1}`
+    const explicitOrder =
+      typeof rec.order === 'number' && Number.isFinite(rec.order) ? rec.order : null
+    const deps = Array.isArray(rec.depends_on)
+      ? rec.depends_on.filter((d): d is string => typeof d === 'string' && d.trim().length > 0).map((d) => d.trim())
+      : typeof rec.depends_on === 'string' && rec.depends_on.trim()
+        ? [rec.depends_on.trim()]
+        : []
+    parsedEntries.push({
+      name,
+      wrangler_config: normalizeRelConfigPath(rawCfg),
+      explicitOrder,
+      declIndex: i,
+      depends_on: deps,
+    })
+  }
+
+  // Sort by explicit `order` (when provided) then declaration order, then apply stable topological pass for `depends_on`
+  const baseSorted = [...parsedEntries].sort((a, b) => {
+    const ao = a.explicitOrder ?? a.declIndex
+    const bo = b.explicitOrder ?? b.declIndex
+    if (ao !== bo) return ao - bo
+    return a.declIndex - b.declIndex
+  })
+
+  const ordered: typeof baseSorted = []
+  const byName = new Map(baseSorted.map((e) => [e.name, e]))
+  const visiting = new Set<string>()
+  const visited = new Set<string>()
+  const visit = (entry: (typeof baseSorted)[number]) => {
+    if (visited.has(entry.name) || visiting.has(entry.name)) return
+    visiting.add(entry.name)
+    for (const depName of entry.depends_on) {
+      const depEntry = byName.get(depName)
+      if (depEntry) visit(depEntry)
+    }
+    visiting.delete(entry.name)
+    visited.add(entry.name)
+    ordered.push(entry)
+  }
+  for (const entry of baseSorted) visit(entry)
+
+  const workers: DeployTopologyWorker[] = ordered.map((e, idx) => ({
+    name: e.name,
+    wrangler_config: e.wrangler_config,
+    order: idx + 1,
+    role: idx === 0 ? 'primary' : 'secondary',
+    ...(e.depends_on.length > 0 ? { depends_on: e.depends_on } : {}),
+  }))
+
+  const missingConfigs: string[] = []
+  for (const w of workers) {
+    if (!existsSync(resolve(dir, w.wrangler_config))) {
+      missingConfigs.push(w.wrangler_config)
+    }
+  }
+  const defaultCfg = rawDefaultConfig
+    ? normalizeRelConfigPath(rawDefaultConfig)
+    : workers[0]?.wrangler_config ?? null
+  if (defaultCfg && !existsSync(resolve(dir, defaultCfg)) && !missingConfigs.includes(defaultCfg)) {
+    missingConfigs.push(defaultCfg)
+  }
+
+  return {
+    source: workers.length > 0 || defaultCfg ? '.aisaas/profile.yaml' : null,
+    default_wrangler_config: defaultCfg,
+    workers,
+    missing_configs: missingConfigs,
   }
 }

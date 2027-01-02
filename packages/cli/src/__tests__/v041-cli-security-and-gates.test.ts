@@ -697,7 +697,7 @@ describe('Batch 1: CLI Security, Target Resolution & Verification Gates', () => 
 
         parityHits.length = 0
         await runCli(['project', 'qa', 'pricing-parity', '--url', origin, '--pages', '/pricing,/developers', '--json'])
-        expect(parityHits.length).toBe(2)
+        expect(parityHits.length).toBe(3)
         expect(parityHits.every((h) => h.qaHeader === '1' && h.url.includes('utm_source=qa'))).toBe(true)
       } finally {
         await new Promise<void>((r) => server.close(() => r()))

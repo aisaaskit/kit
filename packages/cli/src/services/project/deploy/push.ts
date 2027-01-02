@@ -26,6 +26,7 @@ import {
   readConfiguredProjectMeta,
   readJsonFileSafe,
   redactShipText,
+  resolveProfileDeployTopology,
   sanitizeUrlForState,
   shipProviderMessage,
   validateControlledHost2pcProductionContext,
@@ -138,7 +139,20 @@ export async function handleDeployPush(ctx: CommandContext): Promise<CommandResu
     })
   }
 
-  const pushConfigOverride = getStringFlag(ctx.flags, 'config')
+  const explicitPushConfig = getStringFlag(ctx.flags, 'config')
+  const profileTopology = resolveProfileDeployTopology(dir)
+  const effectiveTopology =
+    !explicitPushConfig && Array.isArray(plan.deploy_topology) && plan.deploy_topology.length > 0
+      ? plan.deploy_topology
+      : !explicitPushConfig && profileTopology.workers.length > 0
+        ? profileTopology.workers
+        : []
+  const pushConfigOverride =
+    explicitPushConfig ??
+    plan.wrangler_config ??
+    effectiveTopology[0]?.wrangler_config ??
+    profileTopology.default_wrangler_config ??
+    undefined
   // Re-verify env isolation
   const envCheck = runEnvCheck(dir, env, { configPath: pushConfigOverride })
   if (!envCheck.passed) {
@@ -427,6 +441,8 @@ export async function handleDeployPush(ctx: CommandContext): Promise<CommandResu
     ...(resolvedFromLatest ? { resolved_from_plan_alias: 'latest' as const } : {}),
     env,
     worker_name: plan.worker_name,
+    ...(pushConfigOverride ? { wrangler_config: pushConfigOverride } : {}),
+    ...(effectiveTopology.length > 0 ? { deploy_topology: effectiveTopology } : {}),
     scope_safe: experimentGuard.scope_safe,
     experiment_scope_guard: experimentGuard,
     preview_only: previewOnly,
@@ -505,15 +521,21 @@ export async function handleDeployPush(ctx: CommandContext): Promise<CommandResu
   }
 
   try {
-    const configOverride = getStringFlag(ctx.flags, 'config')
-    const deployAllWorkers = getBooleanFlag(ctx.flags, 'all-workers')
+    const configOverride = pushConfigOverride
+    const deployAllWorkers =
+      getBooleanFlag(ctx.flags, 'all-workers') || (!explicitPushConfig && effectiveTopology.length > 1)
     const operationIdRaw = getStringFlag(ctx.flags, 'operation-id')?.trim()
     const deploymentMessage =
       operationIdRaw && SHIP_OPERATION_ID_RE.test(operationIdRaw)
         ? shipProviderMessage(operationIdRaw)
         : undefined
     const primaryTarget = resolveWranglerDeploymentTarget(dir, env, configOverride)
-    const allConfigs = deployAllWorkers && !configOverride ? resolveAllWranglerConfigPaths(dir) : []
+    const orderedTopologyConfigs: Array<{ name?: string; relative: string }> =
+      !explicitPushConfig && effectiveTopology.length > 0
+        ? effectiveTopology.map((w) => ({ name: w.name, relative: w.wrangler_config }))
+        : deployAllWorkers && !explicitPushConfig
+          ? resolveAllWranglerConfigPaths(dir).map((c) => ({ relative: c.relative }))
+          : []
     const execResult = await executeWranglerDeploy(dir, env, configOverride, deploymentMessage)
     if (!execResult.versionId) {
       throw new CliExecutionError({
@@ -533,12 +555,13 @@ export async function handleDeployPush(ctx: CommandContext): Promise<CommandResu
     const sanitizedPrimaryUrl = sanitizeUrlForState(rawPrimaryUrl) ?? undefined
     const primaryConfigRel = configOverride?.trim()
       ? relative(dir, resolve(dir, configOverride.trim())).split('\\').join(posix.sep)
-      : allConfigs[0]?.relative ??
+      : orderedTopologyConfigs[0]?.relative ??
         (primaryTarget.configPath
           ? relative(dir, primaryTarget.configPath).split('\\').join(posix.sep)
           : 'wrangler.jsonc')
     const workerStatuses: WorkerDeployStatus[] = [
       {
+        ...(orderedTopologyConfigs[0]?.name ? { name: orderedTopologyConfigs[0].name } : {}),
         role: 'primary',
         wrangler_config: primaryConfigRel,
         worker_name: primaryTarget.workerName ?? plan.worker_name,
@@ -548,14 +571,15 @@ export async function handleDeployPush(ctx: CommandContext): Promise<CommandResu
       },
     ]
     const secondaryDeployments: Array<{
+      name?: string
       wrangler_config: string
       worker_name: string | null
       version_id: string | null
       deployed_url: string | null
       command: string
     }> = []
-    if (deployAllWorkers && !configOverride && allConfigs.length > 1) {
-      const secondaryConfigs = allConfigs.slice(1)
+    if (deployAllWorkers && !explicitPushConfig && orderedTopologyConfigs.length > 1) {
+      const secondaryConfigs = orderedTopologyConfigs.slice(1)
       const pushSecrets = collectDefaultDeploySecrets()
       for (let idx = 0; idx < secondaryConfigs.length; idx++) {
         const sec = secondaryConfigs[idx]!
@@ -573,6 +597,7 @@ export async function handleDeployPush(ctx: CommandContext): Promise<CommandResu
           }
           const secCleanUrl = sanitizeUrlForState(secExec.deployedUrl)
           secondaryDeployments.push({
+            ...(sec.name ? { name: sec.name } : {}),
             wrangler_config: sec.relative,
             worker_name: secTarget.workerName,
             version_id: secExec.versionId,
@@ -580,6 +605,7 @@ export async function handleDeployPush(ctx: CommandContext): Promise<CommandResu
             command: secExec.command,
           })
           workerStatuses.push({
+            ...(sec.name ? { name: sec.name } : {}),
             role: 'secondary',
             wrangler_config: sec.relative,
             worker_name: secTarget.workerName,
@@ -598,6 +624,7 @@ export async function handleDeployPush(ctx: CommandContext): Promise<CommandResu
             pushSecrets,
           )
           workerStatuses.push({
+            ...(sec.name ? { name: sec.name } : {}),
             role: 'secondary',
             wrangler_config: sec.relative,
             worker_name: secTarget.workerName,
@@ -610,6 +637,7 @@ export async function handleDeployPush(ctx: CommandContext): Promise<CommandResu
           for (const rem of secondaryConfigs.slice(idx + 1)) {
             const remTarget = resolveWranglerDeploymentTarget(dir, env, rem.relative)
             workerStatuses.push({
+              ...(rem.name ? { name: rem.name } : {}),
               role: 'secondary',
               wrangler_config: rem.relative,
               worker_name: remTarget.workerName,
